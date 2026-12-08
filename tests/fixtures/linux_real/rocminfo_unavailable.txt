@@ -1,0 +1,4 @@
+# Linux parser fixture. Dynamic values are examples only.
+[37mROCk module is loaded[0m
+[31mUnable to open /dev/kfd read-write: No such file or directory[0m
+[37mredacted-user is member of video group[0m

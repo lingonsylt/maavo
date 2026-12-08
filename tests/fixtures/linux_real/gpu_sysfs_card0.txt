@@ -1,0 +1,16 @@
+# Linux parser fixture. Dynamic values are examples only.
+device symlink: ../../../0000:0f:00.0
+card0/device/current_link_speed = 16.0 GT/s PCIe
+card0/device/current_link_width = 16
+card0/device/max_link_speed = 16.0 GT/s PCIe
+card0/device/max_link_width = 16
+card0/device/mem_info_vram_total = 536870912
+card0/device/mem_info_vram_used = 23101440
+card0/device/gpu_busy_percent = 0
+card0/device/power1_cap = <file not present>
+card0/device/pp_dpm_sclk = 0: 400Mhz 
+1: 600Mhz *
+2: 2200Mhz 
+card0/device/pp_dpm_mclk = 0: 3000Mhz *
+card0/device/power_dpm_state = performance
+card0/status = <file not present; status files are per-connector, see drm_status.txt>

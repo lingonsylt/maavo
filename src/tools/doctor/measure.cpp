@@ -1169,6 +1169,40 @@ mj::Value build_profile(const Options& opts,
     target_tags_out.clear();
     target_tags_out.push_back(non_target ? "NONTARGET" : "TARGET");
 
+    // Plain-language reason for the tag, so a NONTARGET on a target machine
+    // is never mysterious: detection failure must be distinguishable from
+    // "this really is not an RX 7800 XT / gfx1101".
+    auto field_status = [](const mj::Value& section, const char* key) -> std::string {
+        const mj::Value* f = section.find(key);
+        if (!f || !f->is_object()) return std::string();
+        const mj::Value* v = f->find("status");
+        return (v && v->is_string()) ? v->as_string() : std::string();
+    };
+    auto field_detail = [](const mj::Value& section, const char* key) -> std::string {
+        const mj::Value* f = section.find(key);
+        if (!f || !f->is_object()) return std::string();
+        const mj::Value* v = f->find("detail");
+        return (v && v->is_string()) ? v->as_string() : std::string();
+    };
+    bool name_ok = field_status(gpu, "name") == "ok";
+    bool gfx_ok = field_status(gpu, "gfx_target") == "ok";
+    std::string tag_reason;
+    if (is_target) {
+        tag_reason = "match: GPU name '" + gpu_name + "', gfx target '" + gfx
+                     + "' matches the RX 7800 XT / gfx1101 target";
+    } else if (opts.dry_run) {
+        tag_reason = "not evaluated in dry run: GPU name and gfx target are "
+                     "not measured, so the RX 7800 XT / gfx1101 match cannot be checked";
+    } else if (!name_ok && !gfx_ok) {
+        tag_reason = "no gfx1101 device found via HIP or sysfs: GPU name "
+                     "unavailable (" + field_detail(gpu, "name") + "); gfx target "
+                     "unavailable (" + field_detail(gpu, "gfx_target") + ")";
+    } else {
+        tag_reason = "no match: GPU name '" + (name_ok ? gpu_name : std::string("unavailable"))
+                     + "', gfx target '" + (gfx_ok ? gfx : std::string("unavailable"))
+                     + "' is not an RX 7800 XT / gfx1101";
+    }
+
     std::string cpu_desc = field_value(cpu, "model");
     if (cpu_desc.empty()) cpu_desc = "unknown";
     std::string gpu_desc = gpu_name.empty() ? std::string("unknown") : gpu_name;
@@ -1184,6 +1218,7 @@ mj::Value build_profile(const Options& opts,
                               verdict_kind_name(quality.result.verdict),
                               non_target, ".json")));
     doc.set("non_target", mj::Value::boolean(non_target));
+    doc.set("target_tag_reason", mj::Value::string(tag_reason));
     mj::Value tags = mj::Value::array();
     for (const std::string& t : target_tags_out) tags.push_back(mj::Value::string(t));
     doc.set("target_tags", tags);

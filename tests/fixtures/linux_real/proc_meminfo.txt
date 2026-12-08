@@ -1,0 +1,61 @@
+# Linux parser fixture. Dynamic values are examples only.
+MemTotal:       31906736 kB
+MemFree:         5688276 kB
+MemAvailable:    7228048 kB
+Buffers:              20 kB
+Cached:          3977020 kB
+SwapCached:           72 kB
+Active:          8178736 kB
+Inactive:       15730376 kB
+Active(anon):    8029200 kB
+Inactive(anon): 14117672 kB
+Active(file):     149536 kB
+Inactive(file):  1612704 kB
+Unevictable:       13828 kB
+Mlocked:           13828 kB
+SwapTotal:      69654520 kB
+SwapFree:       68325960 kB
+Zswap:                 0 kB
+Zswapped:              0 kB
+Dirty:              3416 kB
+Writeback:             0 kB
+AnonPages:      20000756 kB
+Mapped:          2506644 kB
+Shmem:           2203204 kB
+KReclaimable:     239376 kB
+Slab:             487928 kB
+SReclaimable:     239376 kB
+SUnreclaim:       248552 kB
+KernelStack:       11180 kB
+PageTables:        61924 kB
+SecPageTables:      3068 kB
+NFS_Unstable:          0 kB
+Bounce:                0 kB
+WritebackTmp:          0 kB
+CommitLimit:    85607888 kB
+Committed_AS:   25955420 kB
+VmallocTotal:   34359738367 kB
+VmallocUsed:      199768 kB
+VmallocChunk:          0 kB
+Percpu:            16384 kB
+HardwareCorrupted:     0 kB
+AnonHugePages:   8636416 kB
+ShmemHugePages:  1693696 kB
+ShmemPmdMapped:  1693696 kB
+FileHugePages:         0 kB
+FilePmdMapped:         0 kB
+CmaTotal:              0 kB
+CmaFree:               0 kB
+Unaccepted:            0 kB
+Balloon:               0 kB
+GPUActive:        327528 kB
+GPUReclaim:         8196 kB
+HugePages_Total:       0
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+Hugepagesize:       2048 kB
+Hugetlb:               0 kB
+DirectMap4k:     2269484 kB
+DirectMap2M:    30326784 kB
+DirectMap1G:           0 kB

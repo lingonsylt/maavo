@@ -229,6 +229,13 @@ RocmInfo parse_rocminfo(const std::string& text) {
 
 RocmSmiVram parse_rocm_smi_vram(const std::string& text) {
     RocmSmiVram info;
+    // Real rocm-smi prints "VRAM Total Memory (B)" and "VRAM Total Used
+    // Memory (B)" per GPU and has no "Available" line; captures that do have
+    // a "VRAM Total Available Memory (B)" line keep its meaning (total =
+    // available). The first GPU's lines win so a second (e.g. integrated)
+    // GPU cannot overwrite the first GPU's values.
+    bool have_used = false, have_available = false, have_total_mem = false;
+    long long used_bytes = 0, available_bytes = 0, total_mem_bytes = 0;
     for (const std::string& raw : split_lines(text)) {
         const std::string line = lower_case(trim(raw));
         if (line.find("vram") == std::string::npos) continue;
@@ -236,17 +243,25 @@ RocmSmiVram parse_rocm_smi_vram(const std::string& text) {
         const std::string tail =
             (colon == std::string::npos) ? raw : raw.substr(colon + 1);
         long long value = -1;
-        if (line.find("used") != std::string::npos &&
-            first_int(tail, value)) {
-            info.have_used = true;
-            info.used_bytes = value;
-            info.ok = true;
-        } else if (line.find("available") != std::string::npos &&
-                   first_int(tail, value)) {
-            info.have_total = true;
-            info.total_bytes = value;
-            info.ok = true;
+        if (line.find("used") != std::string::npos) {
+            if (!have_used && first_int(tail, value)) {
+                have_used = true; used_bytes = value;
+            }
+        } else if (line.find("available") != std::string::npos) {
+            if (!have_available && first_int(tail, value)) {
+                have_available = true; available_bytes = value;
+            }
+        } else if (line.find("total memory") != std::string::npos) {
+            if (!have_total_mem && first_int(tail, value)) {
+                have_total_mem = true; total_mem_bytes = value;
+            }
         }
+    }
+    if (have_used) { info.have_used = true; info.used_bytes = used_bytes; info.ok = true; }
+    if (have_available) {
+        info.have_total = true; info.total_bytes = available_bytes; info.ok = true;
+    } else if (have_total_mem) {
+        info.have_total = true; info.total_bytes = total_mem_bytes; info.ok = true;
     }
     return info;
 }

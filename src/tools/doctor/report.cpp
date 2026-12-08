@@ -108,6 +108,8 @@ std::string render_summary(const mj::Value& profile) {
         }
     }
     out += "\n";
+    if (const mj::Value* r = profile.find("target_tag_reason"); r && r->is_string())
+        out += "Target tag reason: " + r->as_string() + "\n";
     if (const mj::Value* nt = profile.find("non_target"); nt && nt->is_bool() && nt->as_bool())
         out += "NOTE: this machine is NOT a target (RX 7800 XT / gfx1101). "
                "Numbers from this run are not comparable with plan estimates.\n";

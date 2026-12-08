@@ -1,0 +1,11 @@
+# Linux parser fixture. Dynamic values are examples only.
+/sys/class/drm/card0-DP-3/status = disconnected
+/sys/class/drm/card0-DP-4/status = disconnected
+/sys/class/drm/card0-HDMI-A-3/status = disconnected
+/sys/class/drm/card0-HDMI-A-4/status = disconnected
+/sys/class/drm/card0-Writeback-2/status = unknown
+/sys/class/drm/card1-DP-1/status = connected
+/sys/class/drm/card1-DP-2/status = connected
+/sys/class/drm/card1-HDMI-A-1/status = disconnected
+/sys/class/drm/card1-HDMI-A-2/status = disconnected
+/sys/class/drm/card1-Writeback-1/status = unknown

@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -177,13 +178,32 @@ int main(int argc, char** argv) {
     std::string summary_path = dir_of(json_path) + "/"
         + out_name.substr(0, out_name.size() - 5) + ".txt";
     std::string summary = doctor::render_summary(profile);
+    bool summary_written = false;
     {
         FILE* f = std::fopen(summary_path.c_str(), "wb");
         if (f) {
             std::fwrite(summary.data(), 1, summary.size(), f);
             std::fclose(f);
+            summary_written = true;
         } else {
             std::fprintf(stderr, "doctor: cannot write %s\n", summary_path.c_str());
+        }
+    }
+
+    // In dry run no raw captures are taken, but if the caller asked for a
+    // raw directory it still exists (with a note), so wrappers can rely on
+    // every RESULT_ line pointing at something real.
+    if (opts.dry_run && !opts.save_raw_dir.empty()
+        && platform::make_directories(opts.save_raw_dir)) {
+        std::string note_path = opts.save_raw_dir + "/dry_run_note.txt";
+        FILE* f = std::fopen(note_path.c_str(), "wb");
+        if (f) {
+            const char* note = "dry run: raw captures are disabled; nothing was "
+                               "measured or captured in this run.\n";
+            std::fwrite(note, 1, std::strlen(note), f);
+            std::fclose(f);
+        } else {
+            std::fprintf(stderr, "doctor: cannot write %s\n", note_path.c_str());
         }
     }
 
@@ -191,11 +211,20 @@ int main(int argc, char** argv) {
         std::printf("doctor: profile id %s, target tags:", profile_id.c_str());
         for (const std::string& t : target_tags) std::printf(" %s", t.c_str());
         std::printf("\n");
+        if (const mj::Value* r = profile.find("target_tag_reason");
+            r && r->is_string())
+            std::printf("doctor: target tag reason: %s\n", r->as_string().c_str());
     }
-    // Machine-readable completion lines for the run wrappers.
-    std::printf("WROTE %s\n", json_path.c_str());
-    std::printf("WROTE %s\n", summary_path.c_str());
-    if (!opts.dry_run && !opts.save_raw_dir.empty())
-        std::printf("RAWDIR %s\n", opts.save_raw_dir.c_str());
+    // Machine-readable result lines for the run wrappers: absolute paths,
+    // printed only once the file (or directory) actually exists.
+    auto abs_path = [](const std::string& p) {
+        return std::filesystem::absolute(std::filesystem::path(p))
+            .lexically_normal().string();
+    };
+    std::printf("RESULT_JSON=%s\n", abs_path(json_path).c_str());
+    if (summary_written)
+        std::printf("RESULT_SUMMARY=%s\n", abs_path(summary_path).c_str());
+    if (!opts.save_raw_dir.empty() && platform::path_exists(opts.save_raw_dir))
+        std::printf("RESULT_RAW=%s\n", abs_path(opts.save_raw_dir).c_str());
     return 0;
 }

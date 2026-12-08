@@ -1,0 +1,17 @@
+# Linux parser fixture. Dynamic values are examples only.
+03:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] Navi 32 [Radeon RX 7700 XT / 7800 XT] (rev c8) (prog-if 00 [VGA controller])
+	Subsystem: Sapphire Technology Limited Device 475d
+	Control: I/O+ Mem+ BusMaster+ SpecCycle- MemWINV- VGASnoop- ParErr- Stepping- SERR- FastB2B- DisINTx+
+	Status: Cap+ 66MHz- UDF- FastB2B- ParErr- DEVSEL=fast >TAbort- <TAbort- <MAbort- >SERR- <PERR- INTx-
+	Latency: 0, Cache Line Size: 64 bytes
+	Interrupts: pin B disabled, MSI(X) routed to IRQ 94
+	IOMMU group: 14
+	Region 0: Memory at f800000000 (64-bit, prefetchable) [size=16G]
+	Region 2: Memory at fc00000000 (64-bit, prefetchable) [size=256M]
+	Region 4: I/O ports at f000 [size=256]
+	Region 5: Memory at f6b00000 (32-bit, non-prefetchable) [size=1M]
+	Expansion ROM at f6c00000 [disabled] [size=128K]
+	Capabilities: <access denied>
+	Kernel driver in use: amdgpu
+	Kernel modules: amdgpu
+

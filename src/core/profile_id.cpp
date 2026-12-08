@@ -45,8 +45,26 @@ std::string utc_timestamp_from_epoch(long long epoch_seconds) {
     if (m <= 2) y += 1;
 
     char buf[24];
-    std::snprintf(buf, sizeof(buf), "%04lld%02llu%02lluT%02d%02d%02dZ", y, m, d,
-                  hour, minute, second);
+    char* w = buf;
+    // Manual zero-padded formatting: with snprintf, gcc's -Wformat-truncation
+    // cannot prove the computed fields fit and warns even for valid epochs.
+    auto emit = [&w](long long v, int width) {
+        if (v < 0) { *w++ = '-'; v = -v; }
+        char tmp[24];
+        int n = 0;
+        do { tmp[n++] = static_cast<char>('0' + v % 10); v /= 10; } while (v != 0);
+        while (n < width) tmp[n++] = '0';
+        while (n > 0) *w++ = tmp[--n];
+    };
+    emit(y, 4);
+    emit(static_cast<long long>(m), 2);
+    emit(static_cast<long long>(d), 2);
+    *w++ = 'T';
+    emit(hour, 2);
+    emit(minute, 2);
+    emit(second, 2);
+    *w++ = 'Z';
+    *w = '\0';
     return std::string(buf);
 }
 

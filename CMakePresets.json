@@ -24,9 +24,27 @@
     },
     {
       "name": "linux-release",
-      "displayName": "Linux cross compile-check (written, never run here)",
-      "generator": "Ninja",
+      "displayName": "Linux Release (native build on the Linux target)",
+      "generator": "Unix Makefiles",
       "binaryDir": "${sourceDir}/build/linux-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "linux-debug",
+      "displayName": "Linux Debug (native build on the Linux target)",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/linux-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "linux-cross-release",
+      "displayName": "Linux cross compile-check (run from a non-Linux dev machine)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-cross-release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchain-linux.cmake"
@@ -36,6 +54,8 @@
   "buildPresets": [
     { "name": "windows-release", "configurePreset": "windows-release" },
     { "name": "windows-debug", "configurePreset": "windows-debug" },
-    { "name": "linux-release", "configurePreset": "linux-release" }
+    { "name": "linux-release", "configurePreset": "linux-release" },
+    { "name": "linux-debug", "configurePreset": "linux-debug" },
+    { "name": "linux-cross-release", "configurePreset": "linux-cross-release" }
   ]
 }

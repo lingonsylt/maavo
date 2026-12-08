@@ -1,8 +1,18 @@
-// Linux platform implementation (plan D11). WRITTEN, NOT COMPILED: no Linux
-// cross toolchain is available on the development system, and this code has never run
-// anywhere. Build and run it on the CachyOS target. Written
-// carefully against the same interface as the Windows implementation; every
-// failure path reports "unavailable: <reason>" rather than guessing.
+// glibc visibility: this translation unit is compiled as strict ISO C++,
+// which hides POSIX and misc declarations (clock_gettime, nanosleep,
+// statvfs.f_mntfromname, ...) unless we opt in here.
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+
+// Linux platform implementation (plan D11). Compiles clean under -Wall
+// -Wextra -Wpedantic with gcc 16.2.1 and clang 23.1.5 on the CachyOS target
+// (task 0.2). Every failure path reports "unavailable: <reason>" rather than
+// guessing. Measurements on this machine are only meaningful with the model
+// server stopped; see AGENTS.md.
 #include "platform/platform.h"
 
 #include <cerrno>
@@ -27,7 +37,10 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <sys/utsname.h>
+#include <time.h>
 #include <sys/statvfs.h>
 
 namespace maavo::platform {
@@ -102,7 +115,7 @@ CommandResult run_command(const std::string& exe,
     }
     out.output = std::move(tr.text);
     if (rc == -1) {
-        out.error = "system() failed: " + strerror(errno);
+        out.error = std::string("system() failed: ") + strerror(errno);
         return out;
     }
     if (WIFEXITED(rc)) out.exit_code = WEXITSTATUS(rc);
@@ -126,6 +139,9 @@ bool make_directories(const std::string& path) {
         cur.push_back(path[i]);
         if (path[i] == '/' && i + 1 < path.size()) {
             cur.pop_back();
+            // A leading "/" leaves cur empty; mkdir("") would fail with
+            // ENOENT and abort the whole walk (root needs no creation).
+            if (cur.empty()) continue;
             if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
         }
     }
@@ -176,16 +192,15 @@ MemoryStatus memory_status() {
         out.error = "/proc/meminfo unreadable: " + tr.error;
         return out;
     }
-    // Minimal inline scan (parsers live in core; here we only need two lines).
-    unsigned long long total = 0, avail = 0;
+    // Minimal inline scan (parsers live in core; here we only need one line).
+    unsigned long long avail = 0;
     size_t pos = 0;
     while (pos < tr.text.size()) {
         size_t eol = tr.text.find('\n', pos);
         if (eol == std::string::npos) eol = tr.text.size();
         std::string line = tr.text.substr(pos, eol - pos);
         pos = eol + 1;
-        if (line.rfind("MemTotal:", 0) == 0) total = strtoull(line.c_str() + 9, nullptr, 10);
-        else if (line.rfind("MemAvailable:", 0) == 0) avail = strtoull(line.c_str() + 13, nullptr, 10);
+        if (line.rfind("MemAvailable:", 0) == 0) avail = strtoull(line.c_str() + 13, nullptr, 10);
     }
     out.ok = true;
     out.total_bytes = (unsigned long long)pages * (unsigned long long)page_size;
@@ -445,10 +460,29 @@ GpuSysInfo gpu_sys_info() {
     out.ok = true;
     std::string dev = card + "/device";
 
-    std::string status = read_sysfs_first(card + "/status");
-    if (!status.empty()) {
-        out.have_display = true;
-        out.display_attached = (status == "connected");
+    // Display status lives on the card's connectors
+    // (/sys/class/drm/cardN-<connector>/status); /sys/class/drm/cardN/status
+    // does not exist on real Linux (verified against the target, task 0.2).
+    // Any connected connector of this card counts as display attached.
+    {
+        const std::string card_name = card.substr(card.find_last_of('/') + 1);
+        DIR* drm = opendir("/sys/class/drm");
+        if (drm) {
+            struct dirent* ent;
+            while ((ent = readdir(drm)) != nullptr) {
+                const std::string name = ent->d_name;
+                if (name.size() <= card_name.size() + 1) continue;
+                if (name.compare(0, card_name.size(), card_name) != 0) continue;
+                if (name[card_name.size()] != '-') continue;
+                TextRead st =
+                    read_file_text("/sys/class/drm/" + name + "/status");
+                if (!st.ok) continue;
+                out.have_display = true;
+                if (parse_sysfs_value(st.text) == "connected")
+                    out.display_attached = true;
+            }
+            closedir(drm);
+        }
     }
     std::string cur_speed = read_sysfs_first(dev + "/current_link_speed");
     if (!cur_speed.empty()) { out.have_link_cur_speed = true; out.link_cur_speed = cur_speed; }
@@ -495,29 +529,46 @@ GpuSysInfo gpu_sys_info() {
 
 StorageInfo storage_info(const std::string& path) {
     StorageInfo out;
-    // Correlate the tested path with a block device via statfs(2)'s
-    // f_mntfromname, then read sysfs identity. Falls back to the first NVMe
-    // device with an explicit note (never silently assumed).
-    std::string dev_name;
-    struct statvfs vfs;
-    if (statvfs(path.c_str(), &vfs) == 0) {
-        dev_name = vfs.f_mntfromname; // glibc extension
-    }
+    // Correlate the tested path with a block device by matching stat()'s
+    // device number (major:minor) against the /sys/block/*/dev files. The
+    // statvfs f_mntfromname glibc extension no longer exists on this glibc.
+    // Falls back to the first NVMe device with an explicit note (never
+    // silently assumed).
     std::string block;
-    if (!dev_name.empty()) {
-        // /dev/nvme0n1p2 -> /sys/block/nvme0n1 ; /dev/sda1 -> /sys/block/sda
-        std::string base = dev_name.substr(dev_name.rfind('/') + 1);
-        size_t p = base.find_last_of('p');
-        if (p != std::string::npos && p + 1 < base.size()
-            && std::all_of(base.begin() + p + 1, base.end(),
-                           [](char c) { return c >= '0' && c <= '9'; })) {
-            base = base.substr(0, p);
-        } else {
-            size_t d = base.size();
-            while (d > 0 && std::isdigit(base[d-1])) --d;
-            if (d > 0 && d < base.size()) base = base.substr(0, d);
+    struct stat st;
+    if (stat(path.c_str(), &st) == 0) {
+        const std::string want = std::to_string(gnu_dev_major(st.st_dev)) + ":"
+                               + std::to_string(gnu_dev_minor(st.st_dev));
+        DIR* blk = opendir("/sys/block");
+        if (blk) {
+            struct dirent* ent;
+            while ((ent = readdir(blk)) != nullptr) {
+                if (ent->d_name[0] == '.') continue;
+                std::string disk = std::string("/sys/block/") + ent->d_name;
+                TextRead dv = read_file_text(disk + "/dev");
+                if (dv.ok && parse_sysfs_value(dv.text) == want) {
+                    block = disk;
+                    break;
+                }
+                // Partitions carry their own dev files under the disk entry.
+                DIR* parts = opendir(disk.c_str());
+                if (parts) {
+                    struct dirent* pe;
+                    while ((pe = readdir(parts)) != nullptr) {
+                        if (pe->d_name[0] == '.') continue;
+                        TextRead pv = read_file_text(
+                            disk + "/" + pe->d_name + "/dev");
+                        if (pv.ok && parse_sysfs_value(pv.text) == want) {
+                            block = disk;
+                            break;
+                        }
+                    }
+                    closedir(parts);
+                }
+                if (!block.empty()) break;
+            }
+            closedir(blk);
         }
-        block = "/sys/block/" + base;
     }
     if (block.empty() || !path_exists(block)) {
         // Fallback: first NVMe device, reported as such.
@@ -598,7 +649,7 @@ ProcessList list_processes() {
         ProcPidStat ps = parse_proc_pid_stat(tr.text);
         if (!ps.ok) continue;
         ProcessSnapshot snap;
-        snap.pid = pid;
+        snap.pid = std::strtol(n, nullptr, 10);
         snap.name = ps.comm;
         snap.user_ticks = ps.utime_ticks;
         snap.system_ticks = ps.stime_ticks;

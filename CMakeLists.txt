@@ -81,3 +81,27 @@ add_test(NAME schema_validation
          COMMAND maavo_tests --validate-schema-doctor $<TARGET_FILE:doctor>
                  ${CMAKE_CURRENT_SOURCE_DIR}/docs/machine_profile.schema.json
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+# Optional: gfx1101 HIP kernel compile check (task 0.2, step 7).
+# NOT part of the default build: enable with -DMAAVO_HIP_COMPILE_CHECK=ON.
+# Compiles tests/hip_compile_check/vector_add.cpp with hipcc for gfx1101
+# and checks the resulting object embeds a gfx1101 offload entry.
+# The object is only compiled and inspected; nothing GPU-side is run.
+option(MAAVO_HIP_COMPILE_CHECK
+       "Compile (never run) a trivial HIP kernel for gfx1101 to verify the toolchain" OFF)
+if(MAAVO_HIP_COMPILE_CHECK)
+    find_program(MAAVO_HIPCC hipcc DOC "Path to the HIP compiler driver (hipcc)")
+    if(NOT MAAVO_HIPCC)
+        message(FATAL_ERROR
+            "MAAVO_HIP_COMPILE_CHECK=ON but hipcc was not found in PATH. "
+            "Install ROCm (pacman: rocm-hip-sdk) or pass -DMAAVO_HIPCC=<path>.")
+    endif()
+    add_custom_target(hip_compile_check
+        COMMAND ${MAAVO_HIPCC} --offload-arch=gfx1101 -c
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/hip_compile_check/vector_add.cpp
+                -o ${CMAKE_CURRENT_BINARY_DIR}/vector_add_gfx1101.o
+        COMMAND ${CMAKE_COMMAND}
+                -DINPUT=${CMAKE_CURRENT_BINARY_DIR}/vector_add_gfx1101.o
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/hip_compile_check/verify_gfx1101.cmake
+        VERBATIM
+        COMMENT "HIP compile check: vector_add for gfx1101 (compile only, never executed)")
+endif()

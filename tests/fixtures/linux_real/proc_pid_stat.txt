@@ -1,0 +1,2 @@
+# Synthetic shell process, in Linux /proc/<pid>/stat format
+2 (bash) S 1 1 1 0 -1 4194304 616 527 0 1 0 0 0 0 16 -4 1 0 1000 8388608 512 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0

@@ -1,0 +1,13 @@
+# Linux parser fixture. Dynamic values are examples only.
+cpu0 physical_package_id=0 core_id=0 cpu_capacity=1024
+cpu1 physical_package_id=0 core_id=1 cpu_capacity=1024
+cpu2 physical_package_id=0 core_id=2 cpu_capacity=1024
+cpu3 physical_package_id=0 core_id=3 cpu_capacity=1024
+cpu4 physical_package_id=0 core_id=4 cpu_capacity=1024
+cpu5 physical_package_id=0 core_id=5 cpu_capacity=1024
+cpu6 physical_package_id=0 core_id=0 cpu_capacity=1024
+cpu7 physical_package_id=0 core_id=1 cpu_capacity=1024
+cpu8 physical_package_id=0 core_id=2 cpu_capacity=1024
+cpu9 physical_package_id=0 core_id=3 cpu_capacity=1024
+cpu10 physical_package_id=0 core_id=4 cpu_capacity=1024
+cpu11 physical_package_id=0 core_id=5 cpu_capacity=1024

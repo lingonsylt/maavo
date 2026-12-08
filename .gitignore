@@ -5,3 +5,4 @@ doctor_out/
 bench/results/*
 !bench/results/README.md
 *.obj
+build-native/

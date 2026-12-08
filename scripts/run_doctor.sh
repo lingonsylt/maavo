@@ -1,72 +1,145 @@
 #!/usr/bin/env bash
 # One-command doctor wrapper for Linux.
-# Idle checking is done by doctor itself: --require-clean makes doctor run
-# its contention probes first and abort (exit code 2) when the machine is
-# not clean. This wrapper then zips the JSON + readable summary + raw
-# captures into one file named with the machine profile id.
 #
-# NOTE: written on the development system, never executed anywhere. [UNVERIFIED]
-set -u
+# Modes:
+#   (default)   real run, with --require-clean. Refuses (exit 2) unless the
+#               machine is idle. FORBIDDEN while the LLM server is running.
+#   --dry-run   passed through to doctor (no measurements). --require-clean
+#               is kept, so on a busy machine this exits 2 with the refusal.
+#   --test      dry run WITHOUT --require-clean: proves the whole plumbing
+#               (JSON, summary, raw dir, zip) on any machine state. Safe
+#               while the model server runs; takes no measurements.
+#
+# Any extra positional argument is passed to doctor as --scratch-dir.
+#
+# The wrapper takes every output path from doctor's machine-readable
+# RESULT_JSON= / RESULT_SUMMARY= / RESULT_RAW= lines, checks each path
+# exists, and prints RESULT ZIP only after the archive exists, is
+# non-empty, and its contents have been listed. Any failure exits
+# non-zero with a clear message.
+set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+OUT="$REPO/doctor_out"
+
+MODE="real"
+EXTRA=()
+for arg in "$@"; do
+    case "$arg" in
+        --dry-run) MODE="dry" ;;
+        --test)    MODE="test" ;;
+        *)         EXTRA+=("$arg") ;;
+    esac
+done
+
 DOCTOR=""
 for cand in "$REPO/build/linux-release/doctor" "$REPO/build-native/doctor" "$REPO/build/doctor"; do
     if [ -x "$cand" ]; then DOCTOR="$cand"; break; fi
 done
 if [ -z "$DOCTOR" ]; then
-    echo "doctor not found. Build it first (see docs/RUNBOOK_doctor.md):" >&2
-    echo "  cmake -S . -B build-native -DCMAKE_BUILD_TYPE=Release" >&2
-    echo "  cmake --build build-native" >&2
+    echo "error: no doctor binary found. Build it first (docs/RUNBOOK_doctor.md):" >&2
+    echo "  cmake --preset linux-release && cmake --build --preset linux-release" >&2
     exit 1
 fi
 
-OUT="$REPO/doctor_out"
 mkdir -p "$OUT"
-STAMP="$(date +%Y%m%d_%H%M%S)"
-JSON="$OUT/run_$STAMP.json"
-RAW="$OUT/run_${STAMP}_raw"
-
-ARGS=(--require-clean --json "$JSON" --save-raw "$RAW")
-if [ $# -ge 1 ] && [ -n "${1:-}" ]; then ARGS+=(--scratch-dir "$1"); fi
-
-echo "Running: $DOCTOR ${ARGS[*]}"
-OUTPUT="$("$DOCTOR" "${ARGS[@]}")"
-EXIT=$?
-echo "$OUTPUT"
-if [ $EXIT -ne 0 ]; then
-    echo ""
-    echo "doctor exited with code $EXIT."
-    if [ $EXIT -eq 2 ]; then
-        echo "The machine was not CLEAN (contaminated or unknown)."
-        echo "Stop whatever is using the GPU/CPU (see the reasons above), then run this script again."
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+ARGS=()
+if [ "$MODE" != "test" ]; then ARGS+=(--require-clean); fi
+if [ "$MODE" != "real" ]; then ARGS+=(--dry-run); fi
+ARGS+=(--json "$OUT/doctor_${STAMP}.json" --save-raw "$OUT/doctor_${STAMP}_raw")
+if [ ${#EXTRA[@]} -gt 0 ]; then
+    if [ ${#EXTRA[@]} -ne 1 ]; then
+        echo "error: pass at most one positional argument (--scratch-dir), got ${#EXTRA[@]}" >&2
+        exit 1
     fi
-    exit $EXIT
+    ARGS+=(--scratch-dir "${EXTRA[0]}")
 fi
 
-# Machine profile id from doctor's line: "doctor: profile id <id>, target tags: ..."
-ID="unknown_id"
-ID="$(echo "$OUTPUT" | sed -n 's/.*profile id \([0-9a-f]\{16\}\).*/\1/p' | head -n1)"
-if [ -z "$ID" ]; then ID="unknown_id"; fi
+echo "Running: $DOCTOR ${ARGS[*]}"
+EXIT=0
+OUTPUT="$("$DOCTOR" "${ARGS[@]}")" || EXIT=$?
+printf '%s\n' "$OUTPUT"
+if [ "$EXIT" -ne 0 ]; then
+    echo "" >&2
+    if [ "$EXIT" -eq 2 ]; then
+        echo "error: doctor exited 2: the machine was not CLEAN (contaminated or unknown)." >&2
+        echo "Stop whatever is using the GPU/CPU (see the reasons above), then run again." >&2
+    else
+        echo "error: doctor exited with code $EXIT." >&2
+    fi
+    exit "$EXIT"
+fi
 
-BASE="$(basename "$JSON" .json)"
-SUMMARY="$OUT/$BASE.txt"
-ZIP="$OUT/maavo_profile_$ID.zip"
-rm -f "$ZIP"
+pick_result() {
+    printf '%s\n' "$OUTPUT" | sed -n "s/^$1=//p" | tail -n1
+}
+JSON="$(pick_result RESULT_JSON)"
+SUMMARY="$(pick_result RESULT_SUMMARY)"
+RAW="$(pick_result RESULT_RAW)"
 
-if ! command -v zip >/dev/null 2>&1; then
-    echo "zip is not installed; cannot create the result archive." >&2
-    echo "Install it (e.g. 'sudo pacman -S zip') or copy these files by hand:" >&2
+for pair in "RESULT_JSON:$JSON" "RESULT_SUMMARY:$SUMMARY" "RESULT_RAW:$RAW"; do
+    if [ -z "${pair#*:}" ]; then
+        echo "error: doctor printed no ${pair%%:*} line; cannot continue." >&2
+        exit 1
+    fi
+done
+[ -f "$JSON" ]    || { echo "error: RESULT_JSON path is not a file: $JSON" >&2; exit 1; }
+[ -f "$SUMMARY" ] || { echo "error: RESULT_SUMMARY path is not a file: $SUMMARY" >&2; exit 1; }
+[ -d "$RAW" ]     || { echo "error: RESULT_RAW path is not a directory: $RAW" >&2; exit 1; }
+
+ID="$(awk -F'"' '/"machine_profile_id"/ { print $4; exit }' "$JSON")"
+if [ "${#ID}" -ne 16 ]; then
+    echo "error: no 16-hex machine_profile_id in $JSON; cannot name the zip." >&2
+    exit 1
+fi
+case "$ID" in
+    *[!0-9a-f]*)
+        echo "error: machine_profile_id '$ID' is not 16 lowercase hex chars." >&2
+        exit 1
+        ;;
+esac
+
+if ! command -v zip >/dev/null 2>&1 || ! command -v zipinfo >/dev/null 2>&1; then
+    echo "error: zip/zipinfo are not installed; install with: sudo pacman -S zip" >&2
+    echo "Files to copy by hand instead:" >&2
     echo "  $JSON" >&2
     echo "  $SUMMARY" >&2
     echo "  $RAW/" >&2
     exit 1
 fi
 
-ITEMS=("$JSON")
-[ -f "$SUMMARY" ] && ITEMS+=("$SUMMARY") || echo "warning: summary file not found: $SUMMARY" >&2
-[ -d "$RAW" ] && ITEMS+=("$RAW") || echo "warning: raw dir not found: $RAW" >&2
+ZIP_DIR="$(dirname "$JSON")"
+ZIP_NAME="maavo_profile_$ID.zip"
+ZIP="$ZIP_DIR/$ZIP_NAME"
+if [ -e "$ZIP" ]; then
+    echo "error: $ZIP already exists; remove it first (a run is not overwritten)." >&2
+    exit 1
+fi
 
-(cd "$OUT" && zip -q -r "maavo_profile_$ID.zip" "${ITEMS[@]/#"$OUT"/}")
+ITEMS=()
+for p in "$JSON" "$SUMMARY" "$RAW"; do
+    rel="$(realpath --relative-to="$ZIP_DIR" "$p")"
+    if [ ! -e "$ZIP_DIR/$rel" ]; then
+        echo "error: zip item vanished before zipping: $p" >&2
+        exit 1
+    fi
+    ITEMS+=("$rel")
+done
+
+cd "$ZIP_DIR"
+if ! zip -q -r "$ZIP_NAME" "${ITEMS[@]}"; then
+    echo "error: zip command failed for $ZIP_NAME." >&2
+    exit 1
+fi
+if [ ! -s "$ZIP" ]; then
+    echo "error: $ZIP is missing or empty; not reporting success." >&2
+    exit 1
+fi
+
+echo ""
+echo "ZIP contents:"
+zipinfo -1 "$ZIP"
 echo ""
 echo "RESULT ZIP: $ZIP"
 echo "Review the archive for private data before sharing."

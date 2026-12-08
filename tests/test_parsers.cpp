@@ -296,3 +296,107 @@ MAAVO_TEST(cpu_flags_from_cpuid_bits) {
     CHECK(!f.avx512_bf16);
     CHECK(f.avx512_vnni);
 }
+// ---------------------------------------------------------------------------
+// Real captures from the test system (tests/fixtures/linux_real/, task 0.2).
+// Static hardware fields are valid; load/memory-in-use values reflect the
+// example workload and are only checked for shape, never
+// for exact numbers.
+// ---------------------------------------------------------------------------
+
+MAAVO_TEST(parse_real_capture_cpuinfo_and_meminfo) {
+    const ProcCpuinfo ci =
+        maavo::parse_proc_cpuinfo(fixture("linux_real/proc_cpuinfo.txt"));
+    CHECK(ci.ok);
+    CHECK_EQ(ci.processors, 12L);
+    CHECK_EQ(ci.model_name, std::string("AMD Ryzen 5 7600X 6-Core Processor"));
+    CHECK(ci.flags.find("avx512f") != std::string::npos);
+    CHECK(ci.flags.find("avx512_bf16") != std::string::npos);
+    CHECK(ci.flags.find("avx512_vnni") != std::string::npos);
+    CHECK(ci.flags.find(" avx_vnni") == std::string::npos); // no VEX AVX-VNNI
+
+    const MemInfo mi = maavo::parse_meminfo(fixture("linux_real/proc_meminfo.txt"));
+    CHECK(mi.ok);
+    CHECK_EQ(mi.mem_total_kb, 31906736LL); // static: 32 GB module
+    CHECK(mi.mem_available_kb > 0);        // load-dependent, shape only
+    CHECK(mi.mem_free_kb >= 0);
+}
+
+MAAVO_TEST(parse_real_capture_lscpu_and_uname) {
+    const LscpuInfo li = maavo::parse_lscpu(fixture("linux_real/lscpu.txt"));
+    CHECK(li.ok);
+    CHECK_EQ(li.model_name, std::string("AMD Ryzen 5 7600X 6-Core Processor"));
+    CHECK_EQ(li.sockets, 1L);
+    CHECK_EQ(li.cores_per_socket, 6L);
+    CHECK_EQ(li.threads_per_core, 2L);
+    CHECK_EQ(li.cpus, 12L);
+
+    const UnameInfo u = maavo::parse_uname_a(fixture("linux_real/uname_a.txt"));
+    CHECK(u.ok);
+    CHECK_EQ(u.kernel_name, std::string("Linux"));
+    CHECK_EQ(u.release, std::string("7.3.7-2-cachyos"));
+    CHECK_EQ(u.machine, std::string("x86_64"));
+    CHECK_EQ(u.nodename, std::string("redacted-host")); // hostname redacted
+}
+
+MAAVO_TEST(parse_real_capture_lspci) {
+    const std::vector<LspciDevice> devs =
+        maavo::parse_lspci(fixture("linux_real/lspci.txt"));
+    CHECK_EQ(devs.size(), 47u); // static device list on this board
+    bool saw_dgpu = false, saw_igpu = false;
+    for (const LspciDevice& d : devs) {
+        if (d.slot == "03:00.0") {
+            saw_dgpu = true;
+            CHECK(d.description.find("Navi 32") != std::string::npos);
+            CHECK(d.description.find("7800 XT") != std::string::npos);
+        }
+        if (d.slot == "0f:00.0") {
+            saw_igpu = true;
+            CHECK(d.description.find("Raphael") != std::string::npos);
+        }
+    }
+    CHECK(saw_dgpu);
+    CHECK(saw_igpu);
+    // Unprivileged lspci -vv cannot read capabilities on this machine; the
+    // capture documents "Capabilities: <access denied>" instead of LnkCap /
+    // LnkSta, so parse_pci_link has no real link data to parse here.
+    const PciLinkInfo link =
+        maavo::parse_pci_link(fixture("linux_real/lspci_vv_gpu.txt"));
+    CHECK(!link.ok);
+    CHECK(link.max_speed.empty());
+    CHECK(link.current_speed.empty());
+}
+
+MAAVO_TEST(parse_real_capture_rocm_smi_and_failures) {
+    // Real rocm-smi has no "VRAM Total Available" line: the total comes from
+    // "VRAM Total Memory (B)". First GPU (the dGPU) must win over the iGPU.
+    const RocmSmiVram vram =
+        maavo::parse_rocm_smi_vram(fixture("linux_real/rocm_smi_vram.txt"));
+    CHECK(vram.ok);
+    CHECK(vram.have_total);
+    CHECK_EQ(vram.total_bytes, 17163091968LL); // static: 7800 XT VRAM
+    CHECK(vram.have_used);
+    CHECK(vram.used_bytes > 0); // load-dependent, shape only
+    CHECK(vram.used_bytes <= vram.total_bytes);
+
+    const RocmSmiUse use =
+        maavo::parse_rocm_smi_use(fixture("linux_real/rocm_smi_use.txt"));
+    CHECK(use.ok);
+    CHECK(use.gpu_use_percent >= 0 && use.gpu_use_percent <= 100);
+
+    // rocminfo fails without /dev/kfd access: no GPU agents, ok=false.
+    const RocmInfo ri =
+        maavo::parse_rocminfo(fixture("linux_real/rocminfo_unavailable.txt"));
+    CHECK(!ri.ok);
+    CHECK_EQ(ri.gpu_agents.size(), 0u);
+
+    // dmidecode without root fails: capture must not parse as memory info.
+    CHECK(!maavo::parse_dmidecode_memory(
+        fixture("linux_real/dmidecode_memory_unavailable.txt")).ok);
+
+    // Synthetic /proc/<pid>/stat line for a shell.
+    const ProcPidStat ps =
+        maavo::parse_proc_pid_stat(fixture("linux_real/proc_pid_stat.txt"));
+    CHECK(ps.ok);
+    CHECK_EQ(ps.comm, std::string("bash"));
+    CHECK(ps.rss_pages > 0);
+}
