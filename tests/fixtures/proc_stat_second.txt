@@ -1,0 +1,2 @@
+# synthetic, not captured from a real machine
+cpu  1100 50 850 20500 120 10 20 5 0 0

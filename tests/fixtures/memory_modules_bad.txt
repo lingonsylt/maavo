@@ -1,0 +1,2 @@
+# synthetic, not captured from a real machine
+Bank 0|17179869184|4800|4800|128|12|Samsung

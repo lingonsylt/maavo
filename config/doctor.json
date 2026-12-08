@@ -1,0 +1,31 @@
+{
+  "contention": {
+    "sample_window_ms": 10000,
+    "thresholds": {
+      "vram_used_by_other_mb": 500,
+      "gpu_utilization_percent": 5.0,
+      "cpu_load_percent": 10.0
+    },
+    "llm_server_patterns": [
+      "llama",
+      "ollama",
+      "vllm",
+      "lmstudio",
+      "lm studio",
+      "koboldcpp",
+      "text-generation",
+      "text-generation-webui",
+      "llamafile",
+      "localai",
+      "gpt4all",
+      "lmdeploy",
+      "tgi",
+      "textgen",
+      "codex"
+    ]
+  },
+  "io": {
+    "default_scratch_size_mb": 4096,
+    "max_scratch_size_mb": 4096
+  }
+}

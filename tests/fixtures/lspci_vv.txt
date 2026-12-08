@@ -1,0 +1,6 @@
+# synthetic, not captured from a real machine
+03:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] Nexa1 [Radeon RX 7800 XT]
+        Capabilities: [80] Express (v2) Endpoint, IntMsgNum 0
+                LnkCap: Port #0, Speed 16 GT/s, Width x16, ASPM L0s L1, Port ID 0
+                LnkCtl: ASPM Disabled; RCB 64 bytes, Disabled- ClkReq
+                LnkSta: Speed 16 GT/s (ok), Width x16, Training OK

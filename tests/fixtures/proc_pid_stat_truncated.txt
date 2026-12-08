@@ -1,0 +1,2 @@
+# synthetic, not captured from a real machine
+1234 (truncated) S 1 2 3 0 -1 4194304 0 0 0 0 10 5

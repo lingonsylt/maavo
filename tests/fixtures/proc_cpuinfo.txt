@@ -1,0 +1,12 @@
+# synthetic, not captured from a real machine
+processor : 0
+vendor_id : GenuineIntel
+cpu family : 6
+model name : 13th Gen Intel(R) Core(TM) i7-1355U
+flags : avx2 avx512f ssse3 f16c
+
+processor : 1
+vendor_id : GenuineIntel
+cpu family : 6
+model name : 13th Gen Intel(R) Core(TM) i7-1355U
+flags : avx2 avx512f ssse3 f16c

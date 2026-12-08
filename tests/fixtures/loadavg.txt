@@ -1,0 +1,2 @@
+# synthetic, not captured from a real machine
+1.25 0.75 0.50 2/567 12345

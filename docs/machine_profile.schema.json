@@ -1,0 +1,216 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "machine_profile.schema.json",
+  "title": "maavo machine profile (doctor output)",
+  "type": "object",
+  "required": [
+    "schema_version", "tool", "generated_at_utc", "machine_profile_id",
+    "output_file_name", "non_target", "target_tags", "measurement_quality",
+    "os", "cpu", "ram", "cpu_bandwidth", "pinned_memory", "gpu",
+    "host_gpu_bandwidth", "nvme", "power_clocks"
+  ],
+  "properties": {
+    "schema_version": { "type": "string" },
+    "tool": { "enum": ["doctor"] },
+    "generated_at_utc": { "type": "string" },
+    "machine_profile_id": { "type": "string" },
+    "output_file_name": { "type": "string" },
+    "non_target": { "type": "boolean" },
+    "target_tags": { "type": "array", "items": { "type": "string" } },
+    "measurement_quality": { "$ref": "#/$defs/measurement_quality" },
+    "os": { "$ref": "#/$defs/os_section" },
+    "cpu": { "$ref": "#/$defs/cpu_section" },
+    "ram": { "$ref": "#/$defs/ram_section" },
+    "cpu_bandwidth": { "$ref": "#/$defs/cpu_bandwidth_section" },
+    "pinned_memory": { "$ref": "#/$defs/pinned_memory_section" },
+    "gpu": { "$ref": "#/$defs/gpu_section" },
+    "host_gpu_bandwidth": { "$ref": "#/$defs/host_gpu_bandwidth_section" },
+    "nvme": { "$ref": "#/$defs/nvme_section" },
+    "power_clocks": { "$ref": "#/$defs/power_clocks_section" },
+    "raw_captures": { "type": "array", "items": { "type": "string" } }
+  },
+  "$defs": {
+    "field": {
+      "type": "object",
+      "required": ["value", "source", "status"],
+      "properties": {
+        "value": { "type": "string" },
+        "source": { "type": "string" },
+        "status": { "enum": ["ok", "estimated", "unavailable", "not measured"] },
+        "detail": { "type": "string" }
+      }
+    },
+    "process_cpu": {
+      "type": "object",
+      "required": ["pid", "name", "cpu_ticks_delta"],
+      "properties": {
+        "pid": { "type": "integer" },
+        "name": { "type": "string" },
+        "cpu_ticks_delta": { "type": "integer" }
+      }
+    },
+    "process_rss": {
+      "type": "object",
+      "required": ["pid", "name", "resident_bytes"],
+      "properties": {
+        "pid": { "type": "integer" },
+        "name": { "type": "string" },
+        "resident_bytes": { "type": "integer" }
+      }
+    },
+    "process_named": {
+      "type": "object",
+      "required": ["pid", "name"],
+      "properties": {
+        "pid": { "type": "integer" },
+        "name": { "type": "string" }
+      }
+    },
+    "measurement_quality": {
+      "type": "object",
+      "required": ["verdict", "reasons", "unknowns", "gpu", "cpu",
+                   "ram_available_at_start", "llm_server_processes"],
+      "properties": {
+        "verdict": { "enum": ["clean", "contaminated", "unknown"] },
+        "reasons": { "type": "array", "items": { "type": "string" } },
+        "unknowns": { "type": "array", "items": { "type": "string" } },
+        "config_file": { "type": "string" },
+        "gpu": {
+          "type": "object",
+          "properties": {
+            "vram_used": { "$ref": "#/$defs/field" },
+            "utilization": { "$ref": "#/$defs/field" },
+            "processes": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "cpu": {
+          "type": "object",
+          "properties": {
+            "load_percent": { "$ref": "#/$defs/field" },
+            "top5_by_cpu": { "type": "array", "items": { "$ref": "#/$defs/process_cpu" } },
+            "top5_by_rss": { "type": "array", "items": { "$ref": "#/$defs/process_rss" } }
+          }
+        },
+        "ram_available_at_start": { "$ref": "#/$defs/field" },
+        "llm_server_processes": { "type": "array", "items": { "$ref": "#/$defs/process_named" } }
+      }
+    },
+    "os_section": {
+      "type": "object",
+      "properties": {
+        "name": { "$ref": "#/$defs/field" },
+        "build_or_kernel": { "$ref": "#/$defs/field" },
+        "pretty": { "$ref": "#/$defs/field" },
+        "gpu_driver": { "$ref": "#/$defs/field" },
+        "rocm_hip_version": { "$ref": "#/$defs/field" },
+        "compiler": { "$ref": "#/$defs/field" }
+      }
+    },
+    "cpu_section": {
+      "type": "object",
+      "properties": {
+        "model": { "$ref": "#/$defs/field" },
+        "logical_cores": { "$ref": "#/$defs/field" },
+        "physical_cores": { "$ref": "#/$defs/field" },
+        "pe_topology": { "$ref": "#/$defs/field" },
+        "isa_flags": {
+          "type": "object",
+          "properties": {
+            "avx": { "$ref": "#/$defs/field" },
+            "f16c": { "$ref": "#/$defs/field" },
+            "avx2": { "$ref": "#/$defs/field" },
+            "avx512f": { "$ref": "#/$defs/field" },
+            "avx512_bf16": { "$ref": "#/$defs/field" },
+            "avx512_vnni": { "$ref": "#/$defs/field" },
+            "avx_vnni": { "$ref": "#/$defs/field" }
+          }
+        }
+      }
+    },
+    "ram_section": {
+      "type": "object",
+      "properties": {
+        "total": { "$ref": "#/$defs/field" },
+        "available_now": { "$ref": "#/$defs/field" },
+        "modules": { "$ref": "#/$defs/field" },
+        "type": { "$ref": "#/$defs/field" },
+        "speed": { "$ref": "#/$defs/field" },
+        "channels": { "$ref": "#/$defs/field" }
+      }
+    },
+    "cpu_bandwidth_section": {
+      "type": "object",
+      "properties": {
+        "single_threaded_copy": { "$ref": "#/$defs/field" },
+        "multi_threaded_copy": { "$ref": "#/$defs/field" }
+      }
+    },
+    "pinned_memory_section": {
+      "type": "object",
+      "properties": {
+        "memlock_limit": { "$ref": "#/$defs/field" },
+        "os_locked_max": { "$ref": "#/$defs/field" },
+        "hip_pinned_max": { "$ref": "#/$defs/field" }
+      }
+    },
+    "gpu_section": {
+      "type": "object",
+      "properties": {
+        "display_driven": { "$ref": "#/$defs/field" },
+        "pcie_link": {
+          "type": "object",
+          "properties": {
+            "current_speed": { "$ref": "#/$defs/field" },
+            "current_width": { "$ref": "#/$defs/field" },
+            "max_speed": { "$ref": "#/$defs/field" },
+            "max_width": { "$ref": "#/$defs/field" }
+          }
+        },
+        "name": { "$ref": "#/$defs/field" },
+        "gfx_target": { "$ref": "#/$defs/field" },
+        "compute_units": { "$ref": "#/$defs/field" },
+        "vram_total": { "$ref": "#/$defs/field" },
+        "vram_free": { "$ref": "#/$defs/field" },
+        "vram_used": { "$ref": "#/$defs/field" }
+      }
+    },
+    "host_gpu_bandwidth_section": {
+      "type": "object",
+      "properties": {
+        "h2d_expert": { "$ref": "#/$defs/field" },
+        "d2h_expert": { "$ref": "#/$defs/field" },
+        "h2d_large": { "$ref": "#/$defs/field" },
+        "d2h_large": { "$ref": "#/$defs/field" },
+        "h2d_expert_latency": { "$ref": "#/$defs/field" },
+        "d2h_expert_latency": { "$ref": "#/$defs/field" },
+        "runs_per_measurement": { "type": "integer" }
+      }
+    },
+    "nvme_section": {
+      "type": "object",
+      "properties": {
+        "model": { "$ref": "#/$defs/field" },
+        "pcie_link_speed": { "$ref": "#/$defs/field" },
+        "free_space": { "$ref": "#/$defs/field" },
+        "target_path": { "$ref": "#/$defs/field" },
+        "test_file_mb": { "$ref": "#/$defs/field" },
+        "sequential_read": { "$ref": "#/$defs/field" },
+        "random_4k_p50": { "$ref": "#/$defs/field" },
+        "random_4k_p99": { "$ref": "#/$defs/field" },
+        "random_expert_p50": { "$ref": "#/$defs/field" },
+        "random_expert_p99": { "$ref": "#/$defs/field" },
+        "page_cache_bypassed": { "$ref": "#/$defs/field" },
+        "cleanup_warning": { "$ref": "#/$defs/field" }
+      }
+    },
+    "power_clocks_section": {
+      "type": "object",
+      "properties": {
+        "gpu_power_limit_w": { "$ref": "#/$defs/field" },
+        "gpu_core_clock": { "$ref": "#/$defs/field" },
+        "gpu_memory_clock": { "$ref": "#/$defs/field" },
+        "power_management_level": { "$ref": "#/$defs/field" }
+      }
+    }
+  }
+}

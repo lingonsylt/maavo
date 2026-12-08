@@ -1,0 +1,6 @@
+# synthetic, not captured from a real machine
+
+HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0
+    ProcessorNameString    REG_SZ    13th Gen Intel(R) Core(TM) i7-1355U
+    Identifier             REG_SZ    GenuineIntel AuthenticAMD
+    VendorIdentifier       REG_SZ    GenuineIntel

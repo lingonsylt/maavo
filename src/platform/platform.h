@@ -1,0 +1,247 @@
+#pragma once
+// Platform interface (plan D11): one header, two implementations
+// (src/platform/windows, src/platform/linux), selected at build time by
+// CMake. Shared code never contains OS ifdefs. Everything the doctor needs
+// from the OS is behind this interface; anything unobtainable is reported as
+// "unavailable: <reason>" by the implementation, never guessed.
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "core/contention.h" // ProcessSnapshot
+
+namespace maavo::platform {
+
+// ---------- time ----------
+// Monotonic nanoseconds (high-resolution timer).
+std::uint64_t now_ns();
+// Wall-clock seconds since the Unix epoch (UTC).
+long long now_epoch_seconds();
+void sleep_ms(int ms);
+
+// ---------- files and commands ----------
+struct TextRead {
+    bool ok = false;
+    std::string text;
+    std::string error; // reason when !ok
+};
+TextRead read_file_text(const std::string& path);
+
+struct CommandResult {
+    bool ok = false;          // command ran and exited 0
+    int exit_code = -1;
+    std::string output;       // stdout (and stderr merged on Linux)
+    std::string error;        // spawn/read failure reason
+};
+CommandResult run_command(const std::string& exe,
+                          const std::vector<std::string>& args);
+
+bool path_exists(const std::string& path);
+bool make_directories(const std::string& path); // recursive
+bool delete_file(const std::string& path, std::string& error);
+long long file_size(const std::string& path); // -1 on error
+std::string temp_dir();                        // OS temp directory, trailing slash removed
+std::string exe_dir();                           // directory of the running executable (" if unobtainable)
+
+// ---------- memory and disk ----------
+struct MemoryStatus {
+    bool ok = false;
+    std::string error;
+    unsigned long long total_bytes = 0;
+    unsigned long long available_bytes = 0;
+};
+MemoryStatus memory_status();
+
+struct DiskFree {
+    bool ok = false;
+    std::string error;
+    unsigned long long bytes = 0;
+};
+DiskFree disk_free_bytes(const std::string& path);
+
+// Physical memory module details (type/speed/population). Windows uses the
+// CIM fallback; Linux uses dmidecode (may require root - failure is reported).
+struct MemoryModuleCapture {
+    bool ok = false;
+    std::string error;
+    std::string source;
+    std::string format;            // "cim_lines" or "dmidecode"
+    std::string raw_capture_name;  // for the doctor raw sink
+    std::string raw_capture_text;
+};
+MemoryModuleCapture memory_module_capture();
+
+// ---------- CPU ----------
+struct CpuidResult {
+    bool ok = false;
+    std::string error;
+    std::uint32_t leaf1_ecx = 0;
+    std::uint32_t leaf7_0_ebx = 0;
+    std::uint32_t leaf7_1_eax = 0;
+};
+CpuidResult cpuid_info();
+
+struct CoreTopology {
+    bool ok = false;
+    std::string error;
+    int logical_cpus = 0;
+    int physical_cores = 0;
+    bool hybrid = false;      // true when P/E (or similar) asymmetry detected
+    std::string detail;       // human-readable topology notes / raw codes
+};
+CoreTopology core_topology();
+
+// Whole-system CPU time sample for busy-percent computation. Units are
+// OS-native counters; the ratio between two samples is what matters.
+struct CpuTimesSample {
+    bool ok = false;
+    std::string error;
+    unsigned long long user = 0;
+    unsigned long long system = 0;
+    unsigned long long idle = 0;
+};
+CpuTimesSample cpu_times_sample();
+
+// ---------- dynamic libraries (used to load HIP at run time) ----------
+void* load_dynamic_library(const std::string& name);
+void* dynamic_symbol(void* lib, const std::string& name);
+void unload_dynamic_library(void* lib);
+// Name of the HIP runtime library on this OS ("libamdhip64.so" / "amdhip64.dll").
+const char* gpu_runtime_library_name();
+
+// C-ABI shims injected into the core HIP loader (keeps core OS-free).
+extern "C" {
+void* platform_load_library(const char* name);
+void* platform_symbol(void* lib, const char* name);
+void platform_unload_library(void* lib);
+}
+
+// ---------- GPU ----------
+struct GpuDriverInfo {
+    bool ok = false;
+    std::string error;
+    std::string driver_version;
+    std::string source; // which probe produced it (registry, CIM, sysfs, ...)
+};
+
+// CPU marketing name, with the raw capture attached so doctor can save it.
+struct CpuModelInfo {
+    bool ok = false;
+    std::string error;
+    std::string model;
+    std::string source;             // e.g. "command:lscpu"
+    std::string raw_capture_name;   // file name for the raw sink ("" if none)
+    std::string raw_capture_text;
+};
+CpuModelInfo cpu_model_info();
+GpuDriverInfo gpu_driver_info();
+
+// Sysfs/driver-exposed GPU facts. Every member is optional: have_* false
+// means the OS does not expose it (caller reports "unavailable: <reason>").
+struct GpuSysInfo {
+    bool ok = false;
+    std::string error;
+    bool have_display = false;
+    bool display_attached = false; // drives a monitor
+    bool have_link_cur_speed = false;
+    std::string link_cur_speed;    // e.g. "16.0 GT/s"
+    bool have_link_cur_width = false;
+    long link_cur_width = -1;
+    bool have_link_max_speed = false;
+    std::string link_max_speed;
+    bool have_link_max_width = false;
+    long link_max_width = -1;
+    bool have_vram_used = false;
+    long long vram_used_bytes = -1;
+    bool have_gpu_busy = false;
+    long gpu_busy_percent = -1;
+    bool have_power_cap = false;
+    double power_cap_watts = -1.0;
+    bool have_sclk = false;
+    std::string sclk;              // current core clock lines, raw text
+    bool have_mem_clock = false;
+    std::string mem_clock;         // memory clock lines, raw text
+    bool have_power_management = false;
+    std::string power_management;  // e.g. power_dpm_state / pp_dpm_power_level
+};
+
+// Storage device identity for the path doctor tests (NVMe model, PCIe link).
+struct StorageInfo {
+    bool ok = false;
+    std::string error;
+    std::string model;
+    std::string source;
+    bool have_link_speed = false;
+    std::string link_speed;
+    bool have_link_width = false;
+    std::string link_width;
+    std::string raw_capture_name;
+    std::string raw_capture_text;
+};
+StorageInfo storage_info(const std::string& path);
+
+// Aligned allocation for direct I/O buffers (offsets and sizes respect
+// kDirectIoAlignment). Returns nullptr on failure.
+void* aligned_alloc(std::size_t bytes);
+void aligned_free(void* ptr);
+GpuSysInfo gpu_sys_info();
+
+// ---------- processes ----------
+struct ProcessList {
+    bool ok = false;
+    std::string error;
+    std::vector<ProcessSnapshot> processes;
+};
+ProcessList list_processes();
+
+// ---------- memory locking ----------
+struct LockResult {
+    bool ok = false;
+    std::string error;
+};
+LockResult lock_memory(void* ptr, std::size_t bytes);
+void unlock_memory(void* ptr, std::size_t bytes);
+
+struct MemlockLimit {
+    bool ok = false;
+    std::string note;              // e.g. "not applicable on Windows"
+    long long bytes = -1;          // -1 means unlimited when ok
+};
+MemlockLimit memlock_limit();
+
+// ---------- direct (unbuffered) I/O ----------
+// Files opened through this interface bypass the page cache; buffers and
+// offsets must respect kDirectIoAlignment.
+constexpr std::size_t kDirectIoAlignment = 4096;
+
+struct DirectIoFile {
+    void* handle = nullptr;
+    unsigned long long pos = 0; // current read/write offset
+};
+
+bool direct_open_write(const std::string& path, DirectIoFile& f, std::string& error);
+bool direct_open_read(const std::string& path, DirectIoFile& f, std::string& error);
+bool direct_seek(DirectIoFile& f, unsigned long long offset, std::string& error);
+bool direct_read(DirectIoFile& f, void* buf, std::size_t bytes,
+                 std::size_t& read_bytes, std::string& error);
+bool direct_write(DirectIoFile& f, const void* buf, std::size_t bytes,
+                  std::string& error);
+bool direct_flush(DirectIoFile& f, std::string& error);
+void direct_close(DirectIoFile& f);
+
+// ---------- misc ----------
+// Compiler identity of the translation unit that provides this (for doctor's
+// "compiler versions" field).
+std::string compiler_version_string();
+
+struct OsInfo {
+    bool ok = false;
+    std::string error;
+    std::string name;     // "Windows" / "Linux"
+    std::string version;  // build number / kernel release
+    std::string pretty;   // e.g. "Windows 11 (build 22631)" / "Linux 6.x"
+};
+OsInfo os_info();
+
+} // namespace maavo::platform

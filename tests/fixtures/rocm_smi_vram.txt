@@ -1,0 +1,5 @@
+# synthetic, not captured from a real machine
+====================================
+VRAM Total Memory (B): 17145974784
+VRAM Total Used Memory (B): 536870912
+VRAM Total Available Memory (B): 16609103872

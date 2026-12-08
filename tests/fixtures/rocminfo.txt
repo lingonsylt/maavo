@@ -1,0 +1,14 @@
+# synthetic, not captured from a real machine
+rocminfo 5.7.1
+
+CPU Agent
+  Uuid: CPU-XX
+  Name: AMD Ryzen 5 7600X 6-Core Processor
+  Marketing Name: AMD Ryzen 5 7600X 6-Core Processor
+  Compute Unit: 12
+
+GPU Agent
+  Uuid: GPU-XX
+  Name: gfx1101
+  Marketing Name: AMD Radeon RX 7800 XT
+  Compute Unit: 52

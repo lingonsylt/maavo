@@ -1,0 +1,24 @@
+# synthetic, not captured from a real machine
+# dmidecode 3.4
+Getting SMBIOS data from sysfs.
+
+Handle 0x0042, DMI type 17, 92 bytes
+Memory Device
+	Array Selector: 0x0001
+	Locator: ChannelA-DIMM0
+	Bank Locator: P0 CHANNEL A
+	Type: DDR5
+	Type Detail: Synchronous
+	Speed: 4800 MT/s
+	Manufacturer: Samsung
+	Part Number: M471A5244CB0-CWE
+	Size: 16 GB
+
+Handle 0x0043, DMI type 17, 92 bytes
+Memory Device
+	Array Selector: 0x0002
+	Locator: ChannelB-DIMM0
+	Type: Unknown
+	Speed: Unknown
+	Manufacturer: Not Specified
+	Size: No Module Installed

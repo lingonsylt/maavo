@@ -1,0 +1,5 @@
+# synthetic, not captured from a real machine
+rocminfo 5.7.1
+
+CPU Agent
+  Name: AMD Ryzen 5 7600X 6-Core Processor

@@ -1,0 +1,7 @@
+build/
+/tools/
+*.zip
+doctor_out/
+bench/results/*
+!bench/results/README.md
+*.obj

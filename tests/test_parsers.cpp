@@ -1,0 +1,298 @@
+#include <cmath>
+#include <string>
+
+#include "core/parsers.h"
+#include "platform/platform.h"
+#include "test_framework.h"
+
+using namespace maavo;
+
+namespace {
+
+std::string fixture(const char* name) {
+    platform::TextRead r =
+        platform::read_file_text(std::string(MAAVO_FIXTURES_DIR) + "/" + name);
+    if (!r.ok) throw mft::CheckFailure("fixture unreadable: " + std::string(name) + ": " + r.error);
+    return r.text;
+}
+
+} // namespace
+
+MAAVO_TEST(parse_lscpu) {
+    const maavo::LscpuInfo info = maavo::parse_lscpu(fixture("lscpu.txt"));
+    CHECK(info.ok);
+    CHECK_EQ(info.model_name, std::string("13th Gen Intel(R) Core(TM) i7-1355U"));
+    CHECK_EQ(info.sockets, 1L);
+    CHECK_EQ(info.cores_per_socket, 7L);
+    CHECK_EQ(info.threads_per_core, 2L);
+    CHECK_EQ(info.cpus, 14L);
+    // Broken fixture has no "CPU(s)" line: ok must be false.
+    const maavo::LscpuInfo broken = maavo::parse_lscpu(fixture("lscpu_broken.txt"));
+    CHECK(!broken.ok);
+    CHECK_EQ(broken.model_name, std::string("13th Gen Intel(R) Core(TM) i7-1355U"));
+}
+
+MAAVO_TEST(parse_proc_cpuinfo) {
+    const maavo::ProcCpuinfo info = maavo::parse_proc_cpuinfo(fixture("proc_cpuinfo.txt"));
+    CHECK(info.ok);
+    CHECK_EQ(info.processors, 2L);
+    CHECK_EQ(info.model_name, std::string("13th Gen Intel(R) Core(TM) i7-1355U"));
+    CHECK_EQ(info.flags, std::string("avx2 avx512f ssse3 f16c"));
+}
+
+MAAVO_TEST(parse_meminfo) {
+    const maavo::MemInfo info = maavo::parse_meminfo(fixture("meminfo.txt"));
+    CHECK(info.ok);
+    CHECK_EQ(info.mem_total_kb, 15876544LL);
+    CHECK_EQ(info.mem_available_kb, 12000000LL);
+    CHECK_EQ(info.mem_free_kb, 1024000LL);
+    CHECK_EQ(info.buffers_kb, 512000LL);
+    CHECK_EQ(info.cached_kb, 4096000LL);
+    CHECK_EQ(info.swap_total_kb, 2097148LL);
+    CHECK_EQ(info.swap_free_kb, 2097148LL);
+    const maavo::MemInfo no_total = maavo::parse_meminfo(fixture("meminfo_no_total.txt"));
+    CHECK(!no_total.ok);
+    CHECK_EQ(no_total.mem_free_kb, 1024000LL);
+}
+
+MAAVO_TEST(parse_sysfs_value_trims) {
+    CHECK_EQ(maavo::parse_sysfs_value("  42\n"), std::string("42"));
+    CHECK_EQ(maavo::parse_sysfs_value(""), std::string(""));
+    CHECK_EQ(maavo::parse_sysfs_value("  \n "), std::string(""));
+}
+
+MAAVO_TEST(parse_rocminfo_gpu_agents_only) {
+    const maavo::RocmInfo info = maavo::parse_rocminfo(fixture("rocminfo.txt"));
+    CHECK(info.ok);
+    CHECK_EQ(info.gpu_agents.size(), 1u);
+    CHECK_EQ(info.gpu_agents[0].name, std::string("gfx1101"));
+    CHECK_EQ(info.gpu_agents[0].gfx, std::string("gfx1101"));
+    CHECK_EQ(info.gpu_agents[0].marketing_name, std::string("AMD Radeon RX 7800 XT"));
+    CHECK_EQ(info.gpu_agents[0].compute_units, 52L);
+    const maavo::RocmInfo empty = maavo::parse_rocminfo(fixture("rocminfo_empty.txt"));
+    CHECK(!empty.ok);
+    CHECK_EQ(empty.gpu_agents.size(), 0u);
+}
+
+MAAVO_TEST(parse_rocm_smi_vram_and_use) {
+    const maavo::RocmSmiVram vram = maavo::parse_rocm_smi_vram(fixture("rocm_smi_vram.txt"));
+    CHECK(vram.ok);
+    CHECK(vram.have_used);
+    CHECK_EQ(vram.used_bytes, 536870912LL);
+    CHECK(vram.have_total);
+    CHECK_EQ(vram.total_bytes, 16609103872LL);
+    const maavo::RocmSmiUse use = maavo::parse_rocm_smi_use(fixture("rocm_smi_use.txt"));
+    CHECK(use.ok);
+    CHECK_EQ(use.gpu_use_percent, 42L);
+    // Garbage input yields ok=false, never a crash.
+    const maavo::RocmSmiVram bad = maavo::parse_rocm_smi_vram("nothing here");
+    CHECK(!bad.ok);
+    CHECK(!bad.have_used && !bad.have_total);
+}
+MAAVO_TEST(parse_lspci_both_slot_shapes) {
+    const std::vector<maavo::LspciDevice> devs = maavo::parse_lspci(fixture("lspci.txt"));
+    CHECK_EQ(devs.size(), 3u);
+    CHECK_EQ(devs[0].slot, std::string("00:02.0"));
+    CHECK(devs[0].description.find("Intel Corporation") != std::string::npos);
+    CHECK_EQ(devs[1].slot, std::string("03:00.0"));
+    CHECK(devs[1].description.find("RX 7800 XT") != std::string::npos);
+    CHECK_EQ(devs[2].slot, std::string("0000:00:17.0"));
+    CHECK(devs[2].description.find("SATA") != std::string::npos);
+    // Empty and junk input.
+    CHECK_EQ(maavo::parse_lspci("").size(), 0u);
+    CHECK_EQ(maavo::parse_lspci("no devices here").size(), 0u);
+}
+
+MAAVO_TEST(parse_pci_link_cap_and_sta) {
+    const maavo::PciLinkInfo link = maavo::parse_pci_link(fixture("lspci_vv.txt"));
+    CHECK(link.ok);
+    CHECK_EQ(link.max_speed, std::string("16 GT/s"));
+    CHECK_EQ(link.max_width, std::string("x16"));
+    CHECK_EQ(link.current_speed, std::string("16 GT/s"));
+    CHECK_EQ(link.current_width, std::string("x16"));
+    const maavo::PciLinkInfo none = maavo::parse_pci_link("Capabilities: [80] Express");
+    CHECK(!none.ok);
+}
+
+MAAVO_TEST(parse_nvidia_smi_csv) {
+    const maavo::NvidiaSmiGpu gpu = maavo::parse_nvidia_smi(fixture("nvidia_smi.csv"));
+    CHECK(gpu.ok);
+    CHECK_EQ(gpu.name, std::string("NVIDIA GeForce MX550"));
+    CHECK_EQ(gpu.driver_version, std::string("551.86"));
+    CHECK_EQ(gpu.memory_total_mib, 4096LL);
+    CHECK_EQ(gpu.memory_used_mib, 1234LL);
+    CHECK_EQ(gpu.utilization_percent, 3L);
+    // Short CSV: name only, rest stay unknown, never guessed.
+    const maavo::NvidiaSmiGpu short_gpu = maavo::parse_nvidia_smi(fixture("nvidia_smi_short.csv"));
+    CHECK(short_gpu.ok);
+    CHECK_EQ(short_gpu.name, std::string("NVIDIA GeForce MX550"));
+    CHECK_EQ(short_gpu.memory_total_mib, -1LL);
+    CHECK_EQ(short_gpu.memory_used_mib, -1LL);
+    CHECK_EQ(short_gpu.utilization_percent, -1L);
+}
+
+MAAVO_TEST(parse_cpu_stat_and_busy_percent) {
+    const maavo::CpuTimeCounters a = maavo::parse_cpu_stat_line(fixture("proc_stat.txt"));
+    CHECK(a.ok);
+    CHECK_EQ(a.user, 1000ULL);
+    CHECK_EQ(a.nice, 50ULL);
+    CHECK_EQ(a.system, 800ULL);
+    CHECK_EQ(a.idle, 20000ULL);
+    CHECK_EQ(a.iowait, 100ULL);
+    CHECK_EQ(a.irq, 10ULL);
+    CHECK_EQ(a.softirq, 20ULL);
+    CHECK_EQ(a.steal, 5ULL);
+    const maavo::CpuTimeCounters b = maavo::parse_cpu_stat_line(fixture("proc_stat_second.txt"));
+    CHECK(b.ok);
+    // d_total = 670, d_idle = 520 -> busy = 100 * 150/670.
+    const double busy = maavo::cpu_busy_percent(a, b);
+    CHECK(std::fabs(busy - 22.388059701492537) < 1e-9);
+    // No advance -> NaN, never 0 or inf.
+    CHECK(std::isnan(maavo::cpu_busy_percent(a, a)));
+    CHECK(std::isnan(maavo::cpu_busy_percent(maavo::parse_cpu_stat_line(fixture("proc_stat_broken.txt")), a)));
+    CHECK(!maavo::parse_cpu_stat_line(fixture("proc_stat_broken.txt")).ok);
+}
+
+MAAVO_TEST(parse_loadavg) {
+    const maavo::LoadAvg la = maavo::parse_loadavg(fixture("loadavg.txt"));
+    CHECK(la.ok);
+    CHECK(std::fabs(la.l1 - 1.25) < 1e-12);
+    CHECK(std::fabs(la.l5 - 0.75) < 1e-12);
+    CHECK(std::fabs(la.l15 - 0.50) < 1e-12);
+    CHECK_EQ(la.runnable, 2L);
+    CHECK_EQ(la.total, 567L);
+    CHECK(!maavo::parse_loadavg(fixture("loadavg_broken.txt")).ok);
+    CHECK(!maavo::parse_loadavg("").ok);
+}
+
+MAAVO_TEST(parse_proc_pid_stat) {
+    const maavo::ProcPidStat ps = maavo::parse_proc_pid_stat(fixture("proc_pid_stat.txt"));
+    CHECK(ps.ok);
+    CHECK_EQ(ps.pid, 1234L);
+    CHECK_EQ(ps.comm, std::string("llama-server"));
+    CHECK_EQ(ps.utime_ticks, 300ULL);
+    CHECK_EQ(ps.stime_ticks, 150ULL);
+    CHECK_EQ(ps.rss_pages, 5000LL);
+    const maavo::ProcPidStat trunc = maavo::parse_proc_pid_stat(fixture("proc_pid_stat_truncated.txt"));
+    CHECK(!trunc.ok);
+    CHECK(!maavo::parse_proc_pid_stat("no parens here").ok);
+}
+MAAVO_TEST(parse_reg_query) {
+    const std::string text = fixture("reg_query.txt");
+    const std::vector<maavo::RegValue> values = maavo::parse_reg_query(text);
+    CHECK_EQ(values.size(), 3u);
+    CHECK_EQ(values[0].name, std::string("ProcessorNameString"));
+    CHECK_EQ(values[0].type, std::string("REG_SZ"));
+    CHECK_EQ(values[0].data, std::string("13th Gen Intel(R) Core(TM) i7-1355U"));
+    std::string data;
+    CHECK(maavo::find_reg_value(text, "processornamEstring", data));
+    CHECK_EQ(data, std::string("13th Gen Intel(R) Core(TM) i7-1355U"));
+    CHECK(!maavo::find_reg_value(text, "NoSuchValue", data));
+    // Key-path lines (no REG_ type) are skipped, not parsed as values.
+    CHECK(maavo::parse_reg_query("HKEY_LOCAL_MACHINE\\SOFTWARE").empty());
+}
+
+MAAVO_TEST(parse_memory_module_lines) {
+    const maavo::MemoryModuleInfo info =
+        maavo::parse_memory_module_lines(fixture("memory_modules.txt"));
+    CHECK(info.ok);
+    CHECK_EQ(info.modules.size(), 2u);
+    CHECK_EQ(info.modules[0].bank_label, std::string("Bank 0"));
+    CHECK_EQ(info.modules[0].capacity_bytes, 17179869184LL);
+    CHECK_EQ(info.modules[0].speed_mts, 4800L);
+    CHECK_EQ(info.modules[0].configured_speed_mts, 4800L);
+    CHECK_EQ(info.modules[0].type_detail, 128L);
+    CHECK_EQ(info.modules[0].type_string, std::string("DDR4"));
+    CHECK_EQ(info.modules[0].manufacturer, std::string("Samsung"));
+    CHECK_EQ(info.modules[0].part_number, std::string("M471A5244CB0-CWE"));
+    // Bad line count is an error, never a partial success.
+    const maavo::MemoryModuleInfo bad =
+        maavo::parse_memory_module_lines(fixture("memory_modules_bad.txt"));
+    CHECK(!bad.ok);
+    CHECK(bad.error.find("expected 8") != std::string::npos);
+    CHECK(!maavo::parse_memory_module_lines("").ok);
+}
+
+MAAVO_TEST(parse_dmidecode_memory) {
+    const maavo::DmidecodeMemory mem =
+        maavo::parse_dmidecode_memory(fixture("dmidecode_memory.txt"));
+    CHECK(mem.ok);
+    CHECK_EQ(mem.installed_modules.size(), 1u);
+    CHECK_EQ(mem.total_size_mb, 16384LL);
+    CHECK_EQ(mem.installed_modules[0].locator, std::string("ChannelA-DIMM0"));
+    CHECK_EQ(mem.installed_modules[0].size_mb, 16384LL);
+    CHECK_EQ(mem.installed_modules[0].speed_mts, 4800L);
+    CHECK_EQ(mem.installed_modules[0].type, std::string("DDR5"));
+    CHECK_EQ(mem.installed_modules[0].manufacturer, std::string("Samsung"));
+    CHECK_EQ(mem.installed_modules[0].part_number, std::string("M471A5244CB0-CWE"));
+    // Non-dmidecode input is rejected, not silently empty.
+    CHECK(!maavo::parse_dmidecode_memory(fixture("dmidecode_memory_empty.txt")).ok);
+}
+
+MAAVO_TEST(parse_uname_a) {
+    const maavo::UnameInfo u = maavo::parse_uname_a(fixture("uname_a.txt"));
+    CHECK(u.ok);
+    CHECK_EQ(u.kernel_name, std::string("Linux"));
+    CHECK_EQ(u.nodename, std::string("cachyos"));
+    CHECK_EQ(u.release, std::string("6.6.9-1-cachyos"));
+    CHECK_EQ(u.machine, std::string("x86_64"));
+    CHECK_EQ(u.version, std::string("#1 SMP PREEMPT_DYNAMIC Thu, 01 Feb 2024 00:00:00 UTC"));
+    // Without the GNU/Linux suffix.
+    const maavo::UnameInfo u2 = maavo::parse_uname_a("Linux host 6.1.0 #1 SMP x86_64");
+    CHECK(u2.ok);
+    CHECK_EQ(u2.machine, std::string("x86_64"));
+    CHECK_EQ(u2.version, std::string("#1 SMP"));
+    CHECK(!maavo::parse_uname_a("Linux host").ok);
+}
+MAAVO_TEST(summarize_cpu_capacities) {
+    const maavo::CpuCapacitySummary empty = maavo::summarize_cpu_capacities({});
+    CHECK(!empty.ok);
+    // Single capacity class: not hybrid, all cores count as the high group.
+    std::vector<maavo::CpuCapacityEntry> uniform = {
+        {0, 100}, {1, 100}, {2, 100}, {3, 100},
+    };
+    const maavo::CpuCapacitySummary one = maavo::summarize_cpu_capacities(uniform);
+    CHECK(one.ok);
+    CHECK(!one.hybrid);
+    CHECK_EQ(one.logical_cpu_count, 4L);
+    CHECK_EQ(one.higher_capacity_cores, 4L);
+    CHECK_EQ(one.distinct_capacities.size(), 1u);
+    // Two distinct capacities -> hybrid; higher group = max-capacity cores.
+    std::vector<maavo::CpuCapacityEntry> hybrid = {
+        {0, 100}, {1, 100}, {2, 64}, {3, 64}, {4, 100}, {5, 64},
+    };
+    const maavo::CpuCapacitySummary two = maavo::summarize_cpu_capacities(hybrid);
+    CHECK(two.ok);
+    CHECK(two.hybrid);
+    CHECK_EQ(two.logical_cpu_count, 6L);
+    CHECK_EQ(two.higher_capacity_cores, 3L);
+    CHECK_EQ(two.distinct_capacities.size(), 2u);
+    CHECK_EQ(two.distinct_capacities[0], 64L);
+    CHECK_EQ(two.distinct_capacities[1], 100L);
+}
+
+MAAVO_TEST(cpu_flags_from_cpuid_bits) {
+    maavo::CpuidWords zero;
+    const maavo::IsaFlags none = maavo::cpu_flags_from_cpuid(zero);
+    CHECK(!none.avx && !none.f16c && !none.avx2 && !none.avx512f);
+    CHECK(!none.avx512_bf16 && !none.avx512_vnni);
+
+    maavo::CpuidWords w;
+    w.leaf1_ecx = (1u << 28) | (1u << 29);
+    w.leaf7_0_ebx = (1u << 5) | (1u << 16);
+    w.leaf7_1_eax = (1u << 5) | (1u << 11);
+    const maavo::IsaFlags all = maavo::cpu_flags_from_cpuid(w);
+    CHECK(all.avx);
+    CHECK(all.f16c);
+    CHECK(all.avx2);
+    CHECK(all.avx512f);
+    CHECK(all.avx512_bf16);
+    CHECK(all.avx512_vnni);
+
+    // Each bit is independent.
+    maavo::CpuidWords only_vnni;
+    only_vnni.leaf7_1_eax = (1u << 11);
+    const maavo::IsaFlags f = maavo::cpu_flags_from_cpuid(only_vnni);
+    CHECK(!f.avx512_bf16);
+    CHECK(f.avx512_vnni);
+}

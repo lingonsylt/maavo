@@ -1,0 +1,2 @@
+# synthetic, not captured from a real machine
+not a load average line

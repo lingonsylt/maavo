@@ -1,0 +1,768 @@
+// Linux platform implementation (plan D11). WRITTEN, NOT COMPILED: no Linux
+// cross toolchain is available on the development system, and this code has never run
+// anywhere. Build and run it on the CachyOS target. Written
+// carefully against the same interface as the Windows implementation; every
+// failure path reports "unavailable: <reason>" rather than guessing.
+#include "platform/platform.h"
+
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cpuid.h>
+#include <dlfcn.h>
+#include <set>
+#include <utility>
+
+#include "core/parsers.h"
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/utsname.h>
+#include <sys/statvfs.h>
+
+namespace maavo::platform {
+
+std::uint64_t now_ns() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (std::uint64_t)ts.tv_sec * 1000000000ull + (std::uint64_t)ts.tv_nsec;
+}
+
+long long now_epoch_seconds() {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (long long)ts.tv_sec;
+}
+
+void sleep_ms(int ms) {
+    if (ms <= 0) return;
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, nullptr);
+}
+
+TextRead read_file_text(const std::string& path) {
+    TextRead out;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) {
+        out.error = std::string("fopen failed: ") + strerror(errno);
+        return out;
+    }
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.text.append(buf, n);
+    if (ferror(f)) {
+        out.error = "read error";
+        fclose(f);
+        return out;
+    }
+    fclose(f);
+    out.ok = true;
+    return out;
+}
+
+CommandResult run_command(const std::string& exe,
+                          const std::vector<std::string>& args) {
+    CommandResult out;
+    // Build a single-quoted shell command line; capture stdout+stderr via a
+    // temp file (avoids pipe deadlocks and keeps stderr in the raw capture).
+    std::string cmd = "'" + exe + "'";
+    for (const std::string& a : args) {
+        cmd += " '";
+        for (char c : a) {
+            if (c == '\'') cmd += "'\\''";
+            else cmd.push_back(c);
+        }
+        cmd += "'";
+    }
+    char tmp_name[] = "/tmp/maavo_cmd_XXXXXX";
+    int tmp_fd = mkstemp(tmp_name);
+    if (tmp_fd < 0) {
+        out.error = std::string("mkstemp failed: ") + strerror(errno);
+        return out;
+    }
+    cmd += " >" + std::string(tmp_name) + " 2>&1";
+    int rc = system(cmd.c_str());
+    TextRead tr = read_file_text(tmp_name);
+    unlink(tmp_name);
+    if (!tr.ok) {
+        out.error = "cannot read capture file: " + tr.error;
+        return out;
+    }
+    out.output = std::move(tr.text);
+    if (rc == -1) {
+        out.error = "system() failed: " + strerror(errno);
+        return out;
+    }
+    if (WIFEXITED(rc)) out.exit_code = WEXITSTATUS(rc);
+    else out.exit_code = -1;
+    out.ok = (out.exit_code == 0);
+    if (!out.ok && out.error.empty()) out.error = "exit code " + std::to_string(out.exit_code);
+    return out;
+}
+
+bool path_exists(const std::string& path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0;
+}
+
+bool make_directories(const std::string& path) {
+    if (path.empty()) return false;
+    struct stat st;
+    if (stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
+    std::string cur;
+    for (size_t i = 0; i < path.size(); ++i) {
+        cur.push_back(path[i]);
+        if (path[i] == '/' && i + 1 < path.size()) {
+            cur.pop_back();
+            if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
+        }
+    }
+    return mkdir(path.c_str(), 0755) == 0 || errno == EEXIST;
+}
+
+bool delete_file(const std::string& path, std::string& error) {
+    if (unlink(path.c_str()) == 0) {
+        error.clear();
+        return true;
+    }
+    error = std::string("unlink failed: ") + strerror(errno);
+    return false;
+}
+
+long long file_size(const std::string& path) {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) return -1;
+    return (long long)st.st_size;
+}
+
+std::string temp_dir() {
+    const char* t = getenv("TMPDIR");
+    if (t && *t) return std::string(t);
+    return "/tmp";
+}
+
+std::string exe_dir() {
+    char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return std::string();
+    buf[n] = '\0';
+    std::string s(buf);
+    std::string::size_type slash = s.find_last_of('/');
+    return slash == std::string::npos ? std::string() : s.substr(0, slash);
+}
+MemoryStatus memory_status() {
+    MemoryStatus out;
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (pages <= 0 || page_size <= 0) {
+        out.error = "sysconf(_SC_PHYS_PAGES/_SC_PAGESIZE) unavailable";
+        return out;
+    }
+    // MemAvailable is the honest "available" figure (kernel 3.14+).
+    TextRead tr = read_file_text("/proc/meminfo");
+    if (!tr.ok) {
+        out.error = "/proc/meminfo unreadable: " + tr.error;
+        return out;
+    }
+    // Minimal inline scan (parsers live in core; here we only need two lines).
+    unsigned long long total = 0, avail = 0;
+    size_t pos = 0;
+    while (pos < tr.text.size()) {
+        size_t eol = tr.text.find('\n', pos);
+        if (eol == std::string::npos) eol = tr.text.size();
+        std::string line = tr.text.substr(pos, eol - pos);
+        pos = eol + 1;
+        if (line.rfind("MemTotal:", 0) == 0) total = strtoull(line.c_str() + 9, nullptr, 10);
+        else if (line.rfind("MemAvailable:", 0) == 0) avail = strtoull(line.c_str() + 13, nullptr, 10);
+    }
+    out.ok = true;
+    out.total_bytes = (unsigned long long)pages * (unsigned long long)page_size;
+    out.available_bytes = avail * 1024ull; // meminfo reports kB
+    if (avail == 0) out.available_bytes = 0;
+    return out;
+}
+
+DiskFree disk_free_bytes(const std::string& path) {
+    DiskFree out;
+    struct statvfs vfs;
+    if (statvfs(path.c_str(), &vfs) != 0) {
+        out.error = std::string("statvfs failed: ") + strerror(errno);
+        return out;
+    }
+    out.ok = true;
+    out.bytes = (unsigned long long)vfs.f_bavail * (unsigned long long)vfs.f_frsize;
+    return out;
+}
+
+CpuidResult cpuid_info() {
+    CpuidResult out;
+    uint32_t regs[4];
+    if (!__get_cpuid(1, &regs[0], &regs[1], &regs[2], &regs[3])) {
+        out.error = "CPUID leaf 1 unavailable";
+        return out;
+    }
+    out.leaf1_ecx = regs[2];
+    uint32_t max_leaf = regs[0];
+    if (max_leaf >= 7) {
+        if (!__get_cpuid_count(7, 0, &regs[0], &regs[1], &regs[2], &regs[3])) {
+            out.error = "CPUID leaf 7 unavailable";
+            return out;
+        }
+        out.leaf7_0_ebx = regs[1];
+        if (max_leaf >= 7) {
+            __get_cpuid_count(7, 1, &regs[0], &regs[1], &regs[2], &regs[3]);
+            out.leaf7_1_eax = regs[0];
+        }
+    }
+    out.ok = true;
+    return out;
+}
+
+CoreTopology core_topology() {
+    CoreTopology out;
+    // Logical CPUs from /sys/devices/system/cpu/present ("0-19" or "0-15").
+    TextRead present = read_file_text("/sys/devices/system/cpu/present");
+    if (!present.ok) {
+        out.error = "/sys/devices/system/cpu/present unreadable: " + present.error;
+        return out;
+    }
+    int logical = 0;
+    size_t pos = 0;
+    std::string text = present.text;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        std::string line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        size_t dash = line.find('-');
+        if (dash == std::string::npos) {
+            long v = strtol(line.c_str(), nullptr, 10);
+            if (v >= 0) logical += 1;
+        } else {
+            long a = strtol(line.c_str(), nullptr, 10);
+            long b = strtol(line.c_str() + dash + 1, nullptr, 10);
+            if (a >= 0 && b >= a) logical += (int)(b - a + 1);
+        }
+    }
+    out.logical_cpus = logical;
+
+    // Physical cores: unique (package_id, core_id) pairs from sysfs topology.
+    std::set<std::pair<long, long>> cores;
+    for (int cpu = 0; cpu < logical; ++cpu) {
+        std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/";
+        TextRead pkg = read_file_text(base + "physical_package_id");
+        TextRead core = read_file_text(base + "core_id");
+        if (pkg.ok && core.ok) {
+            cores.insert({strtol(parse_sysfs_value(pkg.text).c_str(), nullptr, 10),
+                          strtol(parse_sysfs_value(core.text).c_str(), nullptr, 10)});
+        }
+    }
+    out.physical_cores = (int)cores.size();
+
+    // Hybrid detection via cpu_capacity (present on Intel 12th+ with the
+    // kernel's scheduling classes; absent on AMD -> hybrid stays false with a
+    // note, never guessed).
+    std::set<long> capacities;
+    bool any_capacity = false;
+    for (int cpu = 0; cpu < logical; ++cpu) {
+        TextRead cap = read_file_text(
+            "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpu_capacity");
+        if (!cap.ok) continue;
+        long v = strtol(parse_sysfs_value(cap.text).c_str(), nullptr, 10);
+        capacities.insert(v);
+        any_capacity = true;
+    }
+    out.ok = true;
+    out.hybrid = capacities.size() >= 2;
+    if (!any_capacity) {
+        out.detail = "cpu_capacity files absent; hybrid (P/E) detection unavailable on this kernel/CPU";
+    } else {
+        out.detail = "distinct cpu_capacity values: " + std::to_string(capacities.size());
+    }
+    return out;
+}
+
+CpuTimesSample cpu_times_sample() {
+    CpuTimesSample out;
+    TextRead tr = read_file_text("/proc/stat");
+    if (!tr.ok) {
+        out.error = "/proc/stat unreadable: " + tr.error;
+        return out;
+    }
+    size_t eol = tr.text.find('\n');
+    if (eol == std::string::npos) eol = tr.text.size();
+    CpuTimeCounters c = parse_cpu_stat_line(tr.text.substr(0, eol));
+    if (!c.ok) {
+        out.error = "/proc/stat first line unparseable";
+        return out;
+    }
+    out.ok = true;
+    out.user = c.user + c.nice;
+    out.system = c.system + c.irq + c.softirq;
+    out.idle = c.idle + c.iowait;
+    return out;
+}
+void* load_dynamic_library(const std::string& name) {
+    return dlopen(name.c_str(), RTLD_LAZY | RTLD_LOCAL);
+}
+
+void* dynamic_symbol(void* lib, const std::string& name) {
+    if (!lib) return nullptr;
+    return dlsym(lib, name.c_str());
+}
+
+void unload_dynamic_library(void* lib) {
+    if (lib) dlclose(lib);
+}
+
+const char* gpu_runtime_library_name() { return "libamdhip64.so"; }
+
+extern "C" void* platform_load_library(const char* name) {
+    // Try the unversioned soname first, then the versioned one. Both attempts
+    // are reported by the caller if both fail (no silent fallback).
+    (void)name;
+    void* lib = dlopen("libamdhip64.so", RTLD_LAZY | RTLD_LOCAL);
+    if (lib) return lib;
+    return dlopen("libamdhip64.so.6", RTLD_LAZY | RTLD_LOCAL);
+}
+
+extern "C" void* platform_symbol(void* lib, const char* name) {
+    return dynamic_symbol(lib, name ? name : "");
+}
+
+extern "C" void platform_unload_library(void* lib) { unload_dynamic_library(lib); }
+
+MemoryModuleCapture memory_module_capture() {
+    MemoryModuleCapture out;
+    CommandResult dmidecode = run_command("dmidecode", {"-t", "memory"});
+    out.raw_capture_name = "dmidecode_t_memory.txt";
+    out.raw_capture_text = dmidecode.output;
+    if (dmidecode.ok) {
+        out.ok = true;
+        out.format = "dmidecode";
+        out.source = "command:dmidecode -t memory";
+        return out;
+    }
+    out.error = "dmidecode failed: " + dmidecode.error
+                + " (reading SMBIOS memory details usually requires root)";
+    return out;
+}
+
+CpuModelInfo cpu_model_info() {
+    CpuModelInfo out;
+    CommandResult lscpu = run_command("lscpu", {});
+    out.raw_capture_name = "lscpu.txt";
+    out.raw_capture_text = lscpu.output;
+    if (lscpu.ok) {
+        LscpuInfo li = parse_lscpu(lscpu.output);
+        if (li.ok && !li.model_name.empty()) {
+            out.ok = true;
+            out.model = li.model_name;
+            // trim in place
+            size_t b = 0, e = out.model.size();
+            while (b < e && (out.model[b] == ' ' || out.model[b] == '\t')) ++b;
+            while (e > b && (out.model[e-1] == ' ' || out.model[e-1] == '\t')) --e;
+            out.model = out.model.substr(b, e - b);
+            out.source = "command:lscpu";
+            return out;
+        }
+    }
+    TextRead ci = read_file_text("/proc/cpuinfo");
+    if (!ci.text.empty()) {
+        out.raw_capture_name = "proc_cpuinfo.txt";
+        out.raw_capture_text = ci.text;
+    }
+    if (ci.ok) {
+        ProcCpuinfo pci = parse_proc_cpuinfo(ci.text);
+        if (pci.ok && !pci.model_name.empty()) {
+            out.ok = true;
+            out.model = pci.model_name;
+            size_t b = 0, e = out.model.size();
+            while (b < e && (out.model[b] == ' ' || out.model[b] == '\t')) ++b;
+            while (e > b && (out.model[e-1] == ' ' || out.model[e-1] == '\t')) --e;
+            out.model = out.model.substr(b, e - b);
+            out.source = "file:/proc/cpuinfo";
+            return out;
+        }
+    }
+    out.error = "lscpu failed (" + lscpu.error + ") and /proc/cpuinfo unreadable ("
+                + ci.error + ")";
+    return out;
+}
+
+GpuDriverInfo gpu_driver_info() {
+    GpuDriverInfo out;
+    TextRead tr = read_file_text("/sys/module/amdgpu/version");
+    if (tr.ok) {
+        std::string v = parse_sysfs_value(tr.text);
+        if (!v.empty()) {
+            out.ok = true;
+            out.driver_version = v;
+            out.source = "file:/sys/module/amdgpu/version";
+            return out;
+        }
+    }
+    out.error = "unavailable: /sys/module/amdgpu/version unreadable (" + tr.error
+                + "); amdgpu may not be loaded or version is not exposed";
+    return out;
+}
+
+namespace {
+
+std::string read_sysfs_first(const std::string& path) {
+    TextRead tr = read_file_text(path);
+    if (!tr.ok) return std::string();
+    return parse_sysfs_value(tr.text);
+}
+
+} // namespace
+
+GpuSysInfo gpu_sys_info() {
+    GpuSysInfo out;
+    // Find the first DRM card that has a device symlink.
+    std::string card;
+    for (int i = 0; i < 8; ++i) {
+        std::string cand = "/sys/class/drm/card" + std::to_string(i);
+        if (path_exists(cand + "/device")) { card = cand; break; }
+    }
+    if (card.empty()) {
+        out.ok = false;
+        out.error = "no /sys/class/drm/card*/device found; GPU sysfs info unavailable";
+        return out;
+    }
+    out.ok = true;
+    std::string dev = card + "/device";
+
+    std::string status = read_sysfs_first(card + "/status");
+    if (!status.empty()) {
+        out.have_display = true;
+        out.display_attached = (status == "connected");
+    }
+    std::string cur_speed = read_sysfs_first(dev + "/current_link_speed");
+    if (!cur_speed.empty()) { out.have_link_cur_speed = true; out.link_cur_speed = cur_speed; }
+    std::string cur_width = read_sysfs_first(dev + "/current_link_width");
+    if (!cur_width.empty()) {
+        out.have_link_cur_width = true;
+        out.link_cur_width = (long)strtol(cur_width.c_str(), nullptr, 10);
+    }
+    std::string max_speed = read_sysfs_first(dev + "/max_link_speed");
+    if (!max_speed.empty()) { out.have_link_max_speed = true; out.link_max_speed = max_speed; }
+    std::string max_width = read_sysfs_first(dev + "/max_link_width");
+    if (!max_width.empty()) {
+        out.have_link_max_width = true;
+        out.link_max_width = (long)strtol(max_width.c_str(), nullptr, 10);
+    }
+    std::string vram_used = read_sysfs_first(dev + "/mem_info_vram_used");
+    if (!vram_used.empty()) {
+        out.have_vram_used = true;
+        out.vram_used_bytes = strtoll(vram_used.c_str(), nullptr, 10);
+    }
+    std::string busy = read_sysfs_first(dev + "/gpu_busy_percent");
+    if (!busy.empty()) {
+        out.have_gpu_busy = true;
+        out.gpu_busy_percent = (long)strtol(busy.c_str(), nullptr, 10);
+    }
+    std::string cap = read_sysfs_first(dev + "/power1_cap");
+    if (!cap.empty()) {
+        // power1_cap is in microwatts.
+        out.have_power_cap = true;
+        out.power_cap_watts = strtod(cap.c_str(), nullptr) / 1000000.0;
+    }
+    std::string sclk = read_sysfs_first(dev + "/pp_dpm_sclk");
+    if (!sclk.empty()) { out.have_sclk = true; out.sclk = sclk; }
+    std::string mclk = read_sysfs_first(dev + "/pp_dpm_mclk");
+    if (!mclk.empty()) { out.have_mem_clock = true; out.mem_clock = mclk; }
+    std::string dpm = read_sysfs_first(dev + "/power_dpm_state");
+    if (dpm.empty()) dpm = read_sysfs_first(dev + "/pp_dpm_power_level");
+    if (!dpm.empty()) {
+        out.have_power_management = true;
+        out.power_management = dpm;
+    }
+    return out;
+}
+
+StorageInfo storage_info(const std::string& path) {
+    StorageInfo out;
+    // Correlate the tested path with a block device via statfs(2)'s
+    // f_mntfromname, then read sysfs identity. Falls back to the first NVMe
+    // device with an explicit note (never silently assumed).
+    std::string dev_name;
+    struct statvfs vfs;
+    if (statvfs(path.c_str(), &vfs) == 0) {
+        dev_name = vfs.f_mntfromname; // glibc extension
+    }
+    std::string block;
+    if (!dev_name.empty()) {
+        // /dev/nvme0n1p2 -> /sys/block/nvme0n1 ; /dev/sda1 -> /sys/block/sda
+        std::string base = dev_name.substr(dev_name.rfind('/') + 1);
+        size_t p = base.find_last_of('p');
+        if (p != std::string::npos && p + 1 < base.size()
+            && std::all_of(base.begin() + p + 1, base.end(),
+                           [](char c) { return c >= '0' && c <= '9'; })) {
+            base = base.substr(0, p);
+        } else {
+            size_t d = base.size();
+            while (d > 0 && std::isdigit(base[d-1])) --d;
+            if (d > 0 && d < base.size()) base = base.substr(0, d);
+        }
+        block = "/sys/block/" + base;
+    }
+    if (block.empty() || !path_exists(block)) {
+        // Fallback: first NVMe device, reported as such.
+        for (int i = 0; i < 4; ++i) {
+            std::string cand = "/sys/block/nvme" + std::to_string(i) + "n1";
+            if (path_exists(cand)) {
+                block = cand;
+                out.error = "path not mapped to a block device; used the first NVMe "
+                            "device instead (correlation unverified)";
+                break;
+            }
+        }
+    }
+    if (block.empty()) {
+        out.error = "no block device found for path and no /sys/block/nvme*n1 present";
+        return out;
+    }
+    TextRead model = read_file_text(block + "/device/model");
+    out.raw_capture_name = "sysfs_storage_model.txt";
+    out.raw_capture_text = model.text;
+    if (model.ok) {
+        std::string m = parse_sysfs_value(model.text);
+        if (!m.empty()) {
+            out.model = m;
+            out.ok = true;
+            out.source = "file:" + block + "/device/model";
+        }
+    }
+    TextRead ls = read_file_text(block + "/device/current_link_speed");
+    if (ls.ok) {
+        std::string v = parse_sysfs_value(ls.text);
+        if (!v.empty()) { out.have_link_speed = true; out.link_speed = v; }
+    }
+    TextRead lw = read_file_text(block + "/device/current_link_width");
+    if (lw.ok) {
+        std::string v = parse_sysfs_value(lw.text);
+        if (!v.empty()) { out.have_link_width = true; out.link_width = v; }
+    }
+    if (!out.ok) {
+        out.error = (out.error.empty() ? std::string() : out.error + "; ")
+                    + "model not readable at " + block + "/device/model ("
+                    + model.error + ")";
+    }
+    return out;
+}
+
+void* aligned_alloc(std::size_t bytes) {
+    if (bytes == 0) return nullptr;
+    size_t aligned = (bytes + kDirectIoAlignment - 1) / kDirectIoAlignment
+                     * kDirectIoAlignment;
+    return std::aligned_alloc(kDirectIoAlignment, aligned);
+}
+
+void aligned_free(void* ptr) {
+    std::free(ptr);
+}
+
+ProcessList list_processes() {
+    ProcessList out;
+    long page_size = sysconf(_SC_PAGESIZE);
+    bool any = false;
+    DIR* proc = opendir("/proc");
+    if (!proc) {
+        out.error = std::string("opendir(/proc) failed: ") + strerror(errno);
+        return out;
+    }
+    struct dirent* ent;
+    while ((ent = readdir(proc)) != nullptr) {
+        // Only numeric entries are pids.
+        const char* n = ent->d_name;
+        bool numeric = *n != '\0';
+        for (const char* q = n; *q; ++q)
+            if (*q < '0' || *q > '9') { numeric = false; break; }
+        if (!numeric) continue;
+        std::string base = std::string("/proc/") + n;
+        TextRead tr = read_file_text(base + "/stat");
+        if (!tr.ok) continue; // process may have exited
+        ProcPidStat ps = parse_proc_pid_stat(tr.text);
+        if (!ps.ok) continue;
+        ProcessSnapshot snap;
+        snap.pid = pid;
+        snap.name = ps.comm;
+        snap.user_ticks = ps.utime_ticks;
+        snap.system_ticks = ps.stime_ticks;
+        snap.resident_bytes = (ps.rss_pages >= 0 && page_size > 0)
+                                  ? (unsigned long long)ps.rss_pages * (unsigned long long)page_size
+                                  : 0;
+        out.processes.push_back(std::move(snap));
+        any = true;
+    }
+    closedir(proc);
+    out.ok = any;
+    if (!any) out.error = "no readable /proc/<pid>/stat entries";
+    return out;
+}
+LockResult lock_memory(void* ptr, std::size_t bytes) {
+    LockResult out;
+    if (!ptr || bytes == 0) {
+        out.error = "null pointer or zero size";
+        return out;
+    }
+    if (mlock(ptr, bytes) == 0) {
+        out.ok = true;
+        return out;
+    }
+    out.error = std::string("mlock failed: ") + strerror(errno);
+    return out;
+}
+
+void unlock_memory(void* ptr, std::size_t bytes) {
+    if (ptr && bytes) munlock(ptr, bytes);
+}
+
+MemlockLimit memlock_limit() {
+    MemlockLimit out;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_MEMLOCK, &rl) != 0) {
+        out.ok = false;
+        out.note = std::string("getrlimit(RLIMIT_MEMLOCK) failed: ") + strerror(errno);
+        out.bytes = -1;
+        return out;
+    }
+    out.ok = true;
+    if (rl.rlim_cur == RLIM_INFINITY) {
+        out.note = "unlimited";
+        out.bytes = -1;
+    } else {
+        out.note = "soft limit";
+        out.bytes = (long long)rl.rlim_cur;
+    }
+    return out;
+}
+
+bool direct_open_write(const std::string& path, DirectIoFile& f, std::string& error) {
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
+    if (fd < 0) {
+        error = std::string("open(O_DIRECT, write) failed: ") + strerror(errno);
+        return false;
+    }
+    f.handle = (void*)(intptr_t)fd;
+    f.pos = 0;
+    error.clear();
+    return true;
+}
+
+bool direct_open_read(const std::string& path, DirectIoFile& f, std::string& error) {
+    int fd = open(path.c_str(), O_RDONLY | O_DIRECT);
+    if (fd < 0) {
+        error = std::string("open(O_DIRECT, read) failed: ") + strerror(errno);
+        return false;
+    }
+    f.handle = (void*)(intptr_t)fd;
+    f.pos = 0;
+    error.clear();
+    return true;
+}
+
+bool direct_seek(DirectIoFile& f, unsigned long long offset, std::string& error) {
+    int fd = (int)(intptr_t)f.handle;
+    if (lseek(fd, (off_t)offset, SEEK_SET) < 0) {
+        error = std::string("lseek failed: ") + strerror(errno);
+        return false;
+    }
+    f.pos = offset;
+    error.clear();
+    return true;
+}
+
+bool direct_read(DirectIoFile& f, void* buf, std::size_t bytes,
+                 std::size_t& read_bytes, std::string& error) {
+    read_bytes = 0;
+    int fd = (int)(intptr_t)f.handle;
+    // O_DIRECT reads must not straddle EOF partially; read() may return less
+    // than requested only at EOF. Retry on EINTR.
+    ssize_t n;
+    do {
+        n = read(fd, buf, bytes);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        error = std::string("read failed: ") + strerror(errno);
+        return false;
+    }
+    read_bytes = (std::size_t)n;
+    f.pos += (unsigned long long)n;
+    error.clear();
+    return true;
+}
+
+bool direct_write(DirectIoFile& f, const void* buf, std::size_t bytes,
+                  std::string& error) {
+    int fd = (int)(intptr_t)f.handle;
+    std::size_t done = 0;
+    while (done < bytes) {
+        ssize_t n = write(fd, (const char*)buf + done, bytes - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            error = std::string("write failed: ") + strerror(errno);
+            return false;
+        }
+        done += (std::size_t)n;
+    }
+    f.pos += bytes;
+    error.clear();
+    return true;
+}
+
+bool direct_flush(DirectIoFile& f, std::string& error) {
+    int fd = (int)(intptr_t)f.handle;
+    if (fsync(fd) != 0) {
+        error = std::string("fsync failed: ") + strerror(errno);
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
+void direct_close(DirectIoFile& f) {
+    if (f.handle) close((int)(intptr_t)f.handle);
+    f.handle = nullptr;
+    f.pos = 0;
+}
+
+std::string compiler_version_string() {
+#if defined(__clang__)
+    return "clang " + std::string(__clang_version__);
+#elif defined(__GNUC__)
+    return "gcc " + std::to_string(__GNUC__) + "." + std::to_string(__GNUC_MINOR__)
+           + "." + std::to_string(__GNUC_PATCHLEVEL__);
+#else
+    return "unknown compiler";
+#endif
+}
+
+OsInfo os_info() {
+    OsInfo out;
+    struct utsname un;
+    if (uname(&un) != 0) {
+        out.error = std::string("uname failed: ") + strerror(errno);
+        return out;
+    }
+    out.ok = true;
+    out.name = un.sysname; // "Linux"
+    out.version = un.release;
+    out.pretty = std::string(un.sysname) + " " + un.release + " (" + un.machine + ")";
+    return out;
+}
+
+} // namespace maavo::platform

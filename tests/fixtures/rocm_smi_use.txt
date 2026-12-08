@@ -1,0 +1,2 @@
+# synthetic, not captured from a real machine
+GPU[0] : GPU use (%): 42
