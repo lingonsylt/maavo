@@ -1,0 +1,2 @@
+print('<tool_call>')  # <|file_sep|>src/main.rs
+let s = "</think>";<|fim_prefix|>fn<|fim_suffix|>()<|fim_middle|>

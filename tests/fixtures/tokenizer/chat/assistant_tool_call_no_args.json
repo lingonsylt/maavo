@@ -1,0 +1,30 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "x"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "arguments": {}
+     },
+     "id": "p1"
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "ping",
+      "arguments": "{}"
+     },
+     "id": "p2"
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,64 @@
+{
+ "messages": [],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "Get the weather for a city.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string",
+       "description": "City name"
+      },
+      "units": {
+       "type": "string",
+       "enum": [
+        "celsius",
+        "fahrenheit"
+       ]
+      }
+     },
+     "required": [
+      "city"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "search",
+    "description": "Search — the \"web\" 中文\nline two",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "q": {
+       "type": "string"
+      },
+      "limit": {
+       "type": "integer",
+       "default": 10
+      },
+      "ratio": {
+       "type": "number",
+       "default": 0.5
+      },
+      "flags": {
+       "type": "array",
+       "items": {
+        "type": "boolean"
+       }
+      }
+     },
+     "required": [
+      "q"
+     ],
+     "additionalProperties": false
+    }
+   }
+  }
+ ]
+}

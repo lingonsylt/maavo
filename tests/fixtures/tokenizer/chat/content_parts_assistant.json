@@ -1,0 +1,21 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "q"
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "  x "
+    },
+    {
+     "type": "text",
+     "text": " y  "
+    }
+   ]
+  }
+ ]
+}

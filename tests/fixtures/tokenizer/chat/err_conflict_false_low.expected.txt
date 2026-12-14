@@ -1,0 +1,6 @@
+ERROR: 
+------------
+While executing CallExpression at line 111, column 28 in source:
+...!= 'off' -%}↵        {{- raise_exception('Conflicting thinking settings: enable_...
+                                           ^
+Error: Jinja Exception: Conflicting thinking settings: enable_thinking=false with reasoning_effort=low.

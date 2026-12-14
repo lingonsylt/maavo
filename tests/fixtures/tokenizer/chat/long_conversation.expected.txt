@@ -1,0 +1,54 @@
+<|im_start|>system
+Reasoning effort is set to xhigh.<|im_end|>
+<|im_start|>user
+Question number 0 é中<|im_end|>
+<|im_start|>assistant
+<think>thinking about 0</think>Answer 0.<|im_end|>
+<|im_start|>user
+Question number 1 é中<|im_end|>
+<|im_start|>assistant
+<think>thinking about 1</think>Answer 1.<|im_end|>
+<|im_start|>user
+Question number 2 é中<|im_end|>
+<|im_start|>assistant
+<think>thinking about 2</think>Answer 2.<|im_end|>
+<|im_start|>user
+Question number 3 é中<|im_end|>
+<|im_start|>assistant
+<think>thinking about 3</think>Answer 3.<|im_end|>
+<|im_start|>user
+Question number 4 é中<|im_end|>
+<|im_start|>assistant
+<think>thinking about 4</think>Answer 4.<|im_end|>
+<|im_start|>user
+Question number 5 é中<|im_end|>
+<|im_start|>assistant
+<think>thinking about 5</think>Answer 5.<|im_end|>
+<|im_start|>user
+Question number 6 é中<|im_end|>
+<|im_start|>assistant
+<think>thinking about 6</think>Answer 6.<|im_end|>
+<|im_start|>user
+Question number 7 é中<|im_end|>
+<|im_start|>assistant
+<think>thinking about 7</think>Answer 7.<|im_end|>
+<|im_start|>user
+Question number 8 é中<|im_end|>
+<|im_start|>assistant
+<think>thinking about 8</think>Answer 8.<|im_end|>
+<|im_start|>user
+Question number 9 é中<|im_end|>
+<|im_start|>assistant
+<think>thinking about 9</think>Answer 9.<|im_end|>
+<|im_start|>user
+Question number 10 é中<|im_end|>
+<|im_start|>assistant
+<think>thinking about 10</think>Answer 10.<|im_end|>
+<|im_start|>user
+Question number 11 é中<|im_end|>
+<|im_start|>assistant
+<think>thinking about 11</think>Answer 11.<|im_end|>
+<|im_start|>user
+last<|im_end|>
+<|im_start|>assistant
+<think>

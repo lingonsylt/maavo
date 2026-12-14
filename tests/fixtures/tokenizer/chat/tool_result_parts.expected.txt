@@ -1,0 +1,15 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+x<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=f>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+line1
+line2
+<|im_end|>
+<|im_start|>assistant
+<think>

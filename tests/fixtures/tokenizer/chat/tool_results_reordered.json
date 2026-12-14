@@ -1,0 +1,63 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "x"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": {
+       "city": "A"
+      }
+     },
+     "id": "a"
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": {
+       "city": "B"
+      }
+     },
+     "id": "b"
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": {
+       "city": "C"
+      }
+     },
+     "id": "c"
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "content": "third",
+   "tool_call_id": "c"
+  },
+  {
+   "role": "tool",
+   "content": "first",
+   "tool_call_id": "a"
+  },
+  {
+   "role": "tool",
+   "content": "second",
+   "tool_call_id": "b"
+  },
+  {
+   "role": "user",
+   "content": "thanks"
+  }
+ ]
+}

@@ -1,0 +1,2 @@
+def fibonacci(n: int) -> list[int]:
+    """Return the first n Fibonacci numbers."""

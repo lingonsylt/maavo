@@ -1,0 +1,76 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "x"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "f",
+      "arguments": {}
+     },
+     "id": "a"
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "f",
+      "arguments": {}
+     },
+     "id": "b"
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "content": "rb",
+   "tool_call_id": "b"
+  },
+  {
+   "role": "tool",
+   "content": "ra",
+   "tool_call_id": "a"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "f",
+      "arguments": {}
+     },
+     "id": "d"
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "f",
+      "arguments": {}
+     },
+     "id": "c"
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "content": "rc",
+   "tool_call_id": "c"
+  },
+  {
+   "role": "tool",
+   "content": "rd",
+   "tool_call_id": "d"
+  },
+  {
+   "role": "assistant",
+   "content": "end"
+  }
+ ]
+}

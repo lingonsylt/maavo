@@ -1,0 +1,27 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "x"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "f",
+      "arguments": {}
+     },
+     "id": "a"
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "content": "{\"temp\": 21.5, \"ok\": true}",
+   "tool_call_id": "a"
+  }
+ ]
+}

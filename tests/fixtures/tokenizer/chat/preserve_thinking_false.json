@@ -1,0 +1,43 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Q1"
+  },
+  {
+   "role": "assistant",
+   "content": "A1",
+   "reasoning_content": "old thought"
+  },
+  {
+   "role": "user",
+   "content": "Q2"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "reasoning_content": "mid",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "f",
+      "arguments": {}
+     },
+     "id": "t"
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "content": "r",
+   "tool_call_id": "t"
+  },
+  {
+   "role": "assistant",
+   "content": "A2",
+   "reasoning_content": "new thought"
+  }
+ ],
+ "preserve_thinking": false
+}

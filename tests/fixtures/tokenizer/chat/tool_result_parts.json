@@ -1,0 +1,36 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "x"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "f",
+      "arguments": {}
+     },
+     "id": "a"
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "content": [
+    {
+     "type": "text",
+     "text": "line1\n"
+    },
+    {
+     "type": "text",
+     "text": "line2"
+    }
+   ],
+   "tool_call_id": "a"
+  }
+ ]
+}

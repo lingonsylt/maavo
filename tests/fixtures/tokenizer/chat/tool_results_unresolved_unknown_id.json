@@ -1,0 +1,45 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "x"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "f",
+      "arguments": {}
+     },
+     "id": "a"
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "f",
+      "arguments": {}
+     },
+     "id": "b"
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "content": "second",
+   "tool_call_id": "b"
+  },
+  {
+   "role": "tool",
+   "content": "zzz",
+   "tool_call_id": "zzz"
+  },
+  {
+   "role": "tool",
+   "content": "first",
+   "tool_call_id": "a"
+  }
+ ]
+}

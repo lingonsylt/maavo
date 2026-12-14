@@ -1,0 +1,15 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "q",
+   "name": "bob"
+  },
+  {
+   "role": "assistant",
+   "content": "a",
+   "name": "bot",
+   "extra": "zzz"
+  }
+ ]
+}

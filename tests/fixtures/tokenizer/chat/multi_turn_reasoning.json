@@ -1,0 +1,26 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Q1"
+  },
+  {
+   "role": "assistant",
+   "content": "A1",
+   "reasoning_content": "think 1"
+  },
+  {
+   "role": "user",
+   "content": "Q2"
+  },
+  {
+   "role": "assistant",
+   "content": "A2",
+   "reasoning_content": "think 2"
+  },
+  {
+   "role": "user",
+   "content": "Q3"
+  }
+ ]
+}

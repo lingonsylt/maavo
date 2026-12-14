@@ -1,0 +1,6 @@
+ERROR: 
+------------
+While executing CallExpression at line 89, column 32 in source:
+...'')  -%}↵            {{- raise_exception('Unexpected argument types. Expected di...
+                                           ^
+Error: Jinja Exception: Unexpected argument types. Expected dict.

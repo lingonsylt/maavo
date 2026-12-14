@@ -1,0 +1,17 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "  keep my spaces  \n"
+  },
+  {
+   "role": "assistant",
+   "content": "\n\t  answer  \n",
+   "reasoning_content": "  \n reasoning \n  "
+  },
+  {
+   "role": "user",
+   "content": "next"
+  }
+ ]
+}

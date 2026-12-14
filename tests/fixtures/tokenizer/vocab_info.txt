@@ -1,0 +1,8 @@
+n_tokens=248320
+bos=11
+eos=248046
+eot=248046
+pad=248044
+add_bos=0
+add_eos=0
+fim_pre=248060 fim_suf=248062 fim_mid=248061 fim_pad=248063 fim_rep=248064 fim_sep=248065

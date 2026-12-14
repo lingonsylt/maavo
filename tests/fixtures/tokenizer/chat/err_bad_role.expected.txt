@@ -1,0 +1,6 @@
+ERROR: 
+------------
+While executing CallExpression at line 211, column 28 in source:
+...{%- else -%}↵        {{- raise_exception('Unexpected message role ' ~ message.ge...
+                                           ^
+Error: Jinja Exception: Unexpected message role narrator. Supported roles are system, developer, user, assistant and tool.

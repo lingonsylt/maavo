@@ -1,0 +1,4 @@
+#include <stdio.h>
+auto x = a->b::c<d>(e) ?: f[g] && !h || ~i ^ j;
+URL=https://example.com/a?b=c&d=e#f
+$ ls -la | grep 'foo' > /dev/null 2>&1

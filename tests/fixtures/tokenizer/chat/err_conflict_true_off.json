@@ -1,0 +1,10 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hi"
+  }
+ ],
+ "enable_thinking": true,
+ "reasoning_effort": "off"
+}

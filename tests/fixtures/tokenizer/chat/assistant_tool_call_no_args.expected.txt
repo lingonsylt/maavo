@@ -1,0 +1,14 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+x<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=ping>
+</function>
+</tool_call><tool_call>
+<function=ping>
+</function>
+</tool_call><|im_end|>
+<|im_start|>assistant
+<think>

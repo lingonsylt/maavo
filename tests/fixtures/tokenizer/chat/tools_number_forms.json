@@ -1,0 +1,43 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "x"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "n",
+    "description": "",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "a": {
+       "default": 1.0
+      },
+      "b": {
+       "default": 1e-05
+      },
+      "c": {
+       "default": 123456789012
+      },
+      "d": {
+       "default": 0.1
+      },
+      "e": {
+       "default": 1e+22
+      },
+      "f": {
+       "default": -0.0
+      },
+      "g": {
+       "default": 100.5
+      }
+     }
+    }
+   }
+  }
+ ]
+}
