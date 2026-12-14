@@ -1,1 +1,6 @@
 * text=auto eol=lf
+# test fixtures and binary data are byte-exact (CRLF cases must survive)
+tests/fixtures/** -text
+*.bin binary
+*.i32 binary
+*.kld binary
