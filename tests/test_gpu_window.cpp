@@ -1,0 +1,297 @@
+// Window kernel (M3.4) on the real UD-IQ2_XXS model: a pass over N = 2..4 consecutive positions must give exactly the argmax ids and
+// the logits of N sequential single-token passes (same arithmetic per token, tested bit for bit), and rolling back inside a window
+// must restore the recurrent state and the KV length (re-evaluating different tokens after a rollback equals a fresh sequential run).
+// Skips with a reason when the model file is missing.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <stdexcept>
+#include <vector>
+
+#include "core/gguf/gguf.h"
+#include "engine/engine.h"
+#include "test_framework.h"
+
+namespace fs = std::filesystem;
+using namespace maavo;
+
+namespace {
+std::string find_iq2_model() {
+    if (const char* e = std::getenv("MAAVO_IQ2_MODEL")) return e;
+    const char* home = std::getenv("HOME");
+    if (!home) return {};
+    const fs::path c = fs::path(home) / "ai/models/gguf/unsloth-qwen4/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf";
+    std::error_code ec;
+    return fs::exists(c, ec) ? c.string() : std::string();
+}
+
+const std::vector<std::int32_t> kPrompt = {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 814, 20139, 1204, 264,
+                                           5010, 1898, 13325, 264, 869, 11, 2583, 45776, 321, 799, 2526, 3010, 13, 248046, 198, 248045, 74455, 198, 248068};
+
+struct Fx {
+    std::unique_ptr<gguf::GgufFile> file;
+    std::unique_ptr<engine::Engine> eng;
+    std::size_t V = 0;
+};
+bool open_fx(Fx& f, std::string& err) {
+    const std::string path = find_iq2_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return false; }
+    f.file = gguf::GgufFile::open(path, err);
+    if (!f.file) return false;
+    engine::EngineOptions eo;
+    eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
+    eo.max_ctx = 256;
+    eo.verbose = false;
+    eo.exec = engine::ExecMode::Window;
+    eo.persistent_coop = true;
+    f.eng = engine::Engine::open(*f.file, eo, err);
+    if (!f.eng) return false;
+    f.V = f.eng->config().n_vocab;
+    return true;
+}
+void prefill(Fx& f) {
+    f.eng->reset();
+    for (std::size_t i = 0; i < kPrompt.size(); ++i) f.eng->eval(kPrompt[i], static_cast<int>(i), nullptr, nullptr);
+}
+// sequential evaluation of toks at positions p0..: argmax + logits per token
+void seq_eval(Fx& f, const std::vector<std::int32_t>& toks, int p0, std::vector<std::int32_t>& am, std::vector<float>& lg) {
+    am.assign(toks.size(), -1);
+    lg.assign(toks.size() * f.V, 0.f);
+    for (std::size_t i = 0; i < toks.size(); ++i) f.eng->eval(toks[i], p0 + static_cast<int>(i), lg.data() + i * f.V, &am[i]);
+}
+std::size_t count_bit_diff(const float* a, const float* b, std::size_t n, double& worst) {
+    std::size_t d = 0;
+    worst = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (std::memcmp(a + i, b + i, 4) != 0) { ++d; worst = std::max(worst, std::fabs(double(a[i]) - b[i])); }
+    }
+    return d;
+}
+} // namespace
+
+MAAVO_TEST(window_matches_sequential) {
+    Fx f;
+    std::string err;
+    if (!open_fx(f, err)) {
+        if (!f.file || !f.eng) { if (!err.empty()) std::printf("SKIPPED or failed: %s\n", err.c_str()); }
+        CHECK(err.empty());
+        return;
+    }
+    const int P = static_cast<int>(kPrompt.size());
+    // reference: greedy continuation of 24 tokens, evaluated one at a time (N = 1 passes)
+    prefill(f);
+    std::vector<std::int32_t> cont;   // tokens fed
+    std::vector<std::int32_t> ref_am;
+    std::vector<float> ref_lg;
+    {
+        std::int32_t next = -1;
+        std::vector<float> l(f.V);
+        f.eng->reset();
+        for (std::size_t i = 0; i < kPrompt.size(); ++i) f.eng->eval(kPrompt[i], static_cast<int>(i), nullptr, i + 1 == kPrompt.size() ? &next : nullptr);
+        for (int i = 0; i < 24; ++i) {
+            cont.push_back(next);
+            std::int32_t am = -1;
+            f.eng->eval(next, P + i, l.data(), &am);
+            ref_am.push_back(am);
+            ref_lg.insert(ref_lg.end(), l.begin(), l.end());
+            next = am;
+        }
+    }
+    for (int N = 2; N <= 4; ++N) {
+        prefill(f);
+        std::size_t bit_equal_rows = 0, rows = 0, same_am = 0;
+        double worst = 0;
+        for (int j = 0; j + N <= 24; j += N) {
+            std::int32_t am[4];
+            std::vector<float> lg(std::size_t(N) * f.V);
+            f.eng->eval_window(cont.data() + j, N, P + j, am, lg.data());
+            CHECK(f.eng->n_past() == P + j + N);
+            for (int i = 0; i < N; ++i) {
+                ++rows;
+                same_am += am[i] == ref_am[j + i];
+                double w = 0;
+                const std::size_t d = count_bit_diff(lg.data() + std::size_t(i) * f.V, ref_lg.data() + std::size_t(j + i) * f.V, f.V, w);
+                worst = std::max(worst, w);
+                bit_equal_rows += d == 0;
+            }
+        }
+        std::printf("       N=%d: argmax equal %zu/%zu, logits bit-identical %zu/%zu rows, worst |diff| %.3e\n", N, same_am, rows, bit_equal_rows, rows, worst);
+        CHECK(same_am == rows);
+        CHECK(bit_equal_rows == rows);
+    }
+    // windows of mixed sizes (the 3-token window runs the 4-token instantiation)
+    {
+        prefill(f);
+        const int sizes[] = {3, 1, 4, 2, 2, 3, 4, 1, 4};
+        int j = 0;
+        std::size_t rows = 0, eq = 0;
+        for (int N : sizes) {
+            if (j + N > 24) break;
+            std::int32_t am[4];
+            std::vector<float> lg(std::size_t(N) * f.V);
+            f.eng->eval_window(cont.data() + j, N, P + j, am, lg.data());
+            for (int i = 0; i < N; ++i) {
+                ++rows;
+                double w;
+                eq += count_bit_diff(lg.data() + std::size_t(i) * f.V, ref_lg.data() + std::size_t(j + i) * f.V, f.V, w) == 0 && am[i] == ref_am[j + i];
+            }
+            j += N;
+        }
+        std::printf("       mixed window sizes: %zu/%zu rows bit-identical\n", eq, rows);
+        CHECK(eq == rows);
+    }
+}
+
+MAAVO_TEST(window_rollback) {
+    Fx f;
+    std::string err;
+    if (!open_fx(f, err)) { CHECK(err.empty()); return; }
+    const int P = static_cast<int>(kPrompt.size());
+    // window A = 4 tokens, keep 1 (rollback to P + 1), then a different window B of 3 tokens; reference = fresh sequential run of {a0, b0, b1, b2}
+    const std::vector<std::int32_t> A = {760, 1156, 6587, 449}, B = {15673, 314, 1204};
+    std::vector<std::int32_t> seq = {A[0], B[0], B[1], B[2]};
+    prefill(f);
+    std::vector<std::int32_t> ref_am;
+    std::vector<float> ref_lg;
+    seq_eval(f, seq, P, ref_am, ref_lg);
+
+    prefill(f);
+    std::int32_t am[4];
+    std::vector<float> lg(4 * f.V);
+    f.eng->eval_window(A.data(), 4, P, am, lg.data());
+    CHECK(f.eng->n_past() == P + 4);
+    f.eng->rollback(P + 1);
+    CHECK(f.eng->n_past() == P + 1);
+    std::vector<float> lg2(3 * f.V);
+    std::int32_t am2[4];
+    f.eng->eval_window(B.data(), 3, P + 1, am2, lg2.data());
+    std::size_t bad = 0;
+    double worst = 0, w = 0;
+    for (int i = 0; i < 3; ++i) {
+        bad += am2[i] != ref_am[1 + i];
+        bad += count_bit_diff(lg2.data() + std::size_t(i) * f.V, ref_lg.data() + std::size_t(1 + i) * f.V, f.V, w) != 0;
+        worst = std::max(worst, w);
+    }
+    // the first token of the first window is still the one evaluated before the rollback: its logits are those of the sequential run
+    const std::size_t bad0 = count_bit_diff(lg.data(), ref_lg.data(), f.V, w) != 0 || am[0] != ref_am[0];
+    std::printf("       rollback 4 -> 1, then window of 3: mismatching rows %zu (+%zu for the kept token), worst |diff| %.3e\n", bad, bad0, worst);
+    CHECK(bad == 0);
+    CHECK(bad0 == 0);
+
+    // rollback to the window start (keep nothing), single-token passes afterwards, equal to a fresh run
+    f.eng->rollback(P + 1);   // inside the window just evaluated ([P + 1, P + 4]): allowed
+    f.eng->rollback(P + 1);
+    std::vector<std::int32_t> seq2 = {A[0], 5010, 1898, 13325, 264};
+    prefill(f);
+    std::vector<std::int32_t> ref2;
+    std::vector<float> ref2_lg;
+    seq_eval(f, seq2, P, ref2, ref2_lg);
+    prefill(f);
+    f.eng->eval_window(A.data(), 4, P, am, nullptr);
+    f.eng->rollback(P);
+    CHECK(f.eng->n_past() == P);
+    std::vector<std::int32_t> got(seq2.size());
+    std::vector<float> got_lg(seq2.size() * f.V);
+    f.eng->eval_window(seq2.data(), 2, P, got.data(), got_lg.data());
+    f.eng->eval_window(seq2.data() + 2, 3, P + 2, got.data() + 2, got_lg.data() + 2 * f.V);
+    std::size_t bad2 = 0;
+    for (std::size_t i = 0; i < seq2.size(); ++i) {
+        bad2 += got[i] != ref2[i];
+        bad2 += count_bit_diff(got_lg.data() + i * f.V, ref2_lg.data() + i * f.V, f.V, w) != 0;
+    }
+    std::printf("       rollback 4 -> 0, then windows 2 + 3: mismatching rows %zu\n", bad2);
+    CHECK(bad2 == 0);
+
+    // errors are loud
+    bool threw = false;
+    try { f.eng->rollback(P - 1); } catch (const std::exception&) { threw = true; }
+    CHECK(threw);
+    threw = false;
+    try { f.eng->rollback(P + 99); } catch (const std::exception&) { threw = true; }
+    CHECK(threw);
+    threw = false;
+    try { f.eng->eval_window(A.data(), 4, P + 3, am, nullptr); } catch (const std::exception&) { threw = true; }   // does not continue the sequence
+    CHECK(threw);
+    threw = false;
+    try { f.eng->eval_window(A.data(), 5, P + 5, am, nullptr); } catch (const std::exception&) { threw = true; }
+    CHECK(threw);
+}
+
+// Positions around 2048 (> 512 pooled blocks): the indexer top-k selection is active for the window tokens past 2047. Windows of 2..4 tokens
+// and a rollback must again equal the sequential single-token passes bit for bit. The context is filled with a deterministic pseudo-random
+// token sequence (the content is irrelevant for the equality, only the code path matters).
+MAAVO_TEST(window_long_context_topk) {
+    Fx f;
+    std::string err;
+    if (!open_fx(f, err)) { CHECK(err.empty()); return; }
+    f.eng.reset();
+    {
+        engine::EngineOptions eo;
+        eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
+        eo.max_ctx = 2304;
+        eo.verbose = false;
+        eo.exec = engine::ExecMode::Window;
+        eo.persistent_coop = true;
+        f.eng = engine::Engine::open(*f.file, eo, err);
+        CHECK(f.eng != nullptr);
+        if (!f.eng) return;
+    }
+    const int P = 2042, G = 14;   // window tokens at positions 2042 .. 2055
+    auto tok = [&](int i) { return static_cast<std::int32_t>((std::int64_t(i) * 7919 + 13) % 200000 + 100); };
+    auto fill = [&]() {
+        f.eng->reset();
+        for (int i = 0; i < P; i += 4) {
+            std::int32_t t[4] = {tok(i), tok(i + 1), tok(i + 2), tok(i + 3)};
+            const int n = std::min(4, P - i);
+            f.eng->eval_window(t, n, i, nullptr, nullptr);
+        }
+    };
+    fill();
+    std::vector<std::int32_t> toks(G);
+    for (int i = 0; i < G; ++i) toks[i] = tok(P + i);
+    std::vector<std::int32_t> ref_am;
+    std::vector<float> ref_lg;
+    seq_eval(f, toks, P, ref_am, ref_lg);
+    for (int N = 2; N <= 4; ++N) {
+        fill();
+        std::size_t rows = 0, eq = 0;
+        for (int j = 0; j + N <= G; j += N) {
+            std::int32_t am[4];
+            std::vector<float> lg(std::size_t(N) * f.V);
+            f.eng->eval_window(toks.data() + j, N, P + j, am, lg.data());
+            for (int i = 0; i < N; ++i) {
+                ++rows;
+                double w;
+                eq += count_bit_diff(lg.data() + std::size_t(i) * f.V, ref_lg.data() + std::size_t(j + i) * f.V, f.V, w) == 0 && am[i] == ref_am[j + i];
+            }
+        }
+        std::printf("       positions %d..%d, N=%d: %zu/%zu rows bit-identical to sequential\n", P, P + G - 1, N, eq, rows);
+        CHECK(eq == rows);
+    }
+    // rollback across the 2048 boundary: window of 4 at 2046..2049, keep 2, re-evaluate other tokens
+    fill();
+    std::int32_t am[4];
+    f.eng->eval_window(toks.data(), 4, P, am, nullptr);           // 2042..2045
+    f.eng->eval_window(toks.data() + 4, 4, P + 4, am, nullptr);   // 2046..2049
+    f.eng->rollback(P + 6);                                       // keep 2046, 2047
+    const std::int32_t alt[3] = {tok(5000), tok(5001), tok(5002)};
+    std::vector<float> lg(3 * f.V);
+    std::int32_t am3[4];
+    f.eng->eval_window(alt, 3, P + 6, am3, lg.data());
+    fill();
+    std::vector<std::int32_t> seq(toks.begin(), toks.begin() + 6);
+    seq.insert(seq.end(), alt, alt + 3);
+    // sequential reference of positions 2042..2050 using the same prefill
+    std::vector<std::int32_t> sam;
+    std::vector<float> slg;
+    seq_eval(f, seq, P, sam, slg);
+    std::size_t bad = 0;
+    for (int i = 0; i < 3; ++i) {
+        double w;
+        bad += count_bit_diff(lg.data() + std::size_t(i) * f.V, slg.data() + std::size_t(6 + i) * f.V, f.V, w) != 0 || am3[i] != sam[6 + i];
+    }
+    std::printf("       rollback across position 2048: mismatching rows %zu of 3\n", bad);
+    CHECK(bad == 0);
+}

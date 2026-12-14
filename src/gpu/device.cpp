@@ -1,0 +1,59 @@
+#include "gpu/device.h"
+
+#include <cstring>
+#include <stdexcept>
+
+namespace maavo::gpu {
+
+bool find_gfx1101(DeviceInfo& out, std::string& why) {
+    int n = 0;
+    hipError_t e = hipGetDeviceCount(&n);
+    if (e != hipSuccess) {
+        why = std::string("hipGetDeviceCount failed: ") + hipGetErrorString(e);
+        return false;
+    }
+    int best = -1;
+    std::size_t best_vram = 0;
+    std::string seen;
+    for (int i = 0; i < n; ++i) {
+        hipDeviceProp_t p;
+        if (hipGetDeviceProperties(&p, i) != hipSuccess) continue;
+        std::string arch = p.gcnArchName;
+        seen += (seen.empty() ? "" : ", ") + arch;
+        if (arch.compare(0, 7, "gfx1101") == 0 && p.totalGlobalMem > best_vram) {
+            best = i;
+            best_vram = p.totalGlobalMem;
+        }
+    }
+    if (best < 0) {
+        why = "no gfx1101 device among " + std::to_string(n) + " HIP devices (" + seen + ")";
+        return false;
+    }
+    hipDeviceProp_t p;
+    MAAVO_HIP(hipGetDeviceProperties(&p, best));
+    out.index = best;
+    out.name = p.name;
+    out.arch = p.gcnArchName;
+    out.arch = out.arch.substr(0, out.arch.find(':'));
+    out.vram_total = p.totalGlobalMem;
+    out.compute_units = p.multiProcessorCount;
+    out.wave_size = p.warpSize;
+    out.clock_khz = p.clockRate;
+    out.l2_bytes = p.l2CacheSize;
+    out.max_shared_per_block = static_cast<int>(p.sharedMemPerBlock);
+    return true;
+}
+
+DeviceInfo select_gfx1101() {
+    DeviceInfo d;
+    std::string why;
+    if (!find_gfx1101(d, why)) throw std::runtime_error("unavailable: " + why);
+    MAAVO_HIP(hipSetDevice(d.index));
+    return d;
+}
+
+void vram_info(std::size_t& free_bytes, std::size_t& total_bytes) {
+    MAAVO_HIP(hipMemGetInfo(&free_bytes, &total_bytes));
+}
+
+} // namespace maavo::gpu

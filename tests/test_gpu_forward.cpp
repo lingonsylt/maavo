@@ -1,0 +1,94 @@
+// GPU forward pass vs the CPU reference on the real UD-IQ4_XS model (M2.2): per-layer residual agreement and logits for a
+// short prompt. A sanity gate, not the parity gate: the parity numbers (KL, top-1) come from `maavo-run --kl-base`.
+// Skips with a reason when the model file is missing.
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <map>
+
+#include "core/gguf/gguf.h"
+#include "cpu/ref/model.h"
+#include "engine/engine.h"
+#include "test_framework.h"
+
+namespace fs = std::filesystem;
+using namespace maavo;
+
+namespace {
+std::string find_model() {
+    const char* home = std::getenv("HOME");
+    if (!home) return {};
+    const fs::path snaps = fs::path(home) / ".cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots";
+    std::error_code ec;
+    if (!fs::exists(snaps, ec)) return {};
+    for (const auto& s : fs::directory_iterator(snaps, ec)) {
+        const fs::path c = s.path() / "UD-IQ4_XS" / "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
+        if (fs::exists(c, ec)) return c.string();
+    }
+    return {};
+}
+} // namespace
+
+MAAVO_TEST(forward_vs_ref_iq4xs) {
+    const std::string path = find_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing\n"); return; }
+    std::string err;
+    auto file = gguf::GgufFile::open(path, err);
+    CHECK(file != nullptr);
+    const std::vector<std::int32_t> toks = {760, 3841, 13477, 37550, 33075, 888, 279, 15217, 5388, 13, 733, 220, 16, 24, 21, 24, 12313, 1118, 25286, 383, 279};
+    const int T = static_cast<int>(toks.size());
+    auto rm = cpu::ref::RefModel::open(*file, cpu::ref::RefOptions{}, err);
+    CHECK(rm != nullptr);
+    std::map<int, std::vector<float>> ref_l;   // l_last per layer [T][8192]
+    cpu::ref::Hooks hooks;
+    hooks.tensor = [&](const char* name, int il, int, int n, int width, const float* d) {
+        if (std::string(name) == "l_last") ref_l[il].assign(d, d + std::size_t(n) * width);
+    };
+    rm->set_hooks(hooks);
+    std::vector<std::int32_t> pos(T);
+    for (int i = 0; i < T; ++i) pos[i] = i;
+    std::vector<std::uint8_t> want(T, 1);
+    std::vector<float> ref_logits;
+    rm->eval(toks.data(), pos.data(), T, want.data(), &ref_logits);
+
+    engine::EngineOptions eo;
+    eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
+    eo.max_ctx = 64;
+    eo.verbose = false;
+    auto eng = engine::Engine::open(*file, eo, err);
+    if (!eng) { std::printf("SKIPPED: engine unavailable: %s\n", err.c_str()); return; }
+    const auto& cfg = eng->config();
+    std::map<int, double> d2, r2;
+    int cur = 0;
+    eng->set_debug_hook([&](const char* name, int il, const float* d, int n) {
+        if (std::string(name) != "l_last") return;
+        const float* r = ref_l[il].data() + std::size_t(cur) * n;
+        for (int i = 0; i < n; ++i) { const double df = d[i] - r[i]; d2[il] += df * df; r2[il] += double(r[i]) * r[i]; }
+    });
+    std::vector<float> lg(cfg.n_vocab);
+    int same = 0;
+    double worst_logit = 0;
+    for (int t = 0; t < T; ++t) {
+        cur = t;
+        eng->eval(toks[t], t, lg.data(), nullptr);
+        const float* rl = ref_logits.data() + std::size_t(t) * cfg.n_vocab;
+        double dd = 0, rr = 0;
+        int ia = 0, ib = 0;
+        for (std::uint32_t k = 0; k < cfg.n_vocab; ++k) {
+            const double df = lg[k] - rl[k];
+            dd += df * df; rr += double(rl[k]) * rl[k];
+            if (lg[k] > lg[ia]) ia = int(k);
+            if (rl[k] > rl[ib]) ib = int(k);
+        }
+        CHECK(std::isfinite(dd));
+        worst_logit = std::max(worst_logit, std::sqrt(dd / rr));
+        same += ia == ib;
+    }
+    double worst_layer = 0;
+    for (int il = 0; il < int(cfg.n_layer); ++il) worst_layer = std::max(worst_layer, std::sqrt(d2[il] / r2[il]));
+    std::printf("       worst layer rel-rms %.4f, worst logits rel-rms %.4f, argmax equal %d/%d, %llu launches per token\n", worst_layer, worst_logit, same, T,
+                static_cast<unsigned long long>(eng->stats().launches_last_eval));
+    CHECK(worst_layer < 0.12);   // two-term activations (M2.4); single-term gave 0.177
+    CHECK(worst_logit < 0.25);   // single-term gave 0.243
+    CHECK(same >= T - 3);
+}

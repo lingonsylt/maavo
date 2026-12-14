@@ -1,0 +1,6 @@
+add_executable(gemv_bench gemv_bench.cpp)
+target_link_libraries(gemv_bench PRIVATE maavo_gpu maavo_formats)
+target_compile_options(gemv_bench PRIVATE -O2 -Wall -Wextra)
+add_executable(moe_bench moe_bench.cpp)
+target_link_libraries(moe_bench PRIVATE maavo_gpu maavo_formats)
+target_compile_options(moe_bench PRIVATE -O2 -Wall -Wextra)

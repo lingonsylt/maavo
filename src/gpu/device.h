@@ -1,0 +1,89 @@
+#pragma once
+// Device selection, streams, events and a plain device buffer (spec section 7).
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+#include "gpu/hip_check.h"
+
+namespace maavo::gpu {
+
+struct DeviceInfo {
+    int index = -1;               // HIP device ordinal
+    std::string name;             // marketing name, e.g. "AMD Radeon RX 7800 XT"
+    std::string arch;             // gcnArchName without feature suffixes, e.g. "gfx1101"
+    std::size_t vram_total = 0;   // bytes (hipDeviceProp totalGlobalMem)
+    int compute_units = 0;
+    int wave_size = 0;
+    int clock_khz = 0;            // max engine clock as reported by HIP
+    int l2_bytes = 0;
+    int max_shared_per_block = 0;
+};
+
+// Picks the device whose gcnArchName starts with "gfx1101" and that has the most
+// VRAM (the target machine also has an iGPU, gfx1036). Returns false with the
+// reason in `why` if there is none (the engine only runs on its targets).
+bool find_gfx1101(DeviceInfo& out, std::string& why);
+
+// find_gfx1101() + hipSetDevice(). Throws std::runtime_error with the reason on failure.
+DeviceInfo select_gfx1101();
+
+// Free/total VRAM of the current device (hipMemGetInfo). Used by tests to skip when
+// another process holds the GPU.
+void vram_info(std::size_t& free_bytes, std::size_t& total_bytes);
+
+class Event {
+public:
+    Event() { MAAVO_HIP(hipEventCreate(&e_)); }
+    ~Event() { if (e_) (void)hipEventDestroy(e_); }
+    Event(const Event&) = delete;
+    Event& operator=(const Event&) = delete;
+    hipEvent_t get() const { return e_; }
+    void record(hipStream_t s = nullptr) { MAAVO_HIP(hipEventRecord(e_, s)); }
+    void sync() { MAAVO_HIP(hipEventSynchronize(e_)); }
+    // milliseconds from `start` to this event (both recorded and this one synchronised)
+    float since(const Event& start) const {
+        float ms = 0;
+        MAAVO_HIP(hipEventElapsedTime(&ms, start.e_, e_));
+        return ms;
+    }
+private:
+    hipEvent_t e_ = nullptr;
+};
+
+// Owning device allocation (hipMalloc). The engine's arena (later) replaces this
+// for the decode path; kernels and tests use it directly.
+class DeviceBuffer {
+public:
+    DeviceBuffer() = default;
+    explicit DeviceBuffer(std::size_t bytes) { alloc(bytes); }
+    ~DeviceBuffer() { release(); }
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+    DeviceBuffer(DeviceBuffer&& o) noexcept : p_(o.p_), n_(o.n_) { o.p_ = nullptr; o.n_ = 0; }
+    DeviceBuffer& operator=(DeviceBuffer&& o) noexcept {
+        if (this != &o) { release(); p_ = o.p_; n_ = o.n_; o.p_ = nullptr; o.n_ = 0; }
+        return *this;
+    }
+    void alloc(std::size_t bytes) {
+        release();
+        MAAVO_HIP(hipMalloc(&p_, bytes ? bytes : 1));
+        n_ = bytes;
+    }
+    void release() { if (p_) { (void)hipFree(p_); p_ = nullptr; n_ = 0; } }
+    void* data() const { return p_; }
+    template <class T> T* as() const { return static_cast<T*>(p_); }
+    std::size_t size() const { return n_; }
+    void upload(const void* host, std::size_t bytes, std::size_t dst_off = 0) {
+        MAAVO_HIP(hipMemcpy(static_cast<char*>(p_) + dst_off, host, bytes, hipMemcpyHostToDevice));
+    }
+    void download(void* host, std::size_t bytes, std::size_t src_off = 0) const {
+        MAAVO_HIP(hipMemcpy(host, static_cast<const char*>(p_) + src_off, bytes, hipMemcpyDeviceToHost));
+    }
+    void zero() { MAAVO_HIP(hipMemset(p_, 0, n_)); }
+private:
+    void* p_ = nullptr;
+    std::size_t n_ = 0;
+};
+
+} // namespace maavo::gpu
