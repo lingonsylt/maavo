@@ -16,6 +16,11 @@ add_library(maavo_core STATIC
     src/core/contention.cpp
     src/core/profile_id.cpp
     src/core/hip_runtime.cpp
+    src/core/cpu_features.cpp
+    src/core/gpu_info.cpp
+    src/core/io_policy.cpp
+    src/core/probe_logic.cpp
+    src/core/sysfs.cpp
 )
 target_include_directories(maavo_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_features(maavo_core PUBLIC cxx_std_20)
@@ -23,9 +28,11 @@ target_compile_features(maavo_core PUBLIC cxx_std_20)
 # Platform layer: exactly one implementation is compiled, selected here by OS.
 # Shared code never contains #ifdef _WIN32 / __linux__ (plan D11).
 if(WIN32)
-    set(MAAVO_PLATFORM_SRC src/platform/windows/windows_platform.cpp)
+    set(MAAVO_PLATFORM_SRC src/platform/windows/windows_platform.cpp
+                           src/platform/windows/windows_platform_ext.cpp)
 else()
-    set(MAAVO_PLATFORM_SRC src/platform/linux/linux_platform.cpp)
+    set(MAAVO_PLATFORM_SRC src/platform/linux/linux_platform.cpp
+                           src/platform/linux/linux_platform_ext.cpp)
 endif()
 
 add_library(maavo_platform STATIC ${MAAVO_PLATFORM_SRC})
@@ -37,6 +44,69 @@ if(WIN32)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 else()
     target_link_libraries(maavo_platform PUBLIC ${CMAKE_DL_LIBS})
+endif()
+
+# Model formats: quant type tables, GGUF reader, maavo pack (M1.1). Needs the
+# platform layer for file mapping, so it sits above maavo_platform. Never links HIP.
+add_library(maavo_formats STATIC
+    src/core/quant/types.cpp
+    src/core/quant/dequant.cpp
+    src/core/quant/iq_tables.cpp
+    src/core/gguf/gguf.cpp
+    src/core/pack/classify.cpp
+    src/core/pack/kv_codec.cpp
+    src/core/pack/layout.cpp
+    src/core/pack/writer.cpp
+    src/core/pack/reader.cpp
+    src/core/pack/verify.cpp
+    src/core/model/config.cpp
+)
+target_include_directories(maavo_formats PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(maavo_formats PUBLIC maavo_platform)
+
+# CPU reference forward pass (M2.1): F32 oracle, never linked into the engine proper.
+add_library(maavo_ref STATIC
+    src/cpu/ref/ops.cpp
+    src/cpu/ref/layers.cpp
+    src/cpu/ref/model.cpp
+    src/cpu/ref/kld.cpp
+    src/cpu/ref/dflash.cpp
+)
+target_include_directories(maavo_ref PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(maavo_ref PUBLIC maavo_formats)
+if(NOT MSVC)
+    # explicit target, no -march=native (docs/spec/engine_architecture.md section 1);
+    # -O3 so that the 16-lane dot loops vectorise.
+    set(MAAVO_REF_MARCH "znver4" CACHE STRING "-march for the CPU reference (empty: compiler default)")
+    target_compile_options(maavo_ref PRIVATE -O3)
+    if(MAAVO_REF_MARCH)
+        target_compile_options(maavo_ref PRIVATE -march=${MAAVO_REF_MARCH})
+    endif()
+endif()
+
+add_executable(maavo-ref src/tools/ref/main.cpp src/tools/ref/mtp_study.cpp src/tools/ref/dflash_study.cpp)
+target_link_libraries(maavo-ref PRIVATE maavo_ref)
+
+add_executable(maavo-inspect src/tools/inspect/main.cpp)
+target_link_libraries(maavo-inspect PRIVATE maavo_formats)
+add_executable(maavo-pack src/tools/pack/main.cpp)
+target_link_libraries(maavo-pack PRIVATE maavo_formats)
+
+# Tokenizer and chat template (M1.2): byte-level BPE identical to llama.cpp, native template renderer.
+add_library(maavo_tokenizer STATIC
+    src/core/tokenizer/unicode.cpp
+    src/core/tokenizer/unicode_tables.cpp
+    src/core/tokenizer/tokenizer.cpp
+    src/core/tokenizer/tokenizer_gguf.cpp
+    src/core/tokenizer/chat_template.cpp
+)
+target_include_directories(maavo_tokenizer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(maavo_tokenizer PUBLIC maavo_formats)
+add_executable(maavo-tokenize src/tools/tokenize/main.cpp)
+target_link_libraries(maavo-tokenize PRIVATE maavo_tokenizer)
+if(NOT MSVC)
+    target_compile_options(maavo_tokenizer PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(maavo-tokenize PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 add_executable(doctor
@@ -56,26 +126,48 @@ add_executable(maavo_tests
     tests/test_output_name.cpp
     tests/test_hip_missing.cpp
     tests/test_schema.cpp
+    tests/test_gpu_info.cpp
+    tests/test_io_policy.cpp
+    tests/test_probe_logic.cpp
+    tests/test_quant_types.cpp
+    tests/test_dequant.cpp
+    tests/test_ref_ops.cpp
+    tests/test_ref_modules.cpp
+    tests/test_ref_kld.cpp
+    tests/test_ref_config.cpp
+    tests/test_gguf.cpp
+    tests/test_pack.cpp
+    tests/test_tokenizer.cpp
 )
-target_link_libraries(maavo_tests PRIVATE maavo_platform)
+target_link_libraries(maavo_tests PRIVATE maavo_tokenizer)
+add_dependencies(maavo_tests maavo-tokenize)
+target_link_libraries(maavo_tests PRIVATE maavo_formats maavo_ref)
+# The CLI smoke tests run the tool binaries from the build directory.
+add_dependencies(maavo_tests maavo-inspect maavo-pack)
 # Absolute path to the fixture directory, baked in for the unit tests.
 string(REPLACE "\\" "/" MAAVO_FIXTURES_DIR_NATIVE
        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 target_compile_definitions(maavo_tests PRIVATE
-    MAAVO_FIXTURES_DIR="${MAAVO_FIXTURES_DIR_NATIVE}")
+    MAAVO_FIXTURES_DIR="${MAAVO_FIXTURES_DIR_NATIVE}"
+    MAAVO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 if(MSVC)
-    foreach(tgt maavo_core maavo_platform doctor maavo_tests)
+    foreach(tgt maavo_core maavo_platform maavo_formats maavo_ref maavo-ref maavo-inspect maavo-pack doctor maavo_tests)
         target_compile_options(${tgt} PRIVATE /W4 /utf-8 /Zc:__cplusplus /EHsc)
     endforeach()
 else()
-    foreach(tgt maavo_core maavo_platform doctor maavo_tests)
+    foreach(tgt maavo_core maavo_platform maavo_formats maavo_ref maavo-ref maavo-inspect maavo-pack doctor maavo_tests)
         target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wpedantic)
     endforeach()
 endif()
 
 enable_testing()
 add_test(NAME unit_tests COMMAND maavo_tests
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+# Tokenizer and chat-template tests, also run as their own ctest entries (they are part of unit_tests too).
+add_test(NAME tokenizer_parity COMMAND maavo_tests tok_
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME chat_template_parity COMMAND maavo_tests chat_
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME schema_validation
          COMMAND maavo_tests --validate-schema-doctor $<TARGET_FILE:doctor>
@@ -105,3 +197,60 @@ if(MAAVO_HIP_COMPILE_CHECK)
         VERBATIM
         COMMENT "HIP compile check: vector_add for gfx1101 (compile only, never executed)")
 endif()
+
+# GPU runtime, offline-compiled HIP kernels (M3.1), GPU tests and kernel benchmarks.
+include(cmake/maavo_gpu.cmake)
+if(MAAVO_GPU)
+    add_subdirectory(bench/kernels)
+    # Engine (M2.2): simple GPU model runner, the maavo-run tool and the GPU op / forward-pass tests.
+    add_library(maavo_engine STATIC src/engine/engine.cpp src/engine/spec.cpp src/engine/expert_cache.cpp src/engine/prefill.cpp)
+    target_include_directories(maavo_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(maavo_engine PUBLIC maavo_gpu maavo_ref maavo_formats)
+    target_compile_options(maavo_engine PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+    add_executable(maavo-run src/tools/run/main.cpp)
+    target_link_libraries(maavo-run PRIVATE maavo_engine maavo_tokenizer)
+    target_compile_options(maavo-run PRIVATE -O2 -Wall -Wextra)
+    add_executable(maavo-long src/tools/long/main.cpp)   # M7.1: long-context / prefix-cache measurements
+    target_link_libraries(maavo-long PRIVATE maavo_engine maavo_tokenizer)
+    target_compile_options(maavo-long PRIVATE -O2 -Wall -Wextra)
+    add_executable(maavo_gpu_tests
+        tests/test_main_gpu.cpp
+        tests/test_gpu_gemv.cpp
+        tests/test_gpu_moe.cpp
+        tests/test_gpu_ops.cpp
+        tests/test_gpu_forward.cpp
+        tests/test_gpu_persistent.cpp
+        tests/test_gpu_window.cpp
+        tests/test_gpu_spec.cpp
+        tests/test_gpu_cache.cpp
+        tests/test_gpu_vmm.cpp
+        tests/test_gpu_prefill.cpp)
+    target_link_libraries(maavo_gpu_tests PRIVATE maavo_engine maavo_gpu maavo_formats maavo_ref maavo_tokenizer)
+    target_compile_options(maavo_gpu_tests PRIVATE -Wall -Wextra -Wpedantic -O2)
+    # Registered as separate ctest entries; each skips with a reason when no free gfx1101 is present.
+    add_test(NAME gpu_gemv COMMAND maavo_gpu_tests gemv_
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME gpu_moe COMMAND maavo_gpu_tests moe_
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME gpu_ops COMMAND maavo_gpu_tests ops_
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME gpu_forward COMMAND maavo_gpu_tests forward_
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME gpu_persistent COMMAND maavo_gpu_tests persistent_
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME gpu_window COMMAND maavo_gpu_tests window_
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME gpu_spec COMMAND maavo_gpu_tests spec_
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME gpu_cache COMMAND maavo_gpu_tests cache_
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME gpu_prefill COMMAND maavo_gpu_tests prefill_
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(gpu_gemv gpu_moe gpu_ops gpu_forward gpu_persistent gpu_window gpu_spec gpu_cache gpu_prefill PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
+endif()
+
+# HTTP inference server, task M9.1 (needs maavo_tests and, with the GPU build, maavo_engine: keep this last).
+include(cmake/maavo_server.cmake)
+
+# Token sampling, exact speculative sampling (task M5.3).
+include(cmake/maavo_sampling.cmake)
