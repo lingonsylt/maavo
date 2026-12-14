@@ -1,0 +1,131 @@
+#pragma once
+// Batched prefill (M6.1, docs/spec/prefill_design.md): evaluates chunks of T prompt tokens through the 40 layers with WMMA GEMMs (src/kernels/hip/prefill_gemm.hip)
+// and batched elementwise / scan / attention kernels (prefill_ops.hip). Engine::Impl is private to engine.cpp, so the engine hands this class a plain binding of
+// its device pointers (PrefillBinding); the class owns its scratch and nothing else.
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "engine/expert_cache.h"   // (before the HIP header: its macros break later standard includes)
+
+#include <hip/hip_runtime.h>
+
+#include "core/model/config.h"
+#include "core/quant/dequant.h"
+#include "gpu/gemv.h"
+#include "gpu/moe.h"
+
+namespace maavo::engine {
+
+struct PfLin {
+    enum Kind { Quant, F32, BF16 } kind = Quant;
+    gpu::WType wt = gpu::WType::Q8_0;
+    const void* w = nullptr;
+    int rows = 0, cols = 0;
+};
+struct PfHc {
+    const float* norm = nullptr;
+    PfLin down, up;
+};
+struct PfLayer {
+    PfHc hc_attn, hc_ffn;
+    bool gdn = false, has_ple = false;
+    PfLin qkvz, beta_alpha, ssm_out;
+    const float *conv1d = nullptr, *dt = nullptr, *A = nullptr, *ssm_norm = nullptr;
+    PfLin q, k, v, o, idx_q, idx_k;
+    const float *q_norm = nullptr, *k_norm = nullptr, *idx_q_norm = nullptr, *idx_k_norm = nullptr;
+    PfLin router, sh_gate, sh_up, sh_down;
+    const float* shexp_gate = nullptr;
+    gpu::MoeKind moe_kind = gpu::MoeKind::IQ4XS_Q4K;
+    const void* experts = nullptr;           // device table [256] of {gate, up, down} pointers
+    PfLin ple_key, ple_value;
+    const float *ple_nk = nullptr, *ple_nq = nullptr, *ple_nc = nullptr, *ple_conv = nullptr;
+    float* gdn_S = nullptr;                  // [ring][32][128][128]
+    float* gdn_conv = nullptr;               // [ring][8192][3]
+    void *Kc = nullptr, *Vc = nullptr, *idxraw = nullptr, *pooled = nullptr;   // F16 (Kc / Vc: int8 rows with the F16 scales Ks / Vs [pos][2] when PfBinding::kv_i8)
+    void *Ks = nullptr, *Vs = nullptr;
+    int kpool = 0;
+};
+
+struct PrefillBinding {
+    const model::ModelConfig* cfg = nullptr;
+    std::vector<PfLayer> layers;             // trunk layers (the MTP block is handled separately)
+    PfHc head_hc;
+    PfLin output;
+    hipStream_t stream = nullptr;
+    float theta_scale = 0;
+    int max_ctx = 0;
+    bool kv_i8 = false;                      // M7.1: int8 K / V caches (PfLayer::Ks / Vs hold the scales)
+    int ring = 1;                            // recurrent-state snapshots per layer (kRing in window mode, else 1)
+    float* ple_hist = nullptr;               // [ring][9][8192]
+    const std::uint8_t* tok_embd = nullptr;
+    std::size_t embd_row_bytes = 0;
+    quant::DequantFn embd_deq = nullptr;
+    const std::uint8_t* engram = nullptr;
+    std::uint64_t engram_rows = 0;
+    std::size_t engram_row_bytes = 0;
+    ExpertCache* cache = nullptr;            // non-null in cache mode: the chunk is one cache pass
+    const void* cache_rng = nullptr;         // device PCacheRng records [n_layer] (cache mode)
+    // Cache mode: experts missing from the VRAM slots are copied (DMA, one layer ahead, on a second stream) into a double-buffered VRAM staging area instead of being read
+    // over PCIe by the GEMM kernels. stage_cap = experts per buffer (0: off, every miss is read zero-copy).
+    // MTP block 40 (EngineOptions::mtp): the prefill fills its K / V / indexer cache for every position (spec 7); null mtp_hprev: off
+    PfLayer mtp_layer;
+    PfLin mtp_eh;
+    const float *mtp_enorm = nullptr, *mtp_hnorm = nullptr;
+    float* mtp_hprev = nullptr;              // device [8192]: hidden state of the last position of the previous call (the prefill leaves h_{n-1} here)
+    int stage_cap = 0;
+    // M6.2: true (cache mode): the scratch and the staging area are not allocated by the Prefiller; Engine::open gives it memory with attach() (the lendable top slots of the expert
+    // cache). run() then brackets the whole call with ExpertCache::lend() / unlend().
+    bool defer_mem = false;
+    std::vector<ExpertGeom> geom;                          // per trunk layer: record layout of the pinned store
+    std::vector<const std::uint8_t*> host_store;           // per trunk layer: CPU address of the pinned store [256][stride]
+    std::vector<const std::uint8_t*> host_dev;             // per trunk layer: device-visible address of the same store (the staging copies are shaders)
+};
+
+// Logits of the positions [lo, hi) (absolute) are delivered to `fn` in order, one position at a time (n_vocab floats, valid during the call).
+struct PrefillLogits {
+    int lo = 0, hi = 0;
+    std::function<void(int pos, const float* logits)> fn;
+};
+
+struct PrefillStats {
+    int chunks = 0;
+    double ms_total = 0;                     // host wall time of the call
+    std::size_t scratch_bytes = 0;
+    std::vector<std::pair<std::string, double>> phase_ms;   // GPU time per phase label (only with profiling)
+    std::uint64_t launches = 0;
+    std::uint64_t staged_experts = 0, zero_copy_experts = 0;   // MoE (layer, chunk) expert records copied to the staging area / left to the zero-copy path (cache mode)
+    double lend_ms = 0, unlend_ms = 0, zero_ms = 0;            // host wall time of ExpertCache::lend(), unlend() and the scratch memset (cache mode)
+    double lend_sync_ms = 0;                 // part of lend_ms spent waiting for the cache policy thread
+    double touch_ms = 0;                     // host time of the page-in of the next chunk's rows (overlaps the GPU)
+    double prep_ms = 0;                      // host time of the embedding / engram gathers
+    int tokens_done = 0;                     // tokens evaluated (less than n when cancelled between chunks)
+    bool cancelled = false;
+};
+
+class Prefiller {
+public:
+    Prefiller(PrefillBinding b, int chunk, bool profile);
+    ~Prefiller();
+    std::size_t scratch_bytes() const;
+    std::size_t required_bytes() const;                     // scratch + staging (what attach() must be given)
+    void attach(void* mem, std::size_t bytes);              // defer_mem only
+    void bind_cache(ExpertCache* c);
+    // Checked before every chunk (not inside one): true stops run() after the chunks done so far (PrefillStats::cancelled, tokens_done).
+    void set_cancel(std::function<bool()> f);
+    // M7.1: called after every chunk with the position after it (the chunk's kernels are enqueued, not necessarily finished); the engine takes prefix checkpoints there.
+    void set_chunk_hook(std::function<void(int pos_end)> f);
+    // Debug: called after every layer of every chunk with the residual H [T][8192] on the host (the stream is synchronised first: slow).
+    void set_tap(std::function<void(int il, int T, int pos0, const float* H)> f);   // the cache is created after the scratch; set before run()
+    // Evaluates tokens[0..n) at positions pos0 .. pos0 + n - 1. `history` holds the tokens of positions < pos0 on entry and every token on return. The greedy token of
+    // the last position goes to *argmax_last (if non-null). Throws on error.
+    void run(const std::int32_t* tokens, int n, int pos0, std::vector<std::int32_t>& history, std::int32_t* argmax_last, const PrefillLogits* want, PrefillStats& st);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
+} // namespace maavo::engine

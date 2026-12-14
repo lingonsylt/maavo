@@ -1,0 +1,1 @@
+Write a C++17 function that merges overlapping intervals in a std::vector<std::pair<int,int>> and returns the merged list sorted by start. Include a short explanation of its complexity and a small test in main().

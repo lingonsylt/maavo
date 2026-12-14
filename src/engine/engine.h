@@ -1,0 +1,265 @@
+#pragma once
+// Engine: the first correct GPU forward pass of Qwen4-35B-A3B (M2.2). Simple and launch-per-op on purpose.
+// Decode / teacher-forced sequential prefill: one token at a time (N = 1). Dense weights live in one VRAM arena;
+// routed experts are either all resident in VRAM or in pinned host memory read zero-copy by the MoE kernel.
+// KV and indexer caches are F16 (int8 KV is later work). State is for one sequence.
+// Spec: docs/spec/qwen4exp_model.md; CPU oracle: src/cpu/ref.
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/gguf/gguf.h"
+#include "core/model/config.h"
+#include "core/sampling.h"
+#include "engine/expert_cache.h"
+
+namespace maavo::engine {
+
+// Cache (M4.1, window mode only): every expert in pinned host memory, a VRAM arena of S slots per layer, a device table expert -> slot or host copy that
+// the window and MTP kernels read, and a policy thread that refills the slots (src/engine/expert_cache.h). Auto: Vram when all experts fit, else Cache in
+// window mode, else HostPinned (everything read zero-copy).
+enum class ExpertMode { Auto, Vram, HostPinned, Cache };
+// Execution model of one decode step. Ops: one kernel launch per op (the M2.2 path). Persistent: one persistent kernel
+// launch per token (M3.2, decision D4); every op is a phase over a co-resident grid. Selected explicitly, never silently.
+// Window: the persistent kernel of M3.4 evaluating 1..4 consecutive positions per launch (decode_window.hip) with a ring of recurrent-state
+// snapshots, so that a speculative window can be rolled back.
+enum class ExecMode { Ops, Persistent, Window };
+
+struct EngineOptions {
+    int max_ctx = 4096;                 // positions of KV / indexer storage per QSA layer
+    ExpertMode experts = ExpertMode::Auto;
+    bool verbose = true;                // load summary on stderr
+    ExecMode exec = ExecMode::Ops;
+    int persistent_wgs = 0;             // workgroups of the persistent grid (0: 60, one per CU)
+    bool persistent_coop = false;       // launch the persistent grid with hipModuleLaunchCooperativeKernel (runtime-checked co-residency)
+    bool persistent_prof = false;       // record per-phase timestamps (persistent mode)
+    // M5.2: native MTP draft (window mode only). Loads block 40 (own experts, own KV / indexer cache), the eh_proj / enorm / hnorm / hc_head tensors and a
+    // reduced-vocabulary draft head (the mtp_vocab most frequent tokens, gathered rows of the output head, built at load time).
+    bool mtp = false;
+    int mtp_vocab = 32768;              // rows (M5.2: 32768 measured best) of the draft head; 0 or >= n_vocab: the full output head (no device-side chaining: each draft step is its own launch)
+    std::string mtp_file;               // M5.4: GGUF holding block 40 (dense weights, experts, nextn tensors) used instead of the main model's MTP block; empty: the main model's. Checked tensor by tensor (shape, type), nothing is rewritten
+    std::string mtp_vocab_list;         // little-endian int32 token ids, most frequent first (config/draft_vocab_*.i32); required unless the full head is used
+    // M4.1 expert cache (ExpertMode::Cache)
+    int cache_slots = 0;                // slots per layer; 0: as many as the free VRAM allows after everything else (minus cache_reserve_mib)
+    int cache_reserve_mib = 512;        // VRAM left free for the driver, the desktop and the engram / logits staging
+    double cache_halflife = 125.0;      // LFU decay half-life in tokens (M2.3)
+    std::string cache_profile;          // expert usage profile (bench/results/m2.3/expert_profile_iq4xs.bin); empty: slots fill on demand
+    bool cache_dma = false;             // refill copies by the DMA engine instead of a shader kernel (coherence A/B only: see the M4.1 report)
+    bool cache_dma_quiesce = false;     // with cache_dma: table writes only while no pass runs (torn-pointer A/B, M4.1c)
+    bool cache_audit = false;           // debug: compare the device tables with the policy's view after every pass (slow; off by default)
+    bool cache_thread = true;           // false: the policy runs inside cache_sync() (deterministic tests)
+    // M6.1 / M6.2 batched prefill (Engine::prefill): prompt tokens per chunk (default 2048; 0: no prefill scratch, prefill() throws and the caller evaluates teacher-forced). The scratch
+    // is about 450 MiB at 2048 tokens plus the expert staging area. In cache mode (prefill_lend) both live in the top slots of the expert cache, lent for the duration of a prefill()
+    // call and returned afterwards (ExpertCache::lend / unlend), so decode keeps every slot; otherwise they are allocated in open() before the cache arena is sized.
+    int prefill_chunk = 2048;
+    bool prefill_lend = true;           // cache mode: lend cache slots for the scratch (false: allocate it separately, costing slots for good: A/B)
+    int prefill_stage_experts = 96;     // cache mode: experts per buffer of the 2-buffer VRAM staging area that batched prefill copies the non-resident experts of a layer into (one layer ahead); 0: read misses zero-copy over PCIe
+    bool prefill_prof = false;          // GPU time per phase (hipEvents between the phases; adds a few hundred events per chunk)
+    // M7.1
+    int kv_int8 = -1;                   // M7.2: K / V caches as int8 with one F16 scale per row (window exec mode only): 1 on, 0 F16, -1 auto = on iff max_ctx > kv_int8_auto_ctx (logged at open)
+    int kv_int8_auto_ctx = 65536;
+    // M7.2 / M7.4c growable KV / indexer storage (expert cache mode). Every KV region has its VA range for max_ctx and ALL of it is mapped once at open (no driver map / unmap at runtime):
+    // the first part (kv_initial_positions, plus whatever free VRAM above cache_reserve_mib is left once the arena is sized) to dedicated chunks, the rest to the same physical chunks as the
+    // top slot rows of the expert-cache arena, assigned in the order the KV grows. Growth is logical: the slot rows under the chunks that come into use are retired (ExpertCache::retire) and the
+    // chunks are zeroed by a shader; reset() gives the rows back. Other modes map the whole max_ctx to dedicated chunks. kv_grow_step: positions made addressable at least per growth.
+    int kv_initial_positions = 8192;
+    int kv_grow_step = 2048;
+    // M7.1 prefix cache (window mode): host snapshots of the recurrent state (GDN S / conv, PLE history, MTP hidden state) at prefill chunk boundaries that are multiples of
+    // prefix_interval positions, and at the end of every prefill() call. prefix_cache_mib is the host RAM budget (0: off). See Engine::prefix_restore().
+    int prefix_cache_mib = 0;
+    int prefix_interval = 2048;
+};
+
+struct EngineStats {
+    std::uint64_t launches_last_eval = 0;   // kernel launches of the last eval()
+    double ms_last_eval = 0;                // host wall time of the last eval() including the final sync
+    std::size_t vram_dense_bytes = 0, vram_expert_bytes = 0, vram_state_bytes = 0, vram_scratch_bytes = 0;
+    std::size_t host_pinned_bytes = 0;
+    // persistent mode (last eval)
+    unsigned barriers_last_eval = 0;
+    unsigned long long moe_union_sum = 0, moe_union_cnt = 0;   // M3.6: cumulative expert-union sizes of the window kernel (sum, number of MoE layers)
+    int persistent_wgs = 0;
+    bool persistent_coop = false;
+    int persistent_occupancy = 0;       // workgroups per WGP the compiler allows (queried)
+    std::vector<double> wg_timeline_us;       // [barrier][wg][2]: end of the workgroup's own work / barrier released, us since kernel start (--prof)
+    int wg_timeline_wgs = 0;
+    double stamp_us_last_eval[8] = {};   // M3.6: in-kernel stamps of WG 0 (microseconds after stamp 0), written by the last GDN layer (--prof only; 0 = unused)
+    std::vector<std::pair<int, double>> phase_us_last_eval;   // (phase kind, microseconds until its barrier completed)
+    // MTP draft (last mtp_draft call): host wall time (launch to result), kernel barriers, steps run, per-phase times of WG 0 (--prof)
+    double mtp_ms_last = 0;
+    unsigned mtp_barriers_last = 0;
+    int mtp_steps_last = 0;
+    std::vector<std::pair<int, double>> mtp_phase_us_last;
+    std::size_t vram_mtp_bytes = 0;     // dense MTP weights + experts + draft head + embedding rows + scratch
+    std::size_t vram_cache_bytes = 0;   // M4.1: slot arena
+    int cache_slots = 0;                // M4.1: slots per layer
+    std::size_t vram_free_before_cache = 0;   // M4.1: free VRAM when the arena was sized
+    // M7.2
+    int cache_slots_initial = 0;        // slots per layer at open
+    int cache_slots_retired = 0;        // slot rows handed to the KV cache so far (cache_slots = initial - retired)
+    std::size_t kv_mapped_bytes = 0;    // addressable (handed over) KV / indexer memory, chunk-rounded (all QSA layers incl. the MTP block)
+    int kv_positions = 0;               // positions currently addressable
+    int kv_capacity_positions = 0;      // M7.4c: positions the static mapping can address (max_ctx unless the arena has too few chunks above the minimum slot rows)
+    std::size_t kv_dedicated_bytes = 0; // M7.4c: KV memory backed by its own physical chunks
+    std::size_t kv_aliased_bytes = 0;   // M7.4c: KV VA mapped to the physical chunks of the arena's top slot rows
+    int cache_slots_returned = 0;       // M7.4: slot rows given back to the cache by reset() so far
+    bool kv_int8_resolved = false;
+};
+
+class Engine {
+public:
+    // The GgufFile must outlive the engine. Fails (nullptr, error set) on any missing, mis-shaped or unsupported
+    // tensor, or when VRAM / host RAM do not suffice.
+    static std::unique_ptr<Engine> open(const gguf::GgufFile& f, const EngineOptions& opt, std::string& error);
+    ~Engine();
+
+    const model::ModelConfig& config() const;
+    ExpertMode expert_mode() const;      // the mode in use (never Auto)
+    const EngineStats& stats() const;
+
+    // Forget the sequence (KV, indexer, GDN and conv states, PLE history).
+    void reset();
+    int n_past() const;
+
+    // Evaluates `token` at position `pos` (must equal n_past()). If host_logits != nullptr it receives n_vocab floats;
+    // if argmax != nullptr it receives the greedy token (lower id on ties). With both null the final head is skipped
+    // (state update only, used for teacher-forced prefill). Throws on error.
+    void eval(std::int32_t token, int pos, float* host_logits = nullptr, std::int32_t* argmax = nullptr);
+
+    ExecMode exec_mode() const;
+    // ---- batched prefill (M6.1, docs/spec/prefill_design.md) ------------------------------------------------------------------------------------
+    // Evaluates tokens[0..n) at positions n_past() .. n_past() + n - 1 in chunks of EngineOptions::prefill_chunk with batched GEMM kernels. Afterwards the engine
+    // state (recurrent states, KV, indexer, pooled keys, history, n_past) is that of n teacher-forced eval() calls (up to rounding) and decode continues with
+    // eval() / eval_window(). *argmax_last (if non-null) receives the greedy token after the last position. `want` (if non-null) asks for the logits of the
+    // positions [lo, hi) (absolute, in order, one callback per position). Throws on error; there is no fallback to teacher-forced evaluation.
+    struct PrefillLogits {
+        int lo = 0, hi = 0;
+        std::function<void(int pos, const float* logits)> fn;
+    };
+    // Returns the number of tokens evaluated: n, or fewer when the callback of set_prefill_cancel() returned true before a chunk (checked between chunks only; a chunk of
+    // prefill_chunk tokens takes about 0.8 s at 16K context). After a cancelled call the engine state is that of the returned count of tokens (n_past advanced by it), *argmax_last
+    // and `want` are incomplete, and the caller is expected to discard or rewind the sequence.
+    int prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr);
+    void set_prefill_cancel(std::function<bool()> f);
+    struct PrefillInfo {
+        int chunks = 0;
+        double ms = 0;                                   // host wall time of the last prefill() call
+        std::size_t scratch_bytes = 0;
+        std::uint64_t launches = 0;
+        std::vector<std::pair<std::string, double>> phase_ms;   // GPU ms per phase (EngineOptions::prefill_prof)
+        std::uint64_t staged_experts = 0, zero_copy_experts = 0;   // cache mode: expert records staged / left to zero-copy (per layer and chunk)
+        double lend_ms = 0, unlend_ms = 0, zero_ms = 0;            // cache mode: host wall time of lending the slots, returning them and zeroing the scratch
+        double lend_sync_ms = 0;
+        double touch_ms = 0;
+        double prep_ms = 0;                                        // host time of the embedding / engram row gathers (all chunks)
+        int tokens_done = 0;
+        bool cancelled = false;
+    };
+    const PrefillInfo& prefill_info() const;
+
+    // ---- prefix cache (M7.1, EngineOptions::prefix_cache_mib > 0) -------------------------------------------------------------------------------
+    // KV, indexer and MTP caches are append-only, so keeping the first p positions only needs the recurrent state after position p - 1 (GDN S and conv of the 30 GDN layers,
+    // the PLE history, and with the MTP draft its kept hidden state). The engine stores such host snapshots ("checkpoints") at every prefill chunk end whose position is a
+    // multiple of prefix_interval, at the end of every prefill() call, and on request (prefix_checkpoint). They always belong to the current timeline (the evaluated tokens,
+    // history): reset(), rollback() and prefix_restore() drop the ones beyond the position they return to.
+    // prefix_restore(tokens, n): positions the engine so that evaluating tokens[kept..n) continues the sequence tokens[0..n): kept = the longest usable common prefix, at most
+    // n - 1 (one token is always left for the caller). Either the live state already is at `kept` (the whole timeline is a prefix and the MTP cache is in step), or the newest
+    // checkpoint at a position <= the common prefix is loaded. Returns kept; 0 means nothing was reusable and the engine has been reset(). Call prefill() with tokens + kept.
+    bool prefix_cache_enabled() const;
+    int prefix_restore(const std::int32_t* tokens, int n);
+    // Snapshot of the state now (end of a turn). False when it cannot be taken: nothing evaluated, no cache, or the MTP cache is not in step with n_past (speculative decoding
+    // leaves it behind by the pending positions).
+    bool prefix_checkpoint();
+    struct PrefixInfo {
+        int n_ckpt = 0;                     // checkpoints held
+        std::size_t ckpt_bytes = 0;         // size of one
+        std::size_t bytes = 0;              // all of them (host RAM)
+        std::vector<int> positions;         // sorted
+        int lcp = 0;                        // last prefix_restore: common prefix with the previous timeline (before the cap n - 1)
+        int kept = 0;
+        const char* how = "none";           // "continue", "checkpoint" or "reset"
+        double restore_ms = 0;
+        double take_ms_total = 0;           // host time spent taking snapshots since open (includes alloc_ms_total)
+        double alloc_ms_total = 0;          // of which buffer allocation
+        long taken = 0, evicted = 0;
+    };
+    PrefixInfo prefix_info() const;
+    // Debug: called after every layer of every prefill chunk with the residual H [T][8192] (host copy; slow). Needs prefill_chunk > 0.
+    void set_prefill_tap(std::function<void(int il, int T, int pos0, const float* H)> f);
+    bool prefill_available() const;
+    // M6.2 debug: the recurrent and cached state after n_past() tokens, as host floats: "gdn_S" (32 x 128 x 128) and "gdn_conv" (8192 x 3) of every GDN layer (ring slot of the last
+    // position), "K", "V" ([n_past][512]), "idxraw" ([n_past][128]) and "pooled" ([n_past / 4][128]) of every QSA layer (F16 widened), "ple_hist" (9 x 8192, layer -1). Synchronises the stream.
+    struct StateTensor { std::string name; int layer = -1; std::vector<float> data; };
+    std::vector<StateTensor> state_snapshot() const;
+    // Persistent mode debugging: after eval of the first `layer + 1` layers of the token (pending update applied) copy H
+    // (8192 floats) to `h`. Runs the persistent kernel for that token only up to that layer (state is updated as usual).
+    // Window mode (ExecMode::Window): evaluates tokens[0..n) at positions start_pos .. start_pos + n - 1 (start_pos must equal n_past(),
+    // n = 1..4, start_pos + n <= 2048: the indexer top-k path is not part of the window kernel). Writes the greedy token after every
+    // position to argmax[0..n) (lower id on ties) and, if logits != nullptr, n_vocab floats per position. Throws on error.
+    void eval_window(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax, float* logits = nullptr);
+    // Window mode: discards the positions >= to_pos (KV length and the recurrent states are those after position to_pos - 1).
+    // Valid for start of the last window <= to_pos <= n_past(); anything older throws.
+    void rollback(int to_pos);
+    int window_start() const;            // first position of the last window (rollback limit)
+
+    void eval_debug_layer(std::int32_t token, int pos, int layer, float* h, int stop_kind = -1);
+
+    // M3.8 attribution harness (window mode, resident experts): loops one phase of the window kernel `reps` times in its own cooperative launch
+    // (phase_bench.hip) over the real buffers and weights and returns the per-repetition time in microseconds (WG 0, barrier included).
+    // mode = maavo_pk::PhaseBenchMode; hot: same layer / experts every repetition; U: expert union size of the MoE modes; flush_mb > 0 streams that many
+    // MiB through the caches before each repetition (not timed). The engine state (recurrent states, scratch) is NOT preserved: use it last, in its own run.
+    std::vector<double> phase_bench(int mode, int ntok, int reps, bool hot, int U, int flush_mb);
+
+    // ---- expert cache (ExpertMode::Cache) ---------------------------------------------------------------------------------------------------------
+    bool has_expert_cache() const;
+    ExpertCacheStats cache_stats() const;      // counters since the last cache_reset_stats()
+    void cache_reset_stats();
+    void cache_sync();                          // block until the policy has processed every routing record and finished every refill
+
+    // ---- MTP draft (EngineOptions::mtp, window mode) ------------------------------------------------------------------------------------------
+    // The trunk residual before the final mixer of every position of the last eval_window pass (the one with argmax or logits) stays on the device
+    // (window pass hidden state); it is what the MTP block is conditioned on. Position p's MTP step takes the token x_p and the hidden state h_{p-1}
+    // of the position before it (zeros at position 0).
+    bool mtp_enabled() const;
+    int n_vocab() const;                 // rows of the output head (M9.2)
+    int mtp_head_rows() const;           // rows of the draft head (= mtp_vocab, or n_vocab for the full head)
+    int mtp_past() const;                // MTP cache positions evaluated with true hidden states (the next mtp_draft starts there)
+    // Copy the hidden state of window position i of the last eval_window pass into the "previous hidden" buffer (hsel = -1 below).
+    void mtp_keep_hidden(int i);
+    // Evaluates the MTP block for ncatch (1..8) tokens at positions pos0 .. pos0 + ncatch - 1 (pos0 <= mtp_past(): positions from pos0 on are recomputed); hsel[i] selects the hidden
+    // state paired with ctoks[i]: >= 0 position hsel[i] of the last window pass, -1 the kept hidden state. Then nd (0..4) drafts: nd = 0 only fills the
+    // cache; otherwise drafts[0] is the greedy token of the draft head after the last catch-up token and drafts[1..nd) come from further steps chained
+    // on the device (no host round trip; with the full head each chained step is a separate launch). mtp_past() becomes pos0 + ncatch.
+    void mtp_draft(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, std::int32_t* drafts);
+
+    // ---- sampling (M5.3, window mode; semantics: core/sampling.h, kernels/hip/sampler.hip) ------------------------------------------------------------
+    // The window logits of the last eval_window_keep pass stay on the device (row i = the distribution of the token after position start_pos + i).
+    // hist[0..n_hist) is what the penalties look at (prompt + generated tokens including the token just fed); index / seed select the RNG draw (core/sampling.h: role 0).
+    void eval_window_keep(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax);
+    std::int32_t sample_row(int row, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index);
+    // Like mtp_draft, but the drafts are drawn from the draft distribution q (temperature, filters and penalties of `sp` applied to the reduced head's logits) by the
+    // GPU sampler. nd = 1..3, reduced draft head only. hist includes the pending token; draft j sees hist + the drafts before it. The draw of draft j uses RNG index
+    // index0 + j (role 1). The chain runs without host round trips (with penalties: one per step, the next history needs the previous draft).
+    void mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist,
+                           std::uint64_t seed, std::uint64_t index0, std::int32_t* drafts);
+    struct VerifyResult { int accepted = 0; std::int32_t token = 0; bool residual_empty = false; };
+    // Exact speculative rejection sampling of the last eval_window_keep pass (window [pending, drafts[0..k)], k + 1 rows) against the drafts of the last
+    // mtp_draft_sampled call: accepts the longest prefix, then draws the residual (accepted < k) or the bonus token. index0 = index of the first token of the round.
+    VerifyResult spec_verify(int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0);
+    unsigned long long sampler_residual_empty() const;   // rounds whose residual weights summed to 0 (expected 0)
+
+    // Debug taps (host copies after a sync). Names follow the CPU reference hooks: "inp_hc" (il = -1, 8192),
+    // "mixer_out" (2048), "ffn_out" (2048), "l_last" (8192), "result_norm" (il = -1, 2048). When set, every eval syncs
+    // after each layer, so it is slow.
+    using DebugHook = std::function<void(const char* name, int il, const float* data, int n)>;
+    void set_debug_hook(DebugHook hook);
+
+private:
+    Engine();
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace maavo::engine

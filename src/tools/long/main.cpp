@@ -1,0 +1,660 @@
+// maavo-long (task M7.1): long-context and prefix-cache measurements on the real engine.
+//   --mode depth    batched prefill of L corpus tokens, then plain and speculative decoding at that depth (tok/s, VRAM, cache hit rate)
+//   --mode needle   needle-in-a-haystack: a fact hidden at a relative depth in L tokens of corpus text, asked after the text
+//   --mode dump     teacher-forced logits of the last --dump-n positions of an L-token prompt to a file (parity F16 vs int8 KV); --dump-win W (1..4): those
+//                   positions go through the decode window kernel in windows of W tokens instead of the batched prefill (M7.3)
+//   --mode cmp      compares two dump files: mean KL, top-1 agreement, max |logit error|
+//   --mode prefix   multi-turn agentic replay with and without prefix reuse
+// Corpus: --text FILE (default bench/long/long_corpus.txt, multilingual text, specifications and technical reports).
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "core/gguf/gguf.h"
+#include "core/sampling.h"
+#include "core/tokenizer/chat_template.h"
+#include "core/tokenizer/tokenizer.h"
+#include "engine/engine.h"
+#include "engine/spec.h"
+#include "kernels/hip/persistent_params.h"
+#include "kernels/hip/window_params.h"
+#include <map>
+
+using namespace maavo;
+
+namespace {
+
+double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+struct Args {
+    std::string model, mode = "depth", text = "bench/long/long_corpus.txt", cache_profile, mtp_file, mtp_list = "config/draft_vocab_corpus.i32";
+    std::string lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script;
+    int n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 2048, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, cache_thread = 1;
+    bool spec = true, plain = true, mtp = true, prof = false;
+};
+
+bool parse(int argc, char** argv, Args& a) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string s = argv[i];
+        auto nx = [&](std::string& v) { if (i + 1 >= argc) return false; v = argv[++i]; return true; };
+        auto ni = [&](int& v) { if (i + 1 >= argc) return false; v = std::atoi(argv[++i]); return true; };
+        if (s == "--model") { if (!nx(a.model)) return false; }
+        else if (s == "--mode") { if (!nx(a.mode)) return false; }
+        else if (s == "--text") { if (!nx(a.text)) return false; }
+        else if (s == "--text-off") { if (!ni(a.text_off)) return false; }
+        else if (s == "--cache-profile") { if (!nx(a.cache_profile)) return false; }
+        else if (s == "--mtp-file") { if (!nx(a.mtp_file)) return false; }
+        else if (s == "--mtp-list") { if (!nx(a.mtp_list)) return false; }
+        else if (s == "--lens") { if (!nx(a.lens)) return false; }
+        else if (s == "--out") { if (!nx(a.out)) return false; }
+        else if (s == "--in1") { if (!nx(a.in1)) return false; }
+        else if (s == "--in2") { if (!nx(a.in2)) return false; }
+        else if (s == "--vram-file") { if (!nx(a.vram_file)) return false; }
+        else if (s == "--positions") { if (!nx(a.positions)) return false; }
+        else if (s == "--script") { if (!nx(a.script)) return false; }
+        else if (s == "--n") { if (!ni(a.n)) return false; }
+        else if (s == "--runs") { if (!ni(a.runs)) return false; }
+        else if (s == "--ctx") { if (!ni(a.ctx)) return false; }
+        else if (s == "--cache-slots") { if (!ni(a.cache_slots)) return false; }
+        else if (s == "--cache-reserve") { if (!ni(a.cache_reserve)) return false; }
+        else if (s == "--cache-thread") { if (!ni(a.cache_thread)) return false; }   // 0: the cache policy runs inside cache_sync() (no refills concurrent with a kernel)
+        else if (s == "--dump-n") { if (!ni(a.dump_n)) return false; }
+        else if (s == "--dump-win") { if (!ni(a.dump_win)) return false; }
+        else if (s == "--chunk") { if (!ni(a.chunk)) return false; }
+        else if (s == "--kv-int8") { if (!ni(a.kv_int8)) return false; }
+        else if (s == "--prefix-mib") { if (!ni(a.prefix_mib)) return false; }
+        else if (s == "--prefix-interval") { if (!ni(a.prefix_interval)) return false; }
+        else if (s == "--reuse") { if (!ni(a.reuse)) return false; }
+        else if (s == "--no-spec") a.spec = false;
+        else if (s == "--no-plain") a.plain = false;
+        else if (s == "--no-mtp") a.mtp = false;
+        else if (s == "--prof") a.prof = true;
+        else return false;
+    }
+    return !a.model.empty() || a.mode == "cmp";
+}
+
+std::vector<int> split_ints(const std::string& s) {
+    std::vector<int> v;
+    for (std::size_t p0 = 0; p0 < s.size();) {
+        const std::size_t p1 = s.find(',', p0);
+        v.push_back(std::atoi(s.substr(p0, p1 == std::string::npos ? std::string::npos : p1 - p0).c_str()));
+        p0 = p1 == std::string::npos ? s.size() : p1 + 1;
+    }
+    return v;
+}
+std::vector<double> split_doubles(const std::string& s) {
+    std::vector<double> v;
+    for (std::size_t p0 = 0; p0 < s.size();) {
+        const std::size_t p1 = s.find(',', p0);
+        v.push_back(std::atof(s.substr(p0, p1 == std::string::npos ? std::string::npos : p1 - p0).c_str()));
+        p0 = p1 == std::string::npos ? s.size() : p1 + 1;
+    }
+    return v;
+}
+
+double med(std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : v[v.size() / 2]; }
+
+long vram_used_mib(const Args& a) {
+    if (a.vram_file.empty()) return -1;
+    std::ifstream f(a.vram_file);
+    unsigned long long b = 0;
+    if (!(f >> b)) return -1;
+    return static_cast<long>(b >> 20);
+}
+
+std::string read_file(const std::string& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return std::string();
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+void print_cache(engine::Engine& e, const char* label) {
+    if (!e.has_expert_cache()) return;
+    e.cache_sync();
+    const engine::ExpertCacheStats c = e.cache_stats();
+    const double ttok = c.trunk_records / 40.0;
+    std::printf("  cache [%s]: %d slots/layer, trunk hit %.3f%%, %.3f misses per token-evaluation, PCIe zero-copy %.1f KiB per pass\n", label, e.stats().cache_slots,
+                c.trunk_selections ? 100.0 * c.trunk_hits / c.trunk_selections : 0.0, ttok > 0 ? double(c.trunk_misses) / ttok : 0.0, c.passes ? c.zero_copy_bytes / 1024.0 / c.passes : 0.0);
+}
+
+struct Ctx {
+    Args a;
+    std::unique_ptr<gguf::GgufFile> file;
+    std::unique_ptr<engine::Engine> eng;
+    std::unique_ptr<tok::Tokenizer> tk;
+    std::vector<std::int32_t> corpus;
+};
+
+bool open_all(Ctx& c, int max_ctx, bool want_mtp, std::string& err) {
+    const Args& a = c.a;
+    c.file = gguf::GgufFile::open(a.model, err);
+    if (!c.file) { err = "cannot open model: " + err; return false; }
+    c.tk = tok::Tokenizer::from_gguf(*c.file, err);
+    if (!c.tk) { err = "tokenizer: " + err; return false; }
+    const std::string text = read_file(a.text);
+    if (text.empty()) { err = "cannot read " + a.text; return false; }
+    c.corpus = c.tk->encode(text, true, false);
+    engine::EngineOptions eo;
+    eo.max_ctx = max_ctx;
+    eo.experts = engine::ExpertMode::Cache;
+    eo.exec = engine::ExecMode::Window;
+    eo.persistent_coop = true;
+    eo.cache_slots = a.cache_slots;
+    eo.cache_reserve_mib = a.cache_reserve;
+    eo.cache_thread = a.cache_thread != 0;
+    eo.cache_profile = a.cache_profile;
+    eo.prefill_chunk = a.chunk;
+    if (want_mtp) { eo.mtp = true; eo.mtp_vocab = 32768; eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file; }
+    eo.kv_int8 = a.kv_int8;
+    eo.persistent_prof = a.prof;
+    eo.prefix_cache_mib = a.prefix_mib;
+    eo.prefix_interval = a.prefix_interval;
+    c.eng = engine::Engine::open(*c.file, eo, err);
+    if (!c.eng) { err = "engine: " + err; return false; }
+    return true;
+}
+
+// Chat prompt of exactly L tokens: the chat template (thinking off) around corpus tokens [from, from + L - overhead) and a question.
+std::vector<std::int32_t> build_prompt(Ctx& c, int L, int from, const std::string& question, std::string& err) {
+    tok::ChatRequest req;
+    tok::ChatMessage m;
+    m.role = "user";
+    m.content = "@@DOC@@" + question;
+    req.messages.push_back(m);
+    req.add_generation_prompt = true;
+    req.enable_thinking = tok::Tri::False;
+    std::string text;
+    if (!tok::render_chat(req, text, err)) return {};
+    const std::size_t k = text.find("@@DOC@@");
+    std::vector<std::int32_t> pre = c.tk->encode(text.substr(0, k), true, false), post = c.tk->encode(text.substr(k + 7), true, false);
+    const int body = L - static_cast<int>(pre.size() + post.size());
+    if (body < 1 || from + body > static_cast<int>(c.corpus.size())) { err = "prompt of " + std::to_string(L) + " tokens does not fit the corpus"; return {}; }
+    std::vector<std::int32_t> out = pre;
+    out.insert(out.end(), c.corpus.begin() + from, c.corpus.begin() + from + body);
+    out.insert(out.end(), post.begin(), post.end());
+    return out;
+}
+
+const char* kQuestion = "\n\nSummarise the text above in detail: list the main topics, the measured numbers it mentions and the decisions it records.";
+
+// ---- depth ----------------------------------------------------------------------------------------------------------------------------------------------
+int run_depth(Ctx& c) {
+    const Args& a = c.a;
+    const std::vector<int> lens = split_ints(a.lens);
+    int maxlen = 0;
+    for (int l : lens) maxlen = std::max(maxlen, l);
+    std::string err;
+    if (!open_all(c, a.ctx > 0 ? a.ctx : maxlen + a.n + 16, a.spec, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    engine::Engine& e = *c.eng;
+    if (static_cast<int>(c.corpus.size()) < maxlen) { std::fprintf(stderr, "corpus has only %zu tokens (< %d)\n", c.corpus.size(), maxlen); return 1; }
+    const auto& st = e.stats();
+    std::printf("corpus %zu tokens; engine: max_ctx %d, state %.0f MiB, cache %d slots/layer (%.0f MiB arena), kv_int8 %d; VRAM used after open %ld MiB\n", c.corpus.size(),
+                a.ctx > 0 ? a.ctx : maxlen + a.n + 16, st.vram_state_bytes / 1048576.0, st.cache_slots, st.vram_cache_bytes / 1048576.0, a.kv_int8, vram_used_mib(a));
+    auto eog = [](std::int32_t) { return false; };
+    // warm-up: module load and code cache
+    e.reset();
+    e.prefill(c.corpus.data(), 512, nullptr);
+    for (int L : lens) {
+        std::vector<std::int32_t> prompt = build_prompt(c, L, 0, kQuestion, err);
+        if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        std::vector<double> pre_ms, plain_tps, spec_tps, spec_tpr;
+        long vram_after = -1;
+        for (int mode = 0; mode < 2; ++mode) {
+            if ((mode == 0 && !a.plain) || (mode == 1 && !a.spec)) continue;
+            for (int r = 0; r < a.runs; ++r) {
+                e.reset();
+                std::int32_t am = -1;
+                const double t0 = now_s();
+                e.prefill(prompt.data(), L, &am);
+                const double tp = (now_s() - t0) * 1000.0;
+                if (mode == 0) pre_ms.push_back(tp);
+                if (vram_after < 0) vram_after = vram_used_mib(a);
+                if (e.has_expert_cache()) { e.cache_sync(); e.cache_reset_stats(); }
+                engine::GenParams gp;
+                gp.max_new = a.n;
+                gp.ctx_limit = e.n_past() + a.n + 8;
+                std::vector<double> stamp;   // time of every delivered token
+                engine::GenHooks hk;
+                hk.on_token = [&](std::int32_t) { stamp.push_back(now_s()); return true; };
+                engine::SpecConfig sc;
+                sc.adaptive = true;
+                sc.kmax = 3;
+                engine::SpecStats ss;
+                std::vector<std::int32_t> out;
+                const engine::GenOutcome o = engine::decode(e, prompt, am, gp, eog, mode == 1 ? &sc : nullptr, &ss, hk, &out);
+                const double tps = (o.n_generated > 1 ? o.n_generated - 1 : 0) / o.decode_s;
+                // windows of 128 generated tokens: tokens 1..128 (after the first), 129..256, ...
+                std::string win;
+                for (std::size_t w0 = 1; w0 + 128 <= stamp.size(); w0 += 128) { char b[32]; std::snprintf(b, sizeof b, "%.1f ", 128.0 / (stamp[w0 + 127] - stamp[w0 - 1])); win += b; }
+                (mode == 0 ? plain_tps : spec_tps).push_back(tps);
+                if (mode == 1) spec_tpr.push_back(ss.rounds ? double(ss.committed) / ss.rounds : 0.0);
+                std::printf("  L=%d %s run %d: prefill %.1f ms (%.1f tok/s), decode %.2f tok/s (%ld tokens in %.3f s; per 128 tokens: %s)%s", L, mode == 0 ? "plain" : "spec-adaptive", r + 1, tp, L / (tp / 1000.0), tps,
+                            o.n_generated, o.decode_s, win.c_str(), mode == 1 ? "" : "\n");
+                if (mode == 1) std::printf(", %.3f committed/round over %ld rounds, rounds by k: %ld/%ld/%ld\n", ss.rounds ? double(ss.committed) / ss.rounds : 0.0, ss.rounds, ss.rounds_k[1], ss.rounds_k[2], ss.rounds_k[3]);
+                if (r + 1 == a.runs) print_cache(e, mode == 0 ? "plain decode" : "spec decode");
+                std::fflush(stdout);
+            }
+        }
+        const std::size_t nq = 11;   // QSA layers incl. the MTP block
+        const double kv_f16 = nq * (double(L) * (512 * 2 * 2 + 128 * 2) + double(L / 4) * 128 * 2) / 1048576.0;
+        std::printf("DEPTH %d: prefill median %.1f ms = %.1f tok/s | plain tok/s median %.2f (%zu runs) | spec-adaptive tok/s median %.2f (%zu runs), committed/round %.3f | KV+indexer in use (F16 layout, %zu layers) %.0f MiB | VRAM used after prefill %ld MiB\n",
+                    L, med(pre_ms), L / (med(pre_ms) / 1000.0), med(plain_tps), plain_tps.size(), med(spec_tps), spec_tps.size(), med(spec_tpr), nq, kv_f16, vram_after);
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
+// ---- needle ---------------------------------------------------------------------------------------------------------------------------------------------
+std::string detok(Ctx& c, const std::vector<std::int32_t>& t) {
+    std::string s;
+    for (std::int32_t id : t) c.tk->append_piece(id, true, s);
+    return s;
+}
+
+int run_needle(Ctx& c) {
+    const Args& a = c.a;
+    const std::vector<int> lens = split_ints(a.lens);
+    const std::vector<double> pos = split_doubles(a.positions);
+    int maxlen = 0;
+    for (int l : lens) maxlen = std::max(maxlen, l);
+    std::string err;
+    if (!open_all(c, a.ctx > 0 ? a.ctx : maxlen + 64, false, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    engine::Engine& e = *c.eng;
+    const char* words[] = {"amber-falcon", "cobalt-heron", "violet-marmot", "scarlet-otter", "ivory-lynx", "jade-condor"};
+    int pass = 0, total = 0, idx = 0;
+    for (int L : lens) {
+        for (double d : pos) {
+            const std::string pass_s = std::string(words[idx % 6]) + "-" + std::to_string(1000 + (idx * 7919 + L) % 9000);
+            ++idx;
+            tok::ChatRequest req;
+            tok::ChatMessage m;
+            m.role = "user";
+            m.content = "@@DOC@@\n\nQuestion: what is the build tag of the release mentioned in the release note? Answer with the build tag only.";
+            req.messages.push_back(m);
+            req.add_generation_prompt = true;
+            req.enable_thinking = tok::Tri::False;
+            std::string text;
+            if (!tok::render_chat(req, text, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+            const std::size_t k = text.find("@@DOC@@");
+            std::vector<std::int32_t> pre = c.tk->encode(text.substr(0, k), true, false), post = c.tk->encode(text.substr(k + 7), true, false);
+            const std::vector<std::int32_t> needle = c.tk->encode("\n\nRelease note: the build tag of this release is " + pass_s + ".\n\n", true, false);
+            const int body = L - static_cast<int>(pre.size() + post.size() + needle.size());
+            if (body < 16 || body > static_cast<int>(c.corpus.size())) { std::fprintf(stderr, "L=%d does not fit the corpus\n", L); return 1; }
+            const int at = static_cast<int>(d * body);
+            std::vector<std::int32_t> prompt = pre;
+            prompt.insert(prompt.end(), c.corpus.begin(), c.corpus.begin() + at);
+            prompt.insert(prompt.end(), needle.begin(), needle.end());
+            prompt.insert(prompt.end(), c.corpus.begin() + at, c.corpus.begin() + body);
+            prompt.insert(prompt.end(), post.begin(), post.end());
+            e.reset();
+            std::int32_t first = -1;
+            const double t0 = now_s();
+            e.prefill(prompt.data(), static_cast<int>(prompt.size()), &first);
+            const double tp = now_s() - t0;
+            engine::GenParams gp;
+            gp.max_new = a.n;   // 256 by default: the model may reason before it answers
+            gp.ctx_limit = e.n_past() + a.n + 8;
+            std::vector<std::int32_t> out;
+            engine::decode(e, prompt, first, gp, [&](std::int32_t t) { return c.tk->is_eog(t); }, nullptr, nullptr, {}, &out);
+            const std::string ans = detok(c, out);
+            const bool ok = ans.find(pass_s) != std::string::npos;
+            ++total;
+            pass += ok;
+            std::string a1 = ans;
+            for (char& ch : a1) if (ch == '\n') ch = ' ';
+            std::printf("NEEDLE L=%d depth %.2f (token %d of %zu) prefill %.1f s: %s  answer: \"%s\" expected \"%s\"\n", L, d, static_cast<int>(pre.size()) + at, prompt.size(), tp, ok ? "FOUND" : "MISSED", a1.c_str(), pass_s.c_str());
+            std::fflush(stdout);
+        }
+    }
+    std::printf("NEEDLE summary: %d of %d found (kv_int8 %d)\n", pass, total, a.kv_int8);
+    return 0;
+}
+
+// ---- dump / cmp (parity of two engine configurations) -----------------------------------------------------------------------------------------------------
+int run_dump(Ctx& c) {
+    const Args& a = c.a;
+    const int L = split_ints(a.lens).front();
+    std::string err;
+    if (!open_all(c, a.ctx > 0 ? a.ctx : L + 80, false, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    engine::Engine& e = *c.eng;
+    std::vector<std::int32_t> prompt = build_prompt(c, L, a.text_off, kQuestion, err);
+    if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    const int V = e.n_vocab();
+    std::ofstream f(a.out, std::ios::binary);
+    const int cnt = std::min(a.dump_n, L);
+    f.write(reinterpret_cast<const char*>(&cnt), 4);
+    f.write(reinterpret_cast<const char*>(&V), 4);
+    e.reset();
+    std::int32_t first = -1;
+    const double t0 = now_s();
+    if (a.dump_win > 0) {
+        // M7.3: the last cnt positions teacher-forced through the decode (window) kernel in windows of dump_win tokens, logits of every position
+        const int W = std::min(4, a.dump_win);
+        if (L - cnt > 0) e.prefill(prompt.data(), L - cnt, &first);
+        std::vector<float> lg(std::size_t(W) * V);
+        std::int32_t am[4];
+        for (int i = L - cnt; i < L; i += W) {
+            const int nw = std::min(W, L - i);
+            e.eval_window(prompt.data() + i, nw, i, am, lg.data());
+            f.write(reinterpret_cast<const char*>(lg.data()), std::size_t(nw) * V * 4);
+            first = am[nw - 1];
+        }
+    } else {
+        engine::Engine::PrefillLogits want;
+        want.lo = L - cnt;
+        want.hi = L;
+        want.fn = [&](int, const float* lg) { f.write(reinterpret_cast<const char*>(lg), std::size_t(V) * 4); };
+        e.prefill(prompt.data(), L, &first, &want);
+    }
+    std::printf("dump: %d positions of %d tokens (%s), %.1f s, kv_int8 %d, state %.0f MiB\n", cnt, L, a.dump_win > 0 ? "decode kernel" : "prefill", now_s() - t0, a.kv_int8,
+                e.stats().vram_state_bytes / 1048576.0);
+    engine::GenParams gp;
+    gp.max_new = a.n;
+    gp.ctx_limit = e.n_past() + a.n + 8;
+    std::vector<std::int32_t> out;
+    engine::decode(e, prompt, first, gp, [&](std::int32_t t) { return c.tk->is_eog(t); }, nullptr, nullptr, {}, &out);
+    std::ofstream g(a.out + ".tokens");
+    for (std::int32_t t : out) g << t << "\n";
+    std::printf("greedy continuation (%zu tokens): %s\n", out.size(), detok(c, out).substr(0, 200).c_str());
+    return 0;
+}
+
+int run_cmp(Ctx& c) {
+    std::ifstream f1(c.a.in1, std::ios::binary), f2(c.a.in2, std::ios::binary);
+    int n1 = 0, v1 = 0, n2 = 0, v2 = 0;
+    f1.read(reinterpret_cast<char*>(&n1), 4); f1.read(reinterpret_cast<char*>(&v1), 4);
+    f2.read(reinterpret_cast<char*>(&n2), 4); f2.read(reinterpret_cast<char*>(&v2), 4);
+    if (!f1 || !f2 || n1 != n2 || v1 != v2) { std::fprintf(stderr, "dump files missing or different shapes\n"); return 1; }
+    std::vector<float> a(v1), b(v1);
+    std::vector<double> kl;
+    int top1 = 0;
+    double maxd = 0, sumd2 = 0, sumr2 = 0;
+    for (int i = 0; i < n1; ++i) {
+        f1.read(reinterpret_cast<char*>(a.data()), std::size_t(v1) * 4);
+        f2.read(reinterpret_cast<char*>(b.data()), std::size_t(v1) * 4);
+        // KL(softmax(a) || softmax(b)), a = reference
+        double ma = -1e30, mb = -1e30;
+        int ia = 0, ib = 0;
+        for (int k = 0; k < v1; ++k) { if (a[k] > ma) { ma = a[k]; ia = k; } if (b[k] > mb) { mb = b[k]; ib = k; } }
+        double za = 0, zb = 0;
+        for (int k = 0; k < v1; ++k) { za += std::exp(double(a[k]) - ma); zb += std::exp(double(b[k]) - mb); }
+        double kd = 0;
+        for (int k = 0; k < v1; ++k) {
+            const double pa = std::exp(double(a[k]) - ma) / za;
+            if (pa > 1e-12) kd += pa * ((double(a[k]) - ma - std::log(za)) - (double(b[k]) - mb - std::log(zb)));
+            const double d = double(a[k]) - b[k];
+            maxd = std::max(maxd, std::fabs(d));
+            sumd2 += d * d;
+            sumr2 += double(a[k]) * a[k];
+        }
+        kl.push_back(kd);
+        top1 += ia == ib;
+    }
+    std::sort(kl.begin(), kl.end());
+    double mean = 0;
+    for (double k : kl) mean += k;
+    mean /= kl.size();
+    std::printf("CMP %d positions: mean KL %.6f, median %.6f, p99 %.6f, max %.6f, top-1 agreement %d/%d = %.3f%%, max |logit diff| %.4f, logit rel L2 %.3e\n", n1, mean, kl[kl.size() / 2],
+                kl[std::min<std::size_t>(kl.size() - 1, kl.size() * 99 / 100)], kl.back(), top1, n1, 100.0 * top1 / n1, maxd, std::sqrt(sumd2 / sumr2));
+    std::ifstream t1(c.a.in1 + ".tokens"), t2(c.a.in2 + ".tokens");
+    std::vector<int> x, y;
+    int v;
+    while (t1 >> v) x.push_back(v);
+    while (t2 >> v) y.push_back(v);
+    std::size_t m = std::min(x.size(), y.size()), first = m;
+    for (std::size_t i = 0; i < m; ++i) if (x[i] != y[i]) { first = i; break; }
+    std::printf("greedy continuation: %zu vs %zu tokens, first difference at %s%zu\n", x.size(), y.size(), first == m ? "none (identical over " : "token ", first);
+    return 0;
+}
+
+// ---- prefix: multi-turn agentic replay ----------------------------------------------------------------------------------------------------------------------
+int run_prefix(Ctx& c) {
+    const Args& a = c.a;
+    int turns = 5, tool_chars = 12000, sys_chars = 6000;
+    if (const char* v = std::getenv("TURNS")) turns = std::atoi(v);
+    if (const char* v = std::getenv("TOOL_CHARS")) tool_chars = std::atoi(v);
+    if (const char* v = std::getenv("SYS_CHARS")) sys_chars = std::atoi(v);
+    const bool extend = std::getenv("EXTEND") != nullptr;   // next prompt = previous prompt + generated tokens + the new tool result (the template keeps the reply as generated)
+    const std::string text = read_file(a.text);
+    std::string err;
+    const int est = (sys_chars + turns * tool_chars) / 3 + 4096;
+    if (!open_all(c, a.ctx > 0 ? a.ctx : est + 256, a.mtp, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    engine::Engine& e = *c.eng;
+    // transcript: system (project context), user task, then (assistant tool call, tool result) pairs; turn t sends everything up to the t-th tool result
+    std::vector<tok::ChatMessage> msgs;
+    auto msg = [&](const char* role, const std::string& content) { tok::ChatMessage m; m.role = role; m.content = content; return m; };
+    msgs.push_back(msg("system", "You are a coding agent. Project context follows.\n\n" + text.substr(a.text_off, sys_chars)));
+    msgs.push_back(msg("user", "Read the project notes file by file and report every measured number you find."));
+    std::vector<std::vector<std::int32_t>> prompts;   // recorded in the first pass, replayed in the second
+    struct Row { int n_prompt = 0, kept = 0; double ttft = 0, prefill = 0, restore = 0; std::vector<std::int32_t> gen; std::vector<float> last; const char* how = ""; };
+    std::vector<Row> rows[2];
+    auto eog = [](std::int32_t) { return false; };   // never stop early: every turn compares 48 generated tokens
+    for (int pass = 0; pass < 2; ++pass) {   // pass 0: no reuse (the reference), pass 1: reuse
+        const bool reuse = pass == 1;
+        if (pass == 1 && !a.reuse) break;
+        e.reset();
+        std::vector<tok::ChatMessage> conv = msgs;
+        for (int t = 0; t < turns; ++t) {
+            std::vector<std::int32_t> prompt;
+            if (pass == 0) {
+                if (extend && t > 0) {
+                    prompt = prompts.back();
+                    const auto& g = rows[0].back().gen;
+                    prompt.insert(prompt.end(), g.begin(), g.end());
+                    const std::string tail = "<|im_end|>\n<|im_start|>user\n<tool_response>\n" + text.substr(a.text_off + sys_chars + (t - 1) * tool_chars, tool_chars) + "\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+                    const std::vector<std::int32_t> tt = c.tk->encode(tail, true, false);
+                    prompt.insert(prompt.end(), tt.begin(), tt.end());
+                } else {
+                    if (t > 0) {
+                        conv.push_back(msg("assistant", "I will read the next part of the notes."));
+                        conv.push_back(msg("tool", text.substr(a.text_off + sys_chars + (t - 1) * tool_chars, tool_chars)));
+                    }
+                    tok::ChatRequest req;
+                    req.messages = conv;
+                    req.add_generation_prompt = true;
+                    req.enable_thinking = tok::Tri::False;
+                    std::string rendered;
+                    if (!tok::render_chat(req, rendered, err)) { std::fprintf(stderr, "chat template: %s\n", err.c_str()); return 1; }
+                    prompt = c.tk->encode(rendered, true, false);
+                }
+                prompts.push_back(prompt);
+            } else {
+                prompt = prompts[t];
+            }
+            Row r;
+            r.n_prompt = static_cast<int>(prompt.size());
+            std::int32_t first = -1;
+            engine::Engine::PrefillLogits want;
+            want.lo = r.n_prompt - 1;
+            want.hi = r.n_prompt;
+            want.fn = [&](int, const float* lg) { r.last.assign(lg, lg + e.n_vocab()); };
+            const double t0 = now_s();
+            int start = 0;
+            if (reuse) { start = e.prefix_restore(prompt.data(), r.n_prompt); r.how = e.prefix_info().how; r.restore = e.prefix_info().restore_ms; }
+            else e.reset();
+            const double t1 = now_s();
+            e.prefill(prompt.data() + start, r.n_prompt - start, &first, &want);
+            const double t2 = now_s();
+            r.kept = start;
+            r.prefill = (t2 - t1) * 1000.0;
+            r.ttft = (t2 - t0) * 1000.0;
+            engine::GenParams gp;
+            gp.max_new = 48;
+            gp.ctx_limit = e.n_past() + 64;
+            engine::SpecConfig sc;
+            sc.adaptive = true;
+            sc.kmax = 3;
+            engine::decode(e, prompt, first, gp, eog, a.mtp && a.spec ? &sc : nullptr, nullptr, {}, &r.gen);
+            if (reuse) e.prefix_checkpoint();
+            std::printf("  pass %s turn %d: prompt %d tokens, kept %d (%s), restore %.1f ms, prefill %.1f ms, TTFT %.1f ms, generated %zu tokens\n", reuse ? "REUSE" : "FULL", t + 1, r.n_prompt, r.kept,
+                        reuse ? r.how : "reset", r.restore, r.prefill, r.ttft, r.gen.size());
+            std::fflush(stdout);
+            rows[pass].push_back(std::move(r));
+        }
+        if (reuse) {
+            const auto pi = e.prefix_info();
+            std::printf("  checkpoints held %d (%.1f MiB each, %.1f MiB total) at positions:", pi.n_ckpt, pi.ckpt_bytes / 1048576.0, pi.bytes / 1048576.0);
+            for (int p : pi.positions) std::printf(" %d", p);
+            std::printf("; taken %ld, evicted %ld, snapshot time total %.1f ms (buffer allocation %.1f ms)\n", pi.taken, pi.evicted, pi.take_ms_total, pi.alloc_ms_total);
+        }
+    }
+    if (rows[1].empty()) return 0;
+    int same = 0;
+    for (std::size_t t = 0; t < rows[0].size(); ++t) {
+        const Row& A = rows[0][t];
+        const Row& B = rows[1][t];
+        double md = 0;
+        int ia = 0, ib = 0;
+        for (std::size_t k = 0; k < A.last.size() && k < B.last.size(); ++k) {
+            md = std::max(md, double(std::fabs(A.last[k] - B.last[k])));
+            if (A.last[k] > A.last[ia]) ia = static_cast<int>(k);
+            if (B.last[k] > B.last[ib]) ib = static_cast<int>(k);
+        }
+        double g1 = -1e30;
+        for (std::size_t k = 0; k < A.last.size(); ++k) if (static_cast<int>(k) != ia && A.last[k] > g1) g1 = A.last[k];
+        double klv = 0;   // KL(softmax(full) || softmax(reuse)) of the first-token distribution
+        {
+            const std::size_t V = std::min(A.last.size(), B.last.size());
+            double ma = -1e30, mb = -1e30, za = 0, zb = 0;
+            for (std::size_t k = 0; k < V; ++k) { ma = std::max<double>(ma, A.last[k]); mb = std::max<double>(mb, B.last[k]); }
+            for (std::size_t k = 0; k < V; ++k) { za += std::exp(A.last[k] - ma); zb += std::exp(B.last[k] - mb); }
+            for (std::size_t k = 0; k < V; ++k) { const double pa = std::exp(A.last[k] - ma) / za; if (pa > 1e-12) klv += pa * ((A.last[k] - ma - std::log(za)) - (B.last[k] - mb - std::log(zb))); }
+        }
+        const bool eq = A.gen == B.gen;
+        same += eq;
+        std::printf("TURN %zu: prompt %d, kept %d (%s) | TTFT full %.1f ms vs reuse %.1f ms (%.2fx) | first-token logits max |diff| %.3e, KL %.3e, same top-1 %d, top-1 minus top-2 gap %.4f | generated %zu vs %zu tokens: %s\n", t + 1,
+                    A.n_prompt, B.kept, B.how, A.ttft, B.ttft, A.ttft / std::max(B.ttft, 1e-9), md, klv, ia == ib, A.last[ia] - g1, A.gen.size(), B.gen.size(), eq ? "IDENTICAL" : "DIFFERENT");
+        if (!eq) {
+            std::size_t k = 0;
+            while (k < A.gen.size() && k < B.gen.size() && A.gen[k] == B.gen[k]) ++k;
+            std::printf("   first difference at generated token %zu\n", k);
+        }
+    }
+    std::printf("PREFIX summary: %d of %zu turns identical\n", same, rows[0].size());
+    return 0;
+}
+
+// ---- prof: phase profile of plain N = 1 window passes at a given depth ---------------------------------------------------------------------------------------
+int run_prof(Ctx& c) {
+    const Args& a = c.a;
+    const std::vector<int> lens = split_ints(a.lens);
+    int maxlen = 0;
+    for (int l : lens) maxlen = std::max(maxlen, l);
+    std::string err;
+    if (!open_all(c, a.ctx > 0 ? a.ctx : maxlen + a.n + 16, false, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    engine::Engine& e = *c.eng;
+    for (int L : lens) {
+        std::vector<std::int32_t> prompt = build_prompt(c, L, 0, kQuestion, err);
+        if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        e.reset();
+        std::int32_t next = -1;
+        e.prefill(prompt.data(), L, &next);
+        // warm the expert cache with a few tokens, then profile
+        std::map<int, double> sum;
+        std::map<int, long> cnt;
+        double span = 0, wall = 0, stamps[8] = {};
+        int prof_tokens = 0;
+        const int warm = 64;
+        for (int i = 0; i < a.n + warm; ++i) {
+            std::int32_t am = -1;
+            const double t0 = now_s();
+            e.eval_window(&next, 1, e.n_past(), &am);
+            const double dt = now_s() - t0;
+            next = am;
+            if (i < warm) continue;
+            wall += dt;
+            ++prof_tokens;
+            for (int k = 0; k < 8; ++k) stamps[k] += e.stats().stamp_us_last_eval[k];
+            for (const auto& pr : e.stats().phase_us_last_eval) {
+                if (pr.first >= maavo_pk::W_MARK0) continue;
+                sum[pr.first] += pr.second;
+                cnt[pr.first] += 1;
+                span += pr.second;
+            }
+        }
+        std::printf("PROF depth %d: %d tokens, wall %.3f ms/token (%.1f tok/s), sum of phases %.1f us/token\n", L, prof_tokens, 1000.0 * wall / prof_tokens, prof_tokens / wall, span / prof_tokens);
+        std::vector<std::pair<double, int>> order;
+        for (const auto& kv : sum) order.push_back({kv.second, kv.first});
+        std::sort(order.rbegin(), order.rend());
+        for (const auto& o : order) std::printf("  %-34s %9.1f us/token  x%.2f  %.2f us each\n", maavo_pk::phase_name_w(o.second), o.first / prof_tokens, double(cnt[o.second]) / prof_tokens, o.first / cnt[o.second]);
+        if (stamps[1] > 0 || stamps[7] > 0) {   // in-kernel stamps of a -DM37_STAMP build (WG 0, last stamped layer), us after stamp 0
+            std::printf("  in-kernel stamps (WG 0, us after stamp 0, mean):");
+            for (int k = 1; k < 8; ++k) std::printf(" %.2f", stamps[k] / prof_tokens);
+            std::printf("\n");
+        }
+        print_cache(e, "prof");
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
+// ---- kvstat: how well would per-row int8 round-trip the K / V rows of a real prompt? (F16 engine, host simulation of the quantizer) -----------------------------------
+int run_kvstat(Ctx& c) {
+    const Args& a = c.a;
+    const int L = split_ints(a.lens).front();
+    std::string err;
+    if (!open_all(c, L + 64, false, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    engine::Engine& e = *c.eng;
+    std::vector<std::int32_t> prompt = build_prompt(c, L, a.text_off, kQuestion, err);
+    if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    e.reset();
+    e.prefill(prompt.data(), L, nullptr);
+    for (const auto& t : e.state_snapshot()) {
+        if (t.name != "K" && t.name != "V") continue;
+        const std::size_t rows = t.data.size() / 256;   // (position, group) rows of 256 values
+        double e2 = 0, r2 = 0, ratio_sum = 0, e32 = 0, e64 = 0;
+        std::vector<double> ratio;
+        for (std::size_t r = 0; r < rows; ++r) {
+            const float* x = t.data.data() + r * 256;
+            float amax = 0;
+            double ss = 0;
+            for (int i = 0; i < 256; ++i) { amax = std::max(amax, std::fabs(x[i])); ss += double(x[i]) * x[i]; }
+            const float sc = amax / 127.f;
+            double es = 0;
+            for (int i = 0; i < 256; ++i) { const float q = sc > 0 ? std::nearbyint(x[i] / sc) : 0.f; const double d = x[i] - q * sc; es += d * d; }
+            e2 += es; r2 += ss;
+            for (int bs = 32; bs <= 64; bs *= 2)
+                for (int b0 = 0; b0 < 256; b0 += bs) {
+                    float am = 0;
+                    for (int i = b0; i < b0 + bs; ++i) am = std::max(am, std::fabs(x[i]));
+                    const float sc2 = am / 127.f;
+                    double er = 0;
+                    for (int i = b0; i < b0 + bs; ++i) { const float q = sc2 > 0 ? std::nearbyint(x[i] / sc2) : 0.f; const double d = x[i] - q * sc2; er += d * d; }
+                    (bs == 32 ? e32 : e64) += er;
+                }
+            ratio.push_back(amax / (std::sqrt(ss / 256) + 1e-30));
+        }
+        std::sort(ratio.begin(), ratio.end());
+        std::printf("KVSTAT layer %2d %s: int8 round-trip rel L2: one scale per 256 %.3e, per 64 %.3e, per 32 %.3e; amax/rms per row: median %.2f p99 %.2f max %.2f (%zu rows)\n", t.layer, t.name.c_str(), std::sqrt(e2 / r2), std::sqrt(e64 / r2), std::sqrt(e32 / r2), ratio[ratio.size() / 2],
+                    ratio[ratio.size() * 99 / 100], ratio.back(), rows);
+    }
+    return 0;
+}
+
+}   // namespace
+
+int main(int argc, char** argv) {
+    Ctx c;
+    if (!parse(argc, argv, c.a)) {
+        std::fprintf(stderr, "usage: maavo-long --model GGUF --mode depth|needle|dump|cmp|prefix [options]\n");
+        return 2;
+    }
+    if (c.a.mode == "depth") return run_depth(c);
+    if (c.a.mode == "needle") return run_needle(c);
+    if (c.a.mode == "kvstat") return run_kvstat(c);
+    if (c.a.mode == "prof") return run_prof(c);
+    if (c.a.mode == "dump") return run_dump(c);
+    if (c.a.mode == "cmp") return run_cmp(c);
+    if (c.a.mode == "prefix") return run_prefix(c);
+    std::fprintf(stderr, "unknown mode %s\n", c.a.mode.c_str());
+    return 2;
+}

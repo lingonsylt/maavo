@@ -1,0 +1,178 @@
+// Expert cache and miss lane (M4.1) on the real UD-IQ2_XXS model, which also fits all-resident in VRAM:
+//  * cache_miss_lane_bit_exact: a deliberately tiny cache (6 slots per layer, no profile: the slots start empty and churn on every token, so most
+//    selections are zero-copy misses and the policy thread keeps promoting / demoting / reusing slots while the kernel runs) must produce logits that are
+//    bit-identical to the all-resident engine: 24 greedy single-token passes and one 4-token window pass, in policy-thread mode and in manual mode.
+//  * cache_spec_exact: speculative decoding on the tiny cache equals plain greedy decoding on the same cache.
+// Skips with a reason when the model file is missing.
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <vector>
+
+#include "core/gguf/gguf.h"
+#include "core/tokenizer/chat_template.h"
+#include "core/tokenizer/tokenizer.h"
+#include "engine/engine.h"
+#include "engine/spec.h"
+#include "test_framework.h"
+
+namespace fs = std::filesystem;
+using namespace maavo;
+
+namespace {
+std::string find_iq2_model() {
+    if (const char* e = std::getenv("MAAVO_IQ2_MODEL")) return e;
+    const char* home = std::getenv("HOME");
+    if (!home) return {};
+    const fs::path c = fs::path(home) / "ai/models/gguf/unsloth-qwen4/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf";
+    std::error_code ec;
+    return fs::exists(c, ec) ? c.string() : std::string();
+}
+
+const std::vector<std::int32_t> kPrompt = {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 814, 20139, 1204, 264,
+                                           5010, 1898, 13325, 264, 869, 11, 2583, 45776, 321, 799, 2526, 3010, 13, 248046, 198, 248045, 74455, 198, 248068};
+constexpr int kSteps = 24;
+
+struct Trace {
+    std::vector<std::int32_t> ids;   // greedy ids of the single-token passes, then the 4 argmax of the window pass
+    std::vector<float> logits;       // (kSteps + 4) x n_vocab
+};
+
+// teacher-forced prompt, kSteps greedy single-token passes with logits, one 4-token window pass with logits
+void run_trace(engine::Engine& e, Trace& t, bool manual) {
+    const std::size_t V = e.config().n_vocab;
+    e.reset();
+    t.ids.clear();
+    t.logits.assign((kSteps + 4) * V, 0.f);
+    auto sync = [&] { if (manual) e.cache_sync(); };
+    int pos = 0;
+    for (std::size_t i = 0; i + 1 < kPrompt.size(); ++i, ++pos) { e.eval(kPrompt[i], pos, nullptr, nullptr); sync(); }
+    std::int32_t tok = kPrompt.back();
+    for (int s = 0; s < kSteps; ++s, ++pos) {
+        std::int32_t am = -1;
+        e.eval(tok, pos, t.logits.data() + std::size_t(s) * V, &am);
+        sync();
+        t.ids.push_back(am);
+        tok = am;
+    }
+    const std::int32_t win[4] = {tok, 13, 198, 248046};
+    std::int32_t am4[4] = {-1, -1, -1, -1};
+    e.eval_window(win, 4, pos, am4, t.logits.data() + std::size_t(kSteps) * V);
+    sync();
+    for (int i = 0; i < 4; ++i) t.ids.push_back(am4[i]);
+}
+
+std::unique_ptr<engine::Engine> open_engine(const gguf::GgufFile& f, engine::ExpertMode m, int slots, bool thread, bool mtp, std::string& err) {
+    engine::EngineOptions eo;
+    eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
+    eo.max_ctx = 1024;
+    eo.verbose = false;
+    eo.exec = engine::ExecMode::Window;
+    eo.persistent_coop = true;
+    eo.experts = m;
+    eo.cache_slots = slots;
+    eo.cache_thread = thread;
+    eo.cache_dma = std::getenv("MAAVO_CACHE_DMA") != nullptr;   // A/B of the DMA-engine refills (known to be incoherent with the kernels' L2, see the report)
+    eo.cache_dma_quiesce = std::getenv("MAAVO_CACHE_DMA_QUIESCE") != nullptr;   // with MAAVO_CACHE_DMA: table writes only while no pass runs
+    eo.cache_audit = std::getenv("MAAVO_CACHE_AUDIT") != nullptr;               // table audit after every pass
+    eo.mtp = mtp;
+    eo.mtp_vocab = 8192;
+    eo.mtp_vocab_list = "config/draft_vocab_corpus.i32";
+    return engine::Engine::open(f, eo, err);
+}
+
+std::string slurp(const std::string& p) {
+    std::ifstream f(p);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    std::string t = ss.str();
+    while (!t.empty() && (t.back() == '\n' || t.back() == '\r')) t.pop_back();
+    return t;
+}
+} // namespace
+
+MAAVO_TEST(cache_miss_lane_bit_exact) {
+    const std::string path = find_iq2_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
+    std::string err;
+    auto file = gguf::GgufFile::open(path, err);
+    CHECK(file != nullptr);
+    Trace ref;
+    {
+        auto e = open_engine(*file, engine::ExpertMode::Vram, 0, true, false, err);
+        if (!e) { std::printf("SKIPPED or failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
+        CHECK(e->expert_mode() == engine::ExpertMode::Vram);
+        run_trace(*e, ref, false);
+    }
+    for (const int variant : {0, 1, 2}) {   // 0: policy thread, 1: manual policy, 2: policy thread with the MTP block loaded
+        const bool thread = variant != 1;
+        auto e = open_engine(*file, engine::ExpertMode::Cache, 6, thread, variant == 2, err);
+        if (!e) { std::printf("failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
+        CHECK(e->expert_mode() == engine::ExpertMode::Cache);
+        CHECK(e->stats().cache_slots == 6);
+        e->cache_reset_stats();
+        Trace t;
+        run_trace(*e, t, !thread);
+        e->cache_sync();
+        const engine::ExpertCacheStats cs = e->cache_stats();
+        std::size_t diff = 0, ids_diff = 0;
+        for (std::size_t i = 0; i < t.logits.size(); ++i) diff += std::memcmp(&t.logits[i], &ref.logits[i], 4) != 0;
+        for (std::size_t i = 0; i < t.ids.size(); ++i) ids_diff += t.ids[i] != ref.ids[i];
+        std::printf("tiny cache (6 slots/layer, policy %s%s): %llu selections, hit %.1f%%, %llu misses, %llu refills, %llu evictions, %llu table writes; %zu of %zu logits differ, %zu ids differ\n",
+                    thread ? "thread" : "manual", variant == 2 ? ", MTP loaded" : "", (unsigned long long)cs.selections, cs.selections ? 100.0 * double(cs.hits) / double(cs.selections) : 0.0, (unsigned long long)cs.misses,
+                    (unsigned long long)cs.refills, (unsigned long long)cs.evictions, (unsigned long long)cs.table_writes, diff, t.logits.size(), ids_diff);
+        CHECK(cs.misses > 1000);        // the miss lane really ran
+        CHECK(cs.zero_copy_bytes > 0);
+        CHECK(cs.refills > 10);         // slots churned while the kernels ran
+        CHECK(cs.table_writes > 10);
+        CHECK(diff == 0);
+        CHECK(ids_diff == 0);
+    }
+}
+
+MAAVO_TEST(cache_spec_exact) {
+    const std::string path = find_iq2_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
+    std::string err;
+    auto file = gguf::GgufFile::open(path, err);
+    CHECK(file != nullptr);
+    auto tk = tok::Tokenizer::from_gguf(*file, err);
+    CHECK(tk != nullptr);
+    auto e = open_engine(*file, engine::ExpertMode::Cache, 8, true, true, err);
+    if (!e) { std::printf("SKIPPED or failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
+    CHECK(e->mtp_enabled());
+    auto eog = [&](std::int32_t t) { return tk->is_eog(t); };
+    int bad = 0;
+    long rounds = 0;
+    for (const char* pf : {"bench/prompts/chat_1.txt", "bench/prompts/code_1.txt", "bench/prompts/math_1.txt"}) {
+        tok::ChatRequest req;
+        tok::ChatMessage m;
+        m.role = "user";
+        m.content = slurp(pf);
+        CHECK(!m.content.empty());
+        req.messages.push_back(m);
+        req.add_generation_prompt = true;
+        std::string text;
+        CHECK(tok::render_chat(req, text, err));
+        const std::vector<std::int32_t> ids = tk->encode(text, true, false);
+        const std::vector<std::int32_t> ref = engine::generate_plain(*e, ids, 96, eog);
+        CHECK(ref.size() >= 16);
+        for (int k : {2, 3, 0}) {
+            engine::SpecConfig sc;
+            if (k) sc.k = k; else sc.adaptive = true;
+            engine::SpecStats st;
+            const std::vector<std::int32_t> out = engine::generate_spec(*e, ids, 96, eog, sc, st);
+            rounds += st.rounds;
+            if (out != ref) { ++bad; std::printf("MISMATCH %s k=%d\n", pf, k); }
+        }
+    }
+    e->cache_sync();
+    const engine::ExpertCacheStats cs = e->cache_stats();
+    std::printf("cache + speculation: %ld rounds, %d mismatching runs; %llu selections, %llu misses, %llu refills\n", rounds, bad, (unsigned long long)cs.selections,
+                (unsigned long long)cs.misses, (unsigned long long)cs.refills);
+    CHECK(rounds > 50);
+    CHECK(bad == 0);
+}

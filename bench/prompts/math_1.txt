@@ -1,0 +1,1 @@
+Solve step by step: a train leaves city A at 9:00 travelling at 80 km/h. A second train leaves city B, 420 km away, at 10:00 travelling toward A at 100 km/h. At what time do they meet and how far from A?

@@ -1,0 +1,789 @@
+// (standard headers first: the HIP headers define __noinline__, which breaks <chrono> / <format> included after them)
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <exception>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "engine/prefill.h"
+
+#include "cpu/ref/layers.h"
+#include "engine/expert_cache.h"
+#include "gpu/device.h"
+#include "gpu/prefill_launch.h"
+
+namespace maavo::engine {
+
+using gpu::DeviceBuffer;
+using gpu::PfLauncher;
+using gpu::WType;
+using maavo::model::ModelConfig;
+
+namespace {
+
+constexpr int E = 2048, HC = 4, HD = 8192, NV = 32, CD = 8192, FF = 512;
+constexpr int kTop = 512;            // selected pooled blocks per token (idx_top_k / kpool)
+constexpr int kSelStride = 528;
+constexpr int kRouteKeep = 128;      // routing records reported to the cache policy: the last 128 prompt tokens
+constexpr int kHeadRows = 64;        // positions per head sub-chunk when logits of a range are requested
+
+std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) / a * a; }
+
+// Bump allocator over one device allocation; with base == nullptr it only measures.
+struct Arena {
+    std::uint8_t* base = nullptr;
+    std::size_t off = 0, peak = 0;
+    template <class T>
+    T* take(std::size_t n) {
+        T* r = reinterpret_cast<T*>(base ? base + off : nullptr);
+        off += align_up(n * sizeof(T), 256);
+        peak = std::max(peak, off);
+        return r;
+    }
+};
+
+const char* gu_name(gpu::MoeKind k) {
+    switch (k) {
+        case gpu::MoeKind::IQ4XS_Q4K: return "iq4_xs";
+        case gpu::MoeKind::Q5K_Q5K: return "q5_k";
+        case gpu::MoeKind::IQ2XXS_IQ2XS: return "iq2_xxs";
+        case gpu::MoeKind::IQ2XS_IQ2S: return "iq2_xs";
+        case gpu::MoeKind::IQ2S_IQ3XXS: return "iq2_s";
+        case gpu::MoeKind::IQ3XXS_IQ3S: return "iq3_xxs";
+        case gpu::MoeKind::IQ3S_IQ4XS: return "iq3_s";
+    }
+    return "";
+}
+const char* dn_name(gpu::MoeKind k) {
+    switch (k) {
+        case gpu::MoeKind::IQ4XS_Q4K: return "q4_k";
+        case gpu::MoeKind::Q5K_Q5K: return "q5_k";
+        case gpu::MoeKind::IQ2XXS_IQ2XS: return "iq2_xs";
+        case gpu::MoeKind::IQ2XS_IQ2S: return "iq2_s";
+        case gpu::MoeKind::IQ2S_IQ3XXS: return "iq3_xxs";
+        case gpu::MoeKind::IQ3XXS_IQ3S: return "iq3_s";
+        case gpu::MoeKind::IQ3S_IQ4XS: return "iq4_xs";
+    }
+    return "";
+}
+
+} // namespace
+
+struct Prefiller::Impl {
+    PrefillBinding b;
+    const ModelConfig& cfg;
+    int C;
+    bool prof;
+    hipStream_t st;
+    PfLauncher G{"prefill_gemm"}, O{"prefill_ops"};
+    float eps;
+    int n_layer;
+
+    DeviceBuffer scratch, stage_mem;
+    hipStream_t cst = nullptr;                // copy stream (staging)
+    hipEvent_t ev_copy[2] = {nullptr, nullptr}, ev_used[2] = {nullptr, nullptr};
+    int* h_stage_idx = nullptr;               // pinned [n_layer][256]
+    int* h_stage_list = nullptr;              // pinned [n_layer][256]: experts copied into the staging buffer, in staging order
+    const int *d_stage_idx = nullptr, *d_stage_list = nullptr;   // device-visible addresses of the two
+    float* d_H = nullptr;                     // device-visible address of h_H
+    std::uint8_t* d_eng = nullptr;           // device-visible address of h_eng
+    std::size_t stage_stride = 0;
+    bool stage_on = false;
+    int stage_blocks = 24;                    // grid of the staging copy kernel (MAAVO_PF_STAGE_BLOCKS)
+    bool score_w = true, topk2 = true;        // WMMA indexer scores, histogram top-k (MAAVO_PF_SCORE=fma, MAAVO_PF_TOPK=bit select the M6.1 kernels for A/B tests)
+    bool small_tiles = true;                  // 64-row GEMM tiles when 128-row tiles would fill fewer than 200 blocks (MAAVO_PF_SMALLTILE=0: off)
+    bool attn_w = true;                       // WMMA attention (MAAVO_PF_ATTN=fma selects the FMA kernel for A/B tests)
+    std::uint64_t n_staged = 0, n_zero_copy = 0;
+    int gather_threads = 16;                 // MAAVO_PF_GATHER_THREADS
+    const std::int32_t* nxt_tokens = nullptr;   // next chunk of the run (for touch_next), history of the run
+    int nxt_T = 0, nxt_pos0 = 0;
+    const std::vector<std::int32_t>* hist_ref = nullptr;
+    double touch_ms = 0;
+    double prep_ms = 0;                      // host time of the embedding / engram row gathers (chunk(), before the first launch)
+    std::size_t total = 0, stage_bytes = 0;
+    std::uint8_t* ext_mem = nullptr;           // defer_mem: the attached memory (scratch, then staging)
+    bool lending = false;
+    // common
+    float *H, *gate32, *z, *inj, *a32, *y, *hist_tmp, *conv_tmp, *emb_dev;
+    std::uint16_t *xn16, *lo16, *a16, *abf;
+    std::uint8_t* eng_dev;
+    int* route_log;                // [n_layer][kRouteKeep][8]
+    unsigned* bad;                 // [8]
+    unsigned long long* eptr;      // [256][3]
+    int* head_tok;                 // [kHeadRows]
+    int* stage_idx_dev;            // [n_layer][256]: staging slot of an expert of this layer, -1: read through the table
+    std::uint8_t* stage_buf = nullptr;   // 2 x stage_cap x stride bytes (separate allocation)
+    // union region views (PLE, GDN, QSA, MoE)
+    float *Eg, *key, *value, *Gp, *Nn;
+    std::uint16_t* Ebf;
+    float *qkvz, *ba, *u, *beta, *gdec, *os;
+    std::uint16_t* og16;
+    float *Qf, *Kp, *Vp, *Ik, *Iq, *Qn, *IQn, *scores;
+    std::uint16_t* O16;
+    int *sel, *nsel;
+    float *rlog, *wts, *sgate, *shg, *shu, *shout, *ypair;
+    int *ids, *counts, *offsets, *tile_e, *tile_r0, *tile_cnt, *ntiles, *pair_tok, *slot_pos;
+    std::uint16_t *h16, *shh16;
+    int score_stride = 0, max_tiles = 0;
+    // host staging (pinned)
+    float* h_H = nullptr;
+    std::uint8_t* h_eng = nullptr;
+    unsigned* h_bad = nullptr;
+    int* h_route = nullptr;
+    int* h_tok = nullptr;
+    float* h_logits = nullptr;
+    DeviceBuffer head_logits;
+    int head_rows = 0;
+    // profiling
+    std::vector<hipEvent_t> events;
+    std::vector<std::pair<std::string, int>> marks;
+    std::map<std::string, double> phase;
+    std::vector<std::string> phase_order;
+    std::uint64_t launches_at_start = 0;
+    std::function<void(int, int, int, const float*)> tap;
+    std::function<bool()> cancel;
+    std::function<void(int)> chunk_hook;   // M7.1
+    std::vector<float> tap_buf;
+
+    Impl(PrefillBinding bb, int chunk, bool profile) : b(std::move(bb)), cfg(*b.cfg), C(chunk), prof(profile), st(b.stream) {
+        eps = cfg.rms_eps;
+        if (const char* e = std::getenv("MAAVO_PF_ATTN")) attn_w = std::string(e) != "fma";
+        if (const char* e = std::getenv("MAAVO_PF_SCORE")) score_w = std::string(e) != "fma";
+        if (const char* e = std::getenv("MAAVO_PF_TOPK")) topk2 = std::string(e) != "bit";
+        if (const char* e = std::getenv("MAAVO_PF_SMALLTILE")) small_tiles = std::string(e) != "0";
+        if (const char* e = std::getenv("MAAVO_PF_STAGE_BLOCKS")) stage_blocks = std::max(1, std::atoi(e));
+        if (const char* e = std::getenv("MAAVO_PF_GATHER_THREADS")) gather_threads = std::max(1, std::atoi(e));
+        n_layer = static_cast<int>(b.layers.size());
+        if (C < 1 || C > 8192) throw std::runtime_error("prefill: chunk size " + std::to_string(C) + " outside 1..8192");
+        score_stride = b.max_ctx / 4 + 16;
+        max_tiles = C * 8 / 64 + 256;
+        int n_ple = 0;
+        for (const PfLayer& L : b.layers) {
+            n_ple += L.has_ple;
+            if (!L.gdn && L.kpool != 4) throw std::runtime_error("unsupported: batched prefill needs the indexer pooling ratio 4 (layer has " + std::to_string(L.kpool) + ")");
+        }
+        if (n_ple > 1) throw std::runtime_error("unsupported: batched prefill supports one PLE block (the model has " + std::to_string(n_ple) + ")");
+        Arena m;
+        layout(m);
+        total = align_up(m.peak, 256);
+        if (!b.defer_mem) {
+            scratch.alloc(total + 4096);
+            Arena a;
+            a.base = scratch.as<std::uint8_t>();
+            layout(a);
+            MAAVO_HIP(hipMemset(scratch.data(), 0, total));
+        }
+        MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_H), std::size_t(C) * HD * 4, hipHostMallocDefault));
+        MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_eng), std::size_t(C) * 16 * b.engram_row_bytes, hipHostMallocDefault));
+        {
+            void* p = nullptr;
+            MAAVO_HIP(hipHostGetDevicePointer(&p, h_H, 0));
+            d_H = static_cast<float*>(p);
+            MAAVO_HIP(hipHostGetDevicePointer(&p, h_eng, 0));
+            d_eng = static_cast<std::uint8_t*>(p);
+        }
+        MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_bad), 8 * 4, hipHostMallocDefault));
+        MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_route), std::size_t(n_layer) * kRouteKeep * 8 * 4, hipHostMallocDefault));
+        MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_tok), kHeadRows * 4, hipHostMallocDefault));
+        if (b.stage_cap > 0 && b.cache_rng) {
+            if (b.geom.size() < static_cast<std::size_t>(n_layer) || b.host_store.size() < static_cast<std::size_t>(n_layer)) throw std::runtime_error("prefill: staging needs the expert store geometry of every layer");
+            stage_stride = b.geom[0].stride;
+            for (int il = 0; il < n_layer; ++il)
+                if (b.geom[il].stride != stage_stride) throw std::runtime_error("prefill: staging needs one expert record size for every layer");
+            stage_bytes = std::size_t(2) * b.stage_cap * stage_stride;
+            if (!b.defer_mem) {
+                stage_mem.alloc(stage_bytes + 4096);
+                stage_buf = stage_mem.as<std::uint8_t>();
+            }
+            {   // lowest priority: the staging copy is PCIe bound and must not take CUs from the compute kernels of the main stream
+                int lo_prio = 0, hi_prio = 0;
+                MAAVO_HIP(hipDeviceGetStreamPriorityRange(&lo_prio, &hi_prio));
+                MAAVO_HIP(hipStreamCreateWithPriority(&cst, hipStreamNonBlocking, lo_prio));
+            }
+            for (int k = 0; k < 2; ++k) {
+                MAAVO_HIP(hipEventCreateWithFlags(&ev_copy[k], hipEventDisableTiming));
+                MAAVO_HIP(hipEventCreateWithFlags(&ev_used[k], hipEventDisableTiming));
+            }
+            MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_stage_idx), std::size_t(n_layer) * 256 * 4, hipHostMallocDefault));
+            MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_stage_list), std::size_t(n_layer) * 256 * 4, hipHostMallocDefault));
+            if (b.host_dev.size() < static_cast<std::size_t>(n_layer)) throw std::runtime_error("prefill: staging needs the device-visible address of every layer's expert store");
+            void* p = nullptr;
+            MAAVO_HIP(hipHostGetDevicePointer(&p, h_stage_idx, 0));
+            d_stage_idx = static_cast<const int*>(p);
+            MAAVO_HIP(hipHostGetDevicePointer(&p, h_stage_list, 0));
+            d_stage_list = static_cast<const int*>(p);
+            stage_on = true;
+        }
+    }
+    ~Impl() {
+        (void)hipStreamSynchronize(st);
+        if (cst) (void)hipStreamSynchronize(cst);
+        for (hipEvent_t e : events) (void)hipEventDestroy(e);
+        for (int k = 0; k < 2; ++k) { if (ev_copy[k]) (void)hipEventDestroy(ev_copy[k]); if (ev_used[k]) (void)hipEventDestroy(ev_used[k]); }
+        if (cst) (void)hipStreamDestroy(cst);
+        if (h_stage_idx) (void)hipHostFree(h_stage_idx);
+        if (h_stage_list) (void)hipHostFree(h_stage_list);
+        if (h_H) (void)hipHostFree(h_H);
+        if (h_eng) (void)hipHostFree(h_eng);
+        if (h_bad) (void)hipHostFree(h_bad);
+        if (h_route) (void)hipHostFree(h_route);
+        if (h_tok) (void)hipHostFree(h_tok);
+        if (h_logits) (void)hipHostFree(h_logits);
+    }
+
+    // ---- memory layout (spec section 5) --------------------------------------------------------------------------------------------------------------
+    void layout(Arena& m) {
+        const std::size_t T = C;
+        H = m.take<float>(T * HD);
+        xn16 = m.take<std::uint16_t>(T * HD);
+        gate32 = m.take<float>(T * HD);
+        z = m.take<float>(T * 272);
+        lo16 = m.take<std::uint16_t>(T * 256);
+        inj = m.take<float>(T * 4);
+        a32 = m.take<float>(T * E);
+        a16 = m.take<std::uint16_t>(T * E);
+        abf = m.take<std::uint16_t>(T * E);
+        y = m.take<float>(T * E);
+        hist_tmp = m.take<float>(9 * HD);
+        conv_tmp = m.take<float>(std::size_t(CD) * 3);
+        emb_dev = b.mtp_hprev ? m.take<float>(T * E) : nullptr;
+        eng_dev = m.take<std::uint8_t>(T * 16 * 72);
+        route_log = m.take<int>(std::size_t(n_layer) * kRouteKeep * 8);
+        bad = m.take<unsigned>(8);
+        eptr = m.take<unsigned long long>(256 * 3);
+        head_tok = m.take<int>(kHeadRows);
+        stage_idx_dev = m.take<int>(std::size_t(n_layer) * 256);
+        const std::size_t mark = m.off;
+        std::size_t peak = 0;
+        auto fin = [&] { peak = std::max(peak, m.off); m.off = mark; };
+        {   // PLE
+            Eg = m.take<float>(T * E);
+            Ebf = m.take<std::uint16_t>(T * E);
+            key = m.take<float>(T * HD);
+            value = m.take<float>(T * E);
+            Gp = m.take<float>(T * HD);
+            Nn = m.take<float>(T * HD);
+            fin();
+        }
+        {   // GDN
+            qkvz = m.take<float>(T * 12288);
+            ba = m.take<float>(T * 64);
+            u = m.take<float>(T * CD);
+            beta = m.take<float>(T * NV);
+            gdec = m.take<float>(T * NV);
+            os = m.take<float>(T * 4096);
+            og16 = m.take<std::uint16_t>(T * 4096);
+            fin();
+        }
+        {   // QSA
+            Qf = m.take<float>(T * 8192);
+            Kp = m.take<float>(T * 512);
+            Vp = m.take<float>(T * 512);
+            Ik = m.take<float>(T * 128);
+            Iq = m.take<float>(T * 512);
+            Qn = m.take<float>(T * 4096);
+            IQn = m.take<float>(T * 512);
+            scores = m.take<float>(T * score_stride);
+            sel = m.take<int>(T * kSelStride);
+            nsel = m.take<int>(T);
+            O16 = m.take<std::uint16_t>(T * 4096);
+            fin();
+        }
+        {   // MoE
+            rlog = m.take<float>(T * 256);
+            ids = m.take<int>(T * 8);
+            wts = m.take<float>(T * 8);
+            sgate = m.take<float>(T);
+            counts = m.take<int>(256);
+            offsets = m.take<int>(257);
+            tile_e = m.take<int>(max_tiles);
+            tile_r0 = m.take<int>(max_tiles);
+            tile_cnt = m.take<int>(max_tiles);
+            ntiles = m.take<int>(1);
+            pair_tok = m.take<int>(T * 8);
+            slot_pos = m.take<int>(T * 8);
+            h16 = m.take<std::uint16_t>(T * 8 * FF);
+            ypair = m.take<float>(T * 8 * E);
+            shg = m.take<float>(T * FF);
+            shu = m.take<float>(T * FF);
+            shh16 = m.take<std::uint16_t>(T * FF);
+            shout = m.take<float>(T * E);
+            fin();
+        }
+        m.off = mark + align_up(peak - mark, 256);
+        m.peak = std::max(m.peak, m.off);
+    }
+
+    // ---- profiling -------------------------------------------------------------------------------------------------------------------------------------
+    void tick(const char* label) {
+        if (!prof) return;
+        const std::size_t i = marks.size();
+        if (i >= events.size()) { hipEvent_t e; MAAVO_HIP(hipEventCreate(&e)); events.push_back(e); }
+        MAAVO_HIP(hipEventRecord(events[i], st));
+        marks.emplace_back(label, 0);
+    }
+    void collect() {
+        if (!prof || marks.size() < 2) { marks.clear(); return; }
+        for (std::size_t i = 1; i < marks.size(); ++i) {
+            float ms = 0;
+            MAAVO_HIP(hipEventElapsedTime(&ms, events[i - 1], events[i]));
+            auto it = phase.find(marks[i].first);
+            if (it == phase.end()) { phase_order.push_back(marks[i].first); phase[marks[i].first] = 0; }
+            phase[marks[i].first] += ms;
+        }
+        marks.clear();
+    }
+
+    // ---- building blocks ---------------------------------------------------------------------------------------------------------------------------------
+    template <class... A>
+    void lo(const char* k, dim3 grid, unsigned block, A... a) { O.launch(k, grid, block, st, a...); }
+
+    // C[T][l.rows] = A[T][l.cols] x W^T
+    void gemm(const PfLin& l, const void* A, int lda, int M, float* Cm, int ldc) {
+        switch (l.kind) {
+            case PfLin::Quant: {
+                const bool small = small_tiles && ((M + 127) / 128) * ((l.rows + 127) / 128) < 200;
+                const std::string k = std::string("pf_gemm_") + gpu::wtype_info(l.wt).name + (small ? "_s" : "");
+                G.launch(k.c_str(), dim3((M + (small ? 63 : 127)) / (small ? 64 : 128), (l.rows + 127) / 128), 256, st, A, lda, l.w, M, l.rows, l.cols, Cm, ldc);
+                break;
+            }
+            case PfLin::BF16: {
+                const bool small = small_tiles && ((M + 127) / 128) * ((l.rows + 127) / 128) < 200;
+                G.launch(small ? "pf_gemm_bf16_s" : "pf_gemm_bf16", dim3((M + (small ? 63 : 127)) / (small ? 64 : 128), (l.rows + 127) / 128), 256, st, A, lda, l.w, M, l.rows, l.cols, Cm, ldc);
+                break;
+            }
+            case PfLin::F32:
+                if (lda != l.cols) throw std::logic_error("prefill: F32 GEMM needs a dense A");
+                G.launch("pf_sgemm_f32", dim3((M + 63) / 64, (l.rows + 63) / 64), 256, st, A, l.w, M, l.rows, l.cols, Cm, ldc);
+                break;
+        }
+    }
+
+    // a = hyper-connection mix of the rows Hs[T][8192]; inj [T][4] when the down projection has inject rows. abf may be null.
+    void hc_mix(const PfHc& w, const float* Hs, int T, std::uint16_t* a16_, std::uint16_t* abf_) {
+        lo("pf_hc_norm", dim3((T * HC + 7) / 8), 256, Hs, w.norm, xn16, eps, T * HC);
+        tick("hc norm");
+        gemm(w.down, xn16, HD, T, z, w.down.rows);
+        tick("hc down gemm");
+        lo("pf_hc_lo", dim3(T), 256, static_cast<const float*>(z), w.down.rows, w.down.rows, lo16, inj);
+        gemm(w.up, lo16, 256, T, gate32, HD);
+        tick("hc up gemm");
+        lo("pf_hc_mix", dim3(T), 256, Hs, w.norm, static_cast<const float*>(gate32), eps, a32, a16_, abf_);
+        tick("hc mix out");
+    }
+
+    int slot(long p) const { return b.ring == 1 ? 0 : static_cast<int>(((p % b.ring) + b.ring) % b.ring); }
+
+    void ple_layer(const PfLayer& L, int T, int pos0) {
+        const std::size_t hist_slot = std::size_t(9) * HD;
+        float* hin = b.ple_hist + slot(pos0 - 1) * hist_slot;
+        float* hout = b.ple_hist + slot(pos0 + T - 1) * hist_slot;
+        MAAVO_HIP(hipMemcpyAsync(hist_tmp, hin, hist_slot * 4, hipMemcpyDeviceToDevice, st));
+        lo("pf_engram_deq", dim3(T * 8), 256, static_cast<const std::uint8_t*>(eng_dev), static_cast<int>(b.engram_row_bytes), Eg, Ebf);
+        gemm(L.ple_key, Ebf, E, T, key, HD);
+        gemm(L.ple_value, Ebf, E, T, value, E);
+        lo("pf_ple_gate", dim3(T * HC), 256, static_cast<const float*>(key), static_cast<const float*>(value), static_cast<const float*>(H), L.ple_nk, L.ple_nq, L.ple_nc, eps, Gp, Nn);
+        lo("pf_ple_conv", dim3(HD / 256, T), 256, H, static_cast<const float*>(Gp), static_cast<const float*>(Nn), static_cast<const float*>(hist_tmp), L.ple_conv);
+        lo("pf_ple_hist", dim3(HD / 256, 9), 256, static_cast<const float*>(Nn), static_cast<const float*>(hist_tmp), hout, T);
+        tick("ple");
+    }
+
+    void gdn_layer(const PfLayer& L, int T, int pos0) {
+        const std::size_t sS = std::size_t(NV) * 128 * 128, sC = std::size_t(CD) * 3;
+        float* S_in = L.gdn_S + slot(pos0 - 1) * sS;
+        float* S_out = L.gdn_S + slot(pos0 + T - 1) * sS;
+        float* c_in = L.gdn_conv + slot(pos0 - 1) * sC;
+        float* c_out = L.gdn_conv + slot(pos0 + T - 1) * sC;
+        gemm(L.qkvz, a16, E, T, qkvz, 12288);
+        gemm(L.beta_alpha, a16, E, T, ba, 64);
+        tick("gdn gemm in");
+        MAAVO_HIP(hipMemcpyAsync(conv_tmp, c_in, sC * 4, hipMemcpyDeviceToDevice, st));
+        lo("pf_gdn_conv", dim3(CD / 256, T), 256, static_cast<const float*>(qkvz), L.conv1d, static_cast<const float*>(conv_tmp), c_out, u, static_cast<const float*>(ba), L.dt, L.A,
+           beta, gdec, T);
+        lo("pf_gdn_norm", dim3(T * 32), 128, u, eps);
+        tick("gdn conv+norm");
+        lo("pf_gdn_scan", dim3(64), 128, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), static_cast<const float*>(S_in), S_out, os, T);
+        tick("gdn scan");
+        lo("pf_gdn_out", dim3(T * 32), 128, static_cast<const float*>(os), static_cast<const float*>(qkvz), L.ssm_norm, eps, og16);
+        gemm(L.ssm_out, og16, 4096, T, y, E);
+        tick("gdn gemm out");
+    }
+
+    void qsa_layer(const PfLayer& L, int T, int pos0) {
+        const int nrot = static_cast<int>(cfg.n_rot);
+        gemm(L.q, a16, E, T, Qf, 8192);
+        gemm(L.k, a16, E, T, Kp, 512);
+        gemm(L.v, a16, E, T, Vp, 512);
+        gemm(L.idx_k, abf, E, T, Ik, 128);
+        gemm(L.idx_q, abf, E, T, Iq, 512);
+        tick("qsa gemm in");
+        lo("pf_qsa_prep", dim3(23, T), 256, static_cast<const float*>(Qf), static_cast<const float*>(Kp), static_cast<const float*>(Vp), static_cast<const float*>(Ik),
+           static_cast<const float*>(Iq), L.q_norm, L.k_norm, L.idx_q_norm, Qn, IQn, L.Kc, L.Vc, L.idxraw, pos0, b.theta_scale, nrot, eps, 0, L.Ks, L.Vs, static_cast<int>(b.kv_i8));
+        const int bl0 = pos0 / 4, bl1 = (pos0 + T) / 4;   // pooled blocks completed by this chunk
+        if (bl1 > bl0) lo("pf_qsa_pool", dim3(bl1 - bl0), 128, static_cast<const void*>(L.idxraw), L.pooled, L.idx_k_norm, bl0, b.theta_scale, nrot, eps);
+        tick("qsa prep+pool");
+        if ((pos0 + T) / 4 > kTop) {
+            const int nbmax = (pos0 + T) / 4;
+            if (score_w) lo("pf_qsa_score_w", dim3((nbmax + 127) / 128, (T + 15) / 16), 256, static_cast<const float*>(IQn), static_cast<const void*>(L.pooled), scores, score_stride, pos0, kTop, T);
+            else lo("pf_qsa_score", dim3((nbmax + 7) / 8, T), 256, static_cast<const float*>(IQn), static_cast<const void*>(L.pooled), scores, score_stride, pos0, kTop);
+        }
+        tick("qsa score");
+        lo(topk2 ? "pf_qsa_topk2" : "pf_qsa_topk", dim3(T), 1024, static_cast<const float*>(scores), score_stride, pos0, kTop, sel, kSelStride, nsel);
+        tick("qsa topk");
+        lo(attn_w ? "pf_qsa_attn_w" : "pf_qsa_attn", dim3(T, 2), 256, static_cast<const float*>(Qn), static_cast<const float*>(Qf), static_cast<const void*>(L.Kc), static_cast<const void*>(L.Vc),
+           static_cast<const int*>(sel), kSelStride, static_cast<const int*>(nsel), O16, pos0, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), static_cast<const void*>(L.Ks),
+           static_cast<const void*>(L.Vs), static_cast<int>(b.kv_i8));
+        tick("qsa attn");
+        gemm(L.o, O16, 4096, T, y, E);
+        tick("qsa gemm out");
+    }
+
+    // Copies the experts of layer il that are not resident in the VRAM slots (policy view now) into staging buffer il % 2 on the copy stream. The copy waits until the
+    // kernels of layer il - 2 (the previous users of that buffer) are done; the main stream waits for the copy before it resolves the layer's expert pointers.
+    bool staging_for(int T) const { return stage_on && b.cache && T >= 128; }
+    void prefetch(int il, int T) {
+        if (!staging_for(T) || il >= n_layer) return;
+        const int buf = il & 1;
+        MAAVO_HIP(hipStreamWaitEvent(cst, ev_used[buf], 0));
+        int* idx = h_stage_idx + std::size_t(il) * 256;
+        int* list = h_stage_list + std::size_t(il) * 256;
+        const ExpertGeom& g = b.geom[il];
+        int k = 0;
+        for (int e = 0; e < 256; ++e) {
+            if (b.cache->resident(il, e) || k >= b.stage_cap) {
+                idx[e] = -1;
+                if (!b.cache->resident(il, e)) ++n_zero_copy;
+                continue;
+            }
+            idx[e] = k;
+            list[k] = e;
+            ++k;
+        }
+        n_staged += k;
+        // shader copies on the copy stream (the staging buffers are lent expert cache slots: shader writes only, as for every slot refill)
+        if (k > 0)
+            O.launch("pf_stage_gather", dim3(stage_blocks), 256, cst, stage_buf + std::size_t(buf) * b.stage_cap * stage_stride, b.host_dev[il], static_cast<const int*>(d_stage_list + std::size_t(il) * 256),
+                     static_cast<unsigned long long>(stage_stride), static_cast<unsigned long long>(g.off[2] + g.len[2]), k);
+        O.launch("pf_copy_rows", dim3(1, 1), 256, cst, reinterpret_cast<std::uint8_t*>(stage_idx_dev + std::size_t(il) * 256), reinterpret_cast<const std::uint8_t*>(d_stage_idx + std::size_t(il) * 256),
+                 1024ull, 1024ull, 1024ull);
+        MAAVO_HIP(hipEventRecord(ev_copy[buf], cst));
+    }
+
+    void moe_layer(const PfLayer& L, int il, int T, int pos0, bool last_chunk) {
+        const int NP = T * 8;
+        gemm(L.router, a32, E, T, rlog, 256);
+        tick("moe router gemm");
+        lo("pf_route", dim3(T), 256, static_cast<const float*>(rlog), L.shexp_gate, static_cast<const float*>(a32), ids, wts, sgate);
+        {   // routing records: ids of the last <= 128 tokens of this chunk, ring-indexed by absolute position
+            const int m = std::min(T, kRouteKeep);
+            for (int p = pos0 + T - m; p < pos0 + T;) {
+                const int s = p % kRouteKeep, run = std::min(pos0 + T - p, kRouteKeep - s);
+                MAAVO_HIP(hipMemcpyAsync(route_log + (std::size_t(il) * kRouteKeep + s) * 8, ids + std::size_t(p - pos0) * 8, std::size_t(run) * 8 * 4, hipMemcpyDeviceToDevice, st));
+                p += run;
+            }
+        }
+        (void)last_chunk;
+        tick("moe route");
+        MAAVO_HIP(hipMemsetAsync(counts, 0, 256 * 4, st));
+        lo("pf_sort_count", dim3((NP + 255) / 256), 256, static_cast<const int*>(ids), NP, counts);
+        lo("pf_sort_prefix", dim3(1), 256, static_cast<const int*>(counts), offsets, tile_e, tile_r0, tile_cnt, ntiles);
+        lo("pf_sort_scatter", dim3(256), 256, static_cast<const int*>(ids), NP, static_cast<const int*>(offsets), pair_tok, slot_pos);
+        const bool staged = staging_for(T);
+        if (staged) MAAVO_HIP(hipStreamWaitEvent(st, ev_copy[il & 1], 0));
+        const ExpertGeom* gm = b.geom.empty() ? nullptr : &b.geom[il];
+        lo("pf_resolve", dim3(1), 256, L.experts, b.cache_rng ? static_cast<const std::uint8_t*>(b.cache_rng) + std::size_t(il) * 64 : nullptr, il,
+           staged ? static_cast<const int*>(stage_idx_dev + std::size_t(il) * 256) : nullptr,
+           static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(stage_buf) + (std::size_t(il & 1) * b.stage_cap) * stage_stride), static_cast<unsigned long long>(stage_stride),
+           static_cast<unsigned>(gm ? gm->off[0] : 0), static_cast<unsigned>(gm ? gm->off[1] : 0), static_cast<unsigned>(gm ? gm->off[2] : 0), eptr, bad);
+        tick("moe route+sort");
+        const std::string kgu = std::string("pf_moe_gu_") + gu_name(L.moe_kind), kdn = std::string("pf_moe_dn_") + dn_name(L.moe_kind);
+        G.launch(kgu.c_str(), dim3(max_tiles, FF / 64), 256, st, static_cast<const void*>(a16), static_cast<const int*>(pair_tok), static_cast<const int*>(tile_e),
+                 static_cast<const int*>(tile_r0), static_cast<const int*>(tile_cnt), static_cast<const int*>(ntiles), static_cast<const unsigned long long*>(eptr), h16);
+        tick("moe gate/up");
+        G.launch(kdn.c_str(), dim3(max_tiles, E / 128), 256, st, static_cast<const void*>(h16), static_cast<const int*>(tile_e), static_cast<const int*>(tile_r0),
+                 static_cast<const int*>(tile_cnt), static_cast<const int*>(ntiles), static_cast<const unsigned long long*>(eptr), ypair);
+        tick("moe down");
+        if (staged) MAAVO_HIP(hipEventRecord(ev_used[il & 1], st));
+        gemm(L.sh_gate, a16, E, T, shg, FF);
+        gemm(L.sh_up, a16, E, T, shu, FF);
+        lo("pf_swiglu", dim3((T * FF + 255) / 256), 256, static_cast<const float*>(shg), static_cast<const float*>(shu), shh16, T * FF);
+        gemm(L.sh_down, shh16, FF, T, shout, E);
+        tick("moe shared gemms");
+        lo("pf_moe_combine", dim3(T), 256, static_cast<const float*>(ypair), static_cast<const int*>(slot_pos), static_cast<const float*>(wts), static_cast<const float*>(shout),
+           static_cast<const float*>(sgate), y);
+        tick("moe combine");
+    }
+
+    void layer(int il, int T, int pos0, bool last_chunk) {
+        const PfLayer& L = b.layers[il];
+        if (il == 0) prefetch(0, T);
+        prefetch(il + 1, T);
+        if (L.has_ple) ple_layer(L, T, pos0);
+        hc_mix(L.hc_attn, H, T, a16, abf);
+        if (L.gdn) gdn_layer(L, T, pos0);
+        else qsa_layer(L, T, pos0);
+        lo("pf_combine", dim3(T), 256, H, static_cast<const float*>(y), static_cast<const float*>(inj));
+        hc_mix(L.hc_ffn, H, T, a16, abf);
+        moe_layer(L, il, T, pos0, last_chunk);
+        lo("pf_combine", dim3(T), 256, H, static_cast<const float*>(y), static_cast<const float*>(inj));
+        tick("combine");
+        if (tap) {
+            tap_buf.resize(std::size_t(T) * HD);
+            MAAVO_HIP(hipMemcpyAsync(tap_buf.data(), H, tap_buf.size() * 4, hipMemcpyDeviceToHost, st));
+            MAAVO_HIP(hipStreamSynchronize(st));
+            tap(il, T, pos0, tap_buf.data());
+        }
+    }
+
+    // Head on `R` rows of the residual starting at Hrow: logits [R][n_vocab] in head_logits, argmax per row in head_tok.
+    void head(const float* Hrow, int R) {
+        hc_mix(b.head_hc, Hrow, R, a16, nullptr);
+        gemm(b.output, a16, E, R, head_logits.as<float>(), static_cast<int>(cfg.n_vocab));
+        lo("pf_argmax_rows", dim3(R), 1024, static_cast<const float*>(head_logits.as<float>()), static_cast<int>(cfg.n_vocab), head_tok);
+        tick("head");
+    }
+
+    void ensure_head(int rows) {
+        if (head_rows >= rows) return;
+        head_logits.alloc(std::size_t(rows) * cfg.n_vocab * 4);
+        head_rows = rows;
+        if (rows > 1 && !h_logits) MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_logits), std::size_t(kHeadRows) * cfg.n_vocab * 4, hipHostMallocDefault));
+    }
+
+    // MTP block 40 cache fill for the chunk (after the head: H is free once pf_mtp_prep has read it): X = [enorm(emb) | hnorm(h_{t-1})] -> eh_proj -> H0 (written into H) ->
+    // attention-side hyper-connection mix -> K, V, raw indexer key projections -> cache rows and pooled keys.
+    void mtp_fill(int T, int pos0) {
+        const PfLayer& L = b.mtp_layer;
+        const int nrot = static_cast<int>(cfg.n_rot);
+        std::uint16_t* X = reinterpret_cast<std::uint16_t*>(gate32);
+        lo("pf_mtp_prep", dim3(T), 256, static_cast<const float*>(emb_dev), static_cast<const float*>(H), static_cast<const float*>(b.mtp_hprev), b.mtp_enorm, b.mtp_hnorm, eps, X);
+        MAAVO_HIP(hipMemcpyAsync(b.mtp_hprev, H + std::size_t(T - 1) * HD, HD * 4, hipMemcpyDeviceToDevice, st));
+        gemm(b.mtp_eh, X, 4096, T * 4, H, E);
+        hc_mix(L.hc_attn, H, T, a16, abf);
+        gemm(L.k, a16, E, T, Kp, 512);
+        gemm(L.v, a16, E, T, Vp, 512);
+        gemm(L.idx_k, abf, E, T, Ik, 128);
+        lo("pf_qsa_prep", dim3(23, T), 256, static_cast<const float*>(Qf), static_cast<const float*>(Kp), static_cast<const float*>(Vp), static_cast<const float*>(Ik),
+           static_cast<const float*>(Iq), L.q_norm, L.k_norm, L.idx_q_norm, Qn, IQn, L.Kc, L.Vc, L.idxraw, pos0, b.theta_scale, nrot, eps, 1, L.Ks, L.Vs, static_cast<int>(b.kv_i8));
+        const int bl0 = pos0 / 4, bl1 = (pos0 + T) / 4;
+        if (bl1 > bl0) lo("pf_qsa_pool", dim3(bl1 - bl0), 128, static_cast<const void*>(L.idxraw), L.pooled, L.idx_k_norm, bl0, b.theta_scale, nrot, eps);
+        tick("mtp cache fill");
+    }
+
+    // Runs f(i0, i1) over [0, n) split into contiguous ranges on up to gather_threads threads (n < min_n: on the calling thread). The first exception is rethrown after the join.
+    template <class F> void parallel_for(int n, int min_n, F&& f) {
+        const int nt = n < min_n ? 1 : std::min(gather_threads, n);
+        if (nt <= 1) { f(0, n); return; }
+        std::vector<std::thread> th;
+        std::vector<std::exception_ptr> ex(nt);
+        for (int t = 0; t < nt; ++t)
+            th.emplace_back([&, t] {
+                try { f(int(std::int64_t(n) * t / nt), int(std::int64_t(n) * (t + 1) / nt)); } catch (...) { ex[t] = std::current_exception(); }
+            });
+        for (auto& x : th) x.join();
+        for (auto& e : ex) if (e) std::rethrow_exception(e);
+    }
+    // Page-in of the engram rows of the next chunk (positions npos0 .. npos0 + nT - 1 of the run) while the GPU works.
+    void touch_next() {
+        if (!nxt_tokens || nxt_T <= 0 || !b.engram) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::atomic<std::uint64_t> sink{0};
+        parallel_for(nxt_T, 64, [&](int i0, int i1) {
+            std::uint64_t acc = 0;
+            for (int i = i0; i < i1; ++i) {
+                const int pos = nxt_pos0 + i;
+                auto tok_at = [&](int p) -> std::int32_t { return p < 0 ? -1 : p >= nxt_pos0 ? nxt_tokens[p - nxt_pos0] : hist_ref->at(p); };
+                std::int64_t rows[16];
+                cpu::ref::ple_rows(cfg, nxt_tokens[i], tok_at(pos - 1), tok_at(pos - 2), rows);
+                for (int hh = 0; hh < 16; ++hh)
+                    if (rows[hh] >= 0 && static_cast<std::uint64_t>(rows[hh]) < b.engram_rows) acc += b.engram[std::size_t(rows[hh]) * b.engram_row_bytes];
+                acc += b.tok_embd[std::size_t(nxt_tokens[i]) * b.embd_row_bytes];
+            }
+            sink += acc;
+        });
+        touch_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+
+    // ---- one chunk ----------------------------------------------------------------------------------------------------------------------------------------
+    void chunk(const std::int32_t* tokens, int T, int pos0, std::vector<std::int32_t>& history, bool last, std::int32_t* argmax_last, const PrefillLogits* want, int total_n,
+               int pos_first) {
+        history.resize(pos0);
+        history.insert(history.end(), tokens, tokens + T);
+        const auto tp0 = std::chrono::steady_clock::now();
+        // The engram table is an 11.5 GB file mapping that cannot stay in the page cache next to the pinned expert store (31 GB host RAM): a cold row is a 4 KiB random read, so the
+        // gather runs on several threads (deep I/O queue) and the rows of the next chunk are touched while the GPU works on this one.
+        auto gather = [&](int i0, int i1) {
+            for (int i = i0; i < i1; ++i) {
+                float* h = h_H + std::size_t(i) * HD;
+                b.embd_deq(b.tok_embd + std::size_t(tokens[i]) * b.embd_row_bytes, h, E);
+                for (int s = 1; s < HC; ++s) std::memcpy(h + s * E, h, sizeof(float) * E);
+                const int pos = pos0 + i;
+                std::int64_t rows[16];
+                const std::int32_t p1 = pos >= 1 ? history[pos - 1] : -1, p2 = pos >= 2 ? history[pos - 2] : -1;
+                cpu::ref::ple_rows(cfg, tokens[i], p1, p2, rows);
+                for (int hh = 0; hh < 16; ++hh) {
+                    if (rows[hh] < 0 || static_cast<std::uint64_t>(rows[hh]) >= b.engram_rows) throw std::runtime_error("engram row out of range");
+                    std::memcpy(h_eng + (std::size_t(i) * 16 + hh) * b.engram_row_bytes, b.engram + std::size_t(rows[hh]) * b.engram_row_bytes, b.engram_row_bytes);
+                }
+            }
+        };
+        parallel_for(T, 64, gather);
+        prep_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        // shader copies from the pinned staging into the scratch (which may be lent cache slots: no DMA write into memory kernels read)
+        lo("pf_copy_rows", dim3(32, T), 256, reinterpret_cast<std::uint8_t*>(H), reinterpret_cast<const std::uint8_t*>(d_H), std::size_t(HD) * 4, std::size_t(HD) * 4, std::size_t(HD) * 4);
+        if (b.mtp_hprev) lo("pf_copy_rows", dim3(8, T), 256, reinterpret_cast<std::uint8_t*>(emb_dev), reinterpret_cast<const std::uint8_t*>(d_H), std::size_t(E) * 4, std::size_t(E) * 4, std::size_t(HD) * 4);
+        lo("pf_copy_rows", dim3(4, T), 256, eng_dev, static_cast<const std::uint8_t*>(d_eng), std::size_t(16) * b.engram_row_bytes, std::size_t(16) * b.engram_row_bytes, std::size_t(16) * b.engram_row_bytes);
+        MAAVO_HIP(hipMemsetAsync(bad, 0, 8 * 4, st));
+        if (b.cache) b.cache->check();
+        ExpertCache::PassGuard pg(b.cache);
+        tick("start");
+        for (int il = 0; il < n_layer; ++il) layer(il, T, pos0, last);
+        touch_next();   // the GPU is busy with this chunk for most of a second: page in the next chunk's rows meanwhile
+        // logits of the requested range inside this chunk, then the argmax of the last position
+        const int lo_pos = want ? std::max(want->lo, pos0) : 0, hi_pos = want ? std::min(want->hi, pos0 + T) : 0;
+        const bool need_last = last && argmax_last;
+        struct Piece { int row0, rows; };
+        std::vector<Piece> pieces;
+        if (want && hi_pos > lo_pos)
+            for (int r = lo_pos; r < hi_pos; r += kHeadRows) pieces.push_back({r - pos0, std::min(kHeadRows, hi_pos - r)});
+        if (!pieces.empty() || need_last) {
+            ensure_head(pieces.empty() ? 1 : kHeadRows);
+        }
+        for (const Piece& pc : pieces) {
+            head(H + std::size_t(pc.row0) * HD, pc.rows);
+            MAAVO_HIP(hipMemcpyAsync(h_logits, head_logits.data(), std::size_t(pc.rows) * cfg.n_vocab * 4, hipMemcpyDeviceToHost, st));
+            MAAVO_HIP(hipStreamSynchronize(st));   // the callback reads h_logits before the next piece overwrites it
+            for (int r = 0; r < pc.rows; ++r) want->fn(pos0 + pc.row0 + r, h_logits + std::size_t(r) * cfg.n_vocab);
+            if (need_last && pos0 + pc.row0 + pc.rows == pos0 + T) {   // the last row of the chunk is the last row of this piece
+                MAAVO_HIP(hipMemcpyAsync(h_tok, head_tok, std::size_t(pc.rows) * 4, hipMemcpyDeviceToHost, st));
+                MAAVO_HIP(hipStreamSynchronize(st));
+                *argmax_last = h_tok[pc.rows - 1];
+            }
+        }
+        if (need_last && !(want && hi_pos == pos0 + T && hi_pos > lo_pos)) {
+            head(H + std::size_t(T - 1) * HD, 1);
+            MAAVO_HIP(hipMemcpyAsync(h_tok, head_tok, 4, hipMemcpyDeviceToHost, st));
+        }
+        if (b.mtp_hprev) mtp_fill(T, pos0);
+        MAAVO_HIP(hipMemcpyAsync(h_bad, bad, 8 * 4, hipMemcpyDeviceToHost, st));
+        if (last && b.cache) MAAVO_HIP(hipMemcpyAsync(h_route, route_log, std::size_t(n_layer) * kRouteKeep * 8 * 4, hipMemcpyDeviceToHost, st));
+        tick("end");
+        MAAVO_HIP(hipStreamSynchronize(st));
+        if (cst) MAAVO_HIP(hipStreamSynchronize(cst));
+        collect();
+        if (b.cache && h_bad[0]) {
+            char msg[160];
+            std::snprintf(msg, sizeof msg, "last: block %u expert %u %s pointer (batched prefill)", h_bad[1], h_bad[2], h_bad[3] == 0 ? "gate" : h_bad[3] == 1 ? "up" : "down");
+            b.cache->device_errors(h_bad[0], msg);
+        }
+        if (need_last && !(want && hi_pos == pos0 + T && hi_pos > lo_pos)) *argmax_last = h_tok[0];
+        if (last && b.cache) {   // routing records of the last min(total_n, 128) prompt tokens, in position order, layer by layer
+            const int n_rec = std::min(total_n, kRouteKeep);
+            std::vector<int> blk, rid;
+            blk.reserve(std::size_t(n_rec) * n_layer);
+            rid.reserve(std::size_t(n_rec) * n_layer * 8);
+            for (int p = pos_first + total_n - n_rec; p < pos_first + total_n; ++p)
+                for (int il = 0; il < n_layer; ++il) {
+                    blk.push_back(il);
+                    const int* r = h_route + (std::size_t(il) * kRouteKeep + p % kRouteKeep) * 8;
+                    rid.insert(rid.end(), r, r + 8);
+                }
+            pg.end(blk.data(), rid.data(), static_cast<int>(blk.size()));
+        } else {
+            pg.end(nullptr, nullptr, 0);
+        }
+    }
+};
+
+Prefiller::Prefiller(PrefillBinding b, int chunk, bool profile) : p_(std::make_unique<Impl>(std::move(b), chunk, profile)) {}
+Prefiller::~Prefiller() = default;
+std::size_t Prefiller::scratch_bytes() const { return p_->total; }
+std::size_t Prefiller::required_bytes() const { return p_->total + p_->stage_bytes; }
+void Prefiller::attach(void* mem, std::size_t bytes) {
+    Impl& I = *p_;
+    if (!I.b.defer_mem) throw std::logic_error("prefill: attach() on a prefiller that owns its memory");
+    if (bytes < I.total + I.stage_bytes) throw std::runtime_error("prefill: attached memory of " + std::to_string(bytes >> 20) + " MiB is smaller than the " + std::to_string((I.total + I.stage_bytes) >> 20) + " MiB needed");
+    I.ext_mem = static_cast<std::uint8_t*>(mem);
+    Arena a;
+    a.base = I.ext_mem;
+    I.layout(a);
+    if (I.stage_bytes) I.stage_buf = I.ext_mem + I.total;
+    I.lending = true;
+}
+void Prefiller::bind_cache(ExpertCache* c) { p_->b.cache = c; }
+void Prefiller::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
+void Prefiller::set_chunk_hook(std::function<void(int)> f) { p_->chunk_hook = std::move(f); }
+void Prefiller::set_tap(std::function<void(int, int, int, const float*)> f) { p_->tap = std::move(f); }
+
+void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std::int32_t>& history, std::int32_t* argmax_last, const PrefillLogits* want, PrefillStats& st) {
+    Impl& I = *p_;
+    if (n < 1) throw std::runtime_error("prefill: no tokens");
+    if (pos0 + n > I.b.max_ctx) throw std::runtime_error("prefill: positions up to " + std::to_string(pos0 + n - 1) + " exceed max_ctx " + std::to_string(I.b.max_ctx));
+    for (int i = 0; i < n; ++i)
+        if (tokens[i] < 0 || static_cast<std::uint32_t>(tokens[i]) >= I.cfg.n_vocab) throw std::runtime_error("prefill: token id outside the vocabulary");
+    const auto t0 = std::chrono::steady_clock::now();
+    I.n_staged = I.n_zero_copy = 0;
+    I.prep_ms = 0;
+    I.touch_ms = 0;
+    I.phase.clear();
+    I.phase_order.clear();
+    st = PrefillStats{};
+    st.scratch_bytes = I.total;
+    I.O.launches = 0;
+    I.G.launches = 0;
+    if (I.b.defer_mem && !I.lending) throw std::logic_error("prefill: memory not attached");
+    using Clock = std::chrono::steady_clock;
+    auto since = [](Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); };
+    struct LendGuard {   // returns the lent slots on every exit path (also an exception inside a chunk)
+        ExpertCache* c = nullptr;
+        double* ms = nullptr;
+        ~LendGuard() {
+            if (!c) return;
+            const auto t = Clock::now();
+            try { c->unlend(); } catch (...) {}
+            *ms = std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+        }
+    } guard;
+    if (I.lending) {   // M6.2: the scratch lives in lent expert cache slots
+        if (!I.b.cache) throw std::logic_error("prefill: lent memory needs the expert cache");
+        auto t = Clock::now();
+        I.b.cache->lend();
+        st.lend_ms = since(t);
+        st.lend_sync_ms = I.b.cache->last_lend_sync_ms();
+        guard.c = I.b.cache;
+        guard.ms = &st.unlend_ms;
+        t = Clock::now();
+        MAAVO_HIP(hipMemsetAsync(I.ext_mem, 0, I.total, I.st));
+        st.zero_ms = since(t);
+    }
+    for (int c0 = 0; c0 < n; c0 += I.C) {
+        if (I.cancel && I.cancel()) { st.cancelled = true; break; }
+        const int T = std::min(I.C, n - c0);
+        I.hist_ref = &history;
+        I.nxt_T = std::min(I.C, n - c0 - T);
+        I.nxt_tokens = I.nxt_T > 0 ? tokens + c0 + T : nullptr;
+        I.nxt_pos0 = pos0 + c0 + T;
+        I.chunk(tokens + c0, T, pos0 + c0, history, c0 + T >= n, argmax_last, want, n, pos0);
+        ++st.chunks;
+        st.tokens_done = c0 + T;
+        if (I.chunk_hook && c0 + T < n) I.chunk_hook(pos0 + c0 + T);   // the end of the run is handled by the caller
+    }
+    if (guard.c) { guard.c = nullptr; const auto t = Clock::now(); I.b.cache->unlend(); st.unlend_ms = since(t); }
+    st.launches = I.O.launches + I.G.launches;
+    st.staged_experts = I.n_staged;
+    st.zero_copy_experts = I.n_zero_copy;
+    st.prep_ms = I.prep_ms;
+    st.touch_ms = I.touch_ms;
+    for (const std::string& k : I.phase_order) st.phase_ms.emplace_back(k, I.phase[k]);
+    st.ms_total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+} // namespace maavo::engine

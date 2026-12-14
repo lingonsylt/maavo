@@ -1,0 +1,1 @@
+Write a Rust function that parses a semantic version string like "1.12.3-beta.2" into a struct and implements Ord for it. Explain how pre-release identifiers are compared.

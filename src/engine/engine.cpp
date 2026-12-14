@@ -1,0 +1,2492 @@
+#include "engine/engine.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+#include <thread>
+
+#include "core/quant/dequant.h"
+#include "cpu/ref/layers.h"
+#include "engine/prefill.h"
+#include "engine/sampler.h"
+#include "gpu/device.h"
+#include "gpu/vmm.h"
+#include "gpu/gemv.h"
+#include "gpu/module.h"
+#include "gpu/moe.h"
+#include "gpu/ops.h"
+#include "kernels/hip/persistent_params.h"
+#include "kernels/hip/window_params.h"
+#include "kernels/hip/mtp_params.h"
+
+namespace maavo::engine {
+
+namespace { constexpr int maavo_smp_max_wg = 64; }   // kMaxWg of kernels/hip/sampler_params.h
+
+using gpu::DeviceBuffer;
+using gpu::ExpertPtrsHost;
+using gpu::MoeKind;
+using gpu::WType;
+using model::ModelConfig;
+
+namespace {
+
+constexpr int E = 2048, HC = 4, HD = 8192, NV = 32, CD = 8192, FF = 512;
+
+// A linear map [cols -> rows] on the device.
+struct Lin {
+    enum Kind { Quant, F32, BF16 } kind = Quant;
+    WType wt = WType::Q8_0;
+    const void* w = nullptr;
+    int rows = 0, cols = 0;
+};
+struct HcW {
+    const float* norm = nullptr;
+    Lin down, up;
+};
+struct LayerW {
+    HcW hc_attn, hc_ffn;
+    bool gdn = false;
+    Lin qkvz, beta_alpha, ssm_out;
+    const float *conv1d = nullptr, *dt = nullptr, *A = nullptr, *ssm_norm = nullptr;
+    Lin q, k, v, o, idx_q, idx_k;
+    const float *q_norm = nullptr, *k_norm = nullptr, *idx_q_norm = nullptr, *idx_k_norm = nullptr;
+    Lin router, sh_gate, sh_up, sh_down;
+    const float* shexp_gate = nullptr;
+    MoeKind moe_kind = MoeKind::IQ4XS_Q4K;
+    const ExpertPtrsHost* experts = nullptr;   // device table [256]
+    bool has_ple = false;
+    Lin ple_key, ple_value;
+    const float *ple_nk = nullptr, *ple_nq = nullptr, *ple_nc = nullptr, *ple_conv = nullptr;
+    // state
+    float* gdn_S = nullptr;
+    float* gdn_conv = nullptr;
+    _Float16 *Kc = nullptr, *Vc = nullptr, *idxraw = nullptr, *pooled = nullptr;   // kv_int8: Kc / Vc are int8 [pos][512]
+    _Float16 *Ks = nullptr, *Vs = nullptr;                                          // kv_int8: F16 scales [pos][2]
+};
+
+std::string blk(int il, const char* s) { return "blk." + std::to_string(il) + "." + s; }
+
+std::size_t mem_available_kb() {
+    std::ifstream f("/proc/meminfo");
+    std::string k, unit;
+    std::size_t v;
+    while (f >> k >> v >> unit)
+        if (k == "MemAvailable:") return v;
+    return 0;
+}
+
+std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) / a * a; }
+
+struct Slot {
+    const void* src;
+    std::size_t bytes;
+    const void** dst;
+};
+
+} // namespace
+
+struct PrefixInfoState {
+    int lcp = 0, kept = 0;
+    const char* how = "none";
+    double restore_ms = 0, take_ms = 0, alloc_ms = 0;
+    long taken = 0, evicted = 0;
+};
+
+struct Engine::Impl {
+    const gguf::GgufFile* file = nullptr;
+    std::unique_ptr<gguf::GgufFile> mtp_gguf;   // M5.4: --mtp-file: source of the "blk.<n_layer>." tensors (kept open: tensors are mmap views)
+    ModelConfig cfg;
+    EngineOptions opt;
+    EngineStats st;
+    ExpertMode mode = ExpertMode::Vram;
+    DebugHook hook;
+    hipStream_t stream = nullptr;
+
+    std::unique_ptr<gpu::GemvKernels> gemv;
+    std::unique_ptr<gpu::MoeKernels> moe;
+    std::unique_ptr<gpu::OpsLauncher> ops;
+    std::uint64_t nl = 0;   // launches outside ops (GEMV, quantize, MoE)
+
+    // weights
+    std::vector<LayerW> layers;
+    HcW head_hc;
+    Lin output;
+    const gguf::TensorInfo* tok_embd = nullptr;
+    const gguf::TensorInfo* engram = nullptr;
+    quant::DequantFn embd_deq = nullptr, engram_deq = nullptr;
+    std::size_t embd_row_bytes = 0, engram_row_bytes = 0;
+    DeviceBuffer dense_arena, expert_vram, state, scratch, expert_tables;
+    std::vector<void*> pinned;           // hipHostMalloc'd expert buffers
+    // M4.1 expert cache (ExpertMode::Cache)
+    struct CacheGeom { ExpertGeom g; void* host_cpu = nullptr; const std::uint8_t* host_dev = nullptr; };
+    std::vector<CacheGeom> cgeom;        // per bound block: layout of the pinned expert-major store (one record per expert: gate | up | down)
+    gpu::VmmRegion slot_vmm;            // M7.2: the slot-major arena (2 MiB chunks, all mapped at open); its top chunks are also mapped into KV ranges (M7.4c)
+    std::size_t cache_pitch = 0;        // bytes of one slot row
+    int cache_lend = 0;                 // slots lent to the batched prefill
+    // M7.4c static KV mapping: per QSA layer six regions (K, V, Ks, Vs, idxraw, pooled), all mapped at open (see EngineOptions::kv_initial_positions). The arena is declared above kvr: the KV
+    // ranges alias its handles and are released first.
+    std::vector<gpu::VmmRegion> kvr;
+    std::vector<int> kv_layer;          // layer index of every kvr group
+    bool kv_grow = false;
+    int kv_pos = 0;                     // positions addressable in every region (handed over: dedicated, or aliased with its slot rows retired and the chunk zeroed)
+    int kv_cap_pos = 0;                 // positions the static mapping can address at most
+    std::vector<int> kv_nded;           // per region: leading chunks backed by dedicated physical memory
+    std::vector<int> kv_alias_first;    // sorted: the first position count at which each aliased chunk (in hand-over order) comes into use; alias a = arena chunk (A - 1 - a)
+    std::size_t kv_buf_bytes(int b, std::size_t n) const;
+    int kv_chunks_for(int b, int n) const;                  // chunks of buffer b needed for n positions
+    int kv_first_pos(int b, int c) const;                   // smallest n with kv_chunks_for(b, n) > c
+    std::unique_ptr<gpu::Module> zero_mod;
+    void dev_zero(void* p, std::size_t n);   // shader zero fill (n multiple of 16)
+    std::vector<std::size_t> kv_zeroed;      // per region: bytes already zeroed
+    void kv_map_dedicated(int target);       // allocate(): reserve done; map the first chunks of every region to its own physical memory
+    void kv_static_map();                    // open, after setup_cache(): extra dedicated chunks from the free VRAM, the rest aliased to the arena's top chunks
+    void kv_ensure(int npos);                // the range check before any kernel touches KV: makes positions [0, npos) addressable (logical growth)
+    void kv_grow_to(int target);
+    void kv_zero_active();                   // zero the addressable bytes that were not zeroed yet
+    void kv_shrink();                        // reset(): the KV above the initial positions is handed back and the retired slot rows return to the cache
+    void kv_update_stats();
+    int kv_alias_count(int n) const { return int(std::upper_bound(kv_alias_first.begin(), kv_alias_first.end(), n) - kv_alias_first.begin()); }
+    int kv_rows_for(int alias_chunks) const;                // slot rows that must be retired so that the top `alias_chunks` arena chunks lie entirely in retired rows
+    std::size_t kv_bytes_for(int target) const;
+    DeviceBuffer cache_rng;             // M4.1c: [n_bind] PCacheRng records (table pointer ranges), filled by the cache controller
+    std::unique_ptr<ExpertCache> cache;
+    int* h_route = nullptr;              // pinned [kWMax][kLogLayers][8]: routing log of the last window pass
+    std::vector<std::vector<float>> converted;
+    float* ple_hist = nullptr;
+    // M6.1 batched prefill
+    std::unique_ptr<Prefiller> pf;
+    Engine::PrefillInfo pf_info;
+    void setup_prefill();
+
+    // scratch (device)
+    float *H, *xn, *lo, *z, *gate, *a, *inj, *y, *Eg, *key, *value, *qkvz, *ba, *u, *beta, *gdec, *og, *Qf, *Kp, *Vp,
+        *Ik, *Iq, *Qn, *IQn, *scores, *O, *rlog, *wts, *moe_h, *moe_part, *moe_out, *shg, *shu, *shh, *shout, *logits,
+        *yffn;
+    int *sel, *nsel, *ids, *amax;
+    std::int8_t* xq;
+    void* xm;
+    std::uint8_t* eng_dev;
+    // pinned host staging
+    float* h_H = nullptr;
+    std::uint8_t* h_eng = nullptr;
+
+    std::vector<std::int32_t> history;
+    int n_past = 0;
+    float theta_scale = 0;
+
+    // ---- persistent decode kernel (M3.2) ------------------------------------------------------
+    std::unique_ptr<gpu::Module> pmod;
+    hipFunction_t pfn = nullptr;
+    DeviceBuffer pg_dev, pl_dev, ps_dev;
+    maavo_pk::PGlobal pg{};
+    maavo_pk::Ctl* h_ctl = nullptr;                 // pinned copy of the control block
+    unsigned long long* h_prof = nullptr;           // pinned copy of the profile buffer
+    float* dbg_dev = nullptr;
+    int pwgs = 0;
+    int wall_khz = 0;
+    // ---- window kernel (M3.4) -------------------------------------------------------------------
+    std::unique_ptr<gpu::Module> wmod;
+    hipFunction_t wfn[4] = {nullptr, nullptr, nullptr, nullptr};   // decode_window_n1 / n2 / n3 / n4
+    std::unique_ptr<gpu::Module> pbmod;                            // M3.8: phase_bench (loaded on first use)
+    hipFunction_t pbfn[4] = {nullptr, nullptr, nullptr, nullptr};
+    DeviceBuffer pgw_dev;
+    maavo_pk::PGlobalW pgw{};
+    float* h_Hw = nullptr;                         // pinned: embeddings of the window [kWMax][8192]
+    std::uint8_t* h_engw = nullptr;                // pinned: engram rows of the window [kWMax][16]
+    std::int32_t* h_tok_out = nullptr;
+    float* wlogits = nullptr;
+    int win_start = 0, win_n = 0;
+    bool win_head_valid = false;                  // the last window pass left the final residual of its positions in Hb (it ran the head phases)
+    int win_hcur = 0;                             // residual ping-pong buffer holding the final residual after a pass (parity of the A0 phases)
+    bool use_ring() const { return opt.exec == ExecMode::Window; }
+    // ---- MTP draft (M5.2) ---------------------------------------------------------------------------------------------------
+    struct Mtp {
+        bool on = false, full = false;
+        int rows = 0;                              // rows of the draft head
+        int moe_kind = 5;                          // PLayer::moe_kind of block 40: 1 = Q5_K gate / up / down, 5 = Q4_K gate / up / down
+        Lin eh_proj;
+        const float *enorm = nullptr, *hnorm = nullptr;
+        HcW head_hc;
+        std::unique_ptr<gpu::Module> mod;
+        hipFunction_t fn = nullptr;
+        DeviceBuffer head_rows, embv, idmap, ps, misc, pg_dev, pm_dev;
+        DeviceBuffer lg;                           // M5.3: logits row of the draft head (reduced head only), the sampler reads it
+        std::vector<std::int32_t> idmap_h;         // M5.3: token id of every draft head row
+        maavo_pk::PGlobalW pg{};
+        maavo_pk::PMtp pm{};
+        float* emb_cat = nullptr;                  // device [kMaxCatch][2048]
+        float* hprev = nullptr;                    // device [8192]: kept hidden state
+        int *d_tok = nullptr, *d_row = nullptr;    // device [kMaxDraft]
+        float* h_emb = nullptr;                    // pinned staging of emb_cat
+        int* h_d = nullptr;                        // pinned [2 * kMaxDraft]
+        maavo_pk::Ctl* h_ctl = nullptr;
+        unsigned long long* h_prof = nullptr;
+        int n = 0;                                 // MTP positions evaluated with true hidden states
+        std::size_t dense_bytes = 0;
+        ~Mtp() {
+            if (h_emb) (void)hipHostFree(h_emb);
+            if (h_d) (void)hipHostFree(h_d);
+            if (h_ctl) (void)hipHostFree(h_ctl);
+            if (h_prof) (void)hipHostFree(h_prof);
+        }
+    } mtp;
+    // ---- sampling (M5.3) ----
+    std::unique_ptr<GpuSampler> smp;
+    bool keep_dev_logits = false;                  // eval_window: store the logits of the window on the device (no host copy)
+    bool win_logits_valid = false;                 // the last window pass stored its logits in wlogits
+    GpuSampler& sampler();
+    void mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist,
+                           std::uint64_t seed, std::uint64_t index0, std::int32_t* drafts);
+    void setup_mtp(const maavo_pk::PLayer& pl40, const maavo_pk::PLin& eh, const maavo_pk::PHc& head_hc_p, const maavo_pk::PLin& output_p);
+    void mtp_draft(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, std::int32_t* drafts);
+    const float* win_hidden(int i) const { return pgw.Hb + (static_cast<std::size_t>(win_hcur) * maavo_pk::kWMax + i) * HD; }
+    void setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::PLin& output_p);
+    void make_window_scratch(maavo_pk::PGlobalW& g, DeviceBuffer& buf, std::size_t V);
+    std::size_t total_scratch = 0;
+    void eval_window(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax, float* host_logits);
+    void setup_persistent();
+    void setup_cache();
+    // routing log of the last window / MTP launch -> cache (called after the stream synchronised); steps = number of logged tokens or MTP steps
+    void report_window_route(int ntok, ExpertCache::PassGuard& pg);
+    void report_mtp_route(int steps, ExpertCache::PassGuard& pg);
+    void check_bad_ptr(const maavo_pk::Ctl* c);
+    void eval_persistent(std::int32_t token, int pos, float* host_logits, std::int32_t* argmax, int dbg_layer, float* dbg_h, int dbg_stop = -1);
+
+    ~Impl() {
+        cache.reset();   // stops the policy thread before the memory it edits goes away
+        if (stream) {
+            (void)hipStreamSynchronize(stream);
+        }
+        if (h_route) (void)hipHostFree(h_route);
+        for (void* p : pinned) (void)hipHostFree(p);
+        if (h_H) (void)hipHostFree(h_H);
+        if (h_eng) (void)hipHostFree(h_eng);
+        if (h_ctl) (void)hipHostFree(h_ctl);
+        if (h_prof) (void)hipHostFree(h_prof);
+        if (h_Hw) (void)hipHostFree(h_Hw);
+        if (h_engw) (void)hipHostFree(h_engw);
+        if (h_tok_out) (void)hipHostFree(h_tok_out);
+        if (stream) (void)hipStreamDestroy(stream);
+    }
+
+    // ---- binding -------------------------------------------------------------------------------
+    const gguf::TensorInfo* find(const std::string& name) {
+        const gguf::GgufFile* src = file;
+        if (mtp_gguf && name.rfind(blk(static_cast<int>(cfg.n_layer), ""), 0) == 0) src = mtp_gguf.get();   // block 40 comes from --mtp-file
+        const gguf::TensorInfo* t = src->find_tensor(name);
+        if (!t) throw std::runtime_error("tensor not found: " + name + (src == file ? "" : " (in the --mtp-file " + opt.mtp_file + ")"));
+        if (t->unknown_type() || !t->data) throw std::runtime_error("unsupported: tensor " + name + " has an unknown ggml type");
+        return t;
+    }
+    void shape(const gguf::TensorInfo* t, std::uint64_t a, std::uint64_t b, std::uint64_t c) {
+        if (t->ne[0] != a || t->ne[1] != b || t->ne[2] != c || t->ne[3] != 1)
+            throw std::runtime_error("tensor " + t->name + " has an unexpected shape");
+    }
+    std::vector<Slot> plan;
+    void bind_lin(Lin& L, const std::string& name, std::uint64_t n_in, std::uint64_t n_out) {
+        const gguf::TensorInfo* t = find(name);
+        shape(t, n_in, n_out, 1);
+        L.rows = static_cast<int>(n_out);
+        L.cols = static_cast<int>(n_in);
+        if (t->type_id == 0) L.kind = Lin::F32;
+        else if (t->type_id == 30) L.kind = Lin::BF16;
+        else if (gpu::wtype_from_ggml(t->type_id, L.wt)) L.kind = Lin::Quant;
+        else throw std::runtime_error("unsupported: tensor " + name + " has type " + quant::type_name(t->type_id) + ", no GPU kernel");
+        plan.push_back({t->data, t->n_bytes, &L.w});
+    }
+    void bind_f32(const float*& dst, const std::string& name, std::uint64_t n) {
+        const gguf::TensorInfo* t = find(name);
+        if (t->n_elements() != n) throw std::runtime_error("tensor " + name + " has an unexpected size");
+        if (t->type_id == 0) {
+            plan.push_back({t->data, t->n_bytes, reinterpret_cast<const void**>(&dst)});
+        } else if (t->type_id == 1) {  // F16 -> F32 on the host
+            converted.emplace_back(n);
+            quant::dequantize(t->type_id, t->data, converted.back().data(), n);
+            plan.push_back({converted.back().data(), n * 4, reinterpret_cast<const void**>(&dst)});
+        } else {
+            throw std::runtime_error("unsupported: vector tensor " + name + " has type " + quant::type_name(t->type_id));
+        }
+    }
+
+    struct ExpertSrc {
+        const gguf::TensorInfo *g, *u, *d;
+    };
+    std::vector<ExpertSrc> expert_src;
+
+    void bind_all() {
+        const std::uint64_t lr = cfg.hc_lr;
+        const int n_bind = static_cast<int>(cfg.n_layer) + (opt.mtp ? 1 : 0);   // + the MTP block (block 40), bound like a QSA + MoE layer
+        if (opt.mtp && (cfg.n_nextn == 0 || cfg.mtp_layer() != static_cast<int>(cfg.n_layer)))
+            throw std::runtime_error("unavailable: --mtp requested but the model has no MTP block");
+        if (!opt.mtp_file.empty()) {
+            if (!opt.mtp) throw std::runtime_error("--mtp-file given without MTP being enabled");
+            std::string merr;
+            mtp_gguf = gguf::GgufFile::open(opt.mtp_file, merr);
+            if (!mtp_gguf) throw std::runtime_error("cannot open the --mtp-file " + opt.mtp_file + ": " + merr);
+            // every tensor of the file must be a block-40 tensor and none may be silently ignored: list what the binder will not use
+            const std::string pre = blk(static_cast<int>(cfg.n_layer), "");
+            for (const auto& t : mtp_gguf->tensors())
+                if (t.name.rfind(pre, 0) != 0) std::fprintf(stderr, "engine: --mtp-file tensor %s is not a block-%d tensor and is ignored\n", t.name.c_str(), static_cast<int>(cfg.n_layer));
+        }
+        layers.resize(n_bind);
+        expert_src.resize(n_bind);
+        for (int il = 0; il < n_bind; ++il) {
+            const bool is_mtp_block = il == static_cast<int>(cfg.n_layer);
+            const std::size_t plan0 = plan.size();
+            LayerW& L = layers[il];
+            auto hcb = [&](HcW& h, const char* n, const char* d, const char* u) {
+                bind_f32(h.norm, blk(il, n), HD);
+                bind_lin(h.down, blk(il, d), HD, lr + HC);
+                bind_lin(h.up, blk(il, u), lr, HD);
+            };
+            hcb(L.hc_attn, "hc_attn_norm.weight", "hc_attn_down_inject.weight", "hc_attn_up.weight");
+            hcb(L.hc_ffn, "hc_ffn_norm.weight", "hc_ffn_down_inject.weight", "hc_ffn_up.weight");
+            bind_lin(L.router, blk(il, "ffn_gate_inp.weight"), E, cfg.n_expert);
+            if (L.router.kind != Lin::F32) throw std::runtime_error("router weight of block " + std::to_string(il) + " is not F32");
+            bind_f32(L.shexp_gate, blk(il, "ffn_gate_inp_shexp.weight"), E);
+            bind_lin(L.sh_gate, blk(il, "ffn_gate_shexp.weight"), E, FF);
+            bind_lin(L.sh_up, blk(il, "ffn_up_shexp.weight"), E, FF);
+            bind_lin(L.sh_down, blk(il, "ffn_down_shexp.weight"), FF, E);
+            for (const Lin* l : {&L.sh_gate, &L.sh_up, &L.sh_down})
+                if (l->kind != Lin::Quant) throw std::runtime_error("shared-expert weight of block " + std::to_string(il) + " is not quantized");
+            ExpertSrc& es = expert_src[il];
+            es.g = find(blk(il, "ffn_gate_exps.weight"));
+            es.u = find(blk(il, "ffn_up_exps.weight"));
+            es.d = find(blk(il, "ffn_down_exps.weight"));
+            shape(es.g, E, FF, cfg.n_expert);
+            shape(es.u, E, FF, cfg.n_expert);
+            shape(es.d, FF, E, cfg.n_expert);
+            if (is_mtp_block) {
+                // the MTP kernel instantiates two expert kinds: all Q5_K (UD-IQ4_XS) and all Q4_K (UD-IQ2_XXS)
+                if (es.g->type_id == 13 && es.u->type_id == 13 && es.d->type_id == 13) mtp.moe_kind = 1;
+                else if (es.g->type_id == 12 && es.u->type_id == 12 && es.d->type_id == 12) mtp.moe_kind = 5;
+                else throw std::runtime_error("unsupported: the MTP kernel has no MoE path for the expert types of block " + std::to_string(il) + " (gate " +
+                                              quant::type_name(es.g->type_id) + ", up " + quant::type_name(es.u->type_id) + ", down " + quant::type_name(es.d->type_id) + ")");
+            } else if (!gpu::moe_kind_from_ggml(es.g->type_id, es.u->type_id, es.d->type_id, L.moe_kind))
+                throw std::runtime_error("unsupported: no MoE kernel for the expert types of block " + std::to_string(il) + " (gate " +
+                                         quant::type_name(es.g->type_id) + ", up " + quant::type_name(es.u->type_id) + ", down " +
+                                         quant::type_name(es.d->type_id) + ")");
+            if (cfg.is_recurrent(il)) {
+                L.gdn = true;
+                bind_lin(L.qkvz, blk(il, "attn_qkv_gate.weight"), E, CD + cfg.ssm_d_inner);
+                bind_lin(L.beta_alpha, blk(il, "ssm_beta_alpha.weight"), E, 2 * NV);
+                bind_lin(L.ssm_out, blk(il, "ssm_out.weight"), cfg.ssm_d_inner, E);
+                bind_f32(L.conv1d, blk(il, "ssm_conv1d.weight"), std::uint64_t(CD) * cfg.ssm_conv_kernel);
+                bind_f32(L.dt, blk(il, "ssm_dt.bias"), NV);
+                bind_f32(L.A, blk(il, "ssm_a"), NV);
+                bind_f32(L.ssm_norm, blk(il, "ssm_norm.weight"), cfg.ssm_d_state);
+                if (L.qkvz.kind != Lin::Quant || L.beta_alpha.kind != Lin::Quant || L.ssm_out.kind != Lin::Quant)
+                    throw std::runtime_error("GDN projection of block " + std::to_string(il) + " is not quantized");
+            } else {
+                bind_lin(L.q, blk(il, "attn_q.weight"), E, 2ull * cfg.q_total());
+                bind_lin(L.k, blk(il, "attn_k.weight"), E, cfg.kv_total());
+                bind_lin(L.v, blk(il, "attn_v.weight"), E, cfg.kv_total());
+                bind_lin(L.o, blk(il, "attn_output.weight"), cfg.q_total(), E);
+                bind_f32(L.q_norm, blk(il, "attn_q_norm.weight"), cfg.head_dim);
+                bind_f32(L.k_norm, blk(il, "attn_k_norm.weight"), cfg.head_dim);
+                bind_lin(L.idx_q, blk(il, "indexer.q_proj.weight"), E, std::uint64_t(cfg.idx_n_head) * cfg.idx_head_dim);
+                bind_lin(L.idx_k, blk(il, "indexer.k_proj.weight"), E, cfg.idx_head_dim);
+                bind_f32(L.idx_q_norm, blk(il, "indexer.q_norm.weight"), cfg.idx_head_dim);
+                bind_f32(L.idx_k_norm, blk(il, "indexer.k_norm.weight"), cfg.idx_head_dim);
+                for (const Lin* l : {&L.q, &L.k, &L.v, &L.o})
+                    if (l->kind != Lin::Quant) throw std::runtime_error("QSA projection of block " + std::to_string(il) + " is not quantized");
+                if (L.idx_q.kind != Lin::BF16 || L.idx_k.kind != Lin::BF16)
+                    throw std::runtime_error("indexer projections of block " + std::to_string(il) + " are not BF16");
+            }
+            if (cfg.is_ple(il)) {
+                L.has_ple = true;
+                bind_lin(L.ple_key, blk(il, "ple_key.weight"), E, HD);
+                bind_lin(L.ple_value, blk(il, "ple_value.weight"), E, E);
+                bind_f32(L.ple_nk, blk(il, "ple_norm_key.weight"), HD);
+                bind_f32(L.ple_nq, blk(il, "ple_norm_query.weight"), HD);
+                bind_f32(L.ple_nc, blk(il, "ple_norm_conv.weight"), HD);
+                bind_f32(L.ple_conv, blk(il, "ple_conv1d.weight"), std::uint64_t(HD) * cfg.ple_conv_kernel);
+                if (L.ple_key.kind != Lin::BF16 || L.ple_value.kind != Lin::BF16)
+                    throw std::runtime_error("PLE projections of block " + std::to_string(il) + " are not BF16");
+            }
+            if (is_mtp_block) {
+                if (L.has_ple || L.gdn) throw std::runtime_error("the MTP block is expected to be a QSA block without PLE");
+                bind_lin(mtp.eh_proj, blk(il, "nextn.eh_proj.weight"), 2ull * E, E);
+                bind_f32(mtp.enorm, blk(il, "nextn.enorm.weight"), E);
+                bind_f32(mtp.hnorm, blk(il, "nextn.hnorm.weight"), HD);
+                bind_f32(mtp.head_hc.norm, blk(il, "nextn.hc_head_norm.weight"), HD);
+                bind_lin(mtp.head_hc.down, blk(il, "nextn.hc_head_down.weight"), HD, lr);
+                bind_lin(mtp.head_hc.up, blk(il, "nextn.hc_head_up.weight"), lr, HD);
+                for (std::size_t k = plan0; k < plan.size(); ++k) mtp.dense_bytes += align_up(plan[k].bytes, 256);
+            }
+        }
+        bind_f32(head_hc.norm, "output_hc_norm.weight", HD);
+        bind_lin(head_hc.down, "output_hc_down.weight", HD, lr);
+        bind_lin(head_hc.up, "output_hc_up.weight", lr, HD);
+        bind_lin(output, "output.weight", E, cfg.n_vocab);
+        if (output.kind != Lin::Quant) throw std::runtime_error("output.weight is not quantized");
+        for (const Lin* l : {&head_hc.down, &head_hc.up}) (void)l;
+
+        tok_embd = find("token_embd.weight");
+        shape(tok_embd, E, cfg.n_vocab, 1);
+        embd_deq = quant::dequant_fn(tok_embd->type_id);
+        if (!embd_deq) throw std::runtime_error("unsupported: token_embd type " + quant::type_name(tok_embd->type_id));
+        embd_row_bytes = (E / tok_embd->type->block_elems) * tok_embd->type->block_bytes;
+        engram = find("per_layer_token_embd.weight");
+        if (engram->ne[0] != cfg.ple_head_dim || engram->n_dims != 2)
+            throw std::runtime_error("per_layer_token_embd.weight has an unexpected shape");
+        engram_deq = quant::dequant_fn(engram->type_id);
+        if (engram->type_id != 20 /* IQ4_NL */ || !engram_deq)
+            throw std::runtime_error("unsupported: per_layer_token_embd type " + quant::type_name(engram->type_id) + " (the engram kernel reads IQ4_NL)");
+        engram_row_bytes = (engram->ne[0] / engram->type->block_elems) * engram->type->block_bytes;
+        if (engram_row_bytes != 72) throw std::runtime_error("unexpected engram row size");
+    }
+
+    // ---- ops -----------------------------------------------------------------------------------
+    template <class... A>
+    void L(const char* k, unsigned grid, unsigned block, A... a) {
+        ops->launch(k, grid, block, stream, a...);
+    }
+    void quantize(const float* x, int cols) {
+        gemv->quantize_x(x, xq, xm, cols, 1, stream);
+        ++nl;
+    }
+    // y = W x. For quantized weights x must have been passed to quantize() just before (xq / xm).
+    void lin(const Lin& l, const float* x, float* y) {
+        switch (l.kind) {
+            case Lin::Quant:
+                gemv->gemv(l.wt, l.w, l.rows, l.cols, xq, xm, y, 1, stream);
+                ++nl;
+                break;
+            case Lin::F32:
+                L("gemv_f32x", (l.rows + 7) / 8, 256, static_cast<const float*>(l.w), x, y, l.rows, l.cols);
+                break;
+            case Lin::BF16:
+                L("gemv_bf16x", (l.rows + 7) / 8, 256, static_cast<const std::uint16_t*>(l.w), x, y, l.rows, l.cols);
+                break;
+        }
+    }
+    void tap(const char* name, int il, const float* dev, int n) {
+        if (!hook) return;
+        MAAVO_HIP(hipStreamSynchronize(stream));
+        std::vector<float> h(n);
+        MAAVO_HIP(hipMemcpy(h.data(), dev, sizeof(float) * n, hipMemcpyDeviceToHost));
+        hook(name, il, h.data(), n);
+    }
+
+    // a = hyper-connection mix of H (spec 3.4); inj (hc floats) is written when the down projection has inject rows.
+    void hc_mix(const float* Hs, const HcW& w, float* a_out, float* inj_out) {
+        L("rmsnorm_rows", HC, 256, Hs, w.norm, xn, E, E, cfg.rms_eps);
+        quantize(xn, HD);
+        if (hc_attn_half) { tap("xq_attn", cur_il, reinterpret_cast<const float*>(xq), 4096); tap("xm_attn", cur_il, reinterpret_cast<const float*>(xm), 1024); }
+        lin(w.down, xn, z);
+        L("hc_lo", 1, 256, static_cast<const float*>(z), lo, inj_out, static_cast<int>(cfg.hc_lr), w.down.rows, 0.25f);
+        quantize(lo, static_cast<int>(cfg.hc_lr));
+        lin(w.up, lo, gate);
+        L("hc_mix_out", E / 256, 256, static_cast<const float*>(xn), static_cast<const float*>(gate), a_out, E, HC, 0.25f);
+    }
+
+    void ple(const LayerW& Lw) {
+        L("engram_dequant", E / 256, 256, static_cast<const std::uint8_t*>(eng_dev), Eg, static_cast<int>(engram_row_bytes));
+        lin(Lw.ple_key, Eg, key);
+        lin(Lw.ple_value, Eg, value);
+        L("ple_inject", HC, 256, static_cast<const float*>(key), static_cast<const float*>(value), H, ple_hist, Lw.ple_nk,
+          Lw.ple_nq, Lw.ple_nc, Lw.ple_conv, cfg.rms_eps);
+    }
+
+    void gdn_layer(const LayerW& Lw) {
+        lin(Lw.qkvz, a, qkvz);
+        lin(Lw.beta_alpha, a, ba);
+        L("gdn_conv", CD / 256, 256, static_cast<const float*>(qkvz), Lw.conv1d, Lw.gdn_conv, u, static_cast<const float*>(ba), Lw.dt,
+          Lw.A, beta, gdec, CD, NV);
+        L("gdn_step", NV, 128, static_cast<const float*>(u), static_cast<const float*>(qkvz), static_cast<const float*>(beta),
+          static_cast<const float*>(gdec), Lw.ssm_norm, Lw.gdn_S, og, cfg.rms_eps);
+        quantize(og, static_cast<int>(cfg.ssm_d_inner));
+        lin(Lw.ssm_out, og, y);
+    }
+
+    void qsa_layer(const LayerW& Lw, int il, int pos) {
+        const int KP = cfg.kpool(il);
+        const int nrot = static_cast<int>(cfg.n_rot);
+        lin(Lw.q, a, Qf);
+        lin(Lw.k, a, Kp);
+        lin(Lw.v, a, Vp);
+        lin(Lw.idx_k, a, Ik);
+        lin(Lw.idx_q, a, Iq);
+        L("qsa_prep", 23, 256, static_cast<const float*>(Qf), static_cast<const float*>(Kp), static_cast<const float*>(Vp),
+          static_cast<const float*>(Ik), static_cast<const float*>(Iq), Lw.q_norm, Lw.k_norm, Lw.idx_q_norm, Qn, IQn, Lw.Kc,
+          Lw.Vc, Lw.idxraw, pos, theta_scale, nrot, cfg.rms_eps);
+        if ((pos + 1) % KP == 0)
+            L("qsa_pool", 1, 128, static_cast<const _Float16*>(Lw.idxraw), Lw.pooled, Lw.idx_k_norm, pos, theta_scale, nrot,
+              cfg.rms_eps);
+        const int nv = (pos + 1) / KP;
+        if (nv > 0) L("qsa_score", (nv + 7) / 8, 256, static_cast<const float*>(IQn), static_cast<const _Float16*>(Lw.pooled), scores, nv);
+        L("qsa_topk", 1, 1024, static_cast<const float*>(scores), nv, static_cast<int>(cfg.idx_top_k) / KP, sel, nsel);
+        L("qsa_attn", cfg.n_head, 256, static_cast<const float*>(Qn), static_cast<const float*>(Qf), static_cast<const _Float16*>(Lw.Kc),
+          static_cast<const _Float16*>(Lw.Vc), static_cast<const int*>(sel), static_cast<const int*>(nsel), O, pos,
+          1.0f / std::sqrt(static_cast<float>(cfg.head_dim)));
+        quantize(O, static_cast<int>(cfg.q_total()));
+        lin(Lw.o, O, y);
+    }
+
+    void moe_layer(const LayerW& Lw) {
+        lin(Lw.router, a, rlog);
+        tap("router_logits", cur_il, rlog, 256);
+        L("moe_route_k", 1, 256, static_cast<const float*>(rlog), ids, wts);
+        moe->run(Lw.moe_kind, Lw.experts, ids, wts, xq, xm, moe_h, moe_part, moe_out, 1, stream);
+        nl += 3;
+        lin(Lw.sh_gate, a, shg);
+        lin(Lw.sh_up, a, shu);
+        L("swiglu_k", FF / 256, 256, static_cast<const float*>(shg), static_cast<const float*>(shu), shh, FF);
+        quantize(shh, FF);
+        lin(Lw.sh_down, shh, shout);
+        L("moe_finish", E / 256, 256, H, static_cast<const float*>(moe_out), static_cast<const float*>(shout), Lw.shexp_gate,
+          static_cast<const float*>(a), static_cast<const float*>(inj), yffn, E, HC);
+    }
+
+    int cur_il = 0;
+    bool hc_attn_half = false;
+    void layer(int il, int pos) {
+        cur_il = il;
+        const LayerW& Lw = layers[il];
+        if (Lw.has_ple) ple(Lw);
+        hc_attn_half = true;
+        hc_mix(H, Lw.hc_attn, a, inj);
+        hc_attn_half = false;
+        tap("a_attn", il, a, E);
+        tap("z_attn", il, z, 272);
+        quantize(a, E);
+        if (Lw.gdn) gdn_layer(Lw);
+        else qsa_layer(Lw, il, pos);
+        tap("mixer_out", il, y, E);
+        L("hc_combine", E / 256, 256, H, static_cast<const float*>(y), static_cast<const float*>(inj), E, HC);
+        hc_mix(H, Lw.hc_ffn, a, inj);
+        tap("a_ffn", il, a, E);
+        tap("z_ffn", il, z, 272);
+        quantize(a, E);
+        moe_layer(Lw);
+        tap("ffn_out", il, yffn, E);
+        tap("l_last", il, H, HD);
+    }
+
+    // ---- memory --------------------------------------------------------------------------------
+    void allocate(std::string& why);
+    void reset_state() {
+        kv_shrink();   // M7.4: a new context starts with the initial KV mapping and gets the retired slot rows back
+        MAAVO_HIP(hipMemsetAsync(state.data(), 0, state.size(), stream));
+        MAAVO_HIP(hipStreamSynchronize(stream));
+        history.clear();
+        n_past = 0;
+        win_start = 0;
+        win_n = 0;
+        win_head_valid = false;
+        mtp.n = 0;
+        if (mtp.on) {
+            MAAVO_HIP(hipMemsetAsync(mtp.hprev, 0, HD * 4, stream));   // position 0 of the MTP is paired with a zero hidden state
+            MAAVO_HIP(hipStreamSynchronize(stream));
+        }
+        ckpt_drop_after(-1);
+    }
+
+    // ---- prefix cache (M7.1) -------------------------------------------------------------------------------------------------------------------
+    struct Ckpt {
+        int pos = 0;                                   // tokens evaluated; the snapshot is the recurrent state after position pos - 1
+        std::uint64_t hash = 0;                        // FNV-1a of tokens[0..pos)
+        std::unique_ptr<std::uint8_t[]> blob;
+    };
+    std::vector<Ckpt> ckpts;                           // sorted by pos
+    std::size_t ckpt_bytes_one = 0;
+    PrefixInfoState pfx;
+    static std::uint64_t fnv(const std::int32_t* t, int n) {
+        std::uint64_t h = 1469598103934665603ull;
+        for (int i = 0; i < n; ++i) { h ^= static_cast<std::uint32_t>(t[i]); h *= 1099511628211ull; }
+        return h;
+    }
+    std::size_t ring_n() const { return use_ring() ? maavo_pk::kRing : 1; }
+    std::size_t slot_of(int p) const { const long r = static_cast<long>(ring_n()); return static_cast<std::size_t>(((p % r) + r) % r); }
+    std::size_t ckpt_size() const {
+        std::size_t n_g = 0;
+        for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) n_g += layers[il].gdn;
+        return n_g * (std::size_t(NV) * 128 * 128 * 4 + std::size_t(CD) * 3 * 4) + std::size_t(9) * HD * 4 + (mtp.on ? std::size_t(HD) * 4 : 0);
+    }
+    std::vector<std::unique_ptr<std::uint8_t[]>> blob_pool;   // recycled snapshot buffers: first touch of fresh pages is slow on a loaded host (measured 450 ms per 63 MiB), reuse is not
+    void ckpt_drop_after(int pos) {   // drops the checkpoints at positions > pos (pos < 0: all)
+        std::size_t k = 0;
+        while (k < ckpts.size() && ckpts[k].pos <= pos) ++k;
+        for (std::size_t i = k; i < ckpts.size(); ++i) blob_pool.push_back(std::move(ckpts[i].blob));
+        ckpts.resize(k);
+    }
+    // Takes the snapshot of the current state at position `pos` (= history.size()). protect: end-of-run snapshots are never the eviction victim of a grid snapshot.
+    void ckpt_take(int pos) {
+        if (opt.prefix_cache_mib <= 0) return;
+        if (pos < 1 || pos != static_cast<int>(history.size())) return;
+        for (const Ckpt& c : ckpts) if (c.pos == pos) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (ckpt_bytes_one == 0) ckpt_bytes_one = ckpt_size();
+        const std::size_t cap = std::size_t(opt.prefix_cache_mib) << 20;
+        if (ckpt_bytes_one > cap) return;
+        // evict until one more fits: the checkpoint closest to its lower neighbour goes first (cheapest to lose); the newest one and the one at the largest position stay
+        while ((ckpts.size() + 1) * ckpt_bytes_one > cap) {
+            if (ckpts.empty()) return;
+            std::size_t v = 0;
+            int best = 1 << 30;
+            for (std::size_t i = 0; i < ckpts.size(); ++i) {
+                if (i + 1 == ckpts.size()) continue;   // keep the highest position
+                const int gap = ckpts[i].pos - (i ? ckpts[i - 1].pos : 0);
+                if (gap < best) { best = gap; v = i; }
+            }
+            if (best == (1 << 30)) v = 0;
+            blob_pool.push_back(std::move(ckpts[v].blob));
+            ckpts.erase(ckpts.begin() + static_cast<std::ptrdiff_t>(v));
+            ++pfx.evicted;
+        }
+        MAAVO_HIP(hipStreamSynchronize(stream));
+        Ckpt c;
+        c.pos = pos;
+        c.hash = fnv(history.data(), pos);
+        const auto ta = std::chrono::steady_clock::now();
+        if (!blob_pool.empty()) { c.blob = std::move(blob_pool.back()); blob_pool.pop_back(); }
+        else c.blob.reset(new std::uint8_t[ckpt_bytes_one]);
+        pfx.alloc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count();
+        std::uint8_t* d = c.blob.get();
+        const std::size_t sl = slot_of(pos - 1);
+        for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
+            const LayerW& L = layers[il];
+            if (!L.gdn) continue;
+            MAAVO_HIP(hipMemcpy(d, L.gdn_S + sl * std::size_t(NV) * 128 * 128, std::size_t(NV) * 128 * 128 * 4, hipMemcpyDeviceToHost)); d += std::size_t(NV) * 128 * 128 * 4;
+            MAAVO_HIP(hipMemcpy(d, L.gdn_conv + sl * std::size_t(CD) * 3, std::size_t(CD) * 3 * 4, hipMemcpyDeviceToHost)); d += std::size_t(CD) * 3 * 4;
+        }
+        MAAVO_HIP(hipMemcpy(d, ple_hist + sl * std::size_t(9) * HD, std::size_t(9) * HD * 4, hipMemcpyDeviceToHost)); d += std::size_t(9) * HD * 4;
+        if (mtp.on) MAAVO_HIP(hipMemcpy(d, mtp.hprev, std::size_t(HD) * 4, hipMemcpyDeviceToHost));
+        auto it = ckpts.begin();
+        while (it != ckpts.end() && it->pos < pos) ++it;
+        ckpts.insert(it, std::move(c));
+        ++pfx.taken;
+        pfx.take_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    void ckpt_load(const Ckpt& c) {
+        const std::uint8_t* d = c.blob.get();
+        const std::size_t sl = slot_of(c.pos - 1);
+        for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
+            const LayerW& L = layers[il];
+            if (!L.gdn) continue;
+            MAAVO_HIP(hipMemcpyAsync(L.gdn_S + sl * std::size_t(NV) * 128 * 128, d, std::size_t(NV) * 128 * 128 * 4, hipMemcpyHostToDevice, stream)); d += std::size_t(NV) * 128 * 128 * 4;
+            MAAVO_HIP(hipMemcpyAsync(L.gdn_conv + sl * std::size_t(CD) * 3, d, std::size_t(CD) * 3 * 4, hipMemcpyHostToDevice, stream)); d += std::size_t(CD) * 3 * 4;
+        }
+        MAAVO_HIP(hipMemcpyAsync(ple_hist + sl * std::size_t(9) * HD, d, std::size_t(9) * HD * 4, hipMemcpyHostToDevice, stream)); d += std::size_t(9) * HD * 4;
+        if (mtp.on) MAAVO_HIP(hipMemcpyAsync(mtp.hprev, d, std::size_t(HD) * 4, hipMemcpyHostToDevice, stream));
+        MAAVO_HIP(hipStreamSynchronize(stream));   // the pageable source must stay valid until the copies are done
+    }
+};
+
+Engine::Engine() = default;
+Engine::~Engine() = default;
+
+// ---- static KV / indexer storage (M7.2, M7.4c) ----------------------------------------------------------------------------------------------------
+// Buffer b of one QSA layer: 0 K, 1 V, 2 Ks, 3 Vs (int8 scales), 4 idxraw, 5 pooled keys. n positions.
+std::size_t Engine::Impl::kv_buf_bytes(int b, std::size_t n) const {
+    switch (b) {
+        case 0: case 1: return n * 512 * (opt.kv_int8 ? 1 : 2);
+        case 2: case 3: return opt.kv_int8 ? n * 2 * 2 : 0;
+        case 4: return n * 128 * 2;
+        default: return (n / 4 + 4) * 128 * 2;
+    }
+}
+int Engine::Impl::kv_chunks_for(int b, int n) const {
+    static const std::size_t g = gpu::VmmRegion::granularity();
+    return int((std::min(kv_buf_bytes(b, std::size_t(n)), kv_buf_bytes(b, std::size_t(opt.max_ctx))) + g - 1) / g);
+}
+int Engine::Impl::kv_first_pos(int b, int c) const {
+    int lo = 0, hi = opt.max_ctx;   // kv_chunks_for(b, hi) > c is the caller's precondition
+    while (lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (kv_chunks_for(b, mid) > c) hi = mid; else lo = mid + 1;
+    }
+    return lo;
+}
+std::size_t Engine::Impl::kv_bytes_for(int target) const {   // physical bytes (chunk-rounded) of all QSA layers for `target` positions
+    const std::size_t g = gpu::VmmRegion::granularity();
+    int n_qsa = 0;
+    for (const LayerW& L : layers) n_qsa += L.gdn ? 0 : 1;
+    std::size_t t = 0;
+    for (int b = 0; b < 6; ++b) t += (kv_buf_bytes(b, target) + g - 1) / g * g;
+    return t * std::size_t(n_qsa);
+}
+void Engine::Impl::dev_zero(void* p, std::size_t n) {
+    if (!zero_mod) zero_mod = std::make_unique<gpu::Module>("cache_ops");
+    unsigned long long n16 = n / 16;
+    void* args[2] = {&p, &n16};
+    const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(1024, (n + 4095) / 4096));
+    MAAVO_HIP(hipModuleLaunchKernel(zero_mod->function("cache_zero"), grid, 1, 1, 256, 1, 1, 0, stream, args, nullptr));
+}
+void Engine::Impl::kv_update_stats() {
+    std::size_t t = 0;
+    for (std::size_t qi = 0; qi < kv_layer.size(); ++qi)
+        for (int b = 0; b < 6; ++b)
+            if (kvr[qi * 6 + b].reserved()) t += std::size_t(kv_chunks_for(b, kv_pos)) * kvr[qi * 6 + b].chunk();
+    st.kv_mapped_bytes = t;
+    st.kv_positions = kv_pos;
+}
+// allocate(): maps the first chunks of every region (positions [0, target)) to the region's own physical memory.
+void Engine::Impl::kv_map_dedicated(int target) {
+    kv_zeroed.assign(kvr.size(), 0);
+    kv_nded.assign(kvr.size(), 0);
+    for (std::size_t qi = 0; qi < kv_layer.size(); ++qi)
+        for (int b = 0; b < 6; ++b) {
+            const std::size_t i = qi * 6 + b;
+            if (!kvr[i].reserved()) continue;
+            const int n = kv_chunks_for(b, target);
+            kvr[i].map_new(0, std::size_t(n));
+            kv_nded[i] = n;
+        }
+    kv_pos = target;
+    kv_cap_pos = target;
+    st.kv_capacity_positions = target;
+    st.kv_dedicated_bytes = 0;
+    for (std::size_t i = 0; i < kvr.size(); ++i) st.kv_dedicated_bytes += std::size_t(kv_nded[i]) * kvr[i].chunk();
+    kv_update_stats();
+}
+// Open, cache mode, after setup_cache(): the rest of every KV range is mapped now. In the order the KV grows (the position at which each chunk is first needed, ties by region), the first
+// chunks go to dedicated memory as far as the free VRAM above cache_reserve_mib reaches, all later ones to the physical chunks of the arena's top end (the first aliased chunk to the very last
+// arena chunk, and so on downwards). hipMemMap of one handle into two ranges is legal (checked by bench/spikes/m7.4c/vmm_alias_probe.hip). A chunk past the number the arena can give (the
+// slot rows below lend + 4 are never retired) stays unmapped: kv_cap_pos is the last position count that needs none of them.
+void Engine::Impl::kv_static_map() {
+    const std::size_t g = slot_vmm.chunk();
+    struct Ent { int first, region, chunk; };
+    std::vector<Ent> sched;
+    for (std::size_t qi = 0; qi < kv_layer.size(); ++qi)
+        for (int b = 0; b < 6; ++b) {
+            const std::size_t i = qi * 6 + b;
+            if (!kvr[i].reserved()) continue;
+            for (int c = kv_nded[i]; c < int(kvr[i].chunks()); ++c) sched.push_back({kv_first_pos(b, c), int(i), c});
+        }
+    std::sort(sched.begin(), sched.end(), [](const Ent& x, const Ent& y) { return x.first != y.first ? x.first < y.first : x.region != y.region ? x.region < y.region : x.chunk < y.chunk; });
+    // dedicated extras from the free VRAM above the reserve
+    std::size_t free_b = 0, tot = 0;
+    gpu::vram_info(free_b, tot);
+    const std::size_t reserve = std::size_t(opt.cache_reserve_mib) << 20;
+    const std::size_t extra = std::min<std::size_t>(sched.size(), free_b > reserve ? (free_b - reserve) / g : 0);
+    {
+        std::vector<int> add(kvr.size(), 0);
+        for (std::size_t k = 0; k < extra; ++k) ++add[sched[k].region];
+        for (std::size_t i = 0; i < kvr.size(); ++i)
+            if (add[i]) { kvr[i].map_new(std::size_t(kv_nded[i]), std::size_t(add[i])); kv_nded[i] += add[i]; }
+    }
+    // the rest: arena chunks from the top
+    const std::size_t A = slot_vmm.chunks();
+    const std::size_t keep_rows = std::size_t(cache_lend) + 4;   // ExpertCache::retire keeps at least lend + 4 slot rows
+    const std::size_t first_ok = (keep_rows * cache_pitch + g - 1) / g;   // lowest arena chunk that lies entirely above the kept rows
+    const std::size_t k_cap = A > first_ok ? A - first_ok : 0;
+    const std::size_t n_alias = sched.size() - extra, k_map = std::min(n_alias, k_cap);
+    kv_alias_first.clear();
+    std::vector<int> first_c(kvr.size(), -1), cnt(kvr.size(), 0);
+    for (std::size_t a = 0; a < k_map; ++a) {
+        const Ent& e = sched[extra + a];
+        if (first_c[e.region] < 0) first_c[e.region] = e.chunk;
+        if (e.chunk != first_c[e.region] + cnt[e.region]) throw std::logic_error("kv_static_map: the chunks of a region are not handed over in order");
+        kvr[e.region].map_alias(std::size_t(e.chunk), slot_vmm.handle(A - 1 - a));
+        ++cnt[e.region];
+        kv_alias_first.push_back(e.first);
+    }
+    for (std::size_t i = 0; i < kvr.size(); ++i) if (cnt[i]) kvr[i].set_access(std::size_t(first_c[i]), std::size_t(cnt[i]));
+    kv_cap_pos = k_map == n_alias ? opt.max_ctx : sched[extra + k_map].first - 1;
+    st.kv_capacity_positions = kv_cap_pos;
+    st.kv_dedicated_bytes = 0;
+    for (std::size_t i = 0; i < kvr.size(); ++i) st.kv_dedicated_bytes += std::size_t(kv_nded[i]) * g;
+    st.kv_aliased_bytes = k_map * g;
+    if (opt.verbose)
+        std::fprintf(stderr, "engine: KV mapped for %d positions: %.0f MiB dedicated (%zu chunks beyond the initial %d positions from free VRAM), %.0f MiB aliased to the top of the expert cache arena%s\n",
+                     opt.max_ctx, st.kv_dedicated_bytes / 1048576.0, extra, std::min(opt.max_ctx, std::max(opt.kv_initial_positions, 1)), st.kv_aliased_bytes / 1048576.0,
+                     kv_cap_pos < opt.max_ctx ? (", capacity limited to " + std::to_string(kv_cap_pos) + " positions").c_str() : "");
+}
+int Engine::Impl::kv_rows_for(int alias_chunks) const {
+    if (alias_chunks <= 0) return 0;
+    const std::size_t g = slot_vmm.chunk();
+    const std::size_t j = slot_vmm.chunks() - std::size_t(alias_chunks);   // lowest arena chunk in use
+    const int keep = int(j * g / cache_pitch);                              // rows that lie entirely below it stay active
+    return std::max(0, st.cache_slots_initial - keep);
+}
+// Zeroes (shader fill) the addressable bytes of every region that were not zeroed yet (chunk-rounded) and waits for it.
+void Engine::Impl::kv_zero_active() {
+    bool any = false;
+    for (std::size_t qi = 0; qi < kv_layer.size(); ++qi)
+        for (int b = 0; b < 6; ++b) {
+            const std::size_t i = qi * 6 + b;
+            const gpu::VmmRegion& r = kvr[i];
+            if (!r.reserved()) continue;
+            const std::size_t want = std::size_t(kv_chunks_for(b, kv_pos)) * r.chunk();
+            if (want > kv_zeroed[i]) { dev_zero(r.base() + kv_zeroed[i], want - kv_zeroed[i]); kv_zeroed[i] = want; any = true; }
+        }
+    if (any) MAAVO_HIP(hipStreamSynchronize(stream));
+}
+// Makes positions [0, npos) addressable in every KV / indexer region; the one range check before any kernel touches a KV address (throws beyond max_ctx). Purely logical since M7.4c: the
+// memory is mapped. Growing hands slot rows to the KV (retire) and zeroes the chunks that come into use.
+void Engine::Impl::kv_ensure(int npos) {
+    if (npos > opt.max_ctx) throw std::runtime_error("positions up to " + std::to_string(npos - 1) + " exceed max_ctx " + std::to_string(opt.max_ctx));
+    if (npos <= kv_pos) return;
+    if (!kv_grow) throw std::logic_error("kv_ensure: positions beyond the mapped range without a growable KV cache");
+    if (npos > kv_cap_pos)
+        throw std::runtime_error("unavailable: " + std::to_string(npos) + " positions need more KV memory than the expert cache can give (capacity " + std::to_string(kv_cap_pos) + " positions, at least " +
+                                 std::to_string(cache_lend + 4) + " slot rows stay in the cache)");
+    kv_grow_to(std::min(kv_cap_pos, std::max(npos, kv_pos + std::max(opt.kv_grow_step, 1))));
+}
+
+void Engine::Impl::kv_grow_to(int target) {
+    const int slots_before = cache ? cache->active_slots() : 0;
+    const int rows = kv_rows_for(kv_alias_count(target));
+    if (rows > cache->retired_slots()) {
+        MAAVO_HIP(hipStreamSynchronize(stream));
+        const int act = cache->retire(rows - cache->retired_slots());   // logical: drain, demote, range-check records. Throws "unavailable" when too few slots would remain
+        st.cache_slots = act;
+        st.cache_slots_retired = st.cache_slots_initial - act;
+        if (pf && cache_lend > 0)   // the lendable block moved down below the retired rows
+            pf->attach(slot_vmm.base() + std::size_t(cache->lend_first()) * cache_pitch, std::size_t(cache_lend) * cache_pitch);
+    }
+    kv_pos = target;
+    kv_zero_active();   // hand-over: the chunks that come into use hold expert slots (or stale KV) and are zeroed before any kernel reads them
+    kv_update_stats();
+    if (opt.verbose)
+        std::fprintf(stderr, "engine: KV addressable for %d positions (%.0f MiB), expert cache slots per layer %d -> %d\n", target, st.kv_mapped_bytes / 1048576.0, slots_before, cache->active_slots());
+}
+
+// reset(): the context is gone, so the KV above the initial positions is handed back and every retired slot row returns to the cache. Purely logical (M7.4c). Nothing is in flight (the
+// engine is between passes) and nothing is lent.
+void Engine::Impl::kv_shrink() {
+    if (!kv_grow) return;
+    const int keep = std::min(opt.max_ctx, std::max(opt.kv_initial_positions, 1));
+    const int retired = cache ? cache->retired_slots() : 0;
+    if (kv_pos <= keep && retired == 0) return;
+    MAAVO_HIP(hipStreamSynchronize(stream));
+    if (kv_pos > keep) {
+        kv_pos = keep;
+        // chunks backed by the arena hold other data from now on: they are zeroed again when they next come into use
+        for (std::size_t i = 0; i < kvr.size(); ++i) kv_zeroed[i] = std::min(kv_zeroed[i], std::size_t(kv_nded[i]) * kvr[i].chunk());
+        kv_update_stats();
+    }
+    if (retired > 0) {
+        const int s0 = cache->active_slots();
+        dev_zero(slot_vmm.base() + std::size_t(s0) * cache_pitch, std::size_t(retired) * cache_pitch);   // the rows held KV: zeroed before the cache refills them
+        MAAVO_HIP(hipStreamSynchronize(stream));
+        const int act = cache->unretire(retired);
+        st.cache_slots = act;
+        st.cache_slots_retired = st.cache_slots_initial - act;
+        st.cache_slots_returned += retired;
+        if (pf && cache_lend > 0) pf->attach(slot_vmm.base() + std::size_t(cache->lend_first()) * cache_pitch, std::size_t(cache_lend) * cache_pitch);
+        if (opt.verbose) std::fprintf(stderr, "engine: reset gave back %d slot rows, expert cache slots per layer %d\n", retired, act);
+    }
+}
+
+void Engine::Impl::allocate(std::string&) {
+    const int n_bind = static_cast<int>(layers.size());   // trunk layers (+ the MTP block)
+    const int n_gdn = [&] { int n = 0; for (int il = 0; il < n_bind; ++il) n += layers[il].gdn; return n; }();
+    const int n_qsa = n_bind - n_gdn;
+    // dense arena
+    std::size_t dense = 0;
+    for (const Slot& s : plan) dense += align_up(s.bytes, 256);
+    // experts
+    std::size_t exp_bytes = 0;
+    for (const ExpertSrc& e : expert_src) exp_bytes += e.g->n_bytes + e.u->n_bytes + e.d->n_bytes;
+    // state
+    const std::size_t ring = use_ring() ? maavo_pk::kRing : 1;   // window mode: kRing snapshots of every recurrent state
+    const std::size_t gdn_b = std::size_t(n_gdn) * ring * (std::size_t(NV) * 128 * 128 * 4 + std::size_t(CD) * 3 * 4);
+    const std::size_t ple_b = ring * std::size_t(9) * HD * 4;
+    const std::size_t state_b = align_up(gdn_b + ple_b + 4096 * n_qsa * 4, 4096) + (1 << 20);   // the KV / indexer storage is separate (M7.2: VMM regions)
+    st.vram_dense_bytes = dense;
+    st.vram_state_bytes = state_b;   // + the mapped KV (EngineStats::kv_mapped_bytes)
+
+    std::size_t free_b = 0, total_b = 0;
+    gpu::vram_info(free_b, total_b);
+    const std::size_t kv_full = kv_bytes_for(opt.max_ctx), kv_init = kv_bytes_for(std::min(opt.max_ctx, std::max(opt.kv_initial_positions, 1)));
+    const std::size_t other_nokv = dense + state_b + (96ull << 20);   // + scratch, logits, modules
+    const std::size_t head_room = 768ull << 20;
+    if (mode == ExpertMode::Auto) {
+        mode = (other_nokv + kv_full + exp_bytes + head_room <= free_b) ? ExpertMode::Vram : (opt.exec == ExecMode::Window ? ExpertMode::Cache : ExpertMode::HostPinned);
+    }
+    kv_grow = mode == ExpertMode::Cache;   // only the cache can give memory back: the other modes map the whole max_ctx now
+    const std::size_t other = other_nokv + (kv_grow ? kv_init : kv_full);
+    if (mode == ExpertMode::Cache && opt.exec != ExecMode::Window) throw std::runtime_error("unsupported: the expert cache needs the window exec mode");
+    if (mode == ExpertMode::Vram && other + exp_bytes + head_room > free_b)
+        throw std::runtime_error("unavailable: experts do not fit in VRAM (" + std::to_string((other + exp_bytes) >> 20) + " MiB needed, " +
+                                 std::to_string(free_b >> 20) + " MiB free)");
+    if (mode == ExpertMode::HostPinned || mode == ExpertMode::Cache) {
+        if (other + head_room > free_b) throw std::runtime_error("unavailable: dense weights and state do not fit in VRAM");
+        const std::size_t avail = mem_available_kb() * 1024;
+        if (avail < exp_bytes + (4ull << 30))
+            throw std::runtime_error("unavailable: pinning " + std::to_string(exp_bytes >> 20) + " MiB of experts would leave less than 4 GiB of RAM (MemAvailable " +
+                                     std::to_string(avail >> 20) + " MiB)");
+    }
+
+    // dense weights
+    dense_arena.alloc(dense + 4096);
+    {
+        std::size_t off = 0;
+        for (const Slot& s : plan) {
+            MAAVO_HIP(hipMemcpy(dense_arena.as<std::uint8_t>() + off, s.src, s.bytes, hipMemcpyHostToDevice));
+            *s.dst = dense_arena.as<std::uint8_t>() + off;
+            off += align_up(s.bytes, 256);
+        }
+    }
+    // The Lin.w pointers were stored through the slots (dst points into LayerW / HcW / Lin members).
+
+    // experts
+    expert_tables.alloc(std::size_t(n_bind) * 256 * sizeof(ExpertPtrsHost));
+    if (mode == ExpertMode::Cache) cache_rng.alloc(std::size_t(n_bind) * sizeof(maavo_pk::PCacheRng));
+    if (mode == ExpertMode::Vram) expert_vram.alloc(exp_bytes);
+    std::size_t voff = 0;
+    for (int il = 0; il < n_bind; ++il) {
+        const ExpertSrc& e = expert_src[il];
+        const std::size_t sz[3] = {e.g->n_bytes, e.u->n_bytes, e.d->n_bytes};
+        const std::uint8_t* src[3] = {e.g->data, e.u->data, e.d->data};
+        std::uint8_t* base;
+        if (mode == ExpertMode::Vram) {
+            base = expert_vram.as<std::uint8_t>() + voff;
+            voff += sz[0] + sz[1] + sz[2];
+            std::size_t o = 0;
+            for (int k = 0; k < 3; ++k) {
+                MAAVO_HIP(hipMemcpy(base + o, src[k], sz[k], hipMemcpyHostToDevice));
+                o += sz[k];
+            }
+        } else if (mode == ExpertMode::Cache) {
+            // expert-major pinned store: record x = gate_x | up_x | down_x (each part 256-byte aligned), so that one expert is one contiguous copy
+            CacheGeom cg;
+            for (int k = 0; k < 3; ++k) cg.g.len[k] = sz[k] / 256;
+            cg.g.off[0] = 0;
+            cg.g.off[1] = align_up(cg.g.len[0], 256);
+            cg.g.off[2] = align_up(cg.g.off[1] + cg.g.len[1], 256);
+            cg.g.stride = align_up(cg.g.off[2] + cg.g.len[2], 256);
+            void* p = nullptr;
+            MAAVO_HIP(hipHostMalloc(&p, 256 * cg.g.stride, hipHostMallocDefault));
+            pinned.push_back(p);
+            st.host_pinned_bytes += 256 * cg.g.stride;
+            const unsigned nth = 8;
+            std::vector<std::thread> th;
+            for (unsigned t = 0; t < nth; ++t)
+                th.emplace_back([&, t] {
+                    for (int x = static_cast<int>(t) * 256 / static_cast<int>(nth); x < static_cast<int>(t + 1) * 256 / static_cast<int>(nth); ++x)
+                        for (int k = 0; k < 3; ++k)
+                            std::memcpy(static_cast<std::uint8_t*>(p) + std::size_t(x) * cg.g.stride + cg.g.off[k], src[k] + std::size_t(x) * cg.g.len[k], cg.g.len[k]);
+                });
+            for (auto& t : th) t.join();
+            void* dp = nullptr;
+            MAAVO_HIP(hipHostGetDevicePointer(&dp, p, 0));
+            cg.host_cpu = p;
+            cg.host_dev = static_cast<const std::uint8_t*>(dp);
+            cgeom.push_back(cg);
+            base = nullptr;
+        } else {
+            void* p = nullptr;
+            MAAVO_HIP(hipHostMalloc(&p, sz[0] + sz[1] + sz[2], hipHostMallocDefault));
+            pinned.push_back(p);
+            st.host_pinned_bytes += sz[0] + sz[1] + sz[2];
+            std::vector<std::thread> th;
+            std::size_t o = 0;
+            for (int k = 0; k < 3; ++k) {
+                th.emplace_back([=] { std::memcpy(static_cast<std::uint8_t*>(p) + o, src[k], sz[k]); });
+                o += sz[k];
+            }
+            for (auto& t : th) t.join();
+            void* dp = nullptr;
+            MAAVO_HIP(hipHostGetDevicePointer(&dp, p, 0));
+            base = static_cast<std::uint8_t*>(dp);
+        }
+        std::vector<ExpertPtrsHost> tab(256);
+        for (int x = 0; x < 256; ++x) {
+            if (mode == ExpertMode::Cache) {
+                const CacheGeom& cg = cgeom.back();
+                const std::uint8_t* r = cg.host_dev + std::size_t(x) * cg.g.stride;
+                tab[x].gate = r + cg.g.off[0];
+                tab[x].up = r + cg.g.off[1];
+                tab[x].down = r + cg.g.off[2];
+                continue;
+            }
+            tab[x].gate = base + std::size_t(x) * (sz[0] / 256);
+            tab[x].up = base + sz[0] + std::size_t(x) * (sz[1] / 256);
+            tab[x].down = base + sz[0] + sz[1] + std::size_t(x) * (sz[2] / 256);
+        }
+        // Cache mode: the cache controller zeroes and then writes every table with shader stores (ExpertCache ctor / seed); no DMA write to a table.
+        if (mode != ExpertMode::Cache)
+            MAAVO_HIP(hipMemcpy(expert_tables.as<std::uint8_t>() + std::size_t(il) * 256 * sizeof(ExpertPtrsHost), tab.data(),
+                                256 * sizeof(ExpertPtrsHost), hipMemcpyHostToDevice));
+        layers[il].experts = reinterpret_cast<const ExpertPtrsHost*>(expert_tables.as<std::uint8_t>() + std::size_t(il) * 256 * sizeof(ExpertPtrsHost));
+    }
+    st.vram_expert_bytes = mode == ExpertMode::Vram ? exp_bytes : 0;
+
+    // state
+    state.alloc(state_b);
+    {
+        std::uint8_t* p = state.as<std::uint8_t>();
+        auto take = [&](std::size_t b) { std::uint8_t* r = p; p += align_up(b, 256); return r; };
+        for (int il = 0; il < n_bind; ++il) {
+            LayerW& Lw = layers[il];
+            if (Lw.gdn) {
+                Lw.gdn_S = reinterpret_cast<float*>(take(ring * std::size_t(NV) * 128 * 128 * 4));
+                Lw.gdn_conv = reinterpret_cast<float*>(take(ring * std::size_t(CD) * 3 * 4));
+            }
+        }
+        ple_hist = reinterpret_cast<float*>(take(ple_b));
+    }
+    // KV / indexer regions (M7.2): virtual ranges for max_ctx positions, physical memory mapped for the first kv_init positions (all of max_ctx unless the cache can give memory back)
+    {
+        const std::size_t g = gpu::VmmRegion::granularity();
+        kvr.resize(std::size_t(n_qsa) * 6);
+        int qi = 0;
+        for (int il = 0; il < n_bind; ++il) {
+            if (layers[il].gdn) continue;
+            kv_layer.push_back(il);
+            LayerW& Lw = layers[il];
+            for (int b = 0; b < 6; ++b) {
+                const std::size_t full = kv_buf_bytes(b, opt.max_ctx);
+                if (full == 0) continue;
+                kvr[std::size_t(qi) * 6 + b].reserve(full, g);
+            }
+            auto P = [&](int b) { return reinterpret_cast<_Float16*>(kvr[std::size_t(qi) * 6 + b].base()); };
+            Lw.Kc = P(0); Lw.Vc = P(1);
+            if (opt.kv_int8) { Lw.Ks = P(2); Lw.Vs = P(3); }
+            Lw.idxraw = P(4); Lw.pooled = P(5);
+            ++qi;
+        }
+        kv_map_dedicated(kv_grow ? std::min(opt.max_ctx, std::max(opt.kv_initial_positions, 1)) : opt.max_ctx);
+    }
+    st.kv_int8_resolved = opt.kv_int8 != 0;
+    // scratch
+    const std::size_t nblk = std::size_t(opt.max_ctx) / 4 + 16;
+    const std::size_t scratch_b = (std::size_t(cfg.n_vocab) + 140000) * 4 + nblk * 4 + (2 << 20);
+    scratch.alloc(scratch_b);
+    st.vram_scratch_bytes = scratch_b;
+    {
+        std::uint8_t* p = scratch.as<std::uint8_t>();
+        auto fl = [&](std::size_t n) { float* r = reinterpret_cast<float*>(p); p += align_up(n * 4, 256); return r; };
+        auto in = [&](std::size_t n) { int* r = reinterpret_cast<int*>(p); p += align_up(n * 4, 256); return r; };
+        H = fl(HD); xn = fl(HD); lo = fl(256); z = fl(272); gate = fl(HD); a = fl(E); inj = fl(8); y = fl(E); Eg = fl(E);
+        key = fl(HD); value = fl(E); qkvz = fl(12288); ba = fl(64); u = fl(CD); beta = fl(NV); gdec = fl(NV); og = fl(4096);
+        Qf = fl(8192); Kp = fl(512); Vp = fl(512); Ik = fl(128); Iq = fl(512); Qn = fl(4096); IQn = fl(512);
+        scores = fl(nblk); O = fl(4096); rlog = fl(256); wts = fl(8); moe_h = fl(gpu::MoeKernels::h_bytes(1) / 4);
+        moe_part = fl(gpu::MoeKernels::part_bytes(1) / 4); moe_out = fl(E); shg = fl(FF); shu = fl(FF); shh = fl(FF);
+        shout = fl(E); yffn = fl(E); logits = fl(cfg.n_vocab);
+        sel = in(512 + 16); nsel = in(4); ids = in(8); amax = in(4);
+        xq = reinterpret_cast<std::int8_t*>(p); p += align_up(gpu::xq_bytes(1, HD), 256);
+        xm = p; p += align_up(gpu::xmeta_bytes(1, HD), 256);
+        eng_dev = p; p += align_up(16 * engram_row_bytes, 256);
+        if (static_cast<std::size_t>(p - scratch.as<std::uint8_t>()) > scratch_b) throw std::logic_error("scratch overflow");
+    }
+    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_H), HD * 4, hipHostMallocDefault));
+    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_eng), 16 * engram_row_bytes, hipHostMallocDefault));
+}
+
+std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOptions& opt, std::string& error) {
+    std::unique_ptr<Engine> m(new Engine());
+    m->impl_ = std::make_unique<Impl>();
+    Impl& I = *m->impl_;
+    I.file = &f;
+    I.opt = opt;
+    I.mode = opt.experts;
+    // M7.2: int8 KV is explicit: on when asked for, off when forbidden, otherwise on iff the allocated context exceeds kv_int8_auto_ctx (window exec mode only)
+    if (opt.kv_int8 < 0) {
+        I.opt.kv_int8 = (opt.exec == ExecMode::Window && opt.max_ctx > opt.kv_int8_auto_ctx) ? 1 : 0;
+        if (opt.verbose) std::fprintf(stderr, "engine: KV cache %s (auto: max_ctx %d %s %d%s)\n", I.opt.kv_int8 ? "int8" : "F16", opt.max_ctx, I.opt.kv_int8 ? ">" : "<=", opt.kv_int8_auto_ctx,
+                                      opt.exec == ExecMode::Window ? "" : ", int8 needs the window exec mode");
+    } else {
+        I.opt.kv_int8 = opt.kv_int8 ? 1 : 0;
+        if (opt.verbose) std::fprintf(stderr, "engine: KV cache %s (forced by the option)\n", I.opt.kv_int8 ? "int8" : "F16");
+    }
+    try {
+        if (!ModelConfig::from_gguf(f, I.cfg, error)) return nullptr;
+        if (!I.cfg.validate(error)) return nullptr;
+        if (I.cfg.n_expert != 256 || I.cfg.n_expert_used != 8 || I.cfg.n_embd != E || I.cfg.hc != HC || I.cfg.ssm_dt_rank != NV ||
+            I.cfg.n_ff_exp != FF || I.cfg.ssm_d_state != 128 || I.cfg.head_dim != 256 || I.cfg.idx_head_dim != 128)
+            throw std::runtime_error("unsupported: the engine kernels are fixed to the Qwen4-35B-A3B shapes");
+        gpu::select_gfx1101();
+        MAAVO_HIP(hipStreamCreate(&I.stream));
+        I.bind_all();
+        I.gemv = std::make_unique<gpu::GemvKernels>();
+        I.moe = std::make_unique<gpu::MoeKernels>();
+        I.ops = std::make_unique<gpu::OpsLauncher>();
+        I.theta_scale = std::pow(I.cfg.rope_freq_base, -2.0f / static_cast<float>(I.cfg.n_rot));
+        std::string why;
+        I.allocate(why);
+        if (I.opt.kv_int8 && opt.exec != ExecMode::Window) throw std::runtime_error("unsupported: the int8 KV cache is implemented for the window exec mode (and its batched prefill, MTP draft) only");
+        if (opt.mtp && opt.exec != ExecMode::Window) throw std::runtime_error("unsupported: the MTP draft needs the window exec mode");
+        if (opt.exec == ExecMode::Persistent || opt.exec == ExecMode::Window) I.setup_persistent();
+        if (opt.prefill_chunk > 0) I.setup_prefill();   // before the cache arena takes the free VRAM
+        if (I.mode == ExpertMode::Cache) { I.setup_cache(); I.kv_static_map(); }
+        I.kv_zero_active();   // the KV positions that are addressable from the start
+        I.reset_state();
+        if (opt.verbose)
+            std::fprintf(stderr, "engine: experts %s, VRAM dense %.0f MiB + experts %.0f MiB + state %.0f MiB + scratch %.0f MiB, pinned host %.0f MiB, max_ctx %d\n",
+                         I.mode == ExpertMode::Vram ? "all resident in VRAM" : I.mode == ExpertMode::Cache ? "in pinned host memory + VRAM slot cache" : "in pinned host memory (zero-copy)", I.st.vram_dense_bytes / 1048576.0,
+                         I.st.vram_expert_bytes / 1048576.0, I.st.vram_state_bytes / 1048576.0, I.st.vram_scratch_bytes / 1048576.0,
+                         I.st.host_pinned_bytes / 1048576.0, opt.max_ctx);
+    } catch (const std::exception& e) {
+        error = e.what();
+        return nullptr;
+    }
+    return m;
+}
+
+ExecMode Engine::exec_mode() const { return impl_->opt.exec; }
+const ModelConfig& Engine::config() const { return impl_->cfg; }
+ExpertMode Engine::expert_mode() const { return impl_->mode; }
+const EngineStats& Engine::stats() const { return impl_->st; }
+void Engine::set_debug_hook(DebugHook hook) { impl_->hook = std::move(hook); }
+int Engine::n_past() const { return impl_->n_past; }
+void Engine::reset() { impl_->reset_state(); }
+
+void Engine::eval(std::int32_t token, int pos, float* host_logits, std::int32_t* argmax) {
+    Impl& I = *impl_;
+    const ModelConfig& cfg = I.cfg;
+    if (pos != I.n_past) throw std::runtime_error("eval: position " + std::to_string(pos) + " does not continue the sequence (expected " + std::to_string(I.n_past) + ")");
+    try { I.kv_ensure(pos + 1); } catch (const std::runtime_error& e) { throw std::runtime_error("eval: " + std::string(e.what())); }
+    if (token < 0 || static_cast<std::uint32_t>(token) >= cfg.n_vocab) throw std::runtime_error("eval: token id outside the vocabulary");
+    if (I.opt.exec == ExecMode::Window) {
+        if (I.hook) throw std::runtime_error("unsupported: debug taps need --exec=ops (the window kernel has no per-op taps)");
+        std::int32_t am = 0;
+        I.eval_window(&token, 1, pos, &am, host_logits);
+        if (argmax) *argmax = am;
+        return;
+    }
+    if (I.opt.exec == ExecMode::Persistent) {
+        if (I.hook) throw std::runtime_error("unsupported: debug taps need --exec=ops (the persistent kernel has no per-op taps)");
+        I.eval_persistent(token, pos, host_logits, argmax, -1, nullptr);
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::uint64_t l0 = I.nl + I.ops->launches;
+    I.history.push_back(token);
+
+    // token embedding on the host, replicated into the 4 streams
+    I.embd_deq(I.tok_embd->data + std::size_t(token) * I.embd_row_bytes, I.h_H, E);
+    for (int s = 1; s < HC; ++s) std::memcpy(I.h_H + s * E, I.h_H, sizeof(float) * E);
+    MAAVO_HIP(hipMemcpyAsync(I.H, I.h_H, HD * 4, hipMemcpyHostToDevice, I.stream));
+    // engram rows (16 x IQ4_NL rows, gathered from the mmap into pinned staging)
+    {
+        std::int64_t rows[16];
+        const std::int32_t p1 = pos >= 1 ? I.history[pos - 1] : -1, p2 = pos >= 2 ? I.history[pos - 2] : -1;
+        cpu::ref::ple_rows(cfg, token, p1, p2, rows);
+        for (int h = 0; h < 16; ++h) {
+            if (rows[h] < 0 || static_cast<std::uint64_t>(rows[h]) >= I.engram->ne[1]) throw std::runtime_error("engram row out of range");
+            std::memcpy(I.h_eng + h * I.engram_row_bytes, I.engram->data + std::size_t(rows[h]) * I.engram_row_bytes, I.engram_row_bytes);
+        }
+        MAAVO_HIP(hipMemcpyAsync(I.eng_dev, I.h_eng, 16 * I.engram_row_bytes, hipMemcpyHostToDevice, I.stream));
+    }
+    I.tap("inp_hc", -1, I.H, HD);
+    for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) I.layer(il, pos);
+    I.n_past = pos + 1;
+
+    if (host_logits || argmax) {
+        I.hc_mix(I.H, I.head_hc, I.a, I.inj);
+        I.tap("result_norm", -1, I.a, E);
+        I.quantize(I.a, E);
+        I.lin(I.output, I.a, I.logits);
+        if (argmax) I.L("argmax_k", 1, 1024, static_cast<const float*>(I.logits), static_cast<int>(cfg.n_vocab), I.amax);
+        if (host_logits) MAAVO_HIP(hipMemcpyAsync(host_logits, I.logits, std::size_t(cfg.n_vocab) * 4, hipMemcpyDeviceToHost, I.stream));
+        if (argmax) MAAVO_HIP(hipMemcpyAsync(argmax, I.amax, 4, hipMemcpyDeviceToHost, I.stream));
+    }
+    MAAVO_HIP(hipStreamSynchronize(I.stream));
+    I.st.launches_last_eval = I.nl + I.ops->launches - l0;
+    I.st.ms_last_eval = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+
+void Engine::eval_debug_layer(std::int32_t token, int pos, int layer, float* h, int stop_kind) {
+    Impl& I = *impl_;
+    if (I.opt.exec != ExecMode::Persistent) throw std::runtime_error("eval_debug_layer needs the persistent exec mode");
+    if (pos != I.n_past) throw std::runtime_error("eval_debug_layer: position does not continue the sequence");
+    I.eval_persistent(token, pos, nullptr, nullptr, layer, h, stop_kind);
+}
+
+void Engine::Impl::setup_persistent() {
+    using namespace maavo_pk;
+    if (gemv->act_terms() != 2) throw std::runtime_error("unsupported: the persistent kernel supports only two-term activations");
+    if (opt.exec == ExecMode::Persistent)
+        for (const LayerW& L : layers)
+            if (static_cast<int>(L.moe_kind) >= static_cast<int>(MoeKind::IQ3XXS_IQ3S))
+                throw std::runtime_error("unsupported: the M3.2 persistent kernel has no IQ3_S expert path (use --exec window or ops)");
+    auto ty = [&](const Lin& l, const char* what, int il, bool up, bool nt1 = false) {
+        PLin p{l.w, 0, l.rows, l.cols};
+        if (l.kind == Lin::F32) p.type = kF32;
+        else if (l.kind == Lin::BF16) p.type = kBF16;
+        else {
+            p.type = static_cast<int>(l.wt);
+            const bool ok = up ? (l.wt == WType::Q8_0 || l.wt == WType::Q6_K || l.wt == WType::Q4_K || l.wt == WType::Q5_K) : (p.type <= 4);
+            if (!ok)
+                throw std::runtime_error(std::string("unsupported: persistent kernel has no ") + (up ? "hc up " : "dense ") + "path for weight type " +
+                                         gpu::wtype_info(l.wt).name + " (" + what + ", block " + std::to_string(il) + ")");
+            // The window kernel stages the activations of a dense job in LDS (20480 bytes for 8 virtual tokens: 10 bytes per column); only Q8_0 (type 0) and
+            // Q6_K (type 2) have an instantiation that reads them from global memory instead.
+            if (!up && p.type != 0 && p.type != 2 && std::size_t(l.cols) * (nt1 ? 5 : 20) / 2 > 20480)   // 2.5 bytes per column and token for 2 virtual tokens (nt1), 10 for 8
+                throw std::runtime_error(std::string("unsupported: persistent kernel cannot stage the activations of ") + what + " (" + std::to_string(l.cols) +
+                                         " columns, weight type " + gpu::wtype_info(l.wt).name + ", block " + std::to_string(il) + ") in LDS");
+        }
+        return p;
+    };
+    auto hc = [&](const HcW& h, int il, bool nt1 = false) {
+        PHc o{};
+        o.norm = h.norm;
+        o.down = ty(h.down, "hc down", il, false, nt1);
+        o.up = ty(h.up, "hc up", il, true, nt1);
+        if (o.down.cols != HD || o.up.rows != HD || o.up.cols != 256 || o.down.rows < 256) throw std::runtime_error("unsupported: hc projection shape");
+        return o;
+    };
+    std::vector<PLayer> pl(cfg.n_layer);
+    auto build_layer = [&](int il, PLayer& o, bool nt1) {
+        const LayerW& L = layers[il];
+        std::memset(&o, 0, sizeof o);
+        o.hc_attn = hc(L.hc_attn, il, nt1);
+        o.hc_ffn = hc(L.hc_ffn, il, nt1);
+        o.gdn = L.gdn;
+        o.has_ple = L.has_ple;
+        o.moe_kind = static_cast<int>(L.moe_kind);
+        o.blk = il;
+        o.xrng = mode == ExpertMode::Cache ? reinterpret_cast<const PCacheRng*>(cache_rng.as<std::uint8_t>() + std::size_t(il) * sizeof(PCacheRng)) : nullptr;
+        if (L.gdn) {
+            o.qkvz = ty(L.qkvz, "qkvz", il, false, nt1);
+            o.beta_alpha = ty(L.beta_alpha, "beta_alpha", il, false, nt1);
+            o.ssm_out = ty(L.ssm_out, "ssm_out", il, false, nt1);
+            o.conv1d = L.conv1d; o.dt = L.dt; o.A = L.A; o.ssm_norm = L.ssm_norm;
+            o.gdn_S = L.gdn_S; o.gdn_conv = L.gdn_conv;
+        } else {
+            o.q = ty(L.q, "attn q", il, false, nt1);
+            o.k = ty(L.k, "attn k", il, false, nt1);
+            o.v = ty(L.v, "attn v", il, false, nt1);
+            o.o = ty(L.o, "attn output", il, false, nt1);
+            o.idx_q = ty(L.idx_q, "indexer q", il, false, nt1);
+            o.idx_k = ty(L.idx_k, "indexer k", il, false, nt1);
+            o.q_norm = L.q_norm; o.k_norm = L.k_norm; o.idx_q_norm = L.idx_q_norm; o.idx_k_norm = L.idx_k_norm;
+            o.Kc = reinterpret_cast<std::uint16_t*>(L.Kc); o.Vc = reinterpret_cast<std::uint16_t*>(L.Vc);
+            o.Ks = reinterpret_cast<std::uint16_t*>(L.Ks); o.Vs = reinterpret_cast<std::uint16_t*>(L.Vs); o.kv_i8 = opt.kv_int8 ? 1 : 0;
+            o.idxraw = reinterpret_cast<std::uint16_t*>(L.idxraw); o.pooled = reinterpret_cast<std::uint16_t*>(L.pooled);
+        }
+        o.router = ty(L.router, "router", il, false, nt1);
+        o.sh_gate = ty(L.sh_gate, "shared gate", il, false, nt1);
+        o.sh_up = ty(L.sh_up, "shared up", il, false, nt1);
+        o.sh_down = ty(L.sh_down, "shared down", il, false, nt1);
+        if (o.sh_gate.cols != E || o.sh_down.cols != FF) throw std::runtime_error("unsupported: shared expert shape");
+        o.shexp_gate = L.shexp_gate;
+        o.experts = reinterpret_cast<const PExpert*>(L.experts);
+        if (L.has_ple) {
+            o.ple_key = ty(L.ple_key, "ple key", il, false, nt1);
+            o.ple_value = ty(L.ple_value, "ple value", il, false, nt1);
+            o.ple_nk = L.ple_nk; o.ple_nq = L.ple_nq; o.ple_nc = L.ple_nc; o.ple_conv = L.ple_conv;
+        }
+    };
+    for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) build_layer(il, pl[il], false);
+    pl_dev.alloc(pl.size() * sizeof(PLayer));
+    pl_dev.upload(pl.data(), pl.size() * sizeof(PLayer));
+
+    if (opt.exec == ExecMode::Window) {
+        setup_window(hc(head_hc, -1), ty(output, "output", -1, false));
+        if (opt.mtp) {
+            PLayer p40;
+            build_layer(static_cast<int>(cfg.n_layer), p40, true);
+            p40.moe_kind = mtp.moe_kind;
+            setup_mtp(p40, ty(mtp.eh_proj, "eh_proj", static_cast<int>(cfg.n_layer), false, true), hc(mtp.head_hc, -1, true), ty(output, "output", -1, false));
+        }
+        return;
+    }
+    pmod = std::make_unique<gpu::Module>("decode_persistent");
+    pfn = pmod->function("decode_persistent");
+
+    // grid size: co-residency is checked against the occupancy the compiler's register / LDS use allows
+    int dev = 0, nmp = 0;
+    MAAVO_HIP(hipGetDevice(&dev));
+    MAAVO_HIP(hipDeviceGetAttribute(&nmp, hipDeviceAttributeMultiprocessorCount, dev));
+    MAAVO_HIP(hipDeviceGetAttribute(&wall_khz, hipDeviceAttributeWallClockRate, dev));
+    int occ = 0;
+    MAAVO_HIP(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&occ, pfn, 256, 0));
+    pwgs = opt.persistent_wgs > 0 ? opt.persistent_wgs : 60;
+    if (opt.persistent_coop) {
+        int coop = 0;
+        MAAVO_HIP(hipDeviceGetAttribute(&coop, hipDeviceAttributeCooperativeLaunch, dev));
+        if (!coop) throw std::runtime_error("unavailable: --coop requested but the device reports no cooperative launch support");
+    }
+    if (!opt.persistent_coop && (occ < 1 || pwgs > occ * nmp))
+        throw std::runtime_error("unavailable: persistent grid of " + std::to_string(pwgs) + " workgroups does not fit co-resident (" + std::to_string(occ) +
+                                 " per multiprocessor x " + std::to_string(nmp) + ")");
+    st.persistent_wgs = pwgs;
+    st.persistent_occupancy = occ;
+
+    // scratch
+    const std::size_t nwg = pwgs;
+    std::size_t total = 0;
+    struct Req { void** dst; std::size_t bytes; };
+    std::vector<Req> reqs;
+    auto want = [&](auto*& p, std::size_t bytes) { reqs.push_back({reinterpret_cast<void**>(&p), align_up(bytes, 256)}); total += align_up(bytes, 256); };
+    float *Hb, *zb, *scl, *a_f32, *ybuf, *routed, *shout, *ple_k, *ple_v, *cand_v, *dbg;
+    std::int8_t *xq_a, *xq_og, *xq_O;
+    void *xm_a, *xm_og, *xm_O;
+    int *cand_i, *out_token;
+    Ctl* ctl;
+    unsigned long long* prof;
+    want(Hb, 2 * HD * 4); want(zb, 3 * 272 * 4); want(scl, 12 * 4); want(a_f32, E * 4); want(ybuf, E * 4); want(routed, E * 4); want(shout, E * 4);
+    want(ple_k, HD * 4); want(ple_v, E * 4); want(cand_v, nwg * 4); want(cand_i, nwg * 4); want(out_token, 4); want(dbg, HD * 4);
+    want(xq_a, 2 * E); want(xm_a, 2 * (E / 32) * 8); want(xq_og, 2 * 4096); want(xm_og, 2 * 128 * 8); want(xq_O, 2 * 4096); want(xm_O, 2 * 128 * 8);
+    want(ctl, sizeof(Ctl)); want(prof, (8192 + 512 * 128 * 2 + 128 * 32 * 2 + 8) * 8);
+    ps_dev.alloc(total);
+    MAAVO_HIP(hipMemset(ps_dev.data(), 0, total));
+    {
+        std::uint8_t* base = ps_dev.as<std::uint8_t>();
+        std::size_t off = 0;
+        for (const Req& r : reqs) { *r.dst = base + off; off += r.bytes; }
+    }
+    dbg_dev = dbg;
+    pg = PGlobal{};
+    pg.layers = reinterpret_cast<const PLayer*>(pl_dev.data());
+    pg.n_layer = static_cast<int>(cfg.n_layer);
+    pg.n_wg = pwgs;
+    pg.head_hc = hc(head_hc, -1);
+    if (pg.head_hc.down.rows != 256) throw std::runtime_error("unsupported: head hc projection shape");
+    pg.output = ty(output, "output", -1, false);
+    pg.rms_eps = cfg.rms_eps;
+    pg.theta_scale = theta_scale;
+    pg.n_rot = static_cast<int>(cfg.n_rot);
+    pg.idx_top_blocks = static_cast<int>(cfg.idx_top_k) / 4;   // the k-pool size is 4 (validated by ModelConfig)
+    pg.ctl = ctl;
+    pg.Hb = Hb; pg.zb = zb; pg.scl = scl; pg.a_f32 = a_f32; pg.xq_a = xq_a; pg.xm_a = xm_a; pg.ybuf = ybuf; pg.routed = routed; pg.shout = shout;
+    pg.qkvz = qkvz; pg.ba = ba; pg.u = u; pg.xq_og = xq_og; pg.xm_og = xm_og;
+    pg.Qf = Qf; pg.Kp = Kp; pg.Vp = Vp; pg.Ik = Ik; pg.Iq = Iq; pg.Qn = Qn; pg.IQn = IQn; pg.scores = scores; pg.O = O;
+    pg.sel = sel; pg.nsel = nsel; pg.xq_O = xq_O; pg.xm_O = xm_O;
+    pg.rlog = rlog; pg.shg = shg; pg.shu = shu; pg.moe_h = moe_h; pg.wts = wts; pg.ids = ids;
+    pg.ple_key_out = ple_k; pg.ple_val_out = ple_v; pg.eng_dev = eng_dev; pg.engram_row_bytes = static_cast<int>(engram_row_bytes);
+    pg.ple_hist = ple_hist;
+    pg.logits = logits; pg.cand_i = cand_i; pg.cand_v = cand_v; pg.out_token = out_token;
+    pg.prof = prof;
+    pg_dev.alloc(sizeof(PGlobal));
+    pg_dev.upload(&pg, sizeof(PGlobal));
+    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_ctl), sizeof(Ctl), hipHostMallocDefault));
+    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_prof), (8192 + 512 * 128 * 2 + 128 * 32 * 2 + 8) * 8, hipHostMallocDefault));
+    if (opt.verbose)
+        std::fprintf(stderr, "engine: persistent decode kernel, %d workgroups (occupancy %d per multiprocessor x %d), scratch %.1f KiB\n", pwgs, occ, nmp, total / 1024.0);
+}
+
+void Engine::Impl::eval_persistent(std::int32_t token, int pos, float* host_logits, std::int32_t* argmax, int dbg_layer, float* dbg_h, int dbg_stop) {
+    using namespace maavo_pk;
+    try { kv_ensure(pos + 1); } catch (const std::runtime_error& e) { throw std::runtime_error("eval: " + std::string(e.what())); }
+    if (token < 0 || static_cast<std::uint32_t>(token) >= cfg.n_vocab) throw std::runtime_error("eval: token id outside the vocabulary");
+    const auto t0 = std::chrono::steady_clock::now();
+    history.push_back(token);
+    embd_deq(tok_embd->data + std::size_t(token) * embd_row_bytes, h_H, E);
+    for (int s = 1; s < HC; ++s) std::memcpy(h_H + s * E, h_H, sizeof(float) * E);
+    MAAVO_HIP(hipMemcpyAsync(pg.Hb, h_H, HD * 4, hipMemcpyHostToDevice, stream));
+    {
+        std::int64_t rows[16];
+        const std::int32_t p1 = pos >= 1 ? history[pos - 1] : -1, p2 = pos >= 2 ? history[pos - 2] : -1;
+        cpu::ref::ple_rows(cfg, token, p1, p2, rows);
+        for (int h = 0; h < 16; ++h) {
+            if (rows[h] < 0 || static_cast<std::uint64_t>(rows[h]) >= engram->ne[1]) throw std::runtime_error("engram row out of range");
+            std::memcpy(h_eng + h * engram_row_bytes, engram->data + std::size_t(rows[h]) * engram_row_bytes, engram_row_bytes);
+        }
+        MAAVO_HIP(hipMemcpyAsync(eng_dev, h_eng, 16 * engram_row_bytes, hipMemcpyHostToDevice, stream));
+    }
+    PToken tk{};
+    tk.pos = pos;
+    tk.want_head = (host_logits || argmax) && dbg_layer < 0;
+    tk.want_logits = host_logits != nullptr;
+    tk.dbg_layer = dbg_layer;
+    tk.dbg_stop = dbg_stop;
+    tk.dbg_h = dbg_dev;
+    tk.prof = opt.persistent_prof;
+    const PGlobal* gp = reinterpret_cast<const PGlobal*>(pg_dev.data());
+    void* argv[2] = {&gp, &tk};
+    if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(pfn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
+    else MAAVO_HIP(hipModuleLaunchKernel(pfn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
+    if (tk.want_head) {
+        if (host_logits) MAAVO_HIP(hipMemcpyAsync(host_logits, logits, std::size_t(cfg.n_vocab) * 4, hipMemcpyDeviceToHost, stream));
+        if (argmax) MAAVO_HIP(hipMemcpyAsync(argmax, pg.out_token, 4, hipMemcpyDeviceToHost, stream));
+    }
+    if (dbg_layer >= 0) MAAVO_HIP(hipMemcpyAsync(dbg_h, dbg_dev, (dbg_stop >= 0 && dbg_stop != K_A1A && dbg_stop < 200 ? E : HD) * 4, hipMemcpyDeviceToHost, stream));
+    MAAVO_HIP(hipMemcpyAsync(h_ctl, pg.ctl, sizeof(Ctl), hipMemcpyDeviceToHost, stream));
+    if (tk.prof) MAAVO_HIP(hipMemcpyAsync(h_prof, pg.prof, (8192 + 512 * 128 * 2 + 128 * 32 * 2 + 8) * 8, hipMemcpyDeviceToHost, stream));
+    MAAVO_HIP(hipStreamSynchronize(stream));
+    if (h_ctl->abort) {
+        MAAVO_HIP(hipMemset(pg.ctl, 0, sizeof(Ctl) - 0));
+        throw std::runtime_error("persistent kernel: grid barrier timed out (abort flag set); the grid was not co-resident or a workgroup hung");
+    }
+    n_past = pos + 1;
+    st.launches_last_eval = 1;
+    st.barriers_last_eval = h_ctl->barriers;
+    if (tk.prof) {
+        st.phase_us_last_eval.clear();
+        int n = 1;
+        while (n < 4095 && h_prof[2 * n + 1] != 0xFFFE && h_prof[2 * n + 1] < K_COUNT) ++n;
+        for (int i = 1; i < n; ++i)
+            st.phase_us_last_eval.emplace_back(static_cast<int>(h_prof[2 * i + 1]), double(h_prof[2 * i] - h_prof[2 * (i - 1)]) * 1000.0 / wall_khz);
+        if (std::getenv("MAAVO_TILE_DUMP")) {
+            const unsigned long long* tp = h_prof + 8192 + 512 * 128 * 2;
+            const unsigned bsel = static_cast<unsigned>(tp[128 * 32 * 2]);   // barriers passed before the selected phase
+            for (int w = 0; w < pwgs; ++w) {
+                const double rel_prev = bsel ? double(h_prof[8192 + (static_cast<std::size_t>(bsel - 1) * 128 + w) * 2 + 1] - h_prof[0]) * 1000.0 / wall_khz : 0.0;
+                std::fprintf(stderr, "tiles wg %2d (barrier released %.2f):", w, rel_prev);
+                for (int ti = 0; ti < 32 && tp[(w * 32 + ti) * 2 + 1] != 0; ++ti)
+                    std::fprintf(stderr, " [%.2f..%.2f]", double(tp[(w * 32 + ti) * 2] - h_prof[0]) * 1000.0 / wall_khz, double(tp[(w * 32 + ti) * 2 + 1] - h_prof[0]) * 1000.0 / wall_khz);
+                std::fprintf(stderr, "  | stamps(0..4):");
+                for (int k = 0; k < 5; ++k) std::fprintf(stderr, " %.2f", tp[(w * 32 + 8 + k) * 2] ? double(tp[(w * 32 + 8 + k) * 2] - h_prof[0]) * 1000.0 / wall_khz : -1.0);
+                std::fprintf(stderr, "\n");
+            }
+        }
+        // per-workgroup timeline: wg_us[b][wg] = {end of own work, barrier released}, microseconds since the kernel start
+        const unsigned nb = std::min<unsigned>(st.barriers_last_eval, 512);
+        st.wg_timeline_wgs = pwgs;
+        st.wg_timeline_us.assign(static_cast<std::size_t>(nb) * pwgs * 2, 0.0);
+        for (unsigned b = 0; b < nb; ++b)
+            for (int w = 0; w < pwgs; ++w)
+                for (int k = 0; k < 2; ++k)
+                    st.wg_timeline_us[(static_cast<std::size_t>(b) * pwgs + w) * 2 + k] =
+                        double(h_prof[8192 + (static_cast<std::size_t>(b) * 128 + w) * 2 + k] - h_prof[0]) * 1000.0 / wall_khz;
+    }
+    st.ms_last_eval = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// ---- window kernel (M3.4) ------------------------------------------------------------------------------
+// Scratch of one window-kernel launch context (trunk pass or MTP draft): allocated and zeroed in `buf`, pointers stored in g. V = rows of the logits buffer.
+// M7.3 debug: MAAVO_M73_DBG=1 prints (and clears) the record a -DM73_DBGREC=1 kernel build writes after the attention partials
+static bool m73_dbg_on() { static const bool on = std::getenv("MAAVO_M73_DBG") != nullptr; return on; }
+static void m73_dbg_check(float* apart, const char* who, int start_pos, int n) {
+    std::int32_t r[32];
+    float* rec = apart + maavo_pk::kAttnPartFloats;
+    MAAVO_HIP(hipMemcpy(r, rec, sizeof r, hipMemcpyDeviceToHost));
+    if (r[0] == 0) return;
+    float f[4];
+    std::memcpy(f, r + 16, sizeof f);
+    std::fprintf(stderr, "M73DBG %s pos %d n %d: type %d ints %d %d %d %d %d %d %d %d wg %d t %d floats %g %g %g %g\n", who, start_pos, n, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], f[0], f[1], f[2], f[3]);
+    MAAVO_HIP(hipMemset(rec, 0, sizeof r));
+}
+// failure path only (no effect on timing otherwise): non-finite counts of the last pass's attention partials (last QSA layer) and logits
+static void m73_dbg_state(float* apart, const float* logits, int nrows, std::size_t V, const std::int32_t* tok_out) {
+    std::vector<float> a(std::size_t(maavo_pk::kAttnPartFloats));
+    MAAVO_HIP(hipMemcpy(a.data(), apart, a.size() * 4, hipMemcpyDeviceToHost));
+    long bad_m = 0, bad_l = 0, ninf_m = 0, bad_acc = 0;
+    for (int u = 0; u < maavo_pk::kAttnMaxUnits; ++u)
+        for (int h = 0; h < 8; ++h) {
+            const float m = a[u * 16 + h], l = a[u * 16 + 8 + h];
+            if (std::isinf(m) && m < 0) ++ninf_m; else if (!std::isfinite(m)) ++bad_m;
+            if (!std::isfinite(l)) ++bad_l;
+        }
+    for (std::size_t i = maavo_pk::kAttnMlFloats; i < a.size(); ++i) bad_acc += !std::isfinite(a[i]);
+    std::fprintf(stderr, "M73DBG partials (all %d unit slots): m non-finite %ld (-inf %ld), l non-finite %ld, acc non-finite %ld\n", maavo_pk::kAttnMaxUnits, bad_m, ninf_m, bad_l, bad_acc);
+    if (logits && nrows > 0) {
+        std::vector<float> lg(std::size_t(nrows) * V);
+        MAAVO_HIP(hipMemcpy(lg.data(), logits, lg.size() * 4, hipMemcpyDeviceToHost));
+        for (int r = 0; r < nrows; ++r) {
+            long nan = 0, inf = 0; float mx = -INFINITY; std::size_t am = 0;
+            for (std::size_t i = 0; i < V; ++i) { const float x = lg[r * V + i]; if (std::isnan(x)) ++nan; else if (std::isinf(x)) ++inf; else if (x > mx) { mx = x; am = i; } }
+            std::fprintf(stderr, "M73DBG logits row %d: nan %ld inf %ld, finite max %g at %zu, out_token %d\n", r, nan, inf, mx, am, tok_out ? tok_out[r] : -1);
+        }
+    }
+}
+void Engine::Impl::make_window_scratch(maavo_pk::PGlobalW& g, DeviceBuffer& buf, std::size_t V) {
+    using namespace maavo_pk;
+    constexpr std::size_t W = kWMax;
+    const std::size_t nwg = pwgs;
+    std::size_t total = 0;
+    struct Req { void** dst; std::size_t bytes; };
+    std::vector<Req> reqs;
+    auto want = [&](auto*& p, std::size_t bytes) { reqs.push_back({reinterpret_cast<void**>(&p), align_up(bytes, 256)}); total += align_up(bytes, 256); };
+    float *Hb, *zb, *scl, *sgv, *a_f32, *ybuf, *routed, *shout, *qkvz_, *ba_, *u_, *Qf_, *Kp_, *Vp_, *Ik_, *Iq_, *Qn_, *IQn_, *rlog_, *shg_, *shu_, *moe_h_, *wts_,
+        *ple_eg, *ple_k, *ple_v, *cand_v, *lg;
+    std::int8_t *xq_h, *xq_a, *xq_og, *xq_O, *xq_hq, *xq_sh;
+    void *xm_h, *xm_a, *xm_og, *xm_O, *xm_hq, *xm_sh;
+    int *sel_, *nsel_, *ids_, *cand_i, *out_token, *rlog_dev;
+    std::uint8_t* eng;
+    Ctl* ctl;
+    unsigned long long* prof;
+    want(Hb, 2 * W * HD * 4); want(xq_h, W * 2 * HD); want(xm_h, W * 2 * (HD / 32) * sizeof(float) * 2);
+    want(zb, 3 * W * 272 * 4); want(scl, 3 * W * 4 * 4); want(sgv, W * 4); want(a_f32, W * E * 4);
+    want(xq_a, W * 2 * E); want(xm_a, W * 2 * (E / 32) * 8);
+    want(ybuf, W * E * 4); want(routed, W * E * 4); want(shout, W * E * 4);
+    want(qkvz_, W * 12288 * 4); want(ba_, W * 64 * 4); want(u_, W * 8192 * 4);
+    want(xq_og, W * 2 * 4096); want(xm_og, W * 2 * 128 * 8);
+    want(Qf_, W * 8192 * 4); want(Kp_, W * 512 * 4); want(Vp_, W * 512 * 4); want(Ik_, W * 128 * 4); want(Iq_, W * 512 * 4); want(Qn_, W * 4096 * 4); want(IQn_, W * 512 * 4);
+    const std::size_t score_stride = std::size_t(opt.max_ctx) / 4 + 16;
+    float* scores_;
+    want(sel_, W * kSelStride * 4); want(nsel_, W * 4); want(scores_, W * score_stride * 4);
+    want(xq_O, W * 2 * 4096); want(xm_O, W * 2 * 128 * 8);
+    want(rlog_, W * 256 * 4); want(shg_, W * 512 * 4); want(shu_, W * 512 * 4);
+    want(moe_h_, kMaxU * W * 512 * 4); want(xq_hq, kMaxU * W * 2 * 512); want(xm_hq, kMaxU * W * 2 * 16 * 8);
+    want(xq_sh, W * 2 * 512); want(xm_sh, W * 2 * 16 * 8);
+    want(wts_, W * 8 * 4); want(ids_, W * 8 * 4);
+    want(ple_eg, W * E * 4); want(ple_k, W * HD * 4); want(ple_v, W * E * 4); want(eng, W * 16 * engram_row_bytes);
+    want(lg, W * V * 4); want(cand_i, W * nwg * 4); want(cand_v, W * nwg * 4); want(out_token, W * 4);
+    want(ctl, sizeof(Ctl)); want(prof, std::size_t(kProfWords) * 8);
+    want(rlog_dev, W * kLogLayers * 8 * 4);
+    float* apart_;
+    want(apart_, std::size_t(kAttnPartFloats + kAttnDbgFloats) * 4);   // M7.3 split-K attention partials (+ debug record)
+    buf.alloc(total);
+    MAAVO_HIP(hipMemset(buf.data(), 0, total));
+    {
+        std::uint8_t* base = buf.as<std::uint8_t>();
+        std::size_t off = 0;
+        for (const Req& r : reqs) { *r.dst = base + off; off += r.bytes; }
+    }
+    g.n_wg = pwgs;
+    g.rms_eps = cfg.rms_eps;
+    g.theta_scale = theta_scale;
+    g.n_rot = static_cast<int>(cfg.n_rot);
+    g.idx_top_blocks = static_cast<int>(cfg.idx_top_k) / 4;
+    g.n_vocab = static_cast<int>(V);
+    g.ctl = ctl;
+    g.Hb = Hb; g.xq_h = xq_h; g.xm_h = xm_h; g.zb = zb; g.scl = scl; g.sgv = sgv; g.a_f32 = a_f32; g.xq_a = xq_a; g.xm_a = xm_a;
+    g.ybuf = ybuf; g.routed = routed; g.shout = shout; g.qkvz = qkvz_; g.ba = ba_; g.u = u_; g.xq_og = xq_og; g.xm_og = xm_og;
+    g.Qf = Qf_; g.Kp = Kp_; g.Vp = Vp_; g.Ik = Ik_; g.Iq = Iq_; g.Qn = Qn_; g.IQn = IQn_; g.sel = sel_; g.nsel = nsel_; g.scores = scores_; g.score_stride = static_cast<int>(score_stride);
+    g.xq_O = xq_O; g.xm_O = xm_O; g.rlog = rlog_; g.shg = shg_; g.shu = shu_; g.moe_h = moe_h_;
+    g.xq_hq = xq_hq; g.xm_hq = xm_hq; g.xq_sh = xq_sh; g.xm_sh = xm_sh; g.wts = wts_; g.ids = ids_;
+    g.ple_eg = ple_eg; g.ple_key_out = ple_k; g.ple_val_out = ple_v; g.eng_dev = eng; g.engram_row_bytes = static_cast<int>(engram_row_bytes);
+    g.ple_hist = ple_hist;
+    g.logits = lg; g.cand_i = cand_i; g.cand_v = cand_v; g.out_token = out_token; g.prof = prof;
+    g.route_log = mode == ExpertMode::Cache ? rlog_dev : nullptr;
+    g.apart = apart_;
+    total_scratch = total;
+}
+
+void Engine::Impl::setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::PLin& output_p) {
+    using namespace maavo_pk;
+    {
+        // the window kernel exists in two code objects: the default one (kinds 0..4) and decode_window_iq3 (kinds 0, 5, 6; UD-IQ3_XXS)
+        bool iq3 = false, other = false;
+        for (const LayerW& L : layers) {
+            const int k = static_cast<int>(L.moe_kind);
+            if (k >= static_cast<int>(MoeKind::IQ3XXS_IQ3S)) iq3 = true;
+            else if (k != static_cast<int>(MoeKind::IQ4XS_Q4K)) other = true;
+        }
+        if (iq3 && other) throw std::runtime_error("unsupported: the window kernel has no code object that combines the expert kinds of this file");
+        wmod = std::make_unique<gpu::Module>(iq3 ? "decode_window_iq3" : "decode_window");
+    }
+    wfn[0] = wmod->function("decode_window_n1");
+    wfn[1] = wmod->function("decode_window_n2");
+    wfn[2] = wmod->function("decode_window_n3");
+    wfn[3] = wmod->function("decode_window_n4");
+    int dev = 0, nmp = 0, coop = 0;
+    MAAVO_HIP(hipGetDevice(&dev));
+    MAAVO_HIP(hipDeviceGetAttribute(&nmp, hipDeviceAttributeMultiprocessorCount, dev));
+    MAAVO_HIP(hipDeviceGetAttribute(&wall_khz, hipDeviceAttributeWallClockRate, dev));
+    MAAVO_HIP(hipDeviceGetAttribute(&coop, hipDeviceAttributeCooperativeLaunch, dev));
+    pwgs = opt.persistent_wgs > 0 ? opt.persistent_wgs : 60;
+    if (pwgs > kProfWg) throw std::runtime_error("unsupported: window kernel supports at most " + std::to_string(kProfWg) + " workgroups");
+    int occ = 0;
+    for (int k = 0; k < 4; ++k) {
+        int o = 0;
+        MAAVO_HIP(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&o, wfn[k], 256, 0));
+        occ = k == 0 ? o : std::min(occ, o);
+    }
+    if (opt.persistent_coop && !coop) throw std::runtime_error("unavailable: --coop requested but the device reports no cooperative launch support");
+    if (!opt.persistent_coop && (occ < 1 || pwgs > occ * nmp))
+        throw std::runtime_error("unavailable: window grid of " + std::to_string(pwgs) + " workgroups does not fit co-resident (" + std::to_string(occ) +
+                                 " per multiprocessor x " + std::to_string(nmp) + ")");
+    st.persistent_wgs = pwgs;
+    st.persistent_occupancy = occ;
+    {   // the residual ping-pong flips in every A0 phase: 2 per layer (attention and FFN half), 1 per PLE layer (PLE2), 1 for the head (A0H)
+        int flips = 1;
+        for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) flips += 2 + (layers[il].has_ple ? 1 : 0);
+        win_hcur = flips & 1;
+    }
+    constexpr std::size_t W = kWMax;
+    (void)W;
+    PGlobalW g{};
+    make_window_scratch(g, ps_dev, cfg.n_vocab);
+    const std::size_t total = total_scratch;
+    g.layers = reinterpret_cast<const PLayer*>(pl_dev.data());
+    g.n_layer = static_cast<int>(cfg.n_layer);
+    g.head_hc = head_hc_p;
+    if (g.head_hc.down.rows != 256) throw std::runtime_error("unsupported: head hc projection shape");
+    g.output = output_p;
+    float* lg = g.logits;
+    wlogits = lg;
+    pgw = g;
+    pgw_dev.alloc(sizeof(PGlobalW));
+    pgw_dev.upload(&pgw, sizeof(PGlobalW));
+    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_ctl), sizeof(Ctl), hipHostMallocDefault));
+    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_prof), std::size_t(kProfWords) * 8, hipHostMallocDefault));
+    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_Hw), W * HD * 4, hipHostMallocDefault));
+    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_engw), W * 16 * engram_row_bytes, hipHostMallocDefault));
+    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_tok_out), W * 4, hipHostMallocDefault));
+    if (mode == ExpertMode::Cache) MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_route), W * kLogLayers * 8 * 4, hipHostMallocDefault));
+    if (opt.verbose)
+        std::fprintf(stderr, "engine: window decode kernel (1..%d tokens per pass), %d workgroups (occupancy %d per multiprocessor x %d), scratch %.1f MiB\n",
+                     kWMax, pwgs, occ, nmp, total / 1048576.0);
+}
+
+// ---- MTP draft (M5.2) -----------------------------------------------------------------------------------------------------------------
+void Engine::Impl::setup_mtp(const maavo_pk::PLayer& pl40, const maavo_pk::PLin& eh, const maavo_pk::PHc& head_hc_p, const maavo_pk::PLin& output_p) {
+    using namespace maavo_pk;
+    Mtp& M = mtp;
+    M.on = true;
+    const std::size_t V = cfg.n_vocab;
+    M.full = opt.mtp_vocab <= 0 || static_cast<std::size_t>(opt.mtp_vocab) >= V;
+    M.rows = M.full ? static_cast<int>(V) : opt.mtp_vocab;
+    if (M.full) {
+        // the whole output head, as it is (no copy); drafts are chained by the host (no device-side embedding table of the full vocabulary)
+    }
+    M.mod = std::make_unique<gpu::Module>("decode_mtp");
+    M.fn = M.mod->function("decode_mtp");
+    {
+        int dev = 0, nmp = 0, o = 0;
+        MAAVO_HIP(hipGetDevice(&dev));
+        MAAVO_HIP(hipDeviceGetAttribute(&nmp, hipDeviceAttributeMultiprocessorCount, dev));
+        MAAVO_HIP(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&o, M.fn, 256, 0));
+        if (!opt.persistent_coop && (o < 1 || pwgs > o * nmp))
+            throw std::runtime_error("unavailable: MTP grid of " + std::to_string(pwgs) + " workgroups does not fit co-resident (" + std::to_string(o) + " per multiprocessor x " + std::to_string(nmp) + ")");
+    }
+    // draft head rows and embedding rows of the draft vocabulary: the `rows` most frequent tokens, in ascending token id order (so that "lowest row on ties"
+    // is "lowest token id on ties", like the full head)
+    PLin head = output_p;
+    std::size_t vram_extra = 0;
+    if (!M.full) {
+        if (opt.mtp_vocab_list.empty()) throw std::runtime_error("unavailable: the draft head needs a token frequency list (EngineOptions::mtp_vocab_list)");
+        std::ifstream f(opt.mtp_vocab_list, std::ios::binary);
+        if (!f) throw std::runtime_error("unavailable: cannot open the draft vocabulary list " + opt.mtp_vocab_list);
+        std::vector<std::int32_t> ids(M.rows);
+        f.read(reinterpret_cast<char*>(ids.data()), static_cast<std::streamsize>(ids.size() * 4));
+        if (static_cast<std::size_t>(f.gcount()) != ids.size() * 4)
+            throw std::runtime_error("unavailable: the draft vocabulary list " + opt.mtp_vocab_list + " has fewer than " + std::to_string(M.rows) + " entries");
+        std::sort(ids.begin(), ids.end());
+        for (std::size_t i = 0; i < ids.size(); ++i)
+            if (ids[i] < 0 || static_cast<std::size_t>(ids[i]) >= V || (i && ids[i] == ids[i - 1]))
+                throw std::runtime_error("unavailable: the draft vocabulary list has an out-of-range or duplicate token id");
+        const gguf::TensorInfo* ot = find("output.weight");
+        const std::size_t orb = (E / ot->type->block_elems) * ot->type->block_bytes;
+        std::vector<std::uint8_t> rows(ids.size() * orb);
+        for (std::size_t i = 0; i < ids.size(); ++i) std::memcpy(rows.data() + i * orb, ot->data + std::size_t(ids[i]) * orb, orb);
+        M.head_rows.alloc(rows.size());
+        M.head_rows.upload(rows.data(), rows.size());
+        head.w = M.head_rows.data();
+        head.rows = M.rows;
+        std::vector<float> emb(ids.size() * E);
+        for (std::size_t i = 0; i < ids.size(); ++i) embd_deq(tok_embd->data + std::size_t(ids[i]) * embd_row_bytes, emb.data() + i * E, E);
+        M.embv.alloc(emb.size() * 4);
+        M.embv.upload(emb.data(), emb.size() * 4);
+        M.idmap.alloc(ids.size() * 4);
+        M.idmap.upload(ids.data(), ids.size() * 4);
+        M.idmap_h = ids;
+        M.lg.alloc(std::size_t(M.rows) * 4);     // M5.3: one row of draft logits for the sampler
+        M.lg.zero();
+        vram_extra += rows.size() + emb.size() * 4 + ids.size() * 4 + std::size_t(M.rows) * 4;
+    }
+    // scratch of the MTP launch context (own control block) + MTP-only buffers
+    make_window_scratch(M.pg, M.ps, 1);
+    M.pg.layers = nullptr;
+    M.pg.n_layer = 0;
+    M.pg.head_hc = head_hc_p;
+    if (M.pg.head_hc.down.rows != 256) throw std::runtime_error("unsupported: MTP head hc projection shape");
+    M.pg.output = head;
+    M.pg.n_vocab = M.rows;
+    if (!M.full) M.pg.logits = M.lg.as<float>();   // M5.3: the head stores its logits here when PTokenM::want_logits is set (the scratch row of make_window_scratch has 1 entry)
+    {
+        std::size_t total = 0;
+        struct Req { void** dst; std::size_t bytes; };
+        std::vector<Req> reqs;
+        auto want = [&](auto*& p, std::size_t bytes) { reqs.push_back({reinterpret_cast<void**>(&p), align_up(bytes, 256)}); total += align_up(bytes, 256); };
+        std::int8_t* xq_m;
+        void* xm_m;
+        want(M.emb_cat, kMaxCatch * E * 4); want(M.hprev, HD * 4); want(M.d_tok, kMaxDraft * 4); want(M.d_row, kMaxDraft * 4);
+        want(xq_m, 4 * 2 * 4096); want(xm_m, 4 * 2 * 128 * 8);
+        M.misc.alloc(total);
+        MAAVO_HIP(hipMemset(M.misc.data(), 0, total));
+        std::uint8_t* base = M.misc.as<std::uint8_t>();
+        std::size_t off = 0;
+        for (const Req& r : reqs) { *r.dst = base + off; off += r.bytes; }
+        M.pm.layer = pl40;
+        M.pm.eh_proj = eh;
+        M.pm.enorm = M.enorm;
+        M.pm.hnorm = M.hnorm;
+        M.pm.embv = M.full ? nullptr : M.embv.as<float>();
+        M.pm.idmap = M.full ? nullptr : M.idmap.as<int>();
+        M.pm.d_tok = M.d_tok;
+        M.pm.d_row = M.d_row;
+        M.pm.xq_m = xq_m;
+        M.pm.xm_m = xm_m;
+        M.pm.n_rows = M.rows;
+        vram_extra += total;
+    }
+    M.pg_dev.alloc(sizeof(PGlobalW));
+    M.pg_dev.upload(&M.pg, sizeof(PGlobalW));
+    M.pm_dev.alloc(sizeof(PMtp));
+    M.pm_dev.upload(&M.pm, sizeof(PMtp));
+    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_emb), kMaxCatch * E * 4, hipHostMallocDefault));
+    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_d), 2 * kMaxDraft * 4, hipHostMallocDefault));
+    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_ctl), sizeof(Ctl), hipHostMallocDefault));
+    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_prof), std::size_t(kProfWords) * 8, hipHostMallocDefault));
+    st.vram_mtp_bytes = M.dense_bytes + vram_extra + M.ps.size() + (mode == ExpertMode::Vram ? [&] {
+        const ExpertSrc& e = expert_src[cfg.n_layer];
+        return e.g->n_bytes + e.u->n_bytes + e.d->n_bytes;
+    }() : 0);
+    if (opt.verbose)
+        std::fprintf(stderr, "engine: MTP draft kernel, head %s %d rows (%s), VRAM about %.0f MiB (dense %.0f MiB + experts + head + embedding rows + scratch)\n", M.full ? "full vocabulary" : "reduced,", M.rows,
+                     M.full ? "host-driven chaining" : "device-side chaining", st.vram_mtp_bytes / 1048576.0, M.dense_bytes / 1048576.0);
+}
+
+void Engine::Impl::mtp_draft(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, std::int32_t* drafts) {
+    using namespace maavo_pk;
+    Mtp& M = mtp;
+    if (!M.on) throw std::runtime_error("mtp_draft: the engine was opened without EngineOptions::mtp");
+    if (ncatch < 1 || ncatch > kMaxCatch) throw std::runtime_error("mtp_draft: " + std::to_string(ncatch) + " catch-up tokens (1.." + std::to_string(kMaxCatch) + " supported)");
+    if (nd < 0 || nd > kMaxDraft) throw std::runtime_error("mtp_draft: " + std::to_string(nd) + " drafts (0.." + std::to_string(kMaxDraft) + " supported)");
+    // pos0 <= mtp_past(): positions from pos0 on are recomputed (the speculative loop redoes the positions that were drafted with the MTP's own hidden state);
+    // entries above the current position are never read, so stale ones are harmless
+    if (pos0 < 0 || pos0 > M.n) throw std::runtime_error("mtp_draft: position " + std::to_string(pos0) + " leaves a gap in the MTP cache (mtp_past = " + std::to_string(M.n) + ")");
+    try { kv_ensure(pos0 + ncatch + std::max(nd - 1, 0)); } catch (const std::runtime_error& e) { throw std::runtime_error("mtp_draft: " + std::string(e.what())); }
+    for (int i = 0; i < ncatch; ++i) {
+        if (ctoks[i] < 0 || static_cast<std::uint32_t>(ctoks[i]) >= cfg.n_vocab) {
+            if (m73_dbg_on()) { std::fprintf(stderr, "M73DBG bad catch-up token %d at i %d, pos0 %d, last window pos %d n %d\n", ctoks[i], i, pos0, win_start, win_n); m73_dbg_check(pgw.apart, "window", win_start, win_n); m73_dbg_check(M.pg.apart, "mtp", pos0, ncatch); m73_dbg_state(pgw.apart, wlogits, win_n, cfg.n_vocab, h_tok_out); }
+            throw std::runtime_error("mtp_draft: token id outside the vocabulary");
+        }
+        if (hsel[i] < -1 || hsel[i] >= kWMax || (hsel[i] >= 0 && (!win_head_valid || hsel[i] >= win_n)))
+            throw std::runtime_error("mtp_draft: hidden state selector " + std::to_string(hsel[i]) + " is not available (last window pass: " + std::to_string(win_n) + " positions, " +
+                                     (win_head_valid ? "head run" : "no head run, no hidden state kept") + ")");
+    }
+    if (M.full && nd > 1 && nd - 1 + ncatch > kMaxCatch + 3) throw std::runtime_error("mtp_draft: too many steps");
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < ncatch; ++i) embd_deq(tok_embd->data + std::size_t(ctoks[i]) * embd_row_bytes, M.h_emb + std::size_t(i) * E, E);
+    MAAVO_HIP(hipMemcpyAsync(M.emb_cat, M.h_emb, std::size_t(ncatch) * E * 4, hipMemcpyHostToDevice, stream));
+    const PGlobalW* gp = reinterpret_cast<const PGlobalW*>(M.pg_dev.data());
+    const PMtp* mp = reinterpret_cast<const PMtp*>(M.pm_dev.data());
+    unsigned barriers = 0;
+    int steps = 0;
+    auto launch = [&](PTokenM& tk) {
+        void* argv[3] = {&gp, &mp, &tk};
+        if (cache) cache->check();
+        ExpertCache::PassGuard pg(cache.get());
+        if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(M.fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
+        else MAAVO_HIP(hipModuleLaunchKernel(M.fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
+        MAAVO_HIP(hipMemcpyAsync(M.h_d, M.d_tok, kMaxDraft * 4, hipMemcpyDeviceToHost, stream));
+        MAAVO_HIP(hipMemcpyAsync(M.h_d + kMaxDraft, M.d_row, kMaxDraft * 4, hipMemcpyDeviceToHost, stream));
+        MAAVO_HIP(hipMemcpyAsync(M.h_ctl, M.pg.ctl, sizeof(Ctl), hipMemcpyDeviceToHost, stream));
+        if (tk.prof) MAAVO_HIP(hipMemcpyAsync(M.h_prof, M.pg.prof, std::size_t(kProfWords) * 8, hipMemcpyDeviceToHost, stream));
+        const int nsteps_logged = tk.ncatch + (tk.nd > 1 ? tk.nd - 1 : 0);
+        if (cache) MAAVO_HIP(hipMemcpyAsync(h_route, M.pg.route_log, std::size_t(nsteps_logged) * 8 * 4, hipMemcpyDeviceToHost, stream));
+        MAAVO_HIP(hipStreamSynchronize(stream));
+        if (cache) { report_mtp_route(nsteps_logged, pg); check_bad_ptr(M.h_ctl); }
+        if (M.h_ctl->abort) {
+            MAAVO_HIP(hipMemset(M.pg.ctl, 0, sizeof(Ctl)));
+            throw std::runtime_error("MTP kernel: grid barrier timed out (abort flag set)");
+        }
+        barriers += M.h_ctl->barriers;
+        steps += tk.ncatch + (tk.nd > 1 ? tk.nd - 1 : 0);
+        if (tk.prof) {
+            int k = 1;
+            while (k < kProfPairs - 1 && M.h_prof[2 * k + 1] != 0xFFFE && M.h_prof[2 * k + 1] != 0) ++k;
+            for (int i = 1; i < k; ++i) st.mtp_phase_us_last.emplace_back(static_cast<int>(M.h_prof[2 * i + 1]), double(M.h_prof[2 * i] - M.h_prof[2 * (i - 1)]) * 1000.0 / wall_khz);
+        }
+    };
+    st.mtp_phase_us_last.clear();
+    PTokenM tk{};
+    tk.pos0 = pos0;
+    tk.ncatch = ncatch;
+    tk.prof = opt.persistent_prof;
+    tk.emb_cat = M.emb_cat;
+    for (int i = 0; i < ncatch; ++i) tk.hsrc[i] = hsel[i] < 0 ? M.hprev : win_hidden(hsel[i]);
+    if (!M.full || nd <= 1) {
+        tk.nd = nd;
+        launch(tk);
+        for (int i = 0; i < nd; ++i) drafts[i] = M.h_d[i];
+    } else {
+        // full vocabulary: one launch per draft; the next launch takes the previous draft token (embedding dequantized on the host) and the MTP's own residual,
+        // which a launch with a head leaves in buffer 1 (3 flips on the last step, 2 on every earlier one)
+        tk.nd = 1;
+        launch(tk);
+        drafts[0] = M.h_d[0];
+        for (int j = 1; j < nd; ++j) {
+            PTokenM t2{};
+            t2.pos0 = pos0 + ncatch + j - 1;
+            t2.ncatch = 1;
+            t2.nd = 1;
+            t2.prof = opt.persistent_prof;
+            t2.emb_cat = M.emb_cat;
+            embd_deq(tok_embd->data + std::size_t(drafts[j - 1]) * embd_row_bytes, M.h_emb, E);
+            MAAVO_HIP(hipMemcpyAsync(M.emb_cat, M.h_emb, std::size_t(E) * 4, hipMemcpyHostToDevice, stream));
+            t2.hsrc[0] = M.pg.Hb + (std::size_t(1) * kWMax + 0) * HD;
+            launch(t2);
+            drafts[j] = M.h_d[0];
+        }
+    }
+    M.n = pos0 + ncatch;
+    st.mtp_barriers_last = barriers;
+    st.mtp_steps_last = steps;
+    st.mtp_ms_last = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void Engine::Impl::check_bad_ptr(const maavo_pk::Ctl* c) {
+    if (!cache || c->bad_ptr == 0) return;
+    char b[160];
+    std::snprintf(b, sizeof b, "last: block %u expert %u %s pointer 0x%llx", c->bad_blk, c->bad_id, c->bad_k == 0 ? "gate" : c->bad_k == 1 ? "up" : "down", static_cast<unsigned long long>(c->bad_val));
+    cache->device_errors(c->bad_ptr, b);
+}
+
+void Engine::Impl::report_window_route(int ntok, ExpertCache::PassGuard& pg) {
+    using namespace maavo_pk;
+    std::vector<int> blk, ids;
+    blk.reserve(ntok * 40);
+    ids.reserve(ntok * 40 * 8);
+    for (int i = 0; i < ntok; ++i)
+        for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
+            blk.push_back(il);
+            ids.insert(ids.end(), h_route + (std::size_t(i) * kLogLayers + il) * 8, h_route + (std::size_t(i) * kLogLayers + il) * 8 + 8);
+        }
+    pg.end(blk.data(), ids.data(), static_cast<int>(blk.size()));
+    if (opt.cache_audit) cache->audit();
+}
+
+void Engine::Impl::report_mtp_route(int steps, ExpertCache::PassGuard& pg) {
+    std::vector<int> blk(steps, static_cast<int>(cfg.n_layer));
+    pg.end(blk.data(), h_route, steps);
+    if (opt.cache_audit) cache->audit();
+}
+
+// Arena of S slots per layer from the free VRAM that is left after everything else is allocated; seeds it from the usage profile.
+void Engine::Impl::setup_cache() {
+    std::size_t sum_stride = 0;
+    for (const CacheGeom& g : cgeom) sum_stride += g.g.stride;
+    std::size_t free_b = 0, total_b = 0;
+    gpu::vram_info(free_b, total_b);
+    const std::size_t reserve = std::size_t(opt.cache_reserve_mib) << 20;
+    if (free_b <= reserve) throw std::runtime_error("unavailable: no VRAM left for the expert cache (" + std::to_string(free_b >> 20) + " MiB free, reserve " + std::to_string(reserve >> 20) + " MiB)");
+    int slots = opt.cache_slots > 0 ? opt.cache_slots : static_cast<int>(std::min<std::size_t>(256, (free_b - reserve) / sum_stride));
+    if (slots > 256) slots = 256;
+    if (slots < 4) throw std::runtime_error("unavailable: the expert cache would get fewer than 4 slots per layer (" + std::to_string(free_b >> 20) + " MiB free)");
+    const std::size_t arena_b = std::size_t(slots) * sum_stride;
+    cache_pitch = sum_stride;
+    if (arena_b + reserve > free_b && opt.cache_slots > 0) throw std::runtime_error("unavailable: " + std::to_string(slots) + " slots per layer need " + std::to_string(arena_b >> 20) + " MiB, only " + std::to_string(free_b >> 20) + " MiB free");
+    // M6.2: the top `lend` slots of every layer form one contiguous block (slot-major: slot row k holds slot (slots - lend + k) of layer 0, 1, ...) that the batched prefill uses as
+    // scratch and staging memory while the slots are lent (ExpertCache::lend)
+    int lend = 0;
+    if (pf && opt.prefill_lend) {
+        lend = static_cast<int>((pf->required_bytes() + sum_stride - 1) / sum_stride);
+        if (lend > slots - 4) throw std::runtime_error("unavailable: the batched prefill scratch (" + std::to_string(pf->required_bytes() >> 20) + " MiB) needs " + std::to_string(lend) + " of the " + std::to_string(slots) + " slots per layer; lower --prefill-chunk or the staging size");
+    }
+    cache_lend = lend;
+    slot_vmm.reserve(arena_b, gpu::VmmRegion::granularity());   // 2 MiB chunks, the same size as the KV chunks that alias the top ones
+    slot_vmm.map_new(0, slot_vmm.chunks());                       // mapped once, here; retire / unretire never touch the driver
+    std::vector<ExpertCacheLayer> cl;
+    std::size_t loff = std::size_t(slots - lend) * sum_stride;   // loff: start of the lendable block (the top `lend` slot rows)
+    std::size_t lprefix = 0;
+    for (std::size_t il = 0; il < cgeom.size(); ++il) {
+        ExpertCacheLayer L;
+        L.host_dev = cgeom[il].host_dev;
+        L.host_cpu = static_cast<const std::uint8_t*>(cgeom[il].host_cpu);
+        L.arena = slot_vmm.base() + lprefix;   // slot-major: slot s of layer il at base + s * sum_stride + lprefix
+        L.pitch = sum_stride;
+        L.arena_base = slot_vmm.base();
+        lprefix += cgeom[il].g.stride;
+        L.table = const_cast<ExpertPtrsHost*>(layers[il].experts);
+        L.geom = cgeom[il].g;
+        L.rng_dev = cache_rng.as<std::uint8_t>() + il * sizeof(maavo_pk::PCacheRng);
+        L.has_profile = static_cast<int>(il) < static_cast<int>(cfg.n_layer);
+        cl.push_back(L);
+    }
+    ExpertCacheCfg cc;
+    cc.slots = slots;
+    cc.lend_slots = lend;
+    cc.arena_base = slot_vmm.base();
+    cc.halflife = opt.cache_halflife;
+    cc.thread = opt.cache_thread;
+    cc.dma = opt.cache_dma;
+    cc.dma_quiesce = opt.cache_dma_quiesce;
+    cc.audit = opt.cache_audit;
+    cc.profile = opt.cache_profile;
+    cc.verbose = opt.verbose;
+    int dev = 0;
+    MAAVO_HIP(hipGetDevice(&dev));
+    cache = std::make_unique<ExpertCache>(cc, std::move(cl), dev);
+    cache->seed();
+    if (lend > 0) {
+        pf->attach(slot_vmm.base() + loff, std::size_t(lend) * sum_stride);
+        pf->bind_cache(cache.get());
+    }
+    st.vram_cache_bytes = arena_b;
+    st.cache_slots = slots;
+    st.cache_slots_initial = slots;
+    st.vram_free_before_cache = free_b;
+    if (opt.verbose)
+        std::fprintf(stderr, "engine: expert cache arena %.0f MiB = %d slots x %zu layers (free VRAM was %.0f MiB, reserve %d MiB, %.1f%% of the experts resident)%s\n", arena_b / 1048576.0, slots,
+                     cgeom.size(), free_b / 1048576.0, opt.cache_reserve_mib, 100.0 * slots / 256.0,
+                     lend > 0 ? (", top " + std::to_string(lend) + " slots per layer lent to the batched prefill scratch (" + std::to_string(std::size_t(lend) * sum_stride >> 20) + " MiB)").c_str() : "");
+}
+
+bool Engine::has_expert_cache() const { return impl_->cache != nullptr; }
+ExpertCacheStats Engine::cache_stats() const {
+    if (!impl_->cache) throw std::runtime_error("cache_stats: the engine runs without the expert cache");
+    return impl_->cache->stats();
+}
+void Engine::cache_reset_stats() { if (impl_->cache) impl_->cache->reset_stats(); }
+void Engine::cache_sync() { if (impl_->cache) impl_->cache->sync(); }
+
+bool Engine::mtp_enabled() const { return impl_->mtp.on; }
+int Engine::n_vocab() const { return impl_->cfg.n_vocab; }
+int Engine::mtp_head_rows() const { return impl_->mtp.rows; }
+int Engine::mtp_past() const { return impl_->mtp.n; }
+void Engine::mtp_keep_hidden(int i) {
+    Impl& I = *impl_;
+    if (!I.mtp.on) throw std::runtime_error("mtp_keep_hidden: the engine was opened without EngineOptions::mtp");
+    if (!I.win_head_valid || i < 0 || i >= I.win_n) throw std::runtime_error("mtp_keep_hidden: window position " + std::to_string(i) + " has no hidden state");
+    MAAVO_HIP(hipMemcpyAsync(I.mtp.hprev, I.win_hidden(i), HD * 4, hipMemcpyDeviceToDevice, I.stream));
+}
+void Engine::mtp_draft(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, std::int32_t* drafts) { impl_->mtp_draft(pos0, ctoks, hsel, ncatch, nd, drafts); }
+
+// ---- sampling (M5.3) -----------------------------------------------------------------------------------------------------------------------------
+GpuSampler& Engine::Impl::sampler() {
+    if (smp) return *smp;
+    if (opt.exec != ExecMode::Window) throw std::runtime_error("unavailable: the GPU sampler needs the window exec mode");
+    GpuSampler::Config c;
+    c.n_vocab = static_cast<int>(cfg.n_vocab);
+    c.max_ctx = opt.max_ctx;
+    c.wgs = std::min(pwgs, maavo_smp_max_wg);
+    c.coop = opt.persistent_coop;
+    c.stream = stream;
+    if (mtp.on) {
+        c.d_tok = mtp.d_tok;
+        c.d_row = mtp.d_row;
+        if (!mtp.full) {
+            c.draft_rows = mtp.rows;
+            c.idmap = mtp.idmap_h.data();
+            c.idmap_dev = mtp.idmap.as<std::int32_t>();
+        }
+    }
+    smp = std::make_unique<GpuSampler>(c);
+    return *smp;
+}
+
+void Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist,
+                                     std::uint64_t seed, std::uint64_t index0, std::int32_t* drafts) {
+    using namespace maavo_pk;
+    Mtp& M = mtp;
+    if (!M.on) throw std::runtime_error("mtp_draft_sampled: the engine was opened without EngineOptions::mtp");
+    if (M.full) throw std::runtime_error("unavailable: sampled drafting needs the reduced-vocabulary draft head (the full head chains on the host)");
+    if (ncatch < 1 || ncatch > kMaxCatch) throw std::runtime_error("mtp_draft_sampled: " + std::to_string(ncatch) + " catch-up tokens (1.." + std::to_string(kMaxCatch) + " supported)");
+    if (nd < 1 || nd > 3) throw std::runtime_error("mtp_draft_sampled: " + std::to_string(nd) + " drafts (1..3 supported)");
+    if (pos0 < 0 || pos0 > M.n) throw std::runtime_error("mtp_draft_sampled: position " + std::to_string(pos0) + " leaves a gap in the MTP cache (mtp_past = " + std::to_string(M.n) + ")");
+    try { kv_ensure(pos0 + ncatch + nd - 1); } catch (const std::runtime_error& e) { throw std::runtime_error("mtp_draft_sampled: " + std::string(e.what())); }
+    for (int i = 0; i < ncatch; ++i) {
+        if (ctoks[i] < 0 || static_cast<std::uint32_t>(ctoks[i]) >= cfg.n_vocab) throw std::runtime_error("mtp_draft_sampled: token id outside the vocabulary");
+        if (hsel[i] < -1 || hsel[i] >= kWMax || (hsel[i] >= 0 && (!win_head_valid || hsel[i] >= win_n)))
+            throw std::runtime_error("mtp_draft_sampled: hidden state selector " + std::to_string(hsel[i]) + " is not available");
+    }
+    GpuSampler& S = sampler();
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < ncatch; ++i) embd_deq(tok_embd->data + std::size_t(ctoks[i]) * embd_row_bytes, M.h_emb + std::size_t(i) * E, E);
+    MAAVO_HIP(hipMemcpyAsync(M.emb_cat, M.h_emb, std::size_t(ncatch) * E * 4, hipMemcpyHostToDevice, stream));
+    const PGlobalW* gp = reinterpret_cast<const PGlobalW*>(M.pg_dev.data());
+    const PMtp* mp = reinterpret_cast<const PMtp*>(M.pm_dev.data());
+    if (cache) cache->check();
+    ExpertCache::PassGuard pg(cache.get());
+    int route_steps = 0;
+    auto launch = [&](PTokenM& tk) {
+        void* argv[3] = {&gp, &mp, &tk};
+        if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(M.fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
+        else MAAVO_HIP(hipModuleLaunchKernel(M.fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
+        if (cache) {   // the routing log of this launch (steps * 8 ids) goes to its own place in the pinned log; the launches overwrite each other's device log
+            const int steps = tk.ncatch + (tk.nd > 1 ? tk.nd - 1 : 0);
+            MAAVO_HIP(hipMemcpyAsync(h_route + std::size_t(route_steps) * 8, M.pg.route_log, std::size_t(steps) * 8 * 4, hipMemcpyDeviceToHost, stream));
+            route_steps += steps;
+        }
+    };
+    PTokenM tk{};
+    tk.pos0 = pos0;
+    tk.ncatch = ncatch;
+    tk.nd = 1;
+    tk.want_logits = 1;
+    tk.skip_draft_out = 1;   // the sampler writes d_tok / d_row
+    tk.emb_cat = M.emb_cat;
+    for (int i = 0; i < ncatch; ++i) tk.hsrc[i] = hsel[i] < 0 ? M.hprev : win_hidden(hsel[i]);
+    launch(tk);
+    std::vector<std::int32_t> h(hist, hist + n_hist);
+    S.draft_step(0, M.lg.as<float>(), sp, h.data(), n_hist, seed, index0);
+    PTokenM chain[3] = {};
+    for (int j = 1; j < nd; ++j) {
+        if (sp.has_penalties()) {   // the history of draft j contains draft j - 1: one host round trip per step
+            MAAVO_HIP(hipStreamSynchronize(stream));
+            std::int32_t prev = 0;
+            MAAVO_HIP(hipMemcpy(&prev, M.d_tok + (j - 1), 4, hipMemcpyDeviceToHost));
+            h.push_back(prev);
+        }
+        PTokenM& t2 = chain[j];
+        t2.pos0 = pos0 + ncatch + j - 1;
+        t2.ncatch = 1;
+        t2.nd = 1;
+        t2.want_logits = 1;
+        t2.skip_draft_out = 1;
+        t2.emb_cat = M.emb_cat;
+        t2.chain_row = M.d_row + (j - 1);
+        t2.hsrc[0] = M.pg.Hb + (std::size_t(1) * kWMax + 0) * HD;   // a launch with a head leaves its own residual in buffer 1 (as the full-head chain of mtp_draft)
+        launch(t2);
+        S.draft_step(j, M.lg.as<float>(), sp, h.data(), sp.has_penalties() ? n_hist + j : n_hist, seed, index0 + static_cast<std::uint64_t>(j));
+    }
+    MAAVO_HIP(hipMemcpyAsync(M.h_d, M.d_tok, kMaxDraft * 4, hipMemcpyDeviceToHost, stream));
+    MAAVO_HIP(hipMemcpyAsync(M.h_ctl, M.pg.ctl, sizeof(Ctl), hipMemcpyDeviceToHost, stream));
+    MAAVO_HIP(hipStreamSynchronize(stream));
+    if (cache) {
+        std::vector<int> blk(static_cast<std::size_t>(route_steps), static_cast<int>(cfg.n_layer));
+        pg.end(blk.data(), h_route, route_steps);
+        if (opt.cache_audit) cache->audit();
+        check_bad_ptr(M.h_ctl);
+    }
+    if (M.h_ctl->abort) {
+        MAAVO_HIP(hipMemset(M.pg.ctl, 0, sizeof(Ctl)));
+        throw std::runtime_error("MTP kernel: grid barrier timed out (abort flag set)");
+    }
+    for (int i = 0; i < nd; ++i) {
+        drafts[i] = M.h_d[i];
+        if (drafts[i] < 0 || static_cast<std::uint32_t>(drafts[i]) >= cfg.n_vocab) throw std::runtime_error("mtp_draft_sampled: sampler returned token id " + std::to_string(drafts[i]));
+    }
+    M.n = pos0 + ncatch;
+    st.mtp_barriers_last = 0;   // not collected on the sampled path
+    st.mtp_steps_last = ncatch + nd - 1;
+    st.mtp_ms_last = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void Engine::eval_window_keep(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax) {
+    Impl& I = *impl_;
+    if (I.opt.exec != ExecMode::Window) throw std::runtime_error("eval_window_keep needs the window exec mode");
+    struct Reset { bool& f; ~Reset() { f = false; } } r{I.keep_dev_logits};
+    I.keep_dev_logits = true;
+    I.eval_window(tokens, n, start_pos, argmax, nullptr);
+}
+std::int32_t Engine::sample_row(int row, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index) {
+    Impl& I = *impl_;
+    if (!I.win_logits_valid || row < 0 || row >= I.win_n) throw std::runtime_error("sample_row: window position " + std::to_string(row) + " has no stored logits (eval_window_keep first)");
+    return I.sampler().sample_row(I.wlogits + std::size_t(row) * I.cfg.n_vocab, sp, hist, n_hist, seed, index);
+}
+void Engine::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
+                               std::uint64_t index0, std::int32_t* drafts) {
+    impl_->mtp_draft_sampled(pos0, ctoks, hsel, ncatch, nd, sp, hist, n_hist, seed, index0, drafts);
+}
+Engine::VerifyResult Engine::spec_verify(int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0) {
+    Impl& I = *impl_;
+    if (!I.win_logits_valid || I.win_n != k + 1) throw std::runtime_error("spec_verify: the last window pass must be an eval_window_keep of " + std::to_string(k + 1) + " positions");
+    const GpuSampler::Verify v = I.sampler().verify(k, I.wlogits, sp, hist, n_hist, drafts, seed, index0);
+    return {v.accepted, v.token, v.residual_empty};
+}
+unsigned long long Engine::sampler_residual_empty() const { return impl_->smp ? impl_->smp->residual_empty_total() : 0; }
+
+void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax, float* host_logits) {
+    using namespace maavo_pk;
+    if (n < 1 || n > kWMax) throw std::runtime_error("eval_window: window of " + std::to_string(n) + " tokens (1.." + std::to_string(kWMax) + " supported)");
+    if (start_pos != n_past)
+        throw std::runtime_error("eval_window: position " + std::to_string(start_pos) + " does not continue the sequence (expected " + std::to_string(n_past) + ")");
+    try { kv_ensure(start_pos + n); } catch (const std::runtime_error& e) { throw std::runtime_error("eval_window: " + std::string(e.what())); }
+    for (int i = 0; i < n; ++i)
+        if (tokens[i] < 0 || static_cast<std::uint32_t>(tokens[i]) >= cfg.n_vocab) {
+            if (m73_dbg_on()) { std::fprintf(stderr, "M73DBG bad window token %d at i %d, start %d\n", tokens[i], i, start_pos); m73_dbg_check(pgw.apart, "window", win_start, win_n); m73_dbg_check(mtp.pg.apart, "mtp", start_pos, n); m73_dbg_state(pgw.apart, wlogits, win_n, cfg.n_vocab, h_tok_out); }
+            throw std::runtime_error("eval_window: token id outside the vocabulary");
+        }
+    const auto t0 = std::chrono::steady_clock::now();
+    history.resize(start_pos);
+    for (int i = 0; i < n; ++i) history.push_back(tokens[i]);
+    for (int i = 0; i < n; ++i) {
+        float* h = h_Hw + std::size_t(i) * HD;
+        embd_deq(tok_embd->data + std::size_t(tokens[i]) * embd_row_bytes, h, E);
+        for (int s = 1; s < HC; ++s) std::memcpy(h + s * E, h, sizeof(float) * E);
+        const int pos = start_pos + i;
+        std::int64_t rows[16];
+        const std::int32_t p1 = pos >= 1 ? history[pos - 1] : -1, p2 = pos >= 2 ? history[pos - 2] : -1;
+        cpu::ref::ple_rows(cfg, tokens[i], p1, p2, rows);
+        for (int hh = 0; hh < 16; ++hh) {
+            if (rows[hh] < 0 || static_cast<std::uint64_t>(rows[hh]) >= engram->ne[1]) throw std::runtime_error("engram row out of range");
+            std::memcpy(h_engw + (std::size_t(i) * 16 + hh) * engram_row_bytes, engram->data + std::size_t(rows[hh]) * engram_row_bytes, engram_row_bytes);
+        }
+    }
+    MAAVO_HIP(hipMemcpyAsync(pgw.Hb, h_Hw, std::size_t(n) * HD * 4, hipMemcpyHostToDevice, stream));   // buffer 0, token-major
+    MAAVO_HIP(hipMemcpyAsync(const_cast<std::uint8_t*>(pgw.eng_dev), h_engw, std::size_t(n) * 16 * engram_row_bytes, hipMemcpyHostToDevice, stream));
+    if (cache) cache->check();
+    PTokenW tk{};
+    tk.pos0 = start_pos;
+    tk.ntok = n;
+    tk.want_head = (argmax || host_logits || keep_dev_logits) ? 1 : 0;
+    tk.want_logits = (host_logits != nullptr || keep_dev_logits) ? 1 : 0;
+    tk.prof = opt.persistent_prof;
+    const PGlobalW* gp = reinterpret_cast<const PGlobalW*>(pgw_dev.data());
+    void* argv[2] = {&gp, &tk};
+    hipFunction_t fn = wfn[n - 1];   // 1..4 tokens: decode_window_n1 .. n4
+    ExpertCache::PassGuard pg(cache.get());
+    if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
+    else MAAVO_HIP(hipModuleLaunchKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
+    if (tk.want_head) {
+        if (host_logits) MAAVO_HIP(hipMemcpyAsync(host_logits, wlogits, std::size_t(n) * cfg.n_vocab * 4, hipMemcpyDeviceToHost, stream));
+        MAAVO_HIP(hipMemcpyAsync(h_tok_out, pgw.out_token, std::size_t(n) * 4, hipMemcpyDeviceToHost, stream));
+    }
+    win_logits_valid = false;
+    MAAVO_HIP(hipMemcpyAsync(h_ctl, pgw.ctl, sizeof(Ctl), hipMemcpyDeviceToHost, stream));
+    if (tk.prof) MAAVO_HIP(hipMemcpyAsync(h_prof, pgw.prof, std::size_t(kProfWords) * 8, hipMemcpyDeviceToHost, stream));
+    if (cache) MAAVO_HIP(hipMemcpyAsync(h_route, pgw.route_log, std::size_t(n) * kLogLayers * 8 * 4, hipMemcpyDeviceToHost, stream));
+    MAAVO_HIP(hipStreamSynchronize(stream));
+    if (cache) { report_window_route(n, pg); check_bad_ptr(h_ctl); }
+    if (h_ctl->abort) {
+        MAAVO_HIP(hipMemset(pgw.ctl, 0, sizeof(Ctl)));
+        throw std::runtime_error("window kernel: grid barrier timed out (abort flag set); the grid was not co-resident or a workgroup hung");
+    }
+    if (tk.want_head && argmax)
+        for (int i = 0; i < n; ++i) argmax[i] = h_tok_out[i];
+    n_past = start_pos + n;
+    win_start = start_pos;
+    win_n = n;
+    win_head_valid = tk.want_head != 0;
+    win_logits_valid = tk.want_logits != 0;
+    st.launches_last_eval = 1;
+    st.barriers_last_eval = h_ctl->barriers;
+    st.moe_union_sum = h_ctl->usum;
+    st.moe_union_cnt = h_ctl->ucnt;
+    if (tk.prof) {
+        st.phase_us_last_eval.clear();
+        int k = 1;
+        while (k < kProfPairs - 1 && h_prof[2 * k + 1] != 0xFFFE && h_prof[2 * k + 1] < W_COUNT) ++k;
+        for (int i = 1; i < k; ++i)
+            st.phase_us_last_eval.emplace_back(static_cast<int>(h_prof[2 * i + 1]), double(h_prof[2 * i] - h_prof[2 * (i - 1)]) * 1000.0 / wall_khz);
+        {
+            const unsigned long long* sp = h_prof + 2 * kProfPairs + std::size_t(kProfBar) * kProfWg * 2;
+            for (int i = 0; i < 8; ++i) st.stamp_us_last_eval[i] = sp[0] && sp[i] >= sp[0] ? double(sp[i] - sp[0]) * 1000.0 / wall_khz : 0.0;
+        }
+        const unsigned nb = std::min<unsigned>(st.barriers_last_eval, kProfBar);
+        st.wg_timeline_wgs = pwgs;
+        st.wg_timeline_us.assign(static_cast<std::size_t>(nb) * pwgs * 2, 0.0);
+        const unsigned long long* tl = h_prof + 2 * kProfPairs;
+        for (unsigned b = 0; b < nb; ++b)
+            for (int w = 0; w < pwgs; ++w)
+                for (int q = 0; q < 2; ++q)
+                    st.wg_timeline_us[(static_cast<std::size_t>(b) * pwgs + w) * 2 + q] = double(tl[(static_cast<std::size_t>(b) * kProfWg + w) * 2 + q] - h_prof[0]) * 1000.0 / wall_khz;
+    }
+    st.ms_last_eval = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot, int U, int flush_mb) {
+    using namespace maavo_pk;
+    Impl& I = *impl_;
+    if (I.opt.exec != ExecMode::Window) throw std::runtime_error("phase_bench needs the window exec mode");
+    if (ntok < 1 || ntok > kWMax) throw std::runtime_error("phase_bench: ntok 1.." + std::to_string(kWMax));
+    if (mode < 0 || mode >= PB_COUNT) throw std::runtime_error("phase_bench: unknown mode");
+    if (reps < 8 || reps > 100000) throw std::runtime_error("phase_bench: reps 8..100000");
+    if (U < 8 || U > 8 * ntok || (ntok == 1 && U != 8)) throw std::runtime_error("phase_bench: union size U must be 8 for N = 1 and 8..8N otherwise");
+    if (I.mode == ExpertMode::Cache) throw std::runtime_error("phase_bench: resident experts only");
+    if (!I.pbmod) {
+        I.pbmod = std::make_unique<gpu::Module>("phase_bench");
+        for (int k = 0; k < 4; ++k) { const std::string nm = "phase_bench_n" + std::to_string(k + 1); I.pbfn[k] = I.pbmod->function(nm.c_str()); }
+    }
+    gpu::DeviceBuffer out(std::size_t(reps) * 8), flush;
+    MAAVO_HIP(hipMemset(out.data(), 0, std::size_t(reps) * 8));
+    if (flush_mb > 0) {
+        flush.alloc(std::size_t(flush_mb) << 20);
+        MAAVO_HIP(hipMemset(flush.data(), 1, std::size_t(flush_mb) << 20));
+    }
+    // expert ids of repetition 0 (the kernel rewrites them for the next repetition): token n takes the ring positions floor(n (U - 8) / (N - 1)) + 0..7
+    int ids[32] = {};
+    float wts[32] = {};
+    for (int l = 0; l < ntok * 8; ++l) {
+        const int n = l >> 3, k = l & 7;
+        ids[l] = ((ntok > 1 ? (n * (U - 8)) / (ntok - 1) : 0) + k) & 255;
+        wts[l] = 0.125f;
+    }
+    MAAVO_HIP(hipMemcpy(I.pgw.ids, ids, sizeof ids, hipMemcpyHostToDevice));
+    MAAVO_HIP(hipMemcpy(I.pgw.wts, wts, sizeof wts, hipMemcpyHostToDevice));
+    PTokenW tk{};
+    tk.pos0 = I.n_past;
+    tk.ntok = ntok;
+    PBench pb{};
+    pb.mode = mode; pb.reps = reps; pb.hot = hot ? 1 : 0; pb.U = U;
+    pb.flush_units = flush_mb > 0 ? static_cast<int>((std::size_t(flush_mb) << 20) / 16) : 0;
+    pb.out = out.as<unsigned long long>();
+    pb.flush = flush.data();
+    pb.ids_dev = I.pgw.ids;
+    const PGlobalW* gp = reinterpret_cast<const PGlobalW*>(I.pgw_dev.data());
+    void* argv[3] = {&gp, &tk, &pb};
+    int occ = 0;
+    MAAVO_HIP(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&occ, I.pbfn[ntok - 1], 256, 0));
+    if (I.opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(I.pbfn[ntok - 1], I.pwgs, 1, 1, 256, 1, 1, 0, I.stream, argv));
+    else MAAVO_HIP(hipModuleLaunchKernel(I.pbfn[ntok - 1], I.pwgs, 1, 1, 256, 1, 1, 0, I.stream, argv, nullptr));
+    MAAVO_HIP(hipStreamSynchronize(I.stream));
+    MAAVO_HIP(hipMemcpy(I.h_ctl, I.pgw.ctl, sizeof(Ctl), hipMemcpyDeviceToHost));
+    if (I.h_ctl->abort) {
+        MAAVO_HIP(hipMemset(I.pgw.ctl, 0, sizeof(Ctl)));
+        throw std::runtime_error("phase_bench: grid barrier timed out");
+    }
+    std::vector<unsigned long long> t(reps);
+    MAAVO_HIP(hipMemcpy(t.data(), out.data(), std::size_t(reps) * 8, hipMemcpyDeviceToHost));
+    std::vector<double> us(reps);
+    for (int i = 0; i < reps; ++i) us[i] = double(t[i]) * 1000.0 / I.wall_khz;
+    return us;
+}
+
+void Engine::eval_window(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax, float* logits) {
+    if (impl_->opt.exec != ExecMode::Window) throw std::runtime_error("eval_window needs the window exec mode");
+    impl_->eval_window(tokens, n, start_pos, argmax, logits);
+}
+
+int Engine::window_start() const { return impl_->win_start; }
+
+void Engine::rollback(int to_pos) {
+    Impl& I = *impl_;
+    if (I.opt.exec != ExecMode::Window) throw std::runtime_error("rollback needs the window exec mode");
+    if (to_pos < I.win_start || to_pos > I.n_past)
+        throw std::runtime_error("rollback: position " + std::to_string(to_pos) + " is outside the last window [" + std::to_string(I.win_start) + ", " +
+                                 std::to_string(I.n_past) + "]; older recurrent-state snapshots are gone");
+    // The state after position p lives in ring slot p mod kRing and the window just evaluated overwrote only the slots of its own
+    // positions, so every position in [win_start - 1, n_past - 1] still has an intact snapshot; KV entries >= to_pos are rewritten by the
+    // next evaluation (and are never read before: attention is bounded by the position).
+    I.n_past = to_pos;
+    I.history.resize(to_pos);
+    I.win_n = to_pos - I.win_start;
+    I.ckpt_drop_after(to_pos);
+}
+
+// ---- batched prefill (M6.1) ---------------------------------------------------------------------------------------------------------------------
+void Engine::Impl::setup_prefill() {
+    PrefillBinding pb;
+    pb.cfg = &cfg;
+    auto lin = [](const Lin& l) {
+        PfLin r;
+        r.kind = l.kind == Lin::Quant ? PfLin::Quant : l.kind == Lin::F32 ? PfLin::F32 : PfLin::BF16;
+        r.wt = l.wt;
+        r.w = l.w;
+        r.rows = l.rows;
+        r.cols = l.cols;
+        return r;
+    };
+    auto hc = [&](const HcW& h) {
+        PfHc r;
+        r.norm = h.norm;
+        r.down = lin(h.down);
+        r.up = lin(h.up);
+        return r;
+    };
+    for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
+        const LayerW& L = layers[il];
+        PfLayer p;
+        p.hc_attn = hc(L.hc_attn);
+        p.hc_ffn = hc(L.hc_ffn);
+        p.gdn = L.gdn;
+        p.has_ple = L.has_ple;
+        p.qkvz = lin(L.qkvz); p.beta_alpha = lin(L.beta_alpha); p.ssm_out = lin(L.ssm_out);
+        p.conv1d = L.conv1d; p.dt = L.dt; p.A = L.A; p.ssm_norm = L.ssm_norm;
+        p.q = lin(L.q); p.k = lin(L.k); p.v = lin(L.v); p.o = lin(L.o); p.idx_q = lin(L.idx_q); p.idx_k = lin(L.idx_k);
+        p.q_norm = L.q_norm; p.k_norm = L.k_norm; p.idx_q_norm = L.idx_q_norm; p.idx_k_norm = L.idx_k_norm;
+        p.router = lin(L.router); p.sh_gate = lin(L.sh_gate); p.sh_up = lin(L.sh_up); p.sh_down = lin(L.sh_down);
+        p.shexp_gate = L.shexp_gate;
+        p.moe_kind = L.moe_kind;
+        p.experts = L.experts;
+        p.ple_key = lin(L.ple_key); p.ple_value = lin(L.ple_value);
+        p.ple_nk = L.ple_nk; p.ple_nq = L.ple_nq; p.ple_nc = L.ple_nc; p.ple_conv = L.ple_conv;
+        p.gdn_S = L.gdn_S; p.gdn_conv = L.gdn_conv;
+        p.Kc = L.Kc; p.Vc = L.Vc; p.Ks = L.Ks; p.Vs = L.Vs; p.idxraw = L.idxraw; p.pooled = L.pooled;
+        p.kpool = cfg.kpool(il);
+        pb.layers.push_back(p);
+    }
+    pb.head_hc = hc(head_hc);
+    pb.output = lin(output);
+    pb.stream = stream;
+    pb.theta_scale = theta_scale;
+    pb.max_ctx = opt.max_ctx;
+    pb.kv_i8 = opt.kv_int8;
+    pb.ring = use_ring() ? maavo_pk::kRing : 1;
+    pb.ple_hist = ple_hist;
+    pb.tok_embd = tok_embd->data;
+    pb.embd_row_bytes = embd_row_bytes;
+    pb.embd_deq = embd_deq;
+    pb.engram = engram->data;
+    pb.engram_rows = engram->ne[1];
+    pb.engram_row_bytes = engram_row_bytes;
+    if (mtp.on) {
+        const LayerW& L = layers[cfg.n_layer];
+        PfLayer p;
+        p.hc_attn = hc(L.hc_attn);
+        p.k = lin(L.k); p.v = lin(L.v); p.idx_k = lin(L.idx_k);
+        p.q_norm = L.q_norm; p.k_norm = L.k_norm; p.idx_q_norm = L.idx_q_norm; p.idx_k_norm = L.idx_k_norm;
+        p.Kc = L.Kc; p.Vc = L.Vc; p.Ks = L.Ks; p.Vs = L.Vs; p.idxraw = L.idxraw; p.pooled = L.pooled;
+        p.kpool = cfg.kpool(static_cast<int>(cfg.n_layer));
+        if (p.kpool != 4) throw std::runtime_error("unsupported: batched prefill needs the MTP block's indexer pooling ratio 4");
+        pb.mtp_layer = p;
+        pb.mtp_eh = lin(mtp.eh_proj);
+        pb.mtp_enorm = mtp.enorm;
+        pb.mtp_hnorm = mtp.hnorm;
+        pb.mtp_hprev = mtp.hprev;
+    }
+    pb.cache = cache.get();   // null here: the cache is created after this call; run() passes the live pointer through bind_cache()
+    pb.cache_rng = mode == ExpertMode::Cache ? cache_rng.data() : nullptr;
+    if (mode == ExpertMode::Cache && opt.prefill_stage_experts > 0) {
+        pb.stage_cap = opt.prefill_stage_experts;
+        for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
+            pb.geom.push_back(cgeom[il].g);
+            pb.host_store.push_back(static_cast<const std::uint8_t*>(cgeom[il].host_cpu));
+            pb.host_dev.push_back(cgeom[il].host_dev);
+        }
+    }
+    pb.defer_mem = mode == ExpertMode::Cache && opt.prefill_lend;
+    const int pb_stage = pb.stage_cap;
+    pf = std::make_unique<Prefiller>(std::move(pb), opt.prefill_chunk, opt.prefill_prof);
+    if (opt.prefix_cache_mib > 0 && opt.prefix_interval > 0)
+        pf->set_chunk_hook([this](int pos_end) { if (pos_end % opt.prefix_interval == 0) ckpt_take(pos_end); });
+    if (opt.verbose)
+        std::fprintf(stderr, "engine: batched prefill, chunk %d tokens, scratch %.0f MiB%s\n", opt.prefill_chunk, pf->scratch_bytes() / 1048576.0,
+                     pb_stage ? (", expert staging " + std::to_string(2 * pb_stage) + " x " + std::to_string(cgeom[0].g.stride >> 20) + " MiB").c_str() : "");
+}
+
+bool Engine::prefill_available() const { return impl_->pf != nullptr; }
+void Engine::set_prefill_tap(std::function<void(int, int, int, const float*)> f) {
+    if (!impl_->pf) throw std::runtime_error("set_prefill_tap: the engine was opened without a prefill scratch");
+    impl_->pf->set_tap(std::move(f));
+}
+const Engine::PrefillInfo& Engine::prefill_info() const { return impl_->pf_info; }
+
+void Engine::set_prefill_cancel(std::function<bool()> f) {
+    if (impl_->pf) impl_->pf->set_cancel(std::move(f));
+}
+
+int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last, const PrefillLogits* want) {
+    Impl& I = *impl_;
+    if (!I.pf) throw std::runtime_error("prefill: the engine was opened without a prefill scratch (EngineOptions::prefill_chunk = 0)");
+    if (I.mtp.on && I.mtp.n != I.n_past)
+        throw std::runtime_error("prefill: the MTP cache (" + std::to_string(I.mtp.n) + " positions) does not match n_past (" + std::to_string(I.n_past) + "); the batched prefill fills it contiguously");
+    if (I.hook) throw std::runtime_error("unsupported: debug taps need teacher-forced evaluation (--prefill teacher)");
+    maavo::engine::PrefillLogits w;   // the prefill.h type (Engine::PrefillLogits is the HIP-free public mirror)
+    if (want) { w.lo = want->lo; w.hi = want->hi; w.fn = want->fn; }
+    PrefillStats ps;
+    if (n > 0) { try { I.kv_ensure(I.n_past + n); } catch (const std::runtime_error& e) { throw std::runtime_error("prefill: " + std::string(e.what())); } }
+    I.pf->bind_cache(I.cache.get());
+    I.pf->run(tokens, n, I.n_past, I.history, argmax_last, want ? &w : nullptr, ps);
+    const int done = ps.tokens_done;
+    I.n_past += done;
+    if (I.mtp.on) I.mtp.n = I.n_past;   // the prefill filled block 40's cache for every position and left h_{n-1} in the kept-hidden buffer
+    I.win_start = I.n_past;
+    I.win_n = 0;
+    I.win_head_valid = false;
+    I.win_logits_valid = false;
+    I.pf_info.chunks = ps.chunks;
+    I.pf_info.ms = ps.ms_total;
+    I.pf_info.scratch_bytes = ps.scratch_bytes;
+    I.pf_info.launches = ps.launches;
+    I.pf_info.phase_ms = ps.phase_ms;
+    I.pf_info.staged_experts = ps.staged_experts;
+    I.pf_info.zero_copy_experts = ps.zero_copy_experts;
+    I.pf_info.lend_ms = ps.lend_ms;
+    I.pf_info.unlend_ms = ps.unlend_ms;
+    I.pf_info.zero_ms = ps.zero_ms;
+    I.pf_info.prep_ms = ps.prep_ms;
+    I.pf_info.touch_ms = ps.touch_ms;
+    I.pf_info.lend_sync_ms = ps.lend_sync_ms;
+    I.pf_info.tokens_done = done;
+    I.pf_info.cancelled = ps.cancelled;
+    if (I.opt.prefix_cache_mib > 0 && done > 0) I.ckpt_take(I.n_past);   // end of the prompt: the checkpoint the next turn of a conversation resumes from
+    return done;
+}
+
+// ---- prefix cache (M7.1) -------------------------------------------------------------------------------------------------------------------------
+bool Engine::prefix_cache_enabled() const { return impl_->opt.prefix_cache_mib > 0; }
+
+bool Engine::prefix_checkpoint() {
+    Impl& I = *impl_;
+    if (I.opt.prefix_cache_mib <= 0 || I.n_past < 1) return false;
+    if (I.mtp.on && I.mtp.n != I.n_past) return false;
+    if (static_cast<int>(I.history.size()) != I.n_past) return false;
+    I.ckpt_take(I.n_past);
+    return true;
+}
+
+int Engine::prefix_restore(const std::int32_t* tokens, int n) {
+    Impl& I = *impl_;
+    if (I.opt.prefix_cache_mib <= 0) throw std::runtime_error("prefix_restore: the engine was opened without a prefix cache (EngineOptions::prefix_cache_mib = 0)");
+    if (n < 1) throw std::runtime_error("prefix_restore: empty prompt");
+    const auto t0 = std::chrono::steady_clock::now();
+    const int cap = n - 1;
+    const int hs = static_cast<int>(I.history.size());
+    int lcp = 0;
+    while (lcp < hs && lcp < n && I.history[lcp] == tokens[lcp]) ++lcp;
+    I.pfx.lcp = lcp;
+    int kept = 0;
+    const char* how = "reset";
+    if (lcp == hs && hs == I.n_past && hs >= 1 && hs <= cap && (!I.mtp.on || I.mtp.n == I.n_past)) {   // the whole timeline is a prefix of the prompt: continue it
+        kept = hs;
+        how = "continue";
+    } else {
+        const int lim = std::min(lcp, cap);
+        const Impl::Ckpt* best = nullptr;
+        for (const Impl::Ckpt& c : I.ckpts)
+            if (c.pos <= lim && (!best || c.pos > best->pos) && c.hash == Impl::fnv(tokens, c.pos)) best = &c;
+        if (best) {
+            I.ckpt_load(*best);
+            kept = best->pos;
+            how = "checkpoint";
+        }
+    }
+    if (kept == 0) {
+        I.reset_state();
+    } else {
+        I.n_past = kept;
+        I.history.resize(static_cast<std::size_t>(kept));
+        if (I.mtp.on) I.mtp.n = kept;
+        I.win_start = kept;
+        I.win_n = 0;
+        I.win_head_valid = false;
+        I.win_logits_valid = false;
+        I.ckpt_drop_after(kept);
+    }
+    I.pfx.kept = kept;
+    I.pfx.how = how;
+    I.pfx.restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return kept;
+}
+
+Engine::PrefixInfo Engine::prefix_info() const {
+    const Impl& I = *impl_;
+    PrefixInfo r;
+    r.n_ckpt = static_cast<int>(I.ckpts.size());
+    r.ckpt_bytes = I.ckpt_bytes_one ? I.ckpt_bytes_one : I.ckpt_size();
+    r.bytes = r.n_ckpt * r.ckpt_bytes;
+    for (const Impl::Ckpt& c : I.ckpts) r.positions.push_back(c.pos);
+    r.lcp = I.pfx.lcp;
+    r.kept = I.pfx.kept;
+    r.how = I.pfx.how;
+    r.restore_ms = I.pfx.restore_ms;
+    r.take_ms_total = I.pfx.take_ms;
+    r.alloc_ms_total = I.pfx.alloc_ms;
+    r.taken = I.pfx.taken;
+    r.evicted = I.pfx.evicted;
+    return r;
+}
+
+
+std::vector<Engine::StateTensor> Engine::state_snapshot() const {
+    Impl& I = *impl_;
+    MAAVO_HIP(hipStreamSynchronize(I.stream));
+    if (I.n_past < 1) throw std::runtime_error("state_snapshot: no tokens evaluated");
+    const int n = I.n_past;
+    const std::size_t ring = I.use_ring() ? maavo_pk::kRing : 1;
+    const std::size_t slot = ring == 1 ? 0 : static_cast<std::size_t>((n - 1) % static_cast<int>(ring));
+    std::vector<StateTensor> out;
+    auto dl_f32 = [&](const void* dev, std::size_t cnt) {
+        std::vector<float> v(cnt);
+        MAAVO_HIP(hipMemcpy(v.data(), dev, cnt * 4, hipMemcpyDeviceToHost));
+        return v;
+    };
+    auto dl_f16 = [&](const void* dev, std::size_t cnt) {
+        std::vector<_Float16> h(cnt);
+        MAAVO_HIP(hipMemcpy(h.data(), dev, cnt * 2, hipMemcpyDeviceToHost));
+        std::vector<float> v(cnt);
+        for (std::size_t i = 0; i < cnt; ++i) v[i] = static_cast<float>(h[i]);
+        return v;
+    };
+    for (int il = 0; il < static_cast<int>(I.cfg.n_layer); ++il) {
+        const LayerW& L = I.layers[il];
+        if (L.gdn) {
+            out.push_back({"gdn_S", il, dl_f32(L.gdn_S + slot * std::size_t(NV) * 128 * 128, std::size_t(NV) * 128 * 128)});
+            out.push_back({"gdn_conv", il, dl_f32(L.gdn_conv + slot * std::size_t(CD) * 3, std::size_t(CD) * 3)});
+        } else {
+            if (I.opt.kv_int8) {   // dequantized: int8 x F16 scale per (position, group)
+                auto dl_q = [&](const void* q, const void* sc) {
+                    std::vector<std::int8_t> qq(std::size_t(n) * 512);
+                    MAAVO_HIP(hipMemcpy(qq.data(), q, qq.size(), hipMemcpyDeviceToHost));
+                    std::vector<_Float16> ss(std::size_t(n) * 2);
+                    MAAVO_HIP(hipMemcpy(ss.data(), sc, ss.size() * 2, hipMemcpyDeviceToHost));
+                    std::vector<float> v(qq.size());
+                    for (std::size_t i = 0; i < qq.size(); ++i) v[i] = float(qq[i]) * float(ss[(i / 512) * 2 + (i % 512) / 256]);
+                    return v;
+                };
+                out.push_back({"K", il, dl_q(L.Kc, L.Ks)});
+                out.push_back({"V", il, dl_q(L.Vc, L.Vs)});
+            } else {
+            out.push_back({"K", il, dl_f16(L.Kc, std::size_t(n) * 512)});
+            out.push_back({"V", il, dl_f16(L.Vc, std::size_t(n) * 512)});
+            }
+            out.push_back({"idxraw", il, dl_f16(L.idxraw, std::size_t(n) * 128)});
+            out.push_back({"pooled", il, dl_f16(L.pooled, std::size_t(n / 4) * 128)});
+        }
+    }
+    out.push_back({"ple_hist", -1, dl_f32(I.ple_hist + slot * std::size_t(9) * HD, std::size_t(9) * HD)});
+    return out;
+}
+
+} // namespace maavo::engine
