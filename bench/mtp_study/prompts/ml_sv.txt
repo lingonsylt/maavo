@@ -1,0 +1,1 @@
+Förklara på svenska hur en hashtabell hittar ett värde, inklusive kollisioner, och ge ett litet exempel.

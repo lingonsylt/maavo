@@ -1,0 +1,1 @@
+Erkläre auf Deutsch, wie eine Hashtabelle einen Wert findet, einschließlich Kollisionen, und gib ein kleines Beispiel.
