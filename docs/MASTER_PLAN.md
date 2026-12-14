@@ -2,255 +2,776 @@
 
 ## 2. Mission
 
-Build a custom single-stream inference engine targeting 128K context on the RX 7800 XT.
+Build a custom, bare-metal inference engine for one GPU, the **AMD Radeon RX 7800 XT (16 GB, gfx1101)**, running **Qwen4-35B-A3B**. The goal is the **highest possible single-stream text-generation speed** on the Linux reference system, with a context window of **at least 128K tokens**, and no optimization skipped.
 
-**Primary model:** Qwen4-35B-A3B, using Unsloth's quantized GGUFs, mainly UD-IQ4\_XS and UD-IQ3\_XXS. These official Unsloth quants are the default configuration; uncensored variants are supported but never the default (D13).
+The way there is to remove abstraction layers:
+- no Python in the runtime;
+- no general-purpose tensor framework;
+- no vendor BLAS in the hot path;
+- our own data formats, kernels written for this GPU and this model, and driver-level work wherever it measurably pays (D2).
+
+Anything custom is allowed when it is faster. Compatibility with other models or GPUs is **not** a goal.
+
+**Platforms \[DECISION 2026-12-11\].**
+- Development and tuning target the **reference system (CachyOS Linux)** only.
+- The platform layer (D11) keeps a Windows port possible.
+- Windows support must never cost Linux speed. If it would, Linux wins and the Windows port takes its own path.
+
+**Primary model:** Qwen4-35B-A3B in Unsloth's quantized GGUFs.
+- UD-IQ4_XS is the default quality tier.
+- UD-IQ3_XXS is the tighter-memory tier.
+- UD-IQ2_XXS is the all-in-VRAM kernel test vehicle.
+
+Uncensored or abliterated variants of the same architecture are supported but never the default (D13).
 
 ### Goals, in priority order
 
-1. **Correctness.** Output must match a trusted reference (llama.cpp on the same GGUF) within defined tolerances. A fast wrong engine is worth nothing.
-2. **Single-request decode speed** on the primary model, at 128K context available.
-3. **Prefill speed** (long prompts are the normal case for agentic and coding use).
-4. **Context of at least 128K** in the default configuration, without crippling speed.
-5. **Optional multi-request concurrency** (target: 4 concurrent requests sharing one context pool). Must be switchable and must cost nothing when off.
-6. **Broader model compatibility:** same-architecture variants first (Atomic Chat's uncensored Qwen4 and other abliterated or fine-tuned Qwen4-35B-A3B; supported, never the default), then general GGUF models at lower optimization levels.
-7. **Vision input (images in, text out)** as an optional module (D12). Text generation is nearly all of the real use, so this goal ranks last and has a hard condition: it must not slow text generation or take VRAM from text-only use in any way.
+1. **Correctness.**
+   - Output matches llama.cpp on the same GGUF within defined tolerances.
+   - Lossy formats of our own (D14) are a separately validated configuration, never the parity path.
+2. **Single-request decode speed** on the primary model at 128K context available, with speculative decoding.
+3. **Prefill speed**, including prefix reuse. Agentic and coding use resends long, growing prompts.
+4. **Context of at least 128K** in the default configuration.
+5. **Optional multi-request concurrency** (target 4, one shared context pool). Must cost nothing when off.
+6. **Same-architecture variants:** abliterated and fine-tuned Qwen4-35B-A3B files, dispatched by their per-tensor quant types.
+7. **Vision input** as an optional module (D12). It must not slow text generation or take VRAM from text-only use.
 
-**Cross-cutting rules**
+**Cross-cutting rule: text speed is protected.** No feature (concurrency, vision, server, compatibility code, a Windows port) may lower text-only decode or prefill speed, or take VRAM from the expert cache, while that feature is unused. Each such feature gets an A/B regression check (section 11).
 
-- **Text speed is protected.** No feature (concurrency, vision, server, compatibility code) may lower text-only single-stream decode or prefill speed, or take VRAM from the expert cache, while that feature is not in use. Each such feature gets an A/B regression check (section 11).
+### Speed targets \[DECISION\]
 
-### Non-goals
+The bar is the **best measured competitor on the reference system**: Strata or tuned llama.cpp, whichever is faster in each metric (section 5).
+- The plain-decode bandwidth ceiling is about 229 tok/s at depth 0 (section 4.3).
+- **M0 baselines** (2026-12-11, `docs/reports/m0.1_baselines.md`; UD-IQ4_XS, 128K context available):
+  - Decode: Strata with MTP spec 3: 92.6 to 125.0 tok/s on short prompts, 79.3 at 32K. Best llama.cpp: Vulkan 64.18 (depth 0), HIP 51.96 (32K) and 47.89 (128K).
+  - Prefill: Strata 1,411 / 1,550 / 1,574 tok/s at 4K / 16K / 32K. llama.cpp HIP reaches 1,800 at pp2048 (ubatch 2048).
+- **Targets \[DECISION 2026-12-11\]** (same prompts, same machine, UD-IQ4_XS, 128K available):
 
-Multi-GPU, non-AMD hardware, training, a general framework, matching every llama.cpp feature, beating Seppia's absolute numbers (different GPU), and tuning for platforms other than the two in section 3 (other Linux distributions and CPUs should work through standard interfaces but are not optimized or tested).
+  | Metric | Target | Basis |
+  | --- | --- | --- |
+  | Decode with speculation, short chat/code/math | at least 180 tok/s median over the Strata prompt set | 1.5x Strata's about 117 median |
+  | Decode at 32K | at least 120 tok/s | 1.5x 79.3 |
+  | Plain decode (no speculation) at depth 0 | at least 100 tok/s | about 45% of the 229 tok/s ceiling, 1.5x llama.cpp's best |
+  | Prefill at 16K and 32K | at least 3,100 tok/s | 2x Strata |
+
+  Stretch: whatever the roofline analysis of M3 to M6 shows is reachable.
 
 ## 3. Hardware target
 
 Radeon RX 7800 XT, 16 GB of VRAM.
 
-## 4. The model: what the engine must actually run
+## 4. The model
 
-Qwen4-35B-A3B was released by Alibaba on 2026-12-04 under Apache 2.0. llama.cpp supports it from build b12969 (2026-12-03). \[VERIFIED\]
+Qwen4-35B-A3B was released 2026-12-04 under Apache 2.0, and llama.cpp supports it from b12969 \[VERIFIED\]. The reference fork on this machine is Unsloth's llama.cpp at build 13042 (`ref/BUILD_INFO.md`). The exact model specification lives in `docs/spec/qwen4exp_model.md` (task M1.0).
+
+### 4.1 Architecture
 
 | Property | Value |
 | --- | --- |
-| Parameters | 35B total, about 3B active per token, plus about 20B n-gram embedding table and a 2B MTP layer |
-| Layout | 40 layers = 10 x (3 x \[Gated DeltaNet then MoE\] + 1 x \[Qwen Sparse Attention then MoE\]) |
-| Hidden size | 2048; token vocabulary 248,320 |
-| MoE | 256 experts per layer, 8 routed + 1 shared active, expert intermediate size 512 |
-| Gated DeltaNet | 32 V heads, 16 QK heads, head dim 128 |
-| Qwen Sparse Attention | 16 Q heads, 2 KV heads, head dim 256, RoPE dim 64, an MQA indexer (4 query heads, 1 shared key head, dim 128), attends to a budget of 512 blocks / 2048 tokens |
-| Other | Gated residual with 4 branches (rank 256); n-gram embeddings for bi/trigrams at layer 2 (10M entries); 1 trained MTP layer; vision encoder; 1,048,576 native context |
-| Sampling (vendor) | Thinking: T=1.0, top\_p=0.95, top\_k=20. Non-thinking: T=0.7, top\_p=0.8, top\_k=20, presence penalty 1.5. Reasoning effort levels: xhigh, high, low, off |
+| Layers | GGUF `block_count` = 41: 40 main layers = 10 x (3 x \[Gated DeltaNet, then MoE\] + 1 x \[Qwen Sparse Attention, then MoE\]), plus 1 MTP (nextn) layer with its own experts |
+| Hidden size, vocab | 2048; 248,320 |
+| MoE | 256 experts per layer, 8 routed + 1 shared; expert and shared FFN size 512 |
+| Gated DeltaNet | 32 V heads, 16 QK heads, head dim 128; fixed-size state, about 63 MiB per sequence |
+| Qwen Sparse Attention | 16 Q heads, 2 KV heads, head dim 256, RoPE on 64 dims; an indexer (4 query heads, 1 key head); attends to a budget of 512 blocks / 2048 tokens |
+| Other | gated residual with 4 branches (`hc_*`); a per-layer input embedding of n-gram ("engram") rows (`per_layer_token_embd`, 128 dims per layer input, 8 heads per n-gram); 1,048,576 native context; vision encoder in a separate mmproj GGUF |
+| Sampling (vendor) | Thinking: T=1.0, top_p=0.95, top_k=20. Non-thinking: T=0.7, top_p=0.8, top_k=20, presence penalty 1.5 |
 
-All \[VERIFIED\] from the Unsloth model card and Atomic Chat's guide.
+Sources: the GGUF metadata \[VERIFIED from file\] and the Unsloth model card.
 
-**Why this matters for the design:**
+### 4.2 Real tensor budget, UD-IQ4_XS \[VERIFIED: exact byte counts from the GGUF\]
 
-- **Only 10 of 40 layers keep a growing KV cache.** The 30 Gated DeltaNet layers hold a fixed-size state (about 63 MiB total per sequence, per Atomic Chat's llama.cpp measurements). The attention layers cost about 25 KiB per token, so 128K tokens is roughly 3.4 GB at 16-bit KV and about half that at int8. \[VERIFIED figures, halving is an ESTIMATE\] 128K context is therefore cheap; it is the weights that are expensive.
-- **Sparse attention bounds decode attention work.** Each decode step reads at most about 2048 tokens of KV per attention layer plus the indexer scan, so decode speed should stay nearly flat as context grows. \[ESTIMATE from the architecture\]
-- **About 32B of the 35B parameters are expert weights** (40 x 256 x 3 x 2048 x 512). Per token only 8 of 256 experts per layer are read. \[ESTIMATE, simple arithmetic\]
-- **The n-gram table (about 11 GB in the Unsloth IQ4\_XS file) is a lookup, not compute.** Only the rows for the current tokens are read, so it belongs in host RAM or on NVMe, never in VRAM. \[VERIFIED behaviour in Seppia, llama.cpp and Strata\]
-
-### Quantization files
-
-| File | Total size | Notes |
+| Tensor class | Size | Types |
 | --- | --- | --- |
-| Unsloth UD-IQ4\_XS | 32 GB | about 20 GB weights + about 11 GB n-gram table |
-| Unsloth UD-IQ3\_XXS | 28.7 GB | note: the plan's original text said "XSS", the real name is XXS |
-| Unsloth UD-IQ2\_XXS | 23.4 GB | the only listed tier whose weights likely fit 16 GB on their own |
-| Unsloth MTP files | Q6\_K 1.8 GB, Q8\_0 2.0 GB | MTP is also embedded in every quant; confirm which |
+| Routed experts (41 x 256) | 18.00 GB (trunk: 17.448 GB, 1.70 MB per expert on average; MTP block: 0.554 GB, Q5_K) | IQ4_XS 11.41, Q4_K 6.04, Q5_K 0.55 |
+| `per_layer_token_embd` (engram table, all of shard 2) | 11.52 GB | IQ4_NL |
+| Dense weights (GDN qkv/gate 0.52, output head 0.42, ssm_out 0.27, attn_q 0.19, shared experts 0.14, `hc_*` 0.33, routers 0.09 in F32, others) | about 2.15 GB | mostly Q8_0, Q5_K, Q6_K |
+| `token_embd` (lookup only) | 0.35 GB | Q5_K |
+| Total | 32.03 GB | |
 
-The weight-only size of UD-IQ3\_XXS is not published as a separate number; expect roughly 17 to 18 GB. \[ESTIMATE, read the real tensor sizes from the GGUF header in M1\]
+**The engram shard is shared.** Shard 2 is byte-identical across Unsloth's UD quants: same LFS sha256 `419b9385…` for IQ1_M, IQ1_S, IQ2_M and IQ4_XS \[VERIFIED, HF API\]. Each quant therefore costs only its shard 1:
 
-## 5. Reference projects: verified findings and corrections
+| Quant | Shard 1 |
+| --- | --- |
+| UD-IQ4_XS | 20.52 GB |
+| UD-IQ3_XXS | 17.21 GB |
+| UD-IQ2_XXS | 11.88 GB |
+| Q8_0 | 38.23 GB, with its own Q8_0 engram shard of 21.76 GB |
 
-The original plan described these from memory. Corrected and extended below.
+The Unsloth repo also ships separate MTP GGUFs and **a DFlash drafter** (`MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf`, 0.43 GB) \[VERIFIED, HF API\].
 
-### Seppia (sfumato-ai/seppia), the main inspiration
+### 4.3 Bytes per decoded token \[derived from exact file sizes: `docs/spec/qwen4exp_bytes_per_token.md`\]
 
-- Single-binary **C++20 and CUDA** engine, zero Python. Targets Qwen4-35B-A3B and Inkling-2-Mini (plus drop-in fine-tunes). **NVIDIA only.** \[VERIFIED\]
-- **Hardware scope is wider than "3090 and 4090 only":** prebuilt for RTX 3090 (sm\_86), RTX 4090 (sm\_89) and Blackwell sm\_120; the design document says 12 to 32 GB NVIDIA GPUs, and it has an explicit **12 GiB and 16 GiB mode** using a per-expert GPU LRU cache. Its headline numbers are on 24 GiB cards. \[VERIFIED\]
-- **It is single-stream.** It is not a concurrency engine. \[VERIFIED, DESIGN.md\]
-- **DFlash is not Seppia's invention** (z-lab, arXiv:2602.06036). Seppia ships three drafters: native MTP (reads the MTP layer from the GGUF), DFlash2 (a 754 MB block-diffusion drafter published by RadixArk for Qwen4), and DSpark (for Inkling). It also implements 2-bit "SealKV" KV compression for a 1M context, host-RAM streaming of the n-gram table, structured outputs, and OpenAI and Anthropic API endpoints. \[VERIFIED\]
-- **Self-reported benchmarks on UD-IQ4\_XS, RTX 3090, vs llama.cpp (also run by the Seppia authors):** plain decode 156.8 vs 101.8 tok/s; 4K prefill 7,976 vs 2,525 tok/s; native MTP 301.6; DFlash2 about 360 average and 606 on code. RTX 4090 reaches 906 tok/s on code with DFlash2. These confirm the claim that a specialized engine beats llama.cpp, with the caveat that they come from the engine's own authors. \[VERIFIED as reported, not independently reproduced\]
-- **Most relevant anchor for us, the 16 GiB mode (RTX 3090 with VRAM artificially capped, 128K context):** about 183 to 192 of 256 experts per layer resident, 95 to 98% cache hit rate, plain decode 149 tok/s, DFlash2 471 tok/s. The 12 GiB row (120 to 129 slots per layer, 83 to 91% hit rate) gives 125 tok/s plain and 281 DFlash2. Seppia's own rule of thumb: each extra GiB of KV costs about 15 cached expert slots per layer. \[VERIFIED as reported\]
-- **License:** Business Source License 1.1 (free for personal and sub-$1M use, converts to Apache-2.0 after four years), CLA for contributions. **Treat it as a design reference only. Agents must not copy or closely transcribe its code.** \[VERIFIED\]
+| Read per token | Size |
+| --- | --- |
+| Trunk dense weights | 2.113 GB |
+| Routed experts (40 layers x 8) | about 0.55 GB |
+| Recurrent (GDN) state | 66 MB read + 66 MB written |
+| KV + indexer reads | grow with depth: 126 MB at 128K (the indexer scans D/4 block keys) |
+| **Total at depth 0 / 32K / 128K** | **2.725 / 2.788 / 2.851 GB** |
 
-### Strata (Niko1221/Strata)
+At the rated 624 GB/s the all-resident plain-decode ceiling is about **229 tok/s at depth 0 and 219 at 128K**. Revision 2's figure of 390 was wrong.
 
-- Open source (**MIT**), 44k+ stars, desktop app plus terminal, OpenAI and Anthropic compatible local API. Focus: running large Qwen-family MoE models on ordinary consumer machines using a GPU expert cache, a CPU expert pool and host-RAM streaming. The "MoE on consumer hardware with less VRAM" description is accurate. \[VERIFIED\]
-- **Much broader hardware than Seppia, and it already has an AMD HIP backend that lists the RX 7800 XT (gfx1101) as validated by a community maintainer.** Also NVIDIA RTX 20 to 50, Intel Arc, Apple Silicon and Strix Halo. One community report on a 7800 XT (a different, smaller model and an older engine) shows 898 to 953 tok/s prompt and 38 to 44 tok/s decode; this is **not** comparable to our target and is quoted only as proof that the card works. \[VERIFIED\]
-- Its AMD documentation is the best available public source of RDNA3 engineering notes (WMMA prompt attention, gated DeltaNet on matrix cores, expert-miss handling, hipBLASLt tuning, Windows pitfalls). **Because it is MIT, agents may study it closely and reuse ideas and, with attribution, code.**
-- Seppia's own comparison shows Strata at 231 tok/s (MTP) vs Seppia 302 on an RTX 3090, i.e. Strata is a strong, broader baseline, not a weak one. \[VERIFIED as reported\]
+What this means for the design:
+- **About 78% of decode traffic is dense weights**, read for every token. The output head alone (0.42 GB) is 15%.
+- So the two biggest levers are bandwidth-efficient dense kernels, and amortising dense reads over several tokens through speculative verify windows. The expert cache is the third.
+- **An MTP draft step reads 474.7 MB, 88% of it the output head.** Drafting should use a reduced-vocabulary head: the top-N most frequent tokens, lossless because verification uses the full head (D7).
+- Only 10 of 40 layers keep a growing KV cache. KV plus indexer keys at 128K is 3.355 GB at F16, about 1.68 GB at int8.
+- QSA attends to the top-512 blocks of 4 tokens plus a tail of up to 3 (at most 2051 cells). The indexer scan still grows with depth, so decode is not perfectly flat (Strata measured 90 → 79 tok/s from 4K to 32K).
+- The residual stream is 4 x 2048 = 8192 floats (4 hyper-connection streams).
+- PLE / engram rows are injected before block 1, so a lookup overlaps only block 0 unless the token is known earlier (verify windows, prefill).
+- llama.cpp has no chunked GDN prefill on RDNA3 (it uses the sequential kernel), so our chunked WMMA prefill is new work and is validated against the sequential recurrence.
 
-### vLLM, and what "concurrency without dividing the context" means
+### 4.4 Quantization types that must be supported
 
-vLLM uses **continuous batching** (requests join and leave the running batch every step) and **PagedAttention** (KV cache stored in fixed-size blocks drawn from one shared pool through a block table). A request only consumes blocks for tokens it actually has, so four requests share one pool instead of each reserving a full-size window. \[VERIFIED, standard and cited in Seppia's references\]
+- **In UD-IQ4_XS:** IQ4_XS, IQ4_NL, Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16, F32.
+- **In the other default quants:** IQ3_XXS and IQ2_XXS, plus whatever the shard-1 headers list.
+- **For variants:** Atomic's AD files (D13). Everything there must be implemented too.
 
-- vLLM itself is not an option here: Seppia reports it cannot serve this model on 24 GiB. \[VERIFIED as reported\]
-- Another engine, OMP NInfer, already ships "concurrency 2 over one shared 131,072-token pool" on an RTX 3090, so shared-pool concurrency on a single consumer GPU is proven. \[VERIFIED\]
-- **Qwen4 is unusually friendly to this:** the per-sequence fixed state is about 63 MiB and the pool only grows for 10 attention layers.
-- **Honest tension:** batching 4 requests can touch up to 32 distinct experts per layer per step instead of 8, which hurts expert-cache hit rate and weight-read efficiency, and it competes with speculative decoding. That is why it must be optional.
+Dispatch is always on the per-tensor type, never on the file name.
 
-### llama.cpp
+## 5. Reference projects
 
-The correctness reference and the speed baseline. Supports Qwen4 from b12969. Build both its HIP and Vulkan backends for M0. \[VERIFIED\]
+**Strata (Niko1221/Strata, MIT): the competitor to beat on this exact machine.**
+- Its "q4_lite" HIP engine 0.1.76 runs UD-IQ4_XS with:
+  - a GPU expert cache and an offline expert-usage profile (`expert-profile-40x256.bin`);
+  - a prepared "trunk40" GGUF;
+  - MTP speculation (spec 3), int8 KV with 32K resident, and 128K max context;
+  - vision on the CPU.
+- **Baseline \[MEASURED, `bench/results/m0.1/ud-iq4_xs/strata-spec-on/summary.md`; median of 5; greedy, thinking off\]:**
 
-### Atomic Chat's uncensored Qwen4-35B-A3B (corrections to the original plan)
+  | Metric | Result |
+  | --- | --- |
+  | Decode, short prompts (chat, code, math; 256 generated tokens) | 92.6 to 125.0 tok/s |
+  | Decode after 4K / 16K / 32K-token prompts | 89.6 / 86.1 / 79.3 tok/s |
+  | Prefill at 4K / 16K / 32K | 1,411 / 1,550 / 1,574 tok/s |
+- Its AMD notes and code may be studied closely and reused with attribution.
 
-- It exists: `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`, an **abliterated** model (refusal direction removed from the weights, no retraining, same architecture and tensor shapes), published 2026-12-04. Their edit also ships as a 107 MB LoRA. \[VERIFIED\]
-- **Its quantizations are not the same as Unsloth's.** Atomic uses its own "AD" (Atomic Dynamic) recipes: Q8\_0, AD-Q6\_K, AD-Q5\_K\_M, AD-Q4\_K\_M, **AD-IQ4\_XS (35.43 GB)**, AD-IQ3\_S (31.09 GB), AD-IQ2\_XS (24.23 GB), AD-IQ2\_XXS (23.14 GB). **There is no IQ3\_XXS.** AD-IQ4\_XS is about 3.4 GB larger than UD-IQ4\_XS (its weights are about 21.2 GB and its n-gram table 13.3 GB). \[VERIFIED\]
-- **Consequence: the engine must dispatch on the per-tensor quant type found in the GGUF, never on the file's marketing name or a hard-coded Unsloth recipe.** Compatibility with Atomic's files, and with the roughly 70 other abliterated Qwen4 repositories, then comes almost for free as long as every tensor type that appears is implemented.
-- Other publishers worth testing for compatibility: OpenUncensored, synthetic0x (Heretic, 20 quants from 20.67 GB), dealignai. Treat repositories you cannot trace with suspicion; placeholder repos with no weights already exist. \[VERIFIED\]
+**llama.cpp (MIT): the correctness reference and the second baseline.**
+- `ref/llama.cpp` holds three builds: HIP (gfx1101, user-level SDK), Vulkan, and the original Unsloth HIP build.
+- This fork has its own GPU MoE cache (`--moe-cache-mib`).
+- Baselines: tuned `--n-cpu-moe` and the MoE-cache configurations, both measured in M0 (`bench/results/m0.1/`).
+
+**Seppia (sfumato-ai/seppia, BUSL-1.1): design reference only; never copy its code.**
+- C++20/CUDA, single-stream. It has a 12 and 16 GiB expert-LRU mode, native MTP, DFlash2 and DSpark drafters, and 2-bit KV.
+- Self-reported RTX 3090 numbers: 16 GiB mode at 128K, 149 tok/s plain and 471 with DFlash2, with 95 to 98% expert hit rate at 183 to 192 resident slots per layer.
+- Rule of thumb: 1 GiB of VRAM is worth about 15 expert slots per layer.
+
+**vLLM concepts:** continuous batching and PagedAttention are the model for optional concurrency (D8). OMP NInfer proves a shared-pool concurrency of 2 on one consumer GPU.
+
+**Atomic Chat uncensored Qwen4 (AD quants):** abliterated, same shapes, its own "AD" recipes, larger than UD at comparable names (AD-IQ4_XS is 35.43 GB). One file is on disk at `~/ai/models/gguf/qwen4-uncensored/`.
 
 ## 6. The central design problem: 16 GB cannot hold the weights
 
-The original plan implied the model fits. It does not, and this is the single biggest difference from Seppia's headline setup (24 GiB).
-
-**Illustrative VRAM budget at 128K context, UD-IQ4\_XS** \[ESTIMATE, to be replaced by measurement in M5\]:
+### 6.1 VRAM budget at 128K, UD-IQ4_XS, headless \[ESTIMATE until M4 measures it\]
 
 | Item | Size |
 | --- | --- |
-| Usable VRAM (16 GB minus desktop and driver) | about 15 GB |
-| Non-expert weights (GDN, attention, shared experts, routers, output head) | about 3 GB |
-| KV at 128K, int8 | about 1.7 GB |
-| Workspace and prefill scratch | 0.5 to 1 GB |
-| MTP layer and/or DFlash2 drafter (0.75 GB) | 1 to 2 GB |
-| **Left for the expert cache** | **about 7 to 8 GB of about 17 GB of experts, i.e. 45 to 50% of experts resident** |
+| Usable VRAM | about 16.6 GB headless; minus 0.4 GB with the display on the dGPU |
+| Dense weights | 2.15 GB |
+| KV + indexer at 128K, int8 | about 1.68 GB |
+| Workspace and prefill scratch | 0.5 GB |
+| MTP layer dense weights (its 0.55 GB of experts go through the cache) | 0.04 GB |
+| **Left for experts** | **about 11.8 GB of 17.45 GB, i.e. about 68% resident** |
 
-That is close to Seppia's 12 GiB row (83 to 91% hit rate), not its 16 GiB row, unless KV is compressed harder or the quant is smaller. Each GiB freed buys about 15 more expert slots per layer. Per-miss cost at IQ4\_XS is about 1.7 MB per expert; at 10 to 15% misses (30 to 50 per token) that is roughly 50 to 90 MB per token, or 2 to 4 ms over PCIe. **Miss handling is therefore a first-class subsystem**, not an afterthought.
+A DFlash drafter (0.43 GB Q8_0) costs about 250 expert slots.
 
-**Host RAM is equally tight.** All experts pinned in RAM (about 17 GB at IQ4\_XS) plus an 11 to 13 GB n-gram table plus OS and desktop exceeds 32 GB if everything is resident. The weight store must be **tiered**: VRAM (hot) then pinned RAM (warm) then memory-mapped NVMe (cold), with the n-gram table served by mmap/page cache. UD-IQ3\_XXS relaxes both constraints and should be the first quant that must work well.
+Routing is skewed, so a frequency-seeded cache at 65 to 70% residency should hit well above 90% \[ESTIMATE; Seppia reports 95 to 98% at 71 to 75%\]. At UD-IQ3_XXS, shard 1 holds 17.21 GB in total, so residency approaches 90%.
 
-**Speed expectations (hypotheses, not promises)** \[ESTIMATE\]: active weights per token are about 1.6 GB at IQ4\_XS, so the pure bandwidth ceiling is about 390 tok/s at 624 GB/s. Seppia's plain decode reaches roughly 27% of its roofline on a 3090; the same efficiency here would be about 100 tok/s if fully resident, perhaps 70 to 100 with realistic misses. **Targets are expressed as ratios to llama.cpp measured on this machine** (section 9, M0): plain decode at least 1.5x, prefill at least 2.5x (Seppia's measured ratios on its hardware were 1.5x and 3.2x), with MTP and DFlash2 as multipliers on top. Absolute numbers get set after M0.
+### 6.2 Cost of a miss \[MEASURED inputs, ESTIMATE combination\]
 
-### Host-side tiers by platform \[ESTIMATE until M5\]
+| Lane | Cost per 1.71 MB expert |
+| --- | --- |
+| PCIe copy from pinned RAM | 73 µs |
+| CPU reading it from DDR5 at 59 GB/s | about 29 µs, before compute |
+| NVMe random read | 620 µs at queue depth 1 |
 
-A 1.7 MB expert over PCIe 4.0 x16 from pinned RAM takes roughly 70 microseconds at the practical 25 GB/s. From a 990 Pro at its rated sequential speed it takes roughly 250 microseconds, and more on a lesser drive. An NVMe miss therefore costs at least 3 to 4 times a RAM miss, and at the 30 to 50 misses per token above (50 to 90 MB per token, so 7 to 13 ms at about 7 GB/s) NVMe cannot serve the per-token path on either machine. Consequences:
+So NVMe never serves the per-token path. The CPU lane can beat the PCIe lane per miss, and the two can run in parallel (D5).
 
-- **Expert warm tier in pinned RAM on both machines** for UD-IQ4\_XS (about 17 GB). NVMe holds the files and the n-gram table, not routine expert traffic. UD-IQ3\_XXS leaves more headroom and remains the first quant that must work well.
-- **N-gram table (about 11 to 13 GB) via mmap and page cache.** Only the hot rows stay resident in 32 GB. The lookup for a token is needed at layer 2, so it can be issued as soon as the token is known and overlapped with layers 0 and 1, and issued ahead of time wherever tokens are known in advance (prefill, verify windows). A cold row is one random NVMe read, so **latency** matters more than bandwidth and the Windows target's slower drive costs more on cold rows. Measure in M5.
-- **Linux reference system (DDR5, 990 Pro, CachyOS):** the most headroom. First target for all tuning.
-- **Windows target (DDR4, slower NVMe, Windows 11):** tightest host budget. Pinning 17 GB or more on Windows must be tested in M0 (limits and desktop responsiveness); fallback is to pin only the hottest experts. Slot counts, CPU/GPU miss split and prefetch depth are tuned separately for this machine.
+### 6.3 Host RAM tiers \[DECISION\]
+
+- **Experts:** all of them in pinned RAM, about 17.6 GB at IQ4_XS. Pinning works up to at least 20 GiB.
+- **Engram table (11.52 GB):** served by mmap and the page cache, so only hot rows stay resident. Each lookup is issued as soon as the token is known, overlapped with the earlier layers, and prefetched for known tokens (prefill, verify windows).
+- With 30.4 GiB visible, about 28 GiB available at idle, experts at 17.6 GB and the desktop running, the engram page cache gets about 8 GB. It is measured in M4.
+- UD-IQ3_XXS (about 15 GB of experts) relaxes this.
 
 ## 7. Architecture decisions
 
-**D1. Language and stack \[DECISION\].** C++20, HIP C++ device code compiled offline to code objects for gfx1101, single binary, no Python at runtime. Python is allowed for offline tooling, test harnesses and benchmark analysis only. Two platform builds come from one codebase: Linux (CachyOS, ROCm) and Windows 11 (HIP SDK), see D11.
+**D1. Language and stack \[DECISION\].**
+- C++20 and HIP C++, device code compiled offline for gfx1101 only, single binary, no Python at runtime.
+- Python is allowed for offline tooling, tests and analysis.
+- The toolchain is the user-level ROCm/HIP SDK. No system install.
 
-**D2. What "bare metal" means here \[DECISION, confirmed 2026-12-08\].** Seppia's "bare metal" means no frameworks and hand-written kernels, not bypassing the driver. The maintainer's rule is stricter: **maximum speed is the goal, so if lower-level driver work gives a significant speedup, it gets done.** We keep Seppia's three tiers, but all three are now live options decided by measurement, not excluded by default:
+**D2. Driver-level work \[DECISION\].** Maximum speed is the goal, so lower-level work is done when it measurably pays.
+- **Tier A (baseline):**
+  - HIP runtime for memory and launches; all kernels our own.
+  - No rocBLAS, hipBLASLt or MIOpen in the hot path. A library may be used as a correctness cross-check.
+  - Includes HIP graphs and persistent kernels (D4).
+- **Tier B:** the HSA runtime directly: our own code-object loading, AQL packets, dedicated compute and SDMA queues, CU masking.
+- **Tier C:** raw KFD/DRM: user-mode queues, doorbells, direct mapping.
+- **Adoption rule for B and C:** at least 5% end-to-end gain at equal correctness, or removal of a measured stall that Tier A cannot remove. A tested Tier A fallback is kept, as an explicit logged mode (rule 7, section 10).
+- **Candidate wins, in priority order:**
+  1. Dispatch overhead. This is largely addressed by D4; Tier B is measured against it.
+  2. Miss copies on a separate SDMA queue, overlapped with compute.
+  3. Kernels reading rare misses straight from pinned host memory.
+  4. Clock and power-profile control during decode (D15).
+  5. Direct NVMe-to-GPU transfer (a long shot).
 
-- **Tier A (baseline, start here):** HIP runtime for memory and launches, all kernels our own. No rocBLAS, hipBLASLt, MIOpen, or other library in the hot path (a library may be used as a correctness cross-check and as a temporary stopgap with a ticket to remove it). Includes HIP graphs and persistent or fused kernels to cut dispatch overhead.
-- **Tier B (promoted; feasibility spike in M0, go/no-go in M3 and M4):** drive the HSA runtime directly: own code-object loading, AQL packet dispatch with pre-recorded command replay, dedicated compute and SDMA queues, CU masking so miss handling and compute overlap. **Linux only as far as we know**; the HIP SDK for Windows may not expose an HSA runtime, to be verified in M0. \[OPEN, ESTIMATE\]
-- **Tier C (promoted from "not planned" to gated research, Linux only):** raw amdgpu KFD/DRM interfaces (user-mode queues and doorbells, direct memory mapping and DMA control). Enters development only after a prototype on the Linux reference system shows a significant gain. On Windows the equivalent would be undocumented WDDM user-mode interfaces, which we do not pursue unless a documented route and a measured large win both exist.
-- **Significance threshold \[DECISION, proposed, under review\]:** a driver-level technique is adopted if it improves end-to-end decode or prefill on the primary model by at least 5% at equal correctness, or removes a measured stall (for example in the miss path) that no Tier A technique can. Every adoption keeps a tested Tier A fallback so a driver or kernel update cannot brick the engine; the fallback is an explicit, logged mode, never silent (rule 7 in section 10).
-- **Candidate driver-level wins to test, in rough priority** \[ESTIMATE, none measured yet\]: (1) dispatch overhead: a decode token is several hundred kernel launches and, at several hundred tokens per second, each token has only a few milliseconds, so per-dispatch gaps of a few microseconds are a visible fraction; (2) overlapping expert-miss copies with compute on a separate DMA queue; (3) letting kernels read rare misses straight from mapped pinned host memory instead of waiting for a copy; (4) holding GPU memory and core clocks steady during decode, since decode is bandwidth-bound (Linux sysfs power-management controls; Windows needs vendor interfaces); (5) direct NVMe-to-GPU transfers, a long shot with no known support on consumer AMD cards.
-- **Windows reality check:** zero compromises for the Windows target means nothing that Windows allows is left unused, not identical code. If Windows forbids Tier B and C, the Windows build stops at Tier A plus graphs and persistent kernels, and its speed ratio against llama.cpp on Windows is reported honestly.
+**D3. Our own runtime format \[DECISION, rev 3\].** GGUF is an input format, not the runtime format.
+- An offline converter (with our own GGUF v3 parser) writes a **maavo pack**:
+  - every tensor repacked into the exact layout its kernel reads (aligned, interleaved for wide loads, scales placed for coalescing);
+  - experts contiguous per (layer, expert), ordered hot to cold by measured routing frequency;
+  - a header holding the hyperparameters, tokenizer and chat template.
+- Loading becomes mmap plus a few large copies.
+- The repack is lossless and bit-exact in dequantized values, so llama.cpp parity holds.
+- Unknown quant types fail loudly.
+- The GGUF reader is also used in tests to compare pack and GGUF.
+- Vision weights (mmproj) are packed separately and opened only when used.
 
-**D3. Loader \[DECISION\].** Own GGUF v3 parser: multi-shard files, mmap, per-tensor type table, own tokenizer and chat-template handling matching llama.cpp's behaviour for Qwen4. Kernel dispatch is keyed by (tensor quant type, shape). Unknown type means a clear error, never a silent fallback. Vision weights (a separate projector or encoder GGUF, to be confirmed in M1) are parsed by the same loader but only opened when vision is used (D12).
+**D4. Kernels and the decode execution model \[DECISION, rev 3\].**
+- **Kernels:** specialised, shape-fixed kernels for this model:
+  - quantized matvec for every type in section 4.4;
+  - grouped MoE expert GEMV (decode, verify windows) and GEMM (prefill);
+  - Gated DeltaNet recurrent (decode) and chunked WMMA (prefill);
+  - Qwen Sparse Attention with the indexer and top-k;
+  - gated residual, RMSNorm, router, and sampling on the GPU.
+- Each kernel ships with a CPU-reference test and a microbenchmark that reports the fraction of roofline it reaches.
+- **Execution model:** a decode step is several hundred small operations within a budget of a few ms. The primary target is a **persistent decode kernel**: one resident launch per step, or across steps, with device-side scheduling of per-layer work and no host round trips. HIP graph replay is the stepping stone and the fallback. The M0 dispatch spike measures plain launches, graph replay and a persistent-kernel stub, and M3 decides from measurements.
+- **CPU kernels:** AVX-512 VNNI/BF16 for the 7600X. An AVX2 variant is written only if and when the Windows port needs one.
 
-**D4. Kernels \[DECISION\].** Specialized, shape-fixed kernels for the primary model first. Needed: quantized matvec/matmul for IQ4\_XS, IQ3\_XXS, IQ2\_XXS and the K-quants and Q8\_0 that appear in UD and AD files; grouped MoE expert GEMV for decode and grouped GEMM for prefill; Gated DeltaNet recurrence (token-by-token for decode, chunked on WMMA for prefill); Qwen Sparse Attention including the indexer and top-k; gated residual; RMSNorm, router, sampling (including the top-k/top-p/penalties Qwen requires) on GPU. Use dot4 for decode and WMMA for prefill. Each kernel ships with a standalone test against a CPU reference and a microbenchmark with a roofline estimate. **CPU-side kernels exist in two variants selected at startup by detected ISA:** AVX-512 (VNNI, BF16) for Zen 4 and AVX2/AVX-VNNI for Raptor Lake. The GPU kernels are shared because both machines use gfx1101. Vision-encoder kernels belong to D12 and live in separate files.
+**M0.2 spike results** \[MEASURED, `docs/reports/task_m0.2_report.md`, 2026-12-11, medians; CPU partly loaded, so host-timed rows are noisy\]:
 
-**D5. Memory manager \[DECISION\].** One VRAM arena allocated at start (no allocator calls in the decode loop). A per-layer GPU expert slot cache with on-GPU LRU admission and slot remapping, so a decode step does not need a CPU round trip when it hits. Miss path: fetch over PCIe from pinned RAM, or compute on the CPU for the miss (Strata found the CPU lane can win on some AMD cards, so make the split tunable and measure). Tiered cold storage as in section 6. Prefill must be able to use a different residency policy than decode. Tier budgets are computed per machine at startup from `doctor` measurements, not hard-coded (section 3 and the section 6 per-machine notes). The CPU compute lane uses the machine's own CPU kernels. Async NVMe I/O and pinned-memory handling go through the platform layer (D11).
+| Quantity | Result |
+| --- | --- |
+| Empty-kernel launch | 2.61 µs each, back to back |
+| Chain of 400 dependent tiny kernels | 1,175 µs as plain launches; 1,041 µs as a hipGraph replay |
+| Persistent kernel, 400 phases (launch included) | 420 µs with 60 WGs (barrier 0.74 µs); cooperative grid sync 0.71 µs per barrier |
+| VRAM | read 616 GB/s (98.8% of rated), write 581 GB/s |
+| Re-reads of working sets up to 64 MiB (Infinity Cache) | 1.5 to 3.2 TB/s |
+| CPU↔GPU flag round trip (host-pinned coherent memory) | 1.72 µs |
+| Zero-copy kernel read of one 1.7 MB expert | 63 µs, vs 72.5 µs for an H2D copy |
+| H2D copies (SDMA) beside a VRAM-bound kernel | slow the kernel by 8.5% |
+| HSA AQL dispatch | no faster than HIP (2.2 to 2.4 µs per packet) |
 
-**D6. KV and state \[DECISION\].** Paged KV from day one (block table, shared pool) even in single-request mode, so concurrency later is a scheduler change, not a rewrite. int8 KV first. Lower-bit KV (Seppia-style) only as a later experiment gated by a quality metric. Gated DeltaNet state kept per sequence in a slot table. Prefix caching and disk parking of KV are later options.
+**Decisions from the spike \[DECISION 2026-12-11\]:**
+- **Persistent decode kernel confirmed** as the primary design. Graph replay saves only 11%.
+- **Tier B is dropped for dispatch-overhead purposes** (no gain measured). It stays open for CU masking and queue control only.
+- **The real decode ceiling uses 616 GB/s:** about 226 tok/s at depth 0.
+- **Small hot data stays in the Infinity Cache:** activations, norms, router weights and the reduced draft head fit in 64 MB.
 
-**D7. Speculative decoding \[DECISION, updated on 2026-12-08\].** **DFlash2 is the priority drafter if it gives better speeds** (it does on Seppia's RTX 3090 numbers: about 360 tok/s average and 606 on code, versus 301.6 for native MTP; self-reported). Whether it does on our hardware is settled by measurement during development, on both machines. Plan:
+**M3.1 GEMV kernels** \[MEASURED, `docs/reports/task_m3.1_report.md`, cold cache\]:
+- **Approach:** int8 activations with dot4. Their error is smaller than llama.cpp's CPU activation quantization.
+- **Large dense shapes:** 78 to 95% of 616 GB/s at N=1.
+- **MoE layer (3 launches):** 37.5 µs, 59% of roofline.
+- **Kernel time per token** (the sum of all GEMVs, excluding GDN, attention and norms): 6.17 ms at N=1, 7.31 at N=2, 10.89 at N=4, 22.62 at N=8. Experts dominate at N of 4 and above because the union of experts grows.
+- **Main leaks:**
+  - about 1 ms of small GEMVs sitting on the launch floor (fixed by the persistent kernel);
+  - MoE at 59%;
+  - N=8 issue-bound.
 
-- Build the **drafter-agnostic machinery first**: verify windows, exact output distribution (rejection sampling) and rollback of Gated DeltaNet state on rejection, which is the hard part on a recurrent model. Design the decode loop around verify windows from the start.
-- Put DFlash2 (the 754 MB RadixArk block-diffusion drafter for Qwen4) first in line behind that machinery, and native MTP (reads the MTP layer from the GGUF, no extra download) second as the fallback and cross-check. MTP may be brought up first purely as a cheap way to validate the verify and rollback machinery, if the orchestrator judges that lower risk; this is a schedule choice, not a speed choice.
-- **Default drafter = whichever gives the highest net tok/s in M7 measurements** per task type (chat, code, math) on each machine, with DFlash2 expected to win. Reserve its 0.75 GB in the section 6 budgets from the start.
-- **Costs to measure:** the drafter's VRAM comes out of the expert cache (about 11 slots per layer by Seppia's 15-per-GiB rule), and a verify window touches more distinct experts than a single token, which raises miss pressure. Seppia's 16 GiB-mode result (149 plain versus 471 with DFlash2) suggests the net is strongly positive; we confirm it on our machines.
-- DFlash drafters are conditioned on hidden features of the target model \[ESTIMATE, confirm in arXiv:2602.06036\], so the target forward pass must be able to expose them at no cost when no drafter is active (text-path protection rule).
+**M2.4 two-term activations** \[MEASURED, `docs/reports/task_m2.4_report.md`\]:
+- **Parity:** UD-IQ4_XS KL 0.007618, top-1 98.2071%; UD-IQ2_XXS KL 0.002271, top-1 98.8617%. Both pass the gate.
+- **Cost, sum of all GEMVs:**
 
-**D8. Scheduler and concurrency \[DECISION\].** A scheduler interface with a C=1 fast path that has zero batching overhead. C>1 (target 4) is a separate mode enabled by a flag, sharing one KV pool measured in total tokens. Must be benchmarked against C=1 and must never lower C=1 speed.
+  | N | Single-term (ms) | Two-term (ms) | Change |
+  | --- | --- | --- | --- |
+  | 1 | 6.176 | 6.338 | +2.6% |
+  | 2 | 7.311 | 7.967 | +9.0% |
+  | 4 | 10.844 | 14.542 | +34.1% |
+  | 8 | 22.451 | 34.167 | +52.2% |
 
-**D9. Server \[DECISION\].** Built-in HTTP server with OpenAI-compatible `/v1/chat/completions` and an Anthropic-compatible `/v1/messages`, streaming, a small chat UI, API key option, structured output later. Written after the core is correct. When vision is enabled (D12) it accepts OpenAI-style image content parts. Model selection is explicit (D13).
+- **N above 1 needs work:** the multi-token cost lands mostly in the MoE kernels. For the M5 verify windows these must be re-optimized, using WMMA, or f16 activations, or by sharing the hi and lo dot products across tokens.
+- **Decode, unoptimized engine:** IQ4_XS 29.3 tok/s, IQ2_XXS 69.4–70.1 tok/s.
 
-**D10. Engineering hygiene \[DECISION\].** CMake, CI-style local test script, a `doctor` command that prints GPU, driver, VRAM, PCIe speed and RAM, deterministic seeds, every benchmark result stored with the git commit, driver version, power limit, clocks and exact command. The `doctor` command also records CPU model and ISA flags (AVX-512 or not), core topology (P and E cores), RAM type, speed and channel count, NVMe model and PCIe link speed with measured sequential and random read throughput and latency, OS and driver versions, and whether the GPU drives a display. Every benchmark is stored with the machine profile it ran on.
+**M3.2 persistent decode kernel** \[MEASURED, `docs/reports/task_m3.2_report.md`, UD-IQ2_XXS all resident\]:
+- **Kernel:** one cooperative launch per token, 60 WGs × 256 threads, 415 barriers per token, argmax on the device.
+  - Greedy output and residual stream are bit-identical to the per-op path.
+  - KL 0.002271, top-1 98.862%.
+- **Speed:** 88.2 tok/s persistent vs 87.2 per-op (11.33 vs 11.47 ms/token).
+  - Bytes roofline: 2,140,579,072 B/token = 3.475 ms = 287.77 tok/s, so both paths reach 30.7%.
+  - Launch overhead was not the main cost.
+- **Where the 11.16 ms goes:**
+  - weight-streaming phases at 2.0–2.7× their ideal time;
+  - redundant per-WG RMSNorm plus quantization in the A1 prologues, 1.5 ms;
+  - barrier waits, 1.0 ms;
+  - head imbalance, 131 µs.
+- **\[DECISION 2026-12-12, D4 revised\]** The persistent kernel stays as the vehicle for fusion, prefetch and dataflow. The target is now the bytes roofline, not the per-op baseline. Next is M3.3: streaming efficiency (memory-level parallelism, cross-barrier weight prefetch, distributed A1, fewer and cheaper barriers).
 
-**D11. Two platforms, one codebase \[DECISION\].** A thin platform layer has two implementations: Linux (Linux reference system) and Windows 11 (Windows target). Everything that can be shared is shared (GGUF parser, tokenizer, scheduler, server, sampling, GPU kernels for gfx1101, test suite). Everything that differs gets its own version behind the platform interface instead of `#ifdef`s scattered through the code. Items that need two versions:
+**M3.3 streaming efficiency** \[MEASURED, `docs/reports/task_m3.3_report.md`\]:
+- **Speed:** 95.1–95.4 tok/s (5 runs, chat_1), 33% of the roofline. The target of 150 was missed.
+- **What helped:** specialized epilogues and rows-per-wave tuning. Cross-barrier prefetch, non-temporal loads and batched quantization did not.
+- **Key finding:** the same GEMV tiles reach 85–93% of 616 GB/s in an isolated persistent grid but run about 2× slower in the full kernel, even from L2/MALL.
+  - The suspected cause is fixed costs per phase (3–4 µs cold first tile, about 1.7 µs dispatch) times 415 phases of only 10–25 µs ideal each.
+  - The instruction cache is a hypothesis: the code object is 181 KB against a 32 KB I-cache.
+- **\[DECISION 2026-12-12\]** Fixed per-step costs are amortized by verifying several tokens per pass, so speculation (M5) moves ahead of further N=1 tuning.
+  - M3.4 (GPU): fixed-cost diagnosis, distributed A1, router top-8 computed once, head balance, and a persistent kernel for N=1..4 tokens.
+  - M5.1 (CPU, in parallel): MTP acceptance study with the reduced-vocabulary draft head.
 
-- GPU runtime binding and the driver-level layer from D2 (ROCm HIP/HSA/KFD on Linux; HIP SDK on Windows).
-- CPU kernels (AVX-512 for the 7600X; AVX2/AVX-VNNI with P-core pinning for the 14700K).
-- Host memory: pinned-memory strategy and limits, memory mapping, async NVMe reads (io_uring or equivalent on Linux, overlapped unbuffered I/O on Windows), and tier budgets.
-- Clock and power control and monitoring, build presets and packaging.
-- Tuning tables (cache slots, CPU/GPU miss split, chunk sizes, prefetch depth), stored per machine profile and chosen by `doctor`.
+**M3.4 window kernel** \[MEASURED, `docs/reports/task_m3.4_report.md`\]:
+- **API:** `eval_window(1..4 tokens)` and `rollback` (a 5-snapshot GDN/conv/PLE ring, +252 MiB).
+  - The N=2..4 logits are bit-identical to sequential N=1 passes.
+  - KL is unchanged: 0.002271, top-1 98.8617%.
+- **Fixed-cost diagnosis:** the instruction cache accounts for only about 1.5 µs per phase. The remaining 7.4–8.7 µs is cold data plus latency ramp-up.
+- **Distributed A1 and top-8 computed once:** these cut the phase total from 10.48 to 9.05 ms.
+- **Per-pass time** (median of 12 runs, with the CPU loaded by M5.1):
 
-Process: development and optimization lead on Linux (Linux reference system, M0 to M5), but Windows builds and passes the parity suite from M2 on, and every milestone from M3 on logs results for both machines. Windows-specific performance work runs as separate parallel tasks. If the Windows target is not directly available to us, benchmark scripts are packaged so its maintainer can run them and return the logs \[OPEN\].
+  | N | ms per pass | tok/s if all accepted | Break-even accepted tokens per pass |
+  | --- | --- | --- | --- |
+  | 1 | 9.47 | 105.6 | – |
+  | 2 | 13.29 | 150.5 | 1.40 |
+  | 3 | 18.40 | 163.1 | 1.94 |
+  | 4 | 21.05 | 190.0 | 2.22 |
 
-**D12. Vision input \[DECISION\].** In scope as an optional module, built last (M10) and held to one hard rule: **text-only generation must not get slower or lose VRAM because vision exists.** Design:
+- **N=4 costs 2.22× N=1, against the near-flat per-pass cost the plan assumed.** The dense GEMVs grow with N (two-term dot work) and the MoE grows with the expert union. Making N>1 nearly flat is the next kernel lever: WMMA int8, or dequantizing once and reusing across N.
 
-- Separate module and kernels; the text path contains no vision branches.
-- Encoder weights are not loaded at startup. They are opened from the projector GGUF and staged on the first image. The encoder runs on the GPU in the prefill scratch arena, temporarily evicting expert-cache slots if it needs more room and refilling them afterwards, so only turns that contain an image pay for it.
-- Image tokens enter the paged KV like text tokens and count toward the context window. Position handling for image tokens follows the llama.cpp reference for Qwen4 (confirm in M1 and M10).
-- Acceptance includes an A/B benchmark: text-only decode and prefill with the module built in versus compiled out, equal within run-to-run noise (proposed limit 1%), with an identical VRAM budget when no image is present.
-- Encoder architecture and size are \[OPEN\] until read from the files in M1.
+**M3.5 window GEMVs** \[MEASURED, `docs/reports/task_m3.5_report.md`, CPU loaded by M5.1\]:
+- **Per-pass time:** N=1 9.122, N=2 11.916, N=3 16.192, N=4 19.349 ms.
+  - Each weight block is now dequantized once per window, and there is a dedicated N=3 kernel. Outputs are still bit-identical.
+- **N-scaling, 10.2 ms from N=1 to N=4:**
+  - MoE gate/up plus down, about 4.2 ms;
+  - GDN step 624 → 1638 µs (state re-read per token);
+  - hc down and up, about 0.7 ms each.
+- **Next:** M3.6 targets a register-resident GDN step that reads the state once per window, an MoE redesign so each union expert is read once and all its tokens are served from that read, and head balance.
 
-**D13. Model defaults \[DECISION\].** The default configuration targets the official Unsloth Qwen4-35B-A3B quants (UD-IQ3\_XXS first, then UD-IQ4\_XS), selected explicitly in config. Uncensored (abliterated) variants are supported by passing their file explicitly and are **never the default and never auto-selected**; per the maintainer they can be less capable than the regular model. Because they share the architecture and tensor shapes, similar speeds are expected, with one honest caveat: Atomic's AD files are larger than the Unsloth files at comparable tier names (AD-IQ4\_XS is about 3.4 GB bigger than UD-IQ4\_XS, and its n-gram table about 2.3 GB bigger), so on 16 GB VRAM and 32 GB RAM they get a slightly smaller expert cache and more host-RAM pressure. Compare files of equal size and report the gap (M11). An idea to evaluate later, not a commitment: requantize an abliterated model with an Unsloth-style recipe in offline tooling so file sizes match the UD files.
+**M3.6** \[MEASURED, `docs/reports/task_m3.6_report.md`\]:
+- **Per-pass time:** N=1 8.586, N=2 11.224, N=3 14.651, N=4 17.191 ms. Bit-identical; break-even accepted tokens 1.31 / 1.71 / 2.00.
+- **Changes:** expert token mask, register-resident GDN step (N≥2), QSA cell list in LDS.
+- **Mean expert union per layer:** 8.0 / 12.9 / 16.9 / 20.3 for N = 1..4.
+- **Key finding:** the MoE tile structure moves expert bytes at only 200–300 GB/s even with no compute, so the loads are the problem, not the arithmetic.
+- **Build noise floor:** about ±0.2 ms, because register allocation shifts across the whole kernel.
+
+**\[DECISION 2026-12-12\] M3.7: cross-phase load pipelining with a hand-written barrier.**
+- **Cause:** prefetch failed in M3.3 because the compiler's release/acquire fences wait on every outstanding load (vmcnt).
+- **New barrier:**
+  - Release waits only on stores (`s_waitcnt_vscnt`), then the atomic arrive.
+  - Waiters poll with scalar loads (glc, counted in lgkmcnt), so vector weight loads stay in flight.
+  - Acquire invalidates only GL0/GL1 for activation data. Weights are immutable.
+- **Effect:** each WG issues its next-phase weight loads before arriving, so streaming overlaps the barrier and the phase ramp. This is the analog of instruction-pipelined megakernels.
+- **Also in M3.7:** restructure MoE loads so expert bytes stream at full bandwidth, and use producer/consumer counters where a full barrier is not needed.
+
+**M3.7** \[MEASURED, `docs/reports/task_m3.7_report.md`\]:
+- **Barrier:** the hand-written barrier is exact and shows no vmcnt wait on the barrier path (ISA checked for N=1).
+- **Per-pass time:** N=1 8.399, N=2 11.036, N=3 14.349, N=4 17.058 ms. That is −0.15 to −0.30 ms, about the size of the noise floor.
+- **Negative results:**
+  - Cross-phase touch prefetch, deeper gate/up rings (they spill at the 256-VGPR cap) and flood prefetch were all slower.
+  - The MoE gate/up row pattern streams at about 580 GB/s by itself. The 13 µs phase is dominated by fixed per-phase costs and the cold DRAM ramp.
+- **\[DECISION 2026-12-12\]** N=1 kernel tuning has reached diminishing returns.
+  - Next is M5.2 (speculative decoding).
+  - Kernel work resumes later with structural changes: splitting the monolith for register pressure, moving table init and dispatch off the critical path, idle-WG touches.
+
+**M4.1 expert cache** \[MEASURED 2026-12-12, `docs/reports/task_m4.1_report.md`, rerun `bench/results/m4.1/planner_*`\]:
+- **Design:** pinned host store, a VRAM slot arena (230 slots × 41 layers = 12,535 MiB, 89.8% of experts resident), a device table, an LFU-decay policy thread, and a zero-copy miss lane in the kernel.
+  - Slot refills use shader copies. SDMA refills gave wrong tokens and page faults, then wedged the GPU (MES hang). Recovery used `amdgpu_gpu_recover`.
+- **UD-IQ4_XS parity:** KL 0.007618, top-1 98.2071%, hit rate 99.668% at 200 slots.
+- **UD-IQ3_XXS, 12 prompts × 3 runs, 256 tokens, thinking on:**
+  - plain 103.65–104.50 tok/s;
+  - speculative (adaptive k, V=32768) 123.68–169.68, median over the 12 prompts 135.09 (chat 125–134, code 136–142, math 157–170, multilingual 124–137);
+  - trunk hit rate 99.952–99.997%;
+  - exactness OK; all 12 ctests pass.
+- **UD-IQ4_XS speed (M4.1b, `docs/reports/task_m4.1b_report.md`, Q5_K hc-up path added; 189 slots per layer, 12 prompts × 3 runs, 256 tokens):**
+  - plain 102.88–105.06 tok/s (target ≥100: **met**);
+  - speculative (adaptive k) 116.79–153.33, median over the 12 prompts 132.705 (chat 126.65–134.12, code 129.56–133.55, math 146.98–153.33, multilingual 116.79–136.86);
+  - trunk hit rate 99.164–99.891%, 0.348–2.674 misses per token, 0.8–5.8 MiB PCIe per pass;
+  - exactness OK.
+  - **Against Strata:** about 1.13× its median of about 117. The target of ≥180 is **not met**.
+  - One cold-run outlier of 78 ms per token is not investigated.
+- **Coherence review** (`docs/reports/review_m4.1_cache.md`):
+  - The epoch logic is sound.
+  - Table pointers are not written atomically: `cache_set_entry` does a b128 plus a b64 store at 8-byte alignment. Torn pointers are the leading suspect for the SDMA failures.
+  - `seed()` and bind still use DMA.
+  - There is no range check on table pointers, so one bad pointer means a GPU fault and an MES hang.
+  - **\[DECISION\]** M4.1c follows M4.1b: 64-bit atomic pointer stores and loads, shader-only seed and bind, a debug table audit with range-check counters, a poison flag for the policy thread, and the A/B test that confirms the root cause.
+
+**M5.1 MTP acceptance** \[MEASURED on the CPU reference, greedy, `docs/reports/task_m5.1_report.md`\]:
+- **Correctness:** the MTP path matches llama.cpp's `graph_mtp`. Input h_{t-1} gives 79.8% draft-1 agreement vs 65.9% for h_t. `truncate_mtp` rollback is bit-exact.
+- **E[accepted+1], IQ2_XXS, full head** (2148 positions per type):
+
+  | Type | k=1 | k=2 | k=3 | k=4 |
+  | --- | --- | --- | --- | --- |
+  | Chat | 1.77 | 2.32 | 2.69 | 2.95 |
+  | Code | 1.81 | 2.43 | 2.90 | 3.26 |
+  | Math | 1.93 | 2.78 | 3.53 | 4.20 |
+  | Multilingual | 1.82 | 2.46 | 2.94 | 3.30 |
+
+- **IQ4_XS** (fewer prompts): k=1 about 1.85–1.95, k=4 only 2.5–2.9. The difference follows each file's MTP and head weights, cause unknown, so IQ4_XS is the conservative case. Open item: run llama.cpp MTP on IQ4_XS.
+- **Reduced-vocabulary draft head:** V=8192 costs 11.5 MB/step on IQ2_XXS (Q5_K) vs 349.6 MB for the full head. At k=4, V=32768 loses 4–8% of E. V ≤ 8192 rows are the trustworthy ones, because only about 6.4K–8K distinct tokens were seen.
+- **Estimate, IQ2_XXS chat, M3.6 per-pass times, draft cost excluded:**
+  - k=1: 1.77 / 11.224 ms = 158 tok/s;
+  - k=2: 2.32 / 14.651 = 158;
+  - k=3: 2.69 / 17.191 = 156.
+  - Draft steps (the MTP block, about 57 MB, plus the reduced head) add cost on top.
+  - Reaching ≥180 needs flatter passes (M3.7) and a cheap draft kernel.
+- **\[DECISION 2026-12-12\]** M5.2, after M3.7 lands: a GPU MTP draft kernel (persistent style, V=8192 head, own KV), a speculative loop over `eval_window` and `rollback`, and adaptive k per measured acceptance. Greedy first, exact sampling later.
+
+**M5.2 GPU MTP speculation** \[MEASURED, `docs/reports/task_m5.2_report.md`, UD-IQ2_XXS, thinking on, 256 tokens\]:
+- **Exactness:** output equals plain greedy token for token on 12 prompts (ctest `gpu_spec`). The GPU draft reproduces the CPU acceptance within 0.005.
+- **Plain decode:** 118.0–118.4 tok/s.
+- **Adaptive-k speedup** (adaptive k is never below plain on any prompt):
+
+  | Draft head | Chat | Code | Multilingual | Math |
+  | --- | --- | --- | --- | --- |
+  | V=8192 | +13.8% | +14.5% | +12.5% | +38.2% |
+  | V=32768 | +19.6% | +21.5% | +22.0% | +49.5% |
+
+- **Limit:** the verify pass (N=2 11.06 ms vs N=1 8.40). A draft step costs about 0.25 ms per token step; a draft call is 0.4–1.8 ms.
+- **\[DECISION 2026-12-12\]** The default draft head is V=32768. It beat the full head in every cell.
+- **\[DECISION 2026-12-12\]** The all-resident path is proven, and the speed targets are defined on UD-IQ4_XS, so M4.1 (expert cache) is next.
+  - Flattening the verify pass returns as kernel work after M4.1.
+  - Design: `docs/reports/design_flat_verify.md`.
+    - The MoE accounts for about 53% of the N=1→2 growth, the hc chain about 21%, dense GEMVs about 25%.
+    - About 0.9 ms of in-kernel excess has no attributed cause yet.
+    - Queued M3.8, after M4.1b and M4.1c: an attribution harness, then exact changes (balanced row partition, the GQ phase fused into the gate/up epilogue, a dense pipelining probe at N≤2).
+    - Targets: N=2 ≤ 10.3 ms, N=3 ≤ 13.2, N=4 ≤ 15.8, N=1 ≤ 8.45. M3.9 (structural) follows once attribution exists.
+
+**D5. Memory manager and miss handling \[DECISION, rev 3\].**
+- One VRAM arena allocated at start; no allocator calls in the decode loop.
+- A per-layer GPU expert slot cache with a device-side lookup table, so a hit needs no CPU round trip. It is seeded from a static usage profile measured offline and then adapted dynamically (LFU/LRU, tuned in M4).
+- **M2.3 routing study** \[MEASURED on the F32 reference, 42K-token corpus, teacher-forced in token order; `docs/reports/task_m2.3_report.md`\]:
+
+  | Policy, 180 slots per layer | Hit rate | Misses per token |
+  | --- | --- | --- |
+  | LFU with decay (half-life about 125 tokens) | 99.38% | 1.99 |
+  | LRU | 99.34% | 2.12 |
+  | Static oracle profile | 97.70% | 7.37 |
+  | Static held-out profile | 92.10% | 25.3 |
+
+  - Expert usage is strongly domain-dependent (code and prose ranks are uncorrelated), and recency matters most. The previous token's experts already cover 54% of the next token's.
+  - Next-layer prediction from the end of layer L contains 82.3% / 91.7% / 94.5% of the true experts at top-8 / 12 / 16, and catches 63% / 80% / 87% of the misses.
+  - Estimated stall per token (layer timing assumed, CPU compute estimated): 125 µs PCIe only; 59 µs with the CPU lane; 41 µs with the CPU lane and top-16 prefetch.
+- **\[DECISION 2026-12-11\] Cache policy:**
+  - Use the dynamic LFU-with-decay policy (LRU is the equivalent fallback), held in a device-side table. The static usage profile only seeds the initial residency.
+  - Prefetch from the end of layer L with top-16.
+  - Misses are split between the PCIe lane and the CPU lane.
+  - At 65 to 70% residency the expert cache costs only about 1 to 2% of a token. **The dense path and speculation are the real battle.**
+- **Expert prediction and prefetch:** apply layer L+1's router to layer L's residual (and to verify-window tokens) to predict next-layer experts, so their copies start one layer early. M2 measures the accuracy offline on the CPU reference.
+- **Miss lanes \[rev 3, corrected by M0.2\]:** a PCIe copy and a zero-copy read share one about 28 GB/s link, so together they form **one PCIe lane**. There are two independent lanes:
+  - **PCIe lane.**
+    - A zero-copy read is used for one-off misses: 63 µs, no slot eviction.
+    - An SDMA copy into a cache slot is used for experts worth keeping: 72.5 µs.
+    - Which one, per expert, is the cache policy's decision.
+  - **CPU lane.** The CPU computes the expert with AVX-512 from DDR5 (59 GB/s) and returns a 2048-element vector through a coherent flag handshake (1.72 µs round trip).
+  - The split between the lanes is tuned by measurement.
+- Prefill may use a different residency policy from decode.
+- Tier budgets are computed at startup from the measured free VRAM and RAM.
+
+**D6. KV, state and prefix caching \[DECISION, rev 3\].**
+- Paged KV from day one, int8 first; lower-bit KV is a later experiment gated by quality.
+- GDN state is kept per sequence in a slot table.
+- **Prefix caching is required (M7):** paged KV blocks are shared by prefix hash, and GDN-state checkpoints (about 63 MB each) are stored at chunk boundaries, so a resent prompt resumes from the longest cached prefix.
+- Checkpoints may spill to pinned RAM.
+
+**D7. Speculative decoding \[DECISION, rev 3\].** Dense weights dominate decode traffic, so verify windows are the largest single multiplier.
+- The decode loop is designed around verify windows from the first fast kernel.
+- **M5: native MTP** (block 40, already in the file), with exact rejection sampling and GDN-state rollback.
+- **M8: DFlash** (the drafter in Unsloth's MTP folder, and RadixArk's DFlash2).
+- The default drafter is whichever gives the highest net tok/s per task type (chat, code, math).
+- The target forward pass must expose the hidden features drafters need, at zero cost when no drafter is active.
+- **Reduced-vocabulary draft head:** an MTP draft step reads 474.7 MB, 88% of it the full output head. Drafts use a head restricted to the most frequent tokens (size tuned by acceptance rate). This is lossless because verification always uses the full head.
+
+**D8. Scheduler and concurrency \[DECISION\].** A scheduler interface with a C=1 fast path that has zero batching overhead. C>1 (target 4, one shared KV pool) is a flagged mode, benchmarked against C=1, and must never lower C=1 speed.
+
+**D9. Server \[DECISION\].**
+- A built-in HTTP server with OpenAI `/v1/chat/completions` and Anthropic `/v1/messages`.
+- Streaming, thinking and effort control, an API key option, prefix-cache-aware.
+- Written after the core is correct. Image content parts are accepted when vision is enabled.
+
+**D10. Engineering hygiene \[DECISION\].**
+- CMake and a local test script.
+- `doctor` records the machine profile.
+- Deterministic seeds.
+- Every benchmark is stored with the commit, the machine profile, the driver and HIP versions, the power cap, the clocks and the exact command.
+
+**D11. Platform layer \[DECISION, rev 3\].**
+- OS-specific code lives only behind `src/platform/` (Linux implemented; a Windows implementation exists for `doctor`).
+- Shared code carries no `#ifdef` for the OS.
+- Linux-only driver-level work (Tier B/C, D15) sits behind the same interface. A Windows port then gets the Tier A paths.
+- There is no Windows parity gate per milestone.
+
+**D12. Vision \[DECISION\].**
+- An optional module, built late (M11).
+- Encoder weights are loaded on the first image, run in the prefill scratch arena, and temporarily evict expert slots if needed.
+- Image tokens enter the paged KV.
+- Acceptance includes the text-only A/B check: within 1% and the same VRAM budget.
+
+**D13. Model defaults \[DECISION\].**
+- The default is the Unsloth UD quants, selected explicitly in config.
+- Abliterated variants run when their file is passed explicitly. They are never the default and never auto-selected.
+
+**D14. Custom quantization \[DECISION, rev 3: research track, gated\].**
+- Experts (and possibly dense weights) may be requantized offline into formats designed for fast RDNA3 dequantization and for our VRAM budget, possibly with mixed precision by expert hotness.
+- Gate: KL divergence against a high-precision reference (Q8_0 or BF16) that is no worse than the UD quant it replaces, at equal or smaller size. Mean KL, top-1 agreement and the p99 KL tail are reported.
+- It is never the default without an explicit decision recorded here.
+
+**D15. Host settings that need root \[DECISION, rev 3\].**
+- Candidates: the GPU performance level and power profile in sysfs, clock floors during decode, and raising memlock if ever needed.
+- Require a measured gain before proposing an optional administrative change.
+- The engine reads the settings and logs them, and works without them.
+- Baselines are measured at stock settings.
 
 ## 8. Licensing rules for agents
 
-- Seppia (BUSL-1.1): read the documentation and benchmarks for ideas; **do not copy code**. Re-derive algorithms from the cited papers and our own profiling.
-- Strata (MIT): code may be studied and reused with attribution and the license notice preserved.
-- llama.cpp (MIT): usable as a reference; its GGUF layouts and quantization formats are the specification we implement.
-- Model weights keep their own licenses (Apache 2.0 for Qwen4 and the abliterated derivatives).
+- Seppia (BUSL-1.1): read documentation and benchmarks for ideas. **Do not copy code.**
+- Strata (MIT), llama.cpp and ggml (MIT): may be studied and reused with attribution and the license notice preserved.
+  - GGUF layouts and quant formats are the specification we implement.
+  - Ported lookup tables carry an MIT attribution header.
+- Model weights keep their own licenses (Apache 2.0).
 
 ## 9. Roadmap and exit criteria
 
-Each milestone ends with written results, not a claim of completion.
+Each milestone ends with a written report in `docs/reports/`, not a claim of completion.
 
 | # | Milestone | Exit criteria |
 | --- | --- | --- |
-| M0 | **Baselines and facts** | Confirm hardware facts on the Linux reference system first (`rocminfo`, PCIe bandwidth, real VRAM, RAM and NVMe throughput) and on the Windows target as soon as it is reachable (D11). Run llama.cpp (HIP and Vulkan) and Strata on the same GGUFs (UD-IQ4\_XS and UD-IQ3\_XXS, 128K context) on each machine. Record decode, prefill, VRAM and RAM use, plus reference logits for a fixed prompt set. **Driver-level spike (Linux first):** measure kernel dispatch overhead, HIP graph replay and direct HSA/AQL dispatch on a stub decode loop, and check what the HIP SDK on Windows exposes. Set numeric targets as ratios, per machine. |
-| M1 | **Loader and tokenizer** | Parse all target GGUFs (Unsloth and Atomic), list every tensor type and size, tokenizer and chat template output identical to llama.cpp on a test corpus. |
-| M2 | **Correct forward pass** | CPU reference and a simple (slow) GPU path. Per-layer outputs and final logits match llama.cpp within tolerance (top-1 agreement and KL on held-out text). Fully resident small configuration first. |
-| M3 | **Fast decode, everything resident** | Optimized kernels, graph-style replay, roofline report per kernel. Use the smallest quant that fits entirely (UD-IQ2\_XXS) to isolate kernel speed from caching. **Tier B go/no-go for decode recorded with measurements against the D2 threshold; Windows decode ratio reported separately.** |
-| M4 | **Fast prefill** | Chunked GDN and attention on WMMA, grouped expert GEMM, long-prompt (32K to 128K) throughput measured. Tier B/C go/no-go for prefill and for the miss path recorded against the D2 threshold. |
-| M5 | **Tiered expert cache for UD-IQ4\_XS and UD-IQ3\_XXS** | Tiered store, on-GPU LRU, miss path, RAM budget respected on 32 GB with desktop running, **separately tuned and measured for each machine (DDR5 plus 990 Pro on Linux; DDR4 plus the slower NVMe on Windows 11)**. Hit rates and per-miss cost measured and compared with the section 6 estimates. |
-| M6 | **128K context in default config** | Paged int8 KV, sparse-attention indexer, needle-style recall tests at 32K, 64K, 128K, decode speed vs depth curve. |
-| M7 | **Speculative decoding (DFlash2 priority)** | Shared verify-window machinery with exact rejection sampling and Gated DeltaNet rollback, then DFlash2, then native MTP. Head-to-head per task type (chat, code, math) on each machine; default drafter is the highest net tok/s. Exactness tests, acceptance rate and net speedup reported. |
-| M8 | **Server and tooling** | OpenAI/Anthropic endpoints, streaming, thinking-effort control, works with a real coding agent end to end. |
-| M9 | **Optional concurrency** | C=4 on a shared pool at 128K total. Report C=1 vs C=4 aggregate and per-request speed. C=1 unchanged when the mode is off. |
-| M10 | **Vision input** | Image preprocessing, encoder and projector validated against llama.cpp (embedding and output parity on a small image set), image tokens in the paged KV. Text-only decode, prefill and VRAM unchanged within noise with the module built in versus out (D12). Starts only after M8. |
-| M11 | **Compatibility** | Atomic and other abliterated Qwen4 GGUFs pass the M2 correctness suite, with a speed table against equal-size Unsloth files (D13). Then a second MoE or dense architecture via a family plug-in, accepted at lower optimization. |
+| M0 | **Baselines and facts** | 1. `doctor` measured (done 2026-12-11).<br>2. Strata baseline (done).<br>3. Tuned llama.cpp HIP and Vulkan baselines and reference logits on UD-IQ4_XS, then UD-IQ3_XXS.<br>4. Dispatch spike: launch overhead, graph replay, persistent-kernel stub, HSA/AQL dispatch.<br>5. Expert-routing statistics.<br>6. Numeric targets set. |
+| M1 | **Spec, loader, converter, tokenizer** | 1. Exact model spec (`docs/spec/`).<br>2. GGUF parser lists every tensor of every target file.<br>3. maavo pack converter with a lossless round-trip test.<br>4. Tokenizer and chat template identical to llama.cpp on the corpus. |
+| M2 | **Correct forward pass** | 1. CPU reference (all quant types, F32 math).<br>2. Simple GPU path.<br>3. Per-layer outputs and final logits match llama.cpp: top-1 agreement and mean KL on the parity corpus.<br>4. Router-prediction accuracy study. |
+| M3 | **Fast decode, all resident (UD-IQ2_XXS)** | 1. Optimized kernels with a roofline report.<br>2. Persistent kernel vs graphs decided by measurement.<br>3. Tier B go/no-go for decode. |
+| M4 | **Expert cache and miss lanes (UD-IQ3_XXS, UD-IQ4_XS)** | 1. Tiered store and device-side slot cache.<br>2. Prediction and prefetch.<br>3. The three miss lanes.<br>4. Hit rates, miss costs and RAM budget measured. |
+| M5 | **MTP speculation** | 1. Verify windows, exact rejection sampling, GDN rollback.<br>2. Exactness tests.<br>3. Acceptance rate and net speedup per task type. |
+| M6 | **Fast prefill** | 1. Chunked GDN and attention on WMMA, grouped expert GEMM.<br>2. 4K to 128K throughput measured.<br>3. Tier B/C go/no-go for prefill and the miss path. |
+| M7 | **128K context and prefix caching** | 1. Paged int8 KV and the sparse-attention indexer.<br>2. Needle tests at 32K, 64K and 128K.<br>3. Decode-vs-depth curve.<br>4. Prefix-cache hit path with GDN checkpoints, measured on a multi-turn agentic replay. |
+| M8 | **DFlash drafters** | Head-to-head against MTP per task type; the default is the best net tok/s. |
+| M9 | **Server** | 1. OpenAI and Anthropic endpoints, streaming, thinking control.<br>2. Works end to end with a real coding agent (the pi harness). |
+| M10 | **Optional concurrency** | C=4 on a shared pool at 128K total; C=1 unchanged when off. |
+| M11 | **Vision** | Encoder parity against llama.cpp; the text-only A/B check passes. |
+| M12 | **Variants and custom quant** | 1. AD and other abliterated files pass the M2 suite (speed table against equal-size UD files).<br>2. D14 results. |
 
-M3 to M5 are where most of the schedule risk lives. Do not start M7 before M5 is stable, and do not start M9 before M7 is. Vision (M10) starts only after the server (M8) works. Windows parity is checked at every milestone from M2 on (D11).
+**Sequencing and parallel work.**
+- M3 and M4 hold most of the risk. Prefill kernels (M6) may start in parallel once M2 is correct.
 
 ## 11. Validation and benchmarking protocol
 
-- **Parity:** fixed corpus of text, code and multilingual windows; compare to llama.cpp logits using top-1 match and mean KL. Seppia and Atomic Chat both use this style of reporting, so results are comparable in spirit.
-- **Speed:** decode at short context and at 32K, 64K, 128K depth; cold prefill at 4K, 16K, 32K, 128K with no prefix cache; separate chat, code and math prompt sets because drafter speedups vary 2x between them; report medians of repeated runs with the GPU at a fixed power limit.
+- **Parity \[DECISION 2026-12-11, revised after M2.1\]:**
+  - Corpus: the fixed corpus in `bench/corpus/` (prose, code, multilingual), 10 chunks of 4096.
+  - Measures: top-1 match and mean, p99 and max KL.
+  - **The model is numerically sensitive** (`docs/reports/task_m2.1_report.md`). llama.cpp's own CPU and HIP backends disagree by mean KL 0.070 (top-1 95.10%), and near-tied routing amplifies small rounding differences.
+  - **The oracle is our F32 CPU reference** (`maavo-ref`). Against the llama.cpp CPU base it gets KL 0.0444 and top-1 95.22%: closer than llama.cpp HIP gets to the same base, so the reference meets the rule.
+  - **Engine gate:** against `maavo-ref` logits, the engine must have mean KL no larger than llama.cpp HIP's (llama.cpp HIP scored against the F32 base, the same direction the engine is scored in: mean KL 0.021615, top-1 96.590%, measured 2026-12-12, `bench/results/m2.2/llamahip_vs_f32/`), plus per-kernel tests against the reference ops.
+  - **M2.2 result (2026-12-12, `docs/reports/task_m2.2_report.md`):**
+    - UD-IQ2_XXS with VRAM experts: KL 0.010689, top-1 96.7953%. Passes.
+    - UD-IQ4_XS with host-pinned experts: KL 0.027220, top-1 96.2335%. Fails.
+    - The cause is the int8-per-32 activation format from M3.1. The CPU reference with that format emulated gives 0.027164.
+    - A two-term int8 activation (hi plus residual, about 15 bits) cut KL on chunks 6–7 from 0.0789 to 0.0164 in CPU emulation.
+  - **\[DECISION 2026-12-12\] Activations are two-term int8 (hi + lo residual per 32-block) in every decode GEMV and MoE kernel (task M2.4).**
+    - Decode is memory-bound, so the extra dot4 work should be nearly free. M2.4 measures the cost per kernel.
+    - The single-term format stays only if a kernel shows a measured loss above 3% and the gate still passes without it.
+  - Lossy D14 formats are judged against a Q8_0 or BF16 F32 reference instead.
+  - Open: per-layer agreement with llama.cpp was only sampled (3% rms at layer 0, growing to 10–14%). A teacher-forced per-layer comparison is still to do.
+- **Speed:**
+  - decode at short context and at 32K, 64K and 128K depth;
+  - cold prefill at 4K, 16K, 32K and 128K;
+  - separate chat, code and math prompt sets;
+  - medians of repeated runs at the stock power cap;
+  - always with the Strata and best-llama.cpp numbers from the same machine profile beside ours.
 - **Resource use:** peak VRAM, peak and resident RAM, PCIe traffic per token, expert-cache hit rate per layer.
-- **Long context:** needle-in-haystack at several depths and a multi-turn agentic replay.
-- **Compatibility:** each supported GGUF runs the same parity suite.
-- **Per machine:** all speed, resource and parity results are recorded per machine profile (main, second), with ratios against llama.cpp measured on that same machine.
-- **Regression A/B:** text-only decode and prefill with concurrency off and vision compiled out versus built in must match within noise.
-- **Drafter comparison:** DFlash2 versus MTP versus plain, per task type and per machine; the default drafter is the one with the highest net tok/s.
-- **Host tiers:** NVMe sequential and random read throughput and latency, RAM bandwidth and pinned-memory limits, measured by `doctor` on each machine.
+- **Long context:** needle-in-haystack at several depths, plus a multi-turn agentic replay (with prefix caching).
+- **Regression A/B:** text-only decode and prefill with each optional feature off or compiled out, against built in.
+- **Drafters:** plain against MTP against DFlash, per task type.
 
-## 12. Risks and open questions
+## 12. Risks and open items
 
 **Risks**
+1. **Dense weights dominate.** Even at 100% expert hit rate, plain decode is bounded at about 229 tok/s. Mitigation: kernel efficiency and speculation (D4, D7).
+2. **ROCm on gfx1101 is user-level only on this machine.** Driver or toolchain drift on a rolling distro. Mitigation: pin the SDK version in `ref/BUILD_INFO.md` and in our build; keep Tier A fallbacks.
+3. **GDN-state rollback in speculation is intricate.** Mitigation: verify-window design from M3 on.
+4. **Qwen4 is a week old.** llama.cpp and the files are still changing. Mitigation: pin file hashes and the reference llama.cpp build.
+5. **Reference-project numbers are self-reported** (except Strata, which we measure).
+6. **The 30.4 GiB of host RAM is shared** by the pinned experts, the engram page cache and the desktop. Mitigation: per-machine budgets, IQ3_XXS.
+7. **Persistent kernels on RDNA3** (forward-progress and occupancy assumptions, preemption by the display compositor when the display is on the dGPU). Mitigation: measure in the M0 spike; headless is the tuned mode.
 
-1. 16 GB plus 32 GB RAM may make IQ4\_XS expert streaming slower than hoped. Mitigation: UD-IQ3\_XXS first, measure miss costs early (M0, M5).
-2. ROCm/HIP maturity on gfx1101: driver bugs, Windows-specific issues and library gaps. Strata's AMD notes document several. Mitigation: pin versions, keep a reproducible environment.
-3. Rolling back Gated DeltaNet state during speculative decoding is intricate. Mitigation: design for it from M2.
-4. Qwen4 is four days old: llama.cpp and Unsloth files are still being revised, and the Unsloth benchmark section says results are being finalized. Mitigation: pin exact file revisions and llama.cpp commit for reference logits.
-5. Seppia, Strata and Atomic Chat numbers are self-reported by interested parties.
-6. **Windows may cap below Linux:** the HIP SDK on Windows may not offer the HSA or driver access that Tier B and C need, so the Windows target's build may trail the main build. Mitigation: verify in M0, use graphs and persistent kernels, report honestly.
-7. **The Windows target's host is tighter:** DDR4 and Windows 11 overhead leave less headroom for the pinned-RAM tier and the n-gram page cache at IQ4\_XS, and the slower NVMe punishes cold n-gram reads. Mitigation: UD-IQ3\_XXS first, per-machine tier budgets, measure in M5.
-8. **Hybrid-core CPU on the i7-14700K:** E-cores and OS scheduling can add jitter to the CPU compute lane. Mitigation: pin to P-cores and measure whether the CPU lane helps at all on this machine.
-9. **Vision can contend for VRAM:** the encoder needs memory the expert cache is using. Mitigation: on-demand load with temporary eviction, the regression A/B, vision built last (D12).
-10. **Driver-level work is fragile:** ROCm, kernel and driver updates (CachyOS is a rolling release) can break Tier B and C code. Mitigation: pin versions and keep the tested Tier A fallback.
+**Open**
+1. Exact model math: `docs/spec/qwen4exp_model.md` (M1.0, done 2026-12-11). Its section 8 open list carries over: the parity-logit backend and flags, whether the QSA self-exclusion and the 248044 n-gram reset match HF, the end-of-generation token set, and the default for thinking.
+2. RAM speed and channel count: needs `sudo dmidecode -t memory` (an administrative step, low priority).
+3. NVMe throughput at queue depth above 1: not measured.
 
-## 13. Sources (accessed 2026-12-08)
+## 13. Sources
 
-- Seppia: github.com/sfumato-ai/seppia (README, DESIGN.md)
-- Strata: github.com/Niko1221/Strata and docs/AMD\_HIP.md
-- Qwen4-35B-A3B model card and GGUF sizes: huggingface.co/unsloth/Qwen4-35B-A3B-GGUF
-- Atomic Chat guide, 2026-12-04: atomic.chat/blog/guides/how-to-run-qwen-4-35b-uncensored-locally; repo huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF
-- DFlash: arXiv:2602.06036, github.com/z-lab/dflash; Qwen4 drafter huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2
-- OMP NInfer v0.16.0 release notes: github.com/alphastorm/omp-ninfer/releases/tag/v0.16.0
-- llama.cpp release b12969: github.com/ggml-org/llama.cpp
-- Revision 2 note: the 7600X, i7-14700K and 990 Pro specifications in section 3, and the DDR4/DDR5, PCIe and NVMe timing figures in section 6, come from general knowledge of vendor specifications and were not re-checked against primary sources in this revision. `doctor` and the M0 measurements replace them. Claims about driver-level options on Windows (D2) are unverified and are tested in M0.
+- Seppia: github.com/sfumato-ai/seppia (README, DESIGN.md).
+- Strata: github.com/Niko1221/Strata, docs/AMD_HIP.md; the local install under ~/.local/share/strata.
+- Qwen4-35B-A3B GGUFs and sizes: huggingface.co/unsloth/Qwen4-35B-A3B-GGUF (HF API tree listing with LFS hashes, 2026-12-11).
+- Atomic Chat: huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF.
+- DFlash: arXiv:2602.06036; RadixArk/Qwen4-35B-A3B-Dflash2.
+- llama.cpp: Unsloth fork build 13042, commit 68f578885 (`ref/BUILD_INFO.md`).
+- Measurements came from the hardware diagnostic and benchmark runs summarized in the reports.
+
+## 14. Revision log
+
+- **Revision 3 (2026-12-11)**
+  - Real tensor budget; first measurements; Strata named as the competitor.
+  - Linux-first; cross-compatibility dropped.
+  - New or changed decisions: D3, D4, D5, D6, D7, D11, D14, D15.
+  - Roadmap reordered.
+- **2026-12-12:** M2.2 done (first GPU forward). Gate re-measured like-for-like; two-term int8 activations decided (section 11), task M2.4.
+- **2026-12-12:** M2.4 done. Both models pass the parity gate with two-term activations, so M2 is complete. M3.2 (persistent decode kernel) started.
+- **2026-12-12:** M3.2 done (persistent kernel works; 88.2 tok/s, 30.7% of the bytes roofline). D4 revised, M3.3 started.
+- **2026-12-12:** M3.3 done (95.3 tok/s). Speculation moved ahead; M3.4 and M5.1 started.
+- **2026-12-12:** M3.4 done (window kernel, N=1 at 105.6 tok/s). Waiting for M5.1 acceptance rates.
+- **2026-12-12:** M3.5 done (N=4 19.35 ms per pass). M3.6 started.
+- **2026-12-12:** M3.6 done (N=1 8.586 ms, N=4 17.191 ms). M3.7 (load pipelining across barriers) started.
+- **2026-12-12:** M5.1 done (MTP acceptance). M5.2 queued after M3.7.
+- **2026-12-12:** M3.7 done (N=1 8.399 ms). M5.2 started.
+- **2026-12-12:** M5.2 done (exact MTP speculation, +20–50%). Draft V=32768 is the default. M4.1 started.
+- **2026-12-12:** M4.1 done except the IQ4_XS speed run. IQ3_XXS: plain 104 tok/s, speculative median 135 tok/s. M4.1b started.
+- **2026-12-12:** M4.1b done. UD-IQ4_XS: plain 103–105 tok/s, speculative median 132.7 tok/s. M4.1c (cache hardening) started; M3.8 next.
+- **2026-12-12:** M4.1c done (`docs/reports/task_m4.1c_report.md`): atomic b64 table pointers, shader-only seed and bind, range check plus audit, poison flag and pass guard. 12/12 ctests; speed unchanged (plain −0.21%, spec +0.54%). The DMA A/B could not separate the two candidate fixes. Static one-time DMA uploads (dense arena, parameter blocks) are accepted because they finish before any kernel runs. M3.8 started.
+- **2026-12-12:** M6.1 (batched prefill) and M9.1 (server, CPU only) run in parallel with M3.8. GPU use is serialized through `scripts/gpu_run.sh` (flock); timing batches hold the lock for the whole batch.
+- **2026-12-12:** M9.1 done on the CPU (`docs/reports/task_m9.1_report.md`, runbook `docs/RUNBOOK_server.md`). OpenAI and Anthropic endpoints with streaming, tools and thinking; 21 tests; ASan, UBSan and TSan clean. Not run on the real engine yet. Sampling is greedy only (400 otherwise). The server holds a copy of the speculative loop with fixed k. M5.3 started: sampling plus a streaming `generate_spec`.
+- **2026-12-12:** M3.8 done (`docs/reports/task_m3.8_report.md`). No change kept; per-pass N=1..4 is 8.462 / 11.165 / 14.260 / 16.899 ms.
+  - Attribution: MoE gate/up plus down is 24–28% of the pass, and gate/up is compute and latency bound (cache-resident time is 88–92% of cold).
+  - Dense classes grow with N inside the tile code, not because of the monolith.
+  - **\[DECISION\]** The value of a flat verify pass is about 2× (for example, IQ2_XXS at N=4 with E≈2.9 would reach about 340 tok/s if the pass stayed at N=1 cost). M3.9 is a WMMA int8 experiment for the MoE and dense tiles at N=2..8 in the isolated `phase_bench` harness, with a decision rule fixed in advance, then integration.
+  - M8.1 runs in parallel: a CPU-only acceptance study of the DFlash drafter, since block drafting needs a flat verify pass to pay off.
+- **2026-12-13:** M3.9 done with a negative result (`docs/reports/task_m3.9_report.md`).
+  - The WMMA int8 tiles are bit-exact (68/68 configs) but slower in isolation: MoE gate/up N=1→4 is 13.6→59.1 µs for dot4 vs 32.4→98.4 for WMMA, and qkvz 33.9→67.2 vs 73.2→95.0.
+  - The cause is 256 VGPRs with spills, plus no LDS left for staging (31472 of 32768 B used).
+  - The code stays behind `M39_WMMA=0`.
+  - **\[DECISION\]** Verify-pass flattening is shelved: M3.8 and M3.9 both came out negative. Effort moves to prefill (M6.1), sampling (M5.3) and the server end to end. Flattening returns only with a new idea, such as a different VGPR and LDS budget once the monolith is split.
+- **2026-12-13:** M5.3 done (`docs/reports/task_m5.3_report.md`).
+  - **Exactness:** sampled speculation matches plain sampling statistically (1000 seeded runs × 2 settings, worst z +2.15 vs a limit of 3.5; the negative control is rejected at z 17.6). Greedy is unchanged. The GPU sampler draw costs about 0.5 ms.
+  - **UD-IQ4_XS at T=0:** adaptive spec median 133.865 tok/s; plain 103.32 (−1.2%, cause unknown).
+  - **UD-IQ4_XS at T=0.7, top_p 0.95:** plain 95.3, adaptive spec 123.7 (1.298×), pooled acceptance 0.728.
+  - The server takes sampling parameters and uses the shared loop with `--spec-adaptive`.
+  - **\[DECISION\]** When a request has no sampling parameters, the server will use the model's recommended thinking-mode settings (from the GGUF or model card) instead of greedy. This goes into the server end-to-end task (M9.2), which runs after M6.1 lands `Engine::prefill`.
+- **2026-12-13:** M6.1 done (`docs/reports/task_m6.1_report.md`).
+  - **Batched prefill, median tok/s:**
+
+    | Length | UD-IQ4_XS cache | UD-IQ2_XXS VRAM | Strata |
+    | --- | --- | --- | --- |
+    | 512 | 2,291 | 2,301 | – |
+    | 4K | 2,836 | 2,695 | 1,411 |
+    | 16K | 2,614 | 2,492 | 1,550 |
+    | 32K | 2,484 | 2,375 | 1,574 |
+
+    That is 1.6–2.0× Strata; the target of 3,100 is **not met**.
+  - **KL gate:** 0.012169 / 97.52%. Pass.
+  - **Greedy continuation:** differs from teacher-forced prefill on 2/9 (IQ4_XS) and 3/9 (IQ2_XXS) prompts, always at generated token ≥26. Likely F16 vs int8 activations plus near-ties; not isolated.
+  - **Where the time goes at 32K:** MoE 24%, QSA attention 12%, GDN scan 12%, GDN gemms 12%, QSA score/top-k 10%.
+  - **Default:** off, because scratch plus staging take 638 MiB from the expert cache.
+  - **\[DECISION\]** Batched prefill becomes the default. Its scratch is reused or overlaid where possible, and the decode hit-rate cost of the remaining VRAM is measured.
+  - M6.2 next: chunked GDN scan, attention gather/score rework, a final-state comparison against teacher-forced. M9.2 runs in parallel: server end to end.
+- **2026-12-13:** M9.2 done (`docs/reports/task_m9.2_report.md`). maavo-server runs end to end on UD-IQ4_XS: cache, adaptive spec, batched prefill.
+  - **Sampling defaults** come from the GGUF `general.sampling.*` keys: temp 1.0, top_k 20, top_p 0.95.
+  - **API coverage:** OpenAI, Anthropic, tools, thinking and multi-turn all work. pi works against maavo on port 8081; the Strata entry is untouched.
+  - **Decode** in the server: about 85–113 tok/s.
+  - **Long prompt** (15,558 tokens): 7,355 ms warm (2,115 tok/s) vs 23,499 ms cold.
+  - **Short prompts:** batched prefill has a fixed cost of 0.2–0.3 s. For a 38-token prompt it takes 290 ms batched vs 187 ms teacher-forced.
+  - **\[DECISION\]** Fix the fixed cost and the cold first request in M6.2, not with a mode switch by size.
+  - Open item: batched prefill cannot be cancelled mid-request.
+- **2026-12-13:** M8.1 done (`docs/reports/task_m8.1_report.md`).
+  - The drafter file is DFlash2. It accepts fewer tokens than the updated MTP at equal N on every task type (N=4, chat: 2.233 vs 2.689). With the measured verify-pass curve it gives no gain over MTP.
+  - **\[DECISION\]** DFlash2 is not built (M8 shelved), unless verify passes become nearly flat in N.
+  - **Key side finding:** the UD-IQ4_XS file carries the *older* MTP release (Unsloth `MTP/README.md`, `graft_mtp.py`). This explains M5.1's IQ4_XS depth collapse.
+  - M5.4: load the updated standalone MTP for IQ4_XS and re-measure.
+- **2026-12-13:** M5.4 done (`docs/reports/task_m5.4_report.md`). The updated MTP (`mtp-Qwen4-35B-A3B-Q4_K.gguf`, `--mtp-file`) restores IQ4_XS deep acceptance (k=4 E: 2.49–2.94 → 3.31–4.18).
+  - **GPU, T=0, medians over 12 prompts:** fixed k=2 137.36 tok/s, k=3 134.53 (was 115.38), adaptive 134.06 (+0.16%).
+  - The adaptive controller is tuned to the old acceptance curve. On math, k=3 gives 175.35 vs 170.55 adaptive.
+  - **\[DECISION\]** maavo-server loads the updated MTP by default when the file is present. M5.5 re-tunes the draft controller using measured per-pass costs and acceptance.
+  - Decode is still capped by verify cost: the best median is about 137 tok/s vs the 180 target.
+- **2026-12-13:** M6.2 done (`docs/reports/task_m6.2_report.md`).
+  - **Default:** batched prefill is on, chunk 2048. Its scratch lives in lent cache slots, so decode loses no slots; decode is −1.03% plain / −0.61% spec, cause unknown.
+  - **Prefill tok/s, 4K/16K/32K/64K/128K:** 2,769.5 / 2,663.3 / 2,624.7 / 2,169.1 / 2,031.1. That is 1.7–2.0× Strata; the target of 3,100 is **not met**.
+  - **KL gate:** 0.012478 / 97.5721%. Pass.
+  - **Late greedy divergences** are explained as near ties (top-1/top-2 gaps of 0.0011–0.114).
+  - **Fixes:** the fixed cost on a 38-token prompt drops 178.5 → 152.9 ms. The cold first request (engram table page-in) drops about 13.0 → 6.5 s at 16K. Prefill cancellation exists in the engine, but the server does not wire it yet.
+  - **Open:** the `pf_hc_norm` regression (about 40 ms at 16K); the range check now spans the whole arena; the chunked GDN scan is not worth it (estimated about 60 ms at 16K).
+  - **Next:**
+    - M5.5: re-tune the draft controller, the server's default MTP file and cancel wiring, and revert `pf_hc_norm`.
+    - M7.1: decode at depth (target ≥120 tok/s at 32K, never measured), 128K, and prefix caching across turns for agentic use.
+- **2026-12-13:** M5.5 done (`docs/reports/task_m5.5_report.md`).
+  - **Draft controller** (UD-IQ4_XS, updated MTP, medians over 12 prompts):
+    - T=0: adaptive 137.08 tok/s vs best fixed k=2 at 137.09; mean 139.91 vs 138.72;
+    - T=0.7: adaptive 125.56 vs k=2 at 125.75.
+    - On math it still loses to k=3 (math_1: 169.84 vs 172.59).
+  - **Server defaults:** spec adaptive on, updated MTP file used when present (logged, `--no-mtp-file`), prefill cancel wired.
+  - **`pf_hc_norm`:** recovers only 17 of the ~40 ms.
+  - **Open:** `gpu_prefill` is broken by M7.1's `pf_qsa_attn` signature change. M7.1 was told to fix it.
+  - **Status vs targets (UD-IQ4_XS):**
+    - plain decode about 103 tok/s (≥100, met);
+    - spec decode median about 137 (≥180, not met; Strata about 117);
+    - prefill 2,663 / 2,625 at 16K/32K (≥3,100, not met; Strata 1,550 / 1,574);
+    - decode at 32K not yet measured (M7.1).
+- **2026-12-13:** M7.1 done (`docs/reports/task_m7.1_report.md`).
+  - **Context:** 128K works. KV and indexer are allocated for max_ctx up front: 142 expert slots per layer at 128K vs 189–201 short.
+  - **Decode at depth, spec adaptive:**
+    - radix-select top-k plus a barrier-free indexer score loop;
+    - 32K: 95.1 → 106.0 tok/s; 113.3 with a 33K max_ctx (more slots). The target of 120 is **not met**.
+    - 128K: 72.1 → 96.6.
+  - **int8 KV:** +21 slots at 128K, 102.0 tok/s there. Needles pass 9/9 with both int8 and F16. KL parity is inconclusive: a 15-bit control gives the same KL, so the metric's noise floor is too high. Default off.
+  - **Prefix cache:** 63.1 MiB per checkpoint, in the engine and the server. Outputs are identical with and without reuse; TTFT 1.4–4.7× lower; server turn-5 prefill 5,229 → 1,518 ms.
+  - All 18 ctests pass.
+  - **\[DECISION\]** M7.2 (medium):
+    - KV, indexer and raw-index storage grow with the actual context and return slots to the expert cache, so short and medium contexts don't pay for 128K.
+    - idxraw becomes a ring buffer (about 369 MB at 128K).
+    - int8 KV is on automatically when the allocated context exceeds 64K, explicit and logged, justified by needle equivalence.
+- **2026-12-13:** M7.2 done (`docs/reports/task_m7.2_report.md`).
+  - **Growable KV:** KV, indexer, idxraw and pooled keys live in HIP VMM ranges backed by 2 MiB chunks. Memory comes from free VRAM first, then from the top slot rows of the expert cache, which are retired. `kv_ensure()` is the range check before every launch, and the cache arena is slot-major.
+  - **Slots per layer in one ctx-131344 config:** 189 at 4K, 181–182 at 32K, 161–162 at 128K. M7.1 had 142 flat.
+  - **int8 KV:** automatic above 64K and logged; `--kv-int8 {-1,0,1}` forces it.
+  - **Exactness:** identical to M7.1 at L=4096 and L=20000, across growth steps. All 18 ctests pass. Prefix cache 5/5 identical. Needles: F16 9/9; int8 8/9, and the miss was found when re-run with a 512-token answer budget.
+  - **Spec adaptive (F16 / int8):** 4K 110.9 / 109.4; 32K 108.3 / 106.8; 128K 96.3 / 101.7.
+    - 32K is unchanged vs M7.1, so **120 is not met**.
+    - M7.1's 113.3 was a single high-acceptance run (2.277 committed per round, vs 1.7–1.9 here).
+    - Prefill tok/s in these logs varied up to 2× and is not quotable.
+  - **idxraw ring not built:** about 5 slots of benefit against rollback and checkpoint complexity. Shelved.
+  - **Open hazard:** freshly mapped VMM memory gave a GPU "Page not present" fault when several engines ran in one process. Worked around with a 30 ms `VmmRegion::settle()` after each batch of maps; the cause is not established. Candidate proper fix: grow ahead with headroom, so a pass never touches chunks mapped during that pass. Retired slots are never returned, even after a reset.
+  - **Next:** headless full-target benchmark (display moved off the dGPU). Then the 32K decode gap: acceptance variance and per-pass attention cost at depth.
+- **2026-12-13 16:37:** headless full-target run (`scripts/bench/headless_full.sh`, `bench/results/headless/run1/`, build_m72, UD-IQ4_XS).
+  - **Headless confirmed:** all card1 connectors are disconnected and dGPU VRAM use is 175 MiB at idle. Headless does not measurably speed up decode: plain is −1.2% vs the m62 run that had a display attached.
+  - **Decode, 12 prompts × 3 runs, median of the per-prompt medians:**
+    - ctx 4096: plain 101.72, spec adaptive 136.08 (2.264 tokens per round);
+    - ctx 131344: plain 101.80, spec adaptive 134.25.
+    - Exact on every prompt. The m62 baseline was plain 103.01, spec 132.71.
+  - **Prefill (3 runs, median):** 4K 2,771.7; 16K 2,658.9; 32K 2,617.7 tok/s.
+  - **Depth, ctx 131344, 3 runs:**
+    - 4K: plain 87.07 / 86.09, spec 109.22 / 110.36 (int8-auto / F16);
+    - 32K: plain 84.01 / 83.12, spec 105.91 / 107.82.
+  - **Finding:** most of the depth cost is already there at 4K: plain drops from ~101.7 on short prompts to ~87 at 4K, and only to ~84 at 32K. M7.1's profile shows the QSA attention phase flat at ~1.86 ms per token from 4K to 128K. `qsa_attn_head` runs one WG per (head, token), so 16 of 60 WGs at N=1, each walking up to 2,051 cells serially. That moves about 42 MB per token over 10 layers, roughly 0.07 ms at bandwidth, so the phase is latency-bound by ~25×. The same pattern is in `decode_mtp.hip`.
+  - **\[DECISION\]** M7.3: split-K (flash-decoding) QSA attention in the window and MTP kernels. The 8 heads of a GQA group share K/V loads, cells are split across all WGs, and a merge step follows. Target: attention phase ≤0.3 ms per token at depth; 32K spec ≥120. Not bit-exact by construction (summation order), so it must pass the parity gate (KL) and the needles.
+  - **\[DECISION\]** M7.4 in parallel: replace the 30 ms VMM settle with grow-ahead headroom (chunks are mapped at least one pass before use), give retired slots back after a reset, and check the Prefiller's memset on VMM memory.
+- **2026-12-14:** Test duration became the main bottleneck.
+  - **Measured:** full ctest takes 21 min, and gpu_spec (609 s) plus gpu_spec_sampling (372 s) are 78% of it. Final batches take 40–60 min, with 128K prefills of 60–100 s each. A single GPU lock means parallel agents queue: M7.4 waited about 2 h behind M7.3.
+  - **\[DECISION\]** Tiered testing rule added to AGENTS.md: narrow tests while iterating, full suite once at the end, lock holds of at most ~15 min. At most one GPU-heavy agent at a time; a second agent does CPU-only work.
+  - **\[DECISION\]** M7.5 (after M7.3/M7.4): test and benchmark acceleration.
+    - Find out why the spec tests are slow (engine open per subtest?) and share engines across subtests.
+    - ctest labels `quick` (≤3 min) and `full`.
+    - A quick-bench script (3 prompts, plain and spec adaptive, plus 32K depth, ≤5 min).
+    - Save and restore prefilled depth state to skip the 13–100 s prefills in decode-at-depth benchmarks.
+- **2026-12-14:** M7.4 done (`docs/reports/task_m7.4_report.md`).
+  - **Settle removed:** the 30 ms settle is gone. KV grows ahead with `kv_grow_margin` (2048 positions), and new chunks are zeroed by a later call. The prefill zeroes per chunk through a hook.
+  - **Slots return on reset:** `Engine::reset()` shrinks KV and unretires slot rows (192 → 177 → 191 in the test), bit-identical to a fresh engine.
+  - **Checks:** M7.1 exactness holds, 18/18 ctest, spec_ ×5 and the multi-engine test ×5 clean. Server replay is identical with and without reuse.
+  - **Fault not reproduced** even with settle at 0 on the M7.2 code, so its cause is still unknown. The M7.2 fault runs had the display on the dGPU.
+  - **Concurrency hazard:** one "grid barrier timed out" happened while another agent's binary used the GPU. Persistent cooperative kernels must never share the GPU, which is one more reason for one GPU agent at a time.
+  - **Not tested:** a first prefill chunk beyond 8192 positions (map and zero in the same call), and KV shrink without a reset.
+  - The combined tree (M7.3 + M7.4) compiles but has not been run yet.
+- **2026-12-14:** M7.4b (fix for the reset/unretire crash) is **not fixed** and the cause is not established (report §8).
+  - It reproduces in `cache_vmm_regrow_cycles`, gated behind `MAAVO_VMM_REGROW=1`.
+  - A pattern probe found 8 MiB chunks that were not usable right after `hipMemMap`, 24–36 MiB of a 737 MiB map. A readiness retry in `VmmRegion::map_to` catches 3–6 late chunks per cycle, but the bad token still occurs.
+  - **Conclusion:** M7.2's page fault and this corruption are probably the same thing. Runtime churn of physical memory between VA ranges (unmap and release arena chunks, create and map KV chunks, and the reverse on reset) is unreliable on this driver: lazy page-table/TLB updates, and writes from shader copies lost on chunks that aren't ready yet.
+  - **\[DECISION\]** M7.4c: static aliasing, with no runtime map/unmap.
+    - At open, every physical chunk is created and mapped once.
+    - The KV VA range for all of max_ctx is mapped too: the first part to dedicated chunks, the rest to the same physical handles as the arena's top slot rows, aliased in the order KV grows.
+    - Retire and unretire become purely logical: drain, demote table entries, range-check records, zero by shader before the hand-over. The driver is never called at runtime.
+    - The readiness probe and the late-map paths go away.
+- **2026-12-14:** M7.3 done, partly accepted (`docs/reports/task_m7.3_report.md`).
+  - **Design:** split-K QSA attention. A unit is (token, KV group, chunk), with S ≤ 30 chunks and an online-softmax merge after an in-phase barrier. A hybrid gate keeps the per-head path below 256 cells. The plan depends only on position (no barrier mismatch), and `nsel` uses a coherent scalar load.
+  - **Attention per token:** 1844 → 420 µs F16, 1800 → 376 µs int8, flat across depth. The 0.3 ms target is not met.
+  - **Decode at depth:** int8 32K spec 106.7 → 114.09. F16 4K plain 86.5 → 94.9.
+  - **Correctness:** parity within the noise floor, speculative decoding exact, needles fine on rerun.
+  - **Open:**
+    - short-prompt spec −2.5% (decode_window_n4 spills 160 vs 87; two untried ideas in report item 5);
+    - F16 32K not measured because of the engine bug;
+    - debug switches M73_DBGREC / M73_DIAG / MAAVO_M73_DBG compiled out (keep for now).
+  - **Still short of 120 at 32K:** after this the remaining gap is per-pass cost outside attention, plus acceptance.
+- **2026-12-14:** M7.4c done and accepted (`docs/reports/task_m7.4c_report.md`).
+  - **Static aliasing:** every physical chunk is created and mapped once at open. The KV VA range for all of max_ctx aliases the arena's top slot rows, which now use 2 MiB chunks. Retire, unretire, grow and reset are logical only, with zero runtime driver calls.
+  - **Checks:**
+    - regrow test 10/10 (now in ctest);
+    - spec_ 5/5;
+    - M7.3 crash repro: 14 runs, 0 crashes;
+    - exact at L=4096 and L=20000;
+    - full ctest 18/18 on the combined M7.3 v16 + M7.4c tree;
+    - cache audit: 20,424 audits, 0 mismatches.
+  - **Slots** are unchanged from M7.2. Decode is within noise of headless run1, apart from M7.3's known short-prompt spec loss.
+  - **New hazard:** KV beyond `kv_pos` is mapped, aliasing live expert slots, so a stray KV access corrupts silently instead of faulting. A cheap debug guard is still to do.
+  - **Not tested:** the capacity-limited path, needles, server, forced int8 at small ctx.
+  - **Next:** commit the backlog per area, run the combined headless benchmark (run2), then M7.5 (test speed).
