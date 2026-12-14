@@ -1,0 +1,63 @@
+#pragma once
+// GenerateBackend over the real GPU engine (task M9.1). Only public Engine / spec APIs are used. Built only when the GPU
+// build is enabled (MAAVO_GPU); the CPU-only test build never compiles it.
+//
+// Decode modes:
+//   plain        one token per engine pass (window N = 1 in window mode)
+//   speculative  MTP draft of k tokens verified by one window pass (needs ExecMode::Window and EngineOptions::mtp); k fixed or adaptive.
+// Both modes run engine::decode (M5.3: the one generation loop, per-token callback and cancellation). Greedy requests give the same tokens in
+// both modes (M5.2 exactness); sampled requests (temperature > 0 / penalties, seeded) use exact speculative rejection sampling in the speculative mode, so
+// the token distribution equals plain sampling. Sampling needs ExecMode::Window (the sampler reads the window pass's head logits).
+// Prefill: ONE function, EngineBackend::prefill(). Default (M9.2): batched Engine::prefill (needs EngineOptions::prefill_chunk > 0); a sampled request draws the first
+// token on the host from the last position's logits with the CPU reference sampler (same distribution and RNG as the GPU sampler). Selectable: teacher-forced
+// windows of 4 positions (eval_window) in window mode, token by token otherwise.
+// Prefix reuse: see prefix_plan.h; only without the MTP draft (the MTP cache would need the matching hidden states), and only
+// when enabled explicitly. Default: every request resets the engine and prefills the whole prompt.
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/tokenizer/tokenizer.h"
+#include "engine/engine.h"
+#include "server/backend.h"
+
+namespace maavo::server {
+
+struct EngineBackendOptions {
+    std::string model_name = "qwen4-35b-a3b";
+    int ctx = 4096;               // = EngineOptions::max_ctx the engine was opened with
+    bool speculative = false;     // MTP draft + verify (engine opened with mtp = true, ExecMode::Window)
+    int spec_k = 3;               // draft length 1..3 (fixed), the maximum when spec_adaptive
+    bool spec_adaptive = false;   // adaptive draft length (engine::DraftController), 1..spec_k
+    bool batched_prefill = true;  // M9.2: Engine::prefill (the engine must be opened with prefill_chunk > 0); false: teacher-forced windows
+    bool prefix_reuse = false;    // experimental, see prefix_plan.h
+};
+
+class EngineBackend final : public GenerateBackend {
+public:
+    // `engine` and `tokenizer` must outlive the backend. Returns nullptr + error when the options do not match the engine
+    // (speculative without MTP or window mode, spec_k out of range).
+    static std::unique_ptr<EngineBackend> create(engine::Engine& engine, const tok::Tokenizer& tokenizer, const EngineBackendOptions& opt, std::string& error);
+
+    std::string model_name() const override { return opt_.model_name; }
+    int context_length() const override { return opt_.ctx; }
+    std::vector<std::int32_t> tokenize(const std::string& text, bool parse_special) const override { return tk_.encode(text, parse_special, false); }
+    std::string piece(std::int32_t id) const override;
+    bool is_eog(std::int32_t id) const override { return tk_.is_eog(id); }
+    GenResult generate(const std::vector<std::int32_t>& prompt, const GenOptions& opt, const TokenCallback& on_token, const CancelFn& cancel) override;
+    bool supports_sampling() const override { return e_.exec_mode() == engine::ExecMode::Window; }
+    std::string describe() const override;
+
+private:
+    EngineBackend(engine::Engine& e, const tok::Tokenizer& t, const EngineBackendOptions& o) : e_(e), tk_(t), opt_(o) {}
+    // Evaluates prompt[start..) on top of the first `start` positions already in the engine; returns the token after the last one (greedy, or a draw
+    // with RNG index 0 when sampling is on).
+    std::int32_t prefill(const std::vector<std::int32_t>& prompt, int start, const GenOptions& opt, const CancelFn& cancel, bool& cancelled);
+
+    engine::Engine& e_;
+    const tok::Tokenizer& tk_;
+    EngineBackendOptions opt_;
+    std::vector<std::int32_t> fed_;   // tokens the engine has evaluated, in order (what prefix reuse compares against)
+};
+
+} // namespace maavo::server

@@ -1,0 +1,153 @@
+# Runbook: maavo-server (task M9.1)
+
+Status: the server, the fake backend and the CPU tests exist and pass. **The real-engine path ran end to end in task M9.2** (`docs/reports/task_m9.2_report.md`; script `bench/results/m9.2/start_server.sh`: UD-IQ4_XS, expert cache, adaptive MTP speculation, batched prefill, ctx 20480, port 8081).
+
+## Build
+
+```
+cmake -S . -B build_m91 -G Ninja -DMAAVO_GPU=OFF          # CPU only: server with --fake, and the tests
+cmake -S . -B build/linux-release -G Ninja                 # GPU build: MAAVO_GPU defaults to ON when the user-level ROCm SDK exists
+cmake --build <dir> --target maavo-server -j4
+```
+
+`maavo-server` links the engine only in the GPU configuration (`MAAVO_SERVER_WITH_ENGINE`). A CPU-only binary answers `--model` with an error and runs `--fake`.
+
+## Tests (CPU, no GPU, no model)
+
+```
+ctest --test-dir build_m91 -R server_api --output-on-failure        # 21 tests, prefix srv_
+build_m91/maavo_tests srv_                                          # same, direct
+```
+
+## Protocol check without the GPU
+
+```
+build_m91/maavo-server --fake --port 8081 &
+curl -s localhost:8081/v1/models
+curl -s localhost:8081/v1/chat/completions -d '{"messages":[{"role":"user","content":"hi"}],"enable_thinking":false}'
+curl -sN localhost:8081/v1/chat/completions -d '{"messages":[{"role":"user","content":"hi"}],"stream":true}'
+curl -sN localhost:8081/v1/messages -d '{"max_tokens":50,"stream":true,"messages":[{"role":"user","content":"hi"}]}'
+```
+
+The fake answers one canned sentence, tokenised byte by byte. Its "prompt tokens" are bytes, not model tokens.
+
+## First run with the real engine (reviewer, GPU free, Strata stopped)
+
+All GPU commands go through `scripts/gpu_run.sh`. Model: UD-IQ4_XS shard 1 (the path used by the M5 scripts: `~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`).
+
+Plain greedy decode, the configuration closest to what `maavo-run` tested in M2.2:
+```
+scripts/gpu_run.sh build/linux-release/maavo-server --model "$MODEL" --exec window --coop --experts auto --ctx 4096 --port 8081
+```
+
+**Defaults since M5.5 (real engine, `--exec window`):** speculative decoding is ON (adaptive draft length k <= 3, `--mtp-list config/draft_vocab_corpus.i32` relative to the working directory, `--mtp-vocab 32768`); `--no-spec` or `--spec 0` turns it off, `--spec K` selects a fixed k. The updated MTP block (M5.4) is looked up explicitly: with speculative decoding on and no `--mtp-file`, `~/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf` is used when it exists and the model's own block 40 experts are not already Q4_K (the IQ2_XXS file has the updated block); every decision is logged at start (`mtp-file lookup: ...`); `--no-mtp-file` disables the lookup. A client disconnect or cancel aborts a long batched prefill between chunks (about 0.8 s at 16K context).
+
+Speculative decode (MTP, k = 3), the M5.2 configuration:
+```
+scripts/gpu_run.sh build/linux-release/maavo-server --model "$MODEL" --exec window --coop --experts auto --ctx 4096 \
+    --spec 3 --mtp-vocab 32768 --mtp-list config/draft_vocab_corpus.i32 --port 8081
+```
+
+Adaptive draft length (M5.3): add `--spec-adaptive` (draft length 1..K chosen per round by `engine::DraftController`; K is the `--spec` value).
+
+Expert cache (M4.1): add `--experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin` (plus `--cache-slots N` / `--cache-reserve MiB` if needed).
+
+Smoke test after start (the model load takes a while; the log line `listening on` marks readiness):
+```
+curl -s localhost:8081/health
+curl -s localhost:8081/v1/chat/completions -d '{"messages":[{"role":"user","content":"What is 17*23? Answer with the number only."}],"enable_thinking":false,"max_tokens":16}'
+```
+Then compare with `maavo-run --prompt "..." --no-think --n 16` on the same prompt: the generated text must be identical (both are greedy over the same template and tokenizer). Run the same prompt with and without `--spec 3`: M5.2 says the outputs are identical (greedy requests, `temperature` absent or 0).
+
+Sampled request (M5.3), reproducible through `seed` (same prompt, parameters, seed and decode mode give the same text; the plain and the speculative decode mode draw from the same distribution but not the same text):
+```
+curl -s localhost:8081/v1/chat/completions -d '{"messages":[{"role":"user","content":"Tell me a joke."}],"enable_thinking":false,"max_tokens":64,"temperature":0.7,"top_p":0.95,"top_k":20,"seed":42}'
+```
+
+## Limits that apply today (read before judging a failure)
+
+- **Context.** `--ctx N` is the engine's KV capacity (default 4096). The server refuses prompts of N tokens or more (400 `context_length_exceeded`) and ends a generation with finish_reason `length` when the context is full. `engine.h` documents that window mode only supports positions below 2048 ("the indexer top-k path is not part of the window kernel"). I did not check whether that comment is still true; if a request goes past 2048 in window mode the engine throws and the server answers 500 with the engine's message. A 128K agent session needs the later milestones (M6/M7).
+- **Prefill** is batched (`Engine::prefill`, `--prefill batched`, the default; `--prefill-chunk 2048`, `--prefill-stage 96`); `--prefill teacher` selects teacher-forced windows of 4. Batched has a fixed cost of about 0.2 to 0.3 s per request and is slower than teacher-forced at 38 prompt tokens and faster at 200 (the crossover in between was not located; M9.2 report). A sampled request draws its first token on the host from the last position's logits.
+- **Default sampling.** A request that omits a sampling parameter takes the GGUF's `general.sampling.*` value (temp 1.0, top_k 20, top_p 0.95 for this model); `temperature: 0` is greedy. `--no-default-sampling` restores greedy defaults.
+- **One request at a time.** Others wait in a FIFO queue (`/health` shows `queued`).
+- **Prefix reuse is off by default.** `--prefix-reuse` is experimental, plain decode only. See "Prefix reuse".
+- **Text only.** Image, audio and video content parts are refused with 400.
+
+## Pointing clients at it
+
+OpenAI SDK / curl: base URL `http://127.0.0.1:8081/v1`, any API key (or the `--api-key` value).
+```
+python -c "from openai import OpenAI; c=OpenAI(base_url='http://127.0.0.1:8081/v1',api_key='x'); print(c.chat.completions.create(model='maavo',messages=[{'role':'user','content':'hi'}],temperature=0).choices[0].message)"
+```
+Anthropic SDK: base URL `http://127.0.0.1:8081` (the SDK appends `/v1/messages`), any key; `max_tokens` is required by the API. Thinking is **off** unless the request sends `thinking: {type: "enabled"}`.
+
+### pi harness
+
+Add this entry under `providers` in `~/.pi/agent/models.json`. Preserve any existing providers.
+```json
+"maavo": {
+  "baseUrl": "http://127.0.0.1:8081/v1",
+  "api": "openai-completions",
+  "apiKey": "none",
+  "compat": { "supportsDeveloperRole": false, "supportsReasoningEffort": false },
+  "models": [ { "id": "qwen4-35b-a3b-ud-iq4_xs", "name": "Qwen4-35B-A3B (maavo)", "reasoning": true,
+                "input": ["text"], "contextWindow": 4096, "maxTokens": 1024,
+                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 } } ]
+}
+```
+Set `contextWindow` to the server's `--ctx` (a window larger than the engine's context only produces 400s). Start the server with `--model-id qwen4-35b-a3b-ud-iq4_xs` if pi must see that id (the server ignores the `model` field of a request and always answers with its own model; it echoes the request's `model` back).
+
+Things to check on the first pi session, because they depend on what pi sends and I could not run it:
+1. Sampling (M5.3/M9.2): a request that sends no `temperature` / `top_p` / `top_k` gets the GGUF's recommended values (see above). The `maavo` provider entry (port 8081, `contextWindow` 20480) was added to `~/.pi/agent/models.json` in M9.2; `pi --provider maavo --model qwen4-35b-a3b-ud-iq4_xs -p "..."` ran a tool-using task against it.
+2. pi reads thinking from `reasoning_content` (what the server sends); if it expects another field name it will show no thinking. The server's `--thinking on|off` sets the default for requests that do not say.
+3. Tool calls: the model's `<tool_call>` text is turned into `tool_calls` (non-streaming and streaming). A call that cannot be parsed comes back as content text and the log line ends with `MALFORMED-TOOL-CALL`.
+
+## Endpoints
+
+| Endpoint | Notes |
+| --- | --- |
+| `GET /v1/models`, `GET /health` | `/health` is never queued and needs no API key. |
+| `POST /v1/chat/completions` | messages, tools, tool_calls, streaming (SSE, `stream_options.include_usage`), `reasoning_content`, `max_tokens` / `max_completion_tokens`, `stop`. |
+| `POST /v1/completions` | raw prompt (string, one-element array, or token ids), no template, output not interpreted, streaming. |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens` | Anthropic: system, text / tool_use / tool_result / thinking blocks, tools, streaming events (`message_start`, `ping`, `content_block_*`, `message_delta`, `message_stop`), `stop_sequences`, `thinking`. |
+
+Options: `--api-key KEY` (checked as `Authorization: Bearer` or `x-api-key`), `--host` (default 127.0.0.1; there is no TLS: do not expose it), `--max-tokens-cap N`, `--quiet`.
+
+### Thinking control
+
+The generation prompt ends with `<think>` (thinking on) or `<think></think>` (off). Order of precedence per request: `chat_template_kwargs.enable_thinking`, `enable_thinking`, `thinking.type` (`enabled`/`adaptive`/`disabled`), then `reasoning_effort` / `reasoning.effort` / `output_config.effort` (`none`→off, `minimal`/`low`→low, `medium`/`high`→high, `xhigh`), then the server default (`--thinking on|off`, default on for OpenAI-style requests, off for Anthropic requests). Conflicts (for example `enable_thinking:false` with `reasoning_effort:"high"`) are the template's own error, returned as 400. The reasoning goes to `reasoning_content` (OpenAI) or `thinking` blocks (Anthropic; their `signature` is empty: there is no signing key). `thinking.budget_tokens` is accepted but not enforced and is reported in `X-Maavo-Notes`.
+
+### Tool calls
+
+Tools are rendered by the Qwen4 template (`<tools>` block, call format `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`). Parameter values come back typed from the tool's JSON schema (`integer`, `number`, `boolean`, `object`, `array`; a parameter with no declared type, or one that does not parse as its type, stays a string). `tool_choice` `auto` and `none` work; `required` or a named function is refused with 400 (it cannot be enforced without constrained decoding). `parallel_tool_calls` and `disable_parallel_tool_use` are not enforced.
+
+### Sampling
+
+A request is **greedy** when `temperature` is absent or 0 and no penalty is set (`top_p`, `top_k`, `min_p` cannot change the argmax then and are accepted). Otherwise it is sampled on the GPU (M5.3; semantics in `src/core/sampling.h`):
+
+| Parameter | Meaning |
+| --- | --- |
+| `temperature` | > 0 samples, 0 or absent is greedy (default greedy; the server does not apply OpenAI's default of 1.0). |
+| `top_k` | keep the k largest logits (ties at the boundary are kept); 0 or negative = off. |
+| `top_p` | smallest set of the largest logits with mass >= top_p (ties kept); 1 = off. |
+| `min_p` | keep tokens with probability >= min_p x the maximum; 0 = off. |
+| `presence_penalty`, `frequency_penalty` | OpenAI/llama.cpp: `z -= count x frequency + (count > 0) x presence`. |
+| `repeat_penalty` or `repetition_penalty` | llama.cpp: `z <= 0 ? z x p : z / p`; 1 (or 0) = off. |
+| `repeat_last_n` or `penalty_last_n` | history window of the three penalties, default 64 (llama.cpp's default), -1 = prompt + output, 0 = off. The window includes the prompt tokens. |
+| `seed` | integer in [0, 2^53). Absent: a random seed. The seed in use is reported in `maavo.seed` of JSON bodies. |
+
+Order: penalties, temperature, top_k, top_p, min_p, then the draw. Invalid values (negative temperature, `top_p` > 1, a negative repeat penalty, a non-integer seed, ...) are refused with 400 `invalid_value`, never clamped.
+
+With `--spec K` a sampled request uses exact speculative rejection sampling against the MTP draft head (needs the reduced head, `--mtp-vocab 32768 --mtp-list ...`; with the full head the request fails with an "unavailable" error instead of falling back): the tokens have the same distribution as plain sampling, the acceptance rate falls with the temperature (see docs/reports/task_m5.3_report.md for numbers).
+
+Still refused with 400 (`unsupported_parameter`): `n > 1`, `best_of > 1`, `logprobs` / `top_logprobs`, `logit_bias`, `response_format` other than text, `echo`, `suffix`.
+
+`--allow-greedy-fallback` only matters when the backend cannot sample (the engine was not started with `--exec window`): such a server answers a request for `temperature > 0` or a penalty with 400 `unsupported_sampling`; with the flag it runs greedily instead and the response says so (`X-Maavo-Notes` header, `maavo.notes` array in JSON bodies, a log line). A window-mode server never uses it.
+
+## Prefix reuse
+
+The engine keeps one sequence. It can continue it, and in window mode roll back to a position inside the last window (`Engine::rollback`); it cannot rewind to an arbitrary earlier position (the recurrent state is not invertible and there are no per-position checkpoints until M7). `src/server/prefix_plan.cpp` decides per request: **Continue** when the new prompt starts with exactly the tokens already evaluated, **Rollback** when it diverges inside the last window, **Reset** otherwise. In practice an agent that resends the conversation will usually hit Reset, because the chat template re-renders earlier assistant turns differently from how they were generated (reasoning moved into `<think>…</think>`, tool calls re-serialised). Therefore it is off by default; `--prefix-reuse` enables it for plain decode, and `usage.prompt_tokens_details.cached_tokens` and the log line show how many prompt tokens were reused. With `--spec` it is not available (the MTP cache would need the matching hidden states): the server refuses to start with both. The logic is unit tested; the engine calls are not.
+
+## Log lines
+
+One line per request on stderr: `[req N] POST /v1/chat/completions stream=1 prompt=P (reused R) gen=G finish=stop prefill=…ms decode=…ms total=…ms`. `decode` is the backend's own time from the end of prefill to the last token; the HTTP and JSON work is in `total` only. Tokens per second from these lines include the callback work (piece decoding, parsing, SSE write), so compare with `maavo-run`'s tok/s only after measuring that overhead.

@@ -1,0 +1,52 @@
+# HTTP inference server (task M9.1): library, tool and tests. Included from the top-level CMakeLists.txt after maavo_tests exists.
+#   maavo_server        API layer, HTTP/1.1 server, fake backend, output parsing. CPU only, no GPU headers.
+#   maavo-server        the tool; --fake works everywhere, --model needs the GPU build (MAAVO_GPU).
+# The socket layer is part of the platform library (src/platform/{linux,windows}/*_platform_net.cpp, D11).
+if(WIN32)
+    target_sources(maavo_platform PRIVATE src/platform/windows/windows_platform_net.cpp)
+else()
+    target_sources(maavo_platform PRIVATE src/platform/linux/linux_platform_net.cpp)
+endif()
+
+add_library(maavo_server STATIC
+    src/server/backend.cpp
+    src/server/fake_backend.cpp
+    src/server/output_parser.cpp
+    src/server/http.cpp
+    src/server/api.cpp
+    src/server/prefix_plan.cpp
+)
+target_include_directories(maavo_server PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(maavo_server PUBLIC maavo_tokenizer maavo_platform maavo_core)
+find_package(Threads REQUIRED)
+target_link_libraries(maavo_server PUBLIC Threads::Threads)
+
+add_executable(maavo-server src/tools/server/main.cpp)
+target_link_libraries(maavo-server PRIVATE maavo_server)
+
+if(MAAVO_GPU)
+    add_library(maavo_server_engine STATIC src/server/engine_backend.cpp)
+    target_link_libraries(maavo_server_engine PUBLIC maavo_server maavo_engine)
+    target_link_libraries(maavo-server PRIVATE maavo_server_engine)
+    target_compile_definitions(maavo-server PRIVATE MAAVO_SERVER_WITH_ENGINE)
+    # M5.5: EngineBackend GPU test (prefill cancellation)
+    target_sources(maavo_gpu_tests PRIVATE tests/test_gpu_backend.cpp)
+    target_link_libraries(maavo_gpu_tests PRIVATE maavo_server_engine)
+    add_test(NAME gpu_backend COMMAND maavo_gpu_tests backend_
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(gpu_backend PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
+endif()
+
+if(NOT MSVC)
+    foreach(tgt maavo_server maavo-server)
+        target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wpedantic)
+    endforeach()
+    if(MAAVO_GPU)
+        target_compile_options(maavo_server_engine PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    endif()
+endif()
+
+target_sources(maavo_tests PRIVATE tests/test_server.cpp)
+target_link_libraries(maavo_tests PRIVATE maavo_server)
+add_test(NAME server_api COMMAND maavo_tests srv_
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

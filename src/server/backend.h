@@ -1,0 +1,78 @@
+#pragma once
+// Generation backend interface of the maavo server (task M9.1). The HTTP/API layer only talks to this interface:
+//   - EngineBackend (engine_backend.h): the real adapter over engine::Engine (needs the GPU build);
+//   - FakeBackend (fake_backend.h): scripted output for tests and for `maavo-server --fake`, no GPU.
+// One generation at a time: the server serialises calls (queueing), so a backend need not be thread safe.
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "core/sampling.h"
+#include "core/tokenizer/chat_template.h"
+
+namespace maavo::server {
+
+enum class StopReason {
+    Eog,         // the model produced an end-of-generation token (not delivered to the callback)
+    MaxTokens,   // max_tokens reached (or the context is full: see GenResult::context_limited)
+    Callback,    // the token callback returned false
+    Cancelled,   // cancel() returned true
+    Error,       // backend failure: GenResult::error is set
+};
+
+struct GenOptions {
+    int max_tokens = 256;
+    // Sampling (M5.3): temperature <= 0 is greedy decoding (the default). A backend that cannot honour the parameters must say so through
+    // supports_sampling() and fail the request, never ignore them. `seed` makes a run reproducible (same prompt, parameters, seed and decode mode give
+    // the same tokens); the API layer always fills it in (random when the client sent none) and reports it.
+    sampling::Params sampling;
+    std::uint64_t seed = 0;
+};
+
+struct GenResult {
+    StopReason stop = StopReason::Eog;
+    int n_prompt = 0;          // prompt tokens (the whole prompt, reused prefix included)
+    int n_prompt_reused = 0;   // of which taken from the previous request's state (prefix reuse), 0 if none
+    int n_generated = 0;       // tokens delivered to the callback
+    bool context_limited = false;   // MaxTokens because the engine context (not the request limit) ran out
+    std::string error;
+    double setup_ms = 0;    // generate() entry to the start of the prefill (engine reset, prefix planning)
+    double prefill_ms = 0, decode_ms = 0;
+};
+
+// Called for every generated token (EOG excluded) in order. Returning false stops the generation (StopReason::Callback).
+using TokenCallback = std::function<bool(std::int32_t)>;
+using CancelFn = std::function<bool()>;
+
+class GenerateBackend {
+public:
+    virtual ~GenerateBackend() = default;
+
+    virtual std::string model_name() const = 0;
+    // Positions the engine can hold (prompt + generated); 0 if unknown.
+    virtual int context_length() const = 0;
+
+    // Chat template. The default is the native renderer (tok::render_chat, the Qwen4 template); a backend with another
+    // template overrides it. Returns false with `error` (the template's raise_exception texts).
+    virtual bool apply_template(const tok::ChatRequest& req, std::string& text, std::string& error) const;
+    // parse_special = true for rendered templates (the template text contains control-token strings), false for user text.
+    virtual std::vector<std::int32_t> tokenize(const std::string& text, bool parse_special) const = 0;
+    // Raw bytes of one token (control tokens as their text). Pieces of one UTF-8 code point may be split across tokens.
+    virtual std::string piece(std::int32_t id) const = 0;
+    virtual bool is_eog(std::int32_t id) const = 0;
+
+    // Prefill `prompt` (reusing the state of the previous request where the backend can) and generate up to
+    // opt.max_tokens tokens, greedy or sampled (opt.sampling). Never throws: failures come back as StopReason::Error.
+    virtual GenResult generate(const std::vector<std::int32_t>& prompt, const GenOptions& opt, const TokenCallback& on_token,
+                               const CancelFn& cancel) = 0;
+
+    // true when generate() honours GenOptions::sampling (temperature > 0, penalties). The API refuses such requests with 400 otherwise
+    // (or runs them greedily, flagged, with --allow-greedy-fallback).
+    virtual bool supports_sampling() const { return true; }
+
+    // Backend facts for /health and the startup log (free text, no secrets).
+    virtual std::string describe() const { return model_name(); }
+};
+
+} // namespace maavo::server

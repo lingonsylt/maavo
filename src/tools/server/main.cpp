@@ -1,0 +1,284 @@
+// maavo-server: OpenAI / Anthropic compatible HTTP server (task M9.1). See docs/RUNBOOK_server.md.
+//
+//   maavo-server --fake [--port 8081]                      scripted backend, no model, no GPU (protocol checks)
+//   maavo-server --model <gguf shard1> [engine options]   the real engine (GPU build only)
+#include <atomic>
+#include <csignal>
+#include <cstdio>
+#include <fstream>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <thread>
+
+#include "platform/platform.h"
+#include "platform/platform_net.h"
+#include "server/api.h"
+#include "server/fake_backend.h"
+#include "server/http.h"
+
+#ifdef MAAVO_SERVER_WITH_ENGINE
+#include "core/gguf/gguf.h"
+#include "core/tokenizer/tokenizer.h"
+#include "engine/engine.h"
+#include "server/engine_backend.h"
+#endif
+
+using namespace maavo;
+
+namespace {
+
+std::atomic<bool> g_stop{false};
+extern "C" void on_signal(int) { g_stop = true; }
+
+struct Args {
+    std::string host = "127.0.0.1";
+    int port = 8081;
+    std::string api_key, model_id, model;
+    bool fake = false;
+    bool allow_greedy_fallback = false;
+    bool default_thinking = true;
+    int max_tokens_cap = 0;
+    bool quiet = false;
+    // engine
+    int ctx = 4096;
+    std::string experts = "auto", exec = "window";
+    int spec = 0;                     // 0 = off, 1..3 = MTP draft length (the maximum with --spec-adaptive)
+    bool spec_adaptive = false;
+    int mtp_vocab = 32768;
+    std::string mtp_list, mtp_file;
+    bool spec_set = false, no_spec = false;   // M5.5: speculative decoding is on by default (adaptive k <= 3, --exec window); --spec K sets it explicitly, --no-spec / --spec 0 turn it off
+    bool no_mtp_file = false;          // M5.5: do not look for the default updated MTP file
+    std::string prefill = "batched";   // M9.2: batched (Engine::prefill) | teacher
+    int prefill_chunk = 2048, prefill_stage = 96;
+    bool no_default_sampling = false;
+    bool prefix_reuse = false;
+    int prefix_cache_mib = 1536;   // M7.1: host RAM for the engine's prefix-cache checkpoints (--prefix-reuse)
+    int prefix_interval = 2048;
+    bool coop = false;
+    int wgs = 0;
+    int kv_int8 = -1;   // M7.2: 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
+    int cache_slots = 0, cache_reserve = 512;
+    std::string cache_profile;
+    double cache_halflife = 125.0;
+};
+
+void usage() {
+    std::fprintf(stderr,
+        "usage: maavo-server (--fake | --model <gguf shard1>) [options]\n"
+        "  --host ADDR (127.0.0.1)   --port N (8081)   --api-key KEY   --model-id NAME   --quiet\n"
+        "  --allow-greedy-fallback   only matters when the engine cannot sample (not --exec window): run requests that ask for temperature > 0 / penalties\n"
+        "                            greedily and flag them in X-Maavo-Notes (default: refuse them with 400)\n"
+        "  --thinking on|off         thinking default for OpenAI-style requests that do not say (default on)\n"
+        "  --max-tokens-cap N        upper limit for max_tokens (0: only the context limits)\n"
+        "engine options (real backend):\n"
+        "  --ctx N (4096)  --experts auto|vram|host|cache  --exec ops|persistent|window (window)\n"
+        "  --coop  --wgs N   persistent-kernel launch options (as maavo-run; the M5.2 benchmarks used --exec window --coop)\n"
+        "  --spec K          speculative decoding with the MTP draft, K = 1..3 fixed (0: off); sampled requests use exact\n"
+        "                    DEFAULT (M5.5, --exec window): adaptive k <= 3 with --mtp-list config/draft_vocab_corpus.i32 (relative to the working directory); --no-spec turns it off\n"
+        "                    speculative rejection sampling (needs the reduced draft head, --mtp-vocab 32768)\n"
+        "  --spec-adaptive   choose the draft length per round, 1..K (engine::DraftController)\n"
+        "  --mtp-vocab V (32768)  --mtp-list FILE  --mtp-file GGUF (block 40 from this file instead of the model)\n"
+        "  --no-mtp-file     with --spec and no --mtp-file: do not use ~/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf (the updated MTP block, M5.4) even\n"
+        "                    when it exists; by default it is used when it exists and the model's own block 40 is not already Q4_K (logged at start)\n"
+        "  --cache-slots N  --cache-reserve MiB  --cache-profile FILE  --cache-halflife X     (expert cache, --experts cache)\n"
+        "  --prefill batched|teacher (batched)  --prefill-chunk N (2048)  --prefill-stage N (96)   batched prefill (Engine::prefill) or teacher-forced windows\n"
+        "  --no-default-sampling     requests without sampling parameters decode greedily (default: the GGUF's general.sampling.* values)\n"
+        "  --prefix-reuse    keep the engine state between requests: the longest common token prefix is reused, recurrent state from host checkpoints (M7.1)\n"
+        "  --prefix-cache-mib N  host RAM for the checkpoints (default 1536; one is about 66 MiB); --prefix-interval N positions between grid checkpoints (default 2048)\n");
+}
+
+bool parse(int argc, char** argv, Args& a) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string s = argv[i];
+        auto next = [&](std::string& v) { if (i + 1 >= argc) return false; v = argv[++i]; return true; };
+        auto next_int = [&](int& v) { std::string t; if (!next(t)) return false; v = std::atoi(t.c_str()); return true; };
+        if (s == "--host") { if (!next(a.host)) return false; }
+        else if (s == "--port") { if (!next_int(a.port)) return false; }
+        else if (s == "--api-key") { if (!next(a.api_key)) return false; }
+        else if (s == "--model-id") { if (!next(a.model_id)) return false; }
+        else if (s == "--model") { if (!next(a.model)) return false; }
+        else if (s == "--fake") a.fake = true;
+        else if (s == "--quiet") a.quiet = true;
+        else if (s == "--allow-greedy-fallback") a.allow_greedy_fallback = true;
+        else if (s == "--thinking") { std::string t; if (!next(t) || (t != "on" && t != "off")) return false; a.default_thinking = t == "on"; }
+        else if (s == "--max-tokens-cap") { if (!next_int(a.max_tokens_cap)) return false; }
+        else if (s == "--ctx") { if (!next_int(a.ctx)) return false; }
+        else if (s == "--experts") { if (!next(a.experts)) return false; }
+        else if (s == "--exec") { if (!next(a.exec)) return false; }
+        else if (s == "--spec") { if (!next_int(a.spec)) return false; a.spec_set = true; }
+        else if (s == "--no-spec") a.no_spec = true;
+        else if (s == "--spec-adaptive") a.spec_adaptive = true;
+        else if (s == "--mtp-vocab") { if (!next_int(a.mtp_vocab)) return false; }
+        else if (s == "--mtp-list") { if (!next(a.mtp_list)) return false; }
+        else if (s == "--mtp-file") { if (!next(a.mtp_file)) return false; }
+        else if (s == "--no-mtp-file") a.no_mtp_file = true;
+        else if (s == "--no-default-sampling") a.no_default_sampling = true;
+        else if (s == "--prefill") { if (!next(a.prefill)) return false; }
+        else if (s == "--prefill-chunk") { if (!next_int(a.prefill_chunk)) return false; }
+        else if (s == "--prefill-stage") { if (!next_int(a.prefill_stage)) return false; }
+        else if (s == "--prefix-reuse") a.prefix_reuse = true;
+        else if (s == "--prefix-cache-mib" && i + 1 < argc) a.prefix_cache_mib = std::atoi(argv[++i]);
+        else if (s == "--prefix-interval" && i + 1 < argc) a.prefix_interval = std::atoi(argv[++i]);
+        else if (s == "--coop") a.coop = true;
+        else if (s == "--wgs") { if (!next_int(a.wgs)) return false; }
+        else if (s == "--kv-int8") { if (!next_int(a.kv_int8)) return false; }
+        else if (s == "--cache-slots") { if (!next_int(a.cache_slots)) return false; }
+        else if (s == "--cache-reserve") { if (!next_int(a.cache_reserve)) return false; }
+        else if (s == "--cache-profile") { if (!next(a.cache_profile)) return false; }
+        else if (s == "--cache-halflife") { std::string t; if (!next(t)) return false; a.cache_halflife = std::atof(t.c_str()); }
+        else return false;
+    }
+    return a.fake != !a.model.empty();   // exactly one of --fake / --model
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    Args a;
+    if (!parse(argc, argv, a)) { usage(); return 2; }
+    if (a.fake && (a.spec > 0 || a.prefix_reuse || a.coop || a.experts != "auto" || a.exec != "window" || !a.mtp_list.empty() || !a.mtp_file.empty())) {
+        std::fprintf(stderr, "engine options (--spec, --prefix-reuse, --coop, --experts, --exec, --mtp-list, --mtp-file) do nothing with --fake: refusing to ignore them\n");
+        return 2;
+    }
+    if (a.fake && a.no_spec) { std::fprintf(stderr, "--no-spec does nothing with --fake: refusing to ignore it\n"); return 2; }
+    if (!a.fake && a.no_spec && a.spec_set && a.spec > 0) { std::fprintf(stderr, "--no-spec contradicts --spec %d\n", a.spec); return 2; }
+    if (!a.fake && !a.spec_set && !a.no_spec && a.exec == "window") {
+        // M5.5 default: adaptive speculative decoding (measured: docs/reports/task_m5.5_report.md). Explicit and logged; every precondition that fails is an error, not a silent fallback.
+        a.spec = 3;
+        a.spec_adaptive = true;
+        if (a.mtp_list.empty()) a.mtp_list = "config/draft_vocab_corpus.i32";
+        if (!std::ifstream(a.mtp_list).good()) {
+            std::fprintf(stderr, "default speculative decoding needs the draft vocabulary list %s (run from the repository root, pass --mtp-list, or turn it off with --no-spec)\n", a.mtp_list.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "speculative decoding: default on (adaptive k <= 3, --mtp-list %s, --mtp-vocab %d); --no-spec turns it off\n", a.mtp_list.c_str(), a.mtp_vocab);
+    }
+    if (!a.fake && a.no_spec && a.spec_set == false) a.spec = 0;
+    std::string reason;
+    if (!platform::net_available(reason)) { std::fprintf(stderr, "sockets %s\n", reason.c_str()); return 1; }
+
+    std::unique_ptr<server::GenerateBackend> backend;
+#ifdef MAAVO_SERVER_WITH_ENGINE
+    std::unique_ptr<gguf::GgufFile> file;
+    std::unique_ptr<tok::Tokenizer> tokenizer;
+    std::unique_ptr<engine::Engine> eng;
+#endif
+    if (a.fake) {
+        // Echoes a short canned reply so that clients can be pointed at it; a tool-capable client gets a plain answer.
+        backend = std::make_unique<server::FakeBackend>([](const std::string&) { return std::string("This is the maavo fake backend: no model is loaded."); }, a.ctx);
+    } else {
+#ifdef MAAVO_SERVER_WITH_ENGINE
+        std::string err;
+        file = gguf::GgufFile::open(a.model, err);
+        if (!file) { std::fprintf(stderr, "cannot open model: %s\n", err.c_str()); return 1; }
+        tokenizer = tok::Tokenizer::from_gguf(*file, err);
+        if (!tokenizer) { std::fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
+        engine::EngineOptions eo;
+        eo.max_ctx = a.ctx;
+        if (a.experts == "auto") eo.experts = engine::ExpertMode::Auto;
+        else if (a.experts == "vram") eo.experts = engine::ExpertMode::Vram;
+        else if (a.experts == "host") eo.experts = engine::ExpertMode::HostPinned;
+        else if (a.experts == "cache") eo.experts = engine::ExpertMode::Cache;
+        else { std::fprintf(stderr, "unknown --experts %s\n", a.experts.c_str()); return 2; }
+        if (a.exec == "ops") eo.exec = engine::ExecMode::Ops;
+        else if (a.exec == "persistent") eo.exec = engine::ExecMode::Persistent;
+        else if (a.exec == "window") eo.exec = engine::ExecMode::Window;
+        else { std::fprintf(stderr, "unknown --exec %s\n", a.exec.c_str()); return 2; }
+        if (a.spec == 0 && !a.mtp_file.empty()) { std::fprintf(stderr, "--mtp-file needs --spec\n"); return 2; }
+        if (a.spec > 0) {
+            if (a.spec > 3) { std::fprintf(stderr, "--spec must be 1..3\n"); return 2; }
+            if (a.mtp_list.empty()) { std::fprintf(stderr, "--spec needs --mtp-list (config/draft_vocab_*.i32)\n"); return 2; }
+            if (a.mtp_file.empty() && !a.no_mtp_file) {
+                // M5.5: explicit lookup of the updated MTP block (M5.4). Only for a model whose own block 40 has other experts than Q4_K (the IQ2_XXS file already has the updated block).
+                const char* home = std::getenv("HOME");
+                const std::string def = std::string(home ? home : "") + "/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf";
+                const gguf::TensorInfo* up = file->find_tensor("blk.40.ffn_up_exps.weight");
+                if (!home) std::fprintf(stderr, "mtp-file lookup: HOME is not set, no default MTP file\n");
+                else if (!std::ifstream(def).good()) std::fprintf(stderr, "mtp-file lookup: %s not present: using the MTP block of the model\n", def.c_str());
+                else if (!up || !up->type) std::fprintf(stderr, "mtp-file lookup: the model has no blk.40.ffn_up_exps.weight: not using %s\n", def.c_str());
+                else if (std::string(up->type->name) == "Q4_K") std::fprintf(stderr, "mtp-file lookup: the model's own MTP block is already Q4_K: not using %s\n", def.c_str());
+                else { a.mtp_file = def; std::fprintf(stderr, "mtp-file lookup: using the updated MTP block %s (model's own block 40 experts: %s; --no-mtp-file disables)\n", def.c_str(), up->type->name); }
+            } else if (!a.mtp_file.empty()) std::fprintf(stderr, "mtp-file: %s (--mtp-file)\n", a.mtp_file.c_str());
+            else std::fprintf(stderr, "mtp-file lookup disabled (--no-mtp-file): using the MTP block of the model\n");
+            eo.mtp = true;
+            eo.mtp_vocab = a.mtp_vocab;
+            eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file;
+        }
+        if (a.prefill == "batched") { eo.prefill_chunk = a.prefill_chunk; eo.prefill_stage_experts = a.prefill_stage; }
+        else if (a.prefill == "teacher") eo.prefill_chunk = 0;   // M6.2: the engine default is now batched (chunk 2048)
+        else if (a.prefill != "teacher") { std::fprintf(stderr, "unknown --prefill %s (batched or teacher)\n", a.prefill.c_str()); return 2; }
+        eo.persistent_coop = a.coop;
+        eo.persistent_wgs = a.wgs;
+        eo.kv_int8 = a.kv_int8;
+        eo.cache_slots = a.cache_slots;
+        eo.cache_reserve_mib = a.cache_reserve;
+        eo.cache_profile = a.cache_profile;
+        eo.cache_halflife = a.cache_halflife;
+        if (a.prefix_reuse) { eo.prefix_cache_mib = a.prefix_cache_mib; eo.prefix_interval = a.prefix_interval; }
+        eng = engine::Engine::open(*file, eo, err);
+        if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
+        server::EngineBackendOptions bo;
+        bo.ctx = a.ctx;
+        bo.speculative = a.spec > 0;
+        bo.spec_k = a.spec > 0 ? a.spec : 3;
+        bo.spec_adaptive = a.spec_adaptive;
+        bo.prefix_reuse = a.prefix_reuse;
+        bo.batched_prefill = a.prefill == "batched";
+        if (!a.model_id.empty()) bo.model_name = a.model_id;
+        backend = server::EngineBackend::create(*eng, *tokenizer, bo, err);
+        if (!backend) { std::fprintf(stderr, "backend: %s\n", err.c_str()); return 2; }
+#else
+        std::fprintf(stderr, "this maavo-server was built without the engine (MAAVO_GPU off): only --fake is available\n");
+        return 2;
+#endif
+    }
+
+    server::ServerOptions so;
+#ifdef MAAVO_SERVER_WITH_ENGINE
+    if (!a.fake && !a.no_default_sampling && backend->supports_sampling()) {
+        // M9.2: the model's recommended sampling settings, from the GGUF metadata (general.sampling.temp / top_k / top_p). A missing key is an error, not a guess.
+        auto kvf = [&](const char* k, double& out) { const gguf::Kv* kv = file->kv(k); if (!kv) return false; auto v = kv->as_f64(); if (!v) return false; out = *v; return true; };
+        double t = 0, tk = 0, tp = 0;
+        if (!kvf("general.sampling.temp", t) || !kvf("general.sampling.top_k", tk) || !kvf("general.sampling.top_p", tp)) {
+            std::fprintf(stderr, "the GGUF has no general.sampling.temp/top_k/top_p: default sampling unavailable (use --no-default-sampling for greedy defaults)\n");
+            return 1;
+        }
+        so.use_default_sampling = true;
+        so.default_sampling.temperature = static_cast<float>(t);
+        so.default_sampling.top_k = static_cast<int>(tk);
+        so.default_sampling.top_p = static_cast<float>(tp);
+        so.default_sampling_source = "GGUF general.sampling.*: temp " + std::to_string(t) + ", top_k " + std::to_string(static_cast<int>(tk)) + ", top_p " + std::to_string(tp);
+        std::fprintf(stderr, "default sampling (requests without parameters): %s\n", so.default_sampling_source.c_str());
+    }
+#endif
+    so.api_key = a.api_key;
+    so.model_id = a.model_id;
+    so.default_thinking = a.default_thinking;
+    so.allow_greedy_fallback = a.allow_greedy_fallback;
+    so.max_tokens_cap = a.max_tokens_cap;
+    so.log_requests = !a.quiet;
+    server::ApiServer api(*backend, so);
+    server::HttpServer http([&api](const server::HttpRequest& req, server::ResponseWriter& w) { api.handle(req, w); });
+    std::string err;
+    if (!http.listen(a.host, a.port, err)) { std::fprintf(stderr, "listen %s:%d: %s\n", a.host.c_str(), a.port, err.c_str()); return 1; }
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+    std::fprintf(stderr, "maavo-server: listening on http://%s:%d  (%s)\n", a.host.c_str(), http.port(), backend->describe().c_str());
+    std::fprintf(stderr, "  OpenAI: /v1/models /v1/chat/completions /v1/completions   Anthropic: /v1/messages   health: /health\n");
+    std::fprintf(stderr, "  sampling: %s; thinking default %s%s\n",
+                 backend->supports_sampling() ? "temperature / top_p / top_k / min_p / penalties / seed (absent parameters: GGUF defaults unless --no-default-sampling, then greedy)"
+                                              : (a.allow_greedy_fallback ? "greedy only (requests for temperature > 0 run greedy, flagged in X-Maavo-Notes)" : "greedy only (requests for temperature > 0 are refused)"),
+                 a.default_thinking ? "on" : "off", a.api_key.empty() ? "; no API key" : "; API key required");
+    std::thread watcher([&] {
+        while (!g_stop) platform::sleep_ms(100);
+        api.shutdown();
+        http.stop();
+    });
+    http.run(err);
+    g_stop = true;
+    watcher.join();
+    if (!err.empty()) { std::fprintf(stderr, "server error: %s\n", err.c_str()); return 1; }
+    std::fprintf(stderr, "maavo-server: stopped\n");
+    return 0;
+}
