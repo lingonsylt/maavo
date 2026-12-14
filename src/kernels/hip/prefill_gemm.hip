@@ -6,6 +6,9 @@
 // accumulator element i of lane l is C[2 i + (l >> 4)][l & 15].
 #include "prefill_common.h"
 
+#ifndef PF_OCC
+#define PF_OCC __attribute__((amdgpu_waves_per_eu(8)))
+#endif
 namespace pf {
 
 constexpr int BK = 64, LDK = 72;   // k per iteration, LDS row pitch in halves (144 B: 16-byte aligned rows)
@@ -36,7 +39,7 @@ __device__ __forceinline__ float8 wmma(const f16* a, const f16* b, float8 c) {
 // brow = tile row loaded by this thread (tid >> 1), sbi = tid & 1.
 template <class DQ, bool BF, int BM, int BN, int WGM, int WGN>
 __device__ __forceinline__ void mainloop(const f16* const (&ap)[Cfg<BM, BN, WGM, WGN>::AV], const uint8_t* bp, int K, f16* As, f16* Bs,
-                                         float8 (&acc)[Cfg<BM, BN, WGM, WGN>::TM][Cfg<BM, BN, WGM, WGN>::TN]) {
+                                         float8 (&acc)[Cfg<BM, BN, WGM, WGN>::TM][Cfg<BM, BN, WGM, WGN>::TN], int mrows = BM) {
     using C = Cfg<BM, BN, WGM, WGN>;
     const int tid = threadIdx.x, w = tid >> 5, l = tid & 31;
     const int wm = w / WGN, wn = w % WGN;
@@ -77,15 +80,51 @@ __device__ __forceinline__ void mainloop(const f16* const (&ap)[Cfg<BM, BN, WGM,
             for (int tm = 0; tm < C::TM; ++tm)
 #pragma unroll
                 for (int tn = 0; tn < C::TN; ++tn)
+                    if (wm * (BM / WGM) + tm * 16 < mrows)   // M6.3: sub-tiles entirely beyond the valid rows are skipped (wave-uniform)
                     acc[tm][tn] = wmma<BF>(As + (wm * (BM / WGM) + tm * 16 + (l & 15)) * LDK + ks * 16, Bs + (wn * (BN / WGN) + tn * 16 + (l & 15)) * LDK + ks * 16, acc[tm][tn]);
         __syncthreads();
+    }
+}
+
+// M6.3: F16 epilogue for the grouped down projection: out = f16(acc * scale), wave-private staging of 32 x 32 floats per pass in the pipeline buffers (free after the main loop), 16-byte stores of 8 halves (64 contiguous bytes per row).
+// The scale (1/8 for ypair) keeps expert outputs inside the F16 range with 3 bits of headroom; the combine kernel multiplies it back (exact, a power of two).
+template <int TM, int TN>
+__device__ __forceinline__ void store_tile_f16(const float8 (&acc)[TM][TN], float* smem_f, int wave_row0, int m0, int mrows, int n0, int ncols, f16* Cg, int ldc, float scale) {
+    static_assert(TN == 2, "wave sub-tile is 32 columns wide");
+    constexpr int PITCH = 36;
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    float* tile = smem_f + w * (32 * PITCH);
+#pragma unroll
+    for (int th = 0; th < TM / 2; ++th) {
+        __syncthreads();
+#pragma unroll
+        for (int tm2 = 0; tm2 < 2; ++tm2)
+#pragma unroll
+            for (int tn = 0; tn < TN; ++tn)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) tile[(tm2 * 16 + 2 * i + (l >> 4)) * PITCH + tn * 16 + (l & 15)] = acc[th * 2 + tm2][tn][i];
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int r = (l >> 2) + 8 * k, c = (l & 3) * 8;
+            const int m = m0 + wave_row0 + th * 32 + r, n = n0 + c;
+            const float4 a = *reinterpret_cast<const float4*>(tile + r * PITCH + c), b = *reinterpret_cast<const float4*>(tile + r * PITCH + c + 4);
+            if (m < mrows && n < ncols) {
+                uint4 o;
+                o.x = pack2(a.x * scale, a.y * scale);
+                o.y = pack2(a.z * scale, a.w * scale);
+                o.z = pack2(b.x * scale, b.y * scale);
+                o.w = pack2(b.z * scale, b.w * scale);
+                *reinterpret_cast<uint4*>(Cg + (size_t)m * ldc + n) = o;
+            }
+        }
     }
 }
 
 // ---- dense -----------------------------------------------------------------------------------------------------------------------------------------------
 // A: [M][lda] (F16, or BF16 bits for the BF16 kernel), W: raw rows of K / BE blocks, C: [M][ldc] F32. grid = (ceil(M / 128), ceil(N / 128)).
 template <class DQ, bool BF, int BM = 128, int BN = 128, int WGM = 2, int WGN = 4>
-__device__ __forceinline__ void gemm_dense(const f16* A, int lda, const uint8_t* W, int M, int N, int K, float* Cg, int ldc) {
+__device__ __forceinline__ void gemm_dense(const f16* A, int lda, const uint8_t* W, int M, int N, int K, float* Cg, int ldc, int kofs = 0, int kcnt = -1) {
     using C = Cfg<BM, BN, WGM, WGN>;
     __shared__ __attribute__((aligned(16))) f16 smem[(BM + BN) * LDK];
     f16* As = smem;
@@ -97,17 +136,17 @@ __device__ __forceinline__ void gemm_dense(const f16* A, int lda, const uint8_t*
 #pragma unroll
     for (int i = 0; i < C::AV; ++i) {
         const int v = tid + i * 256, row = v >> 3;
-        ap[i] = (m0 + row < M) ? A + (size_t)(m0 + row) * lda : nullptr;
+        ap[i] = (m0 + row < M) ? A + (size_t)(m0 + row) * lda + kofs : nullptr;
     }
     const size_t rb = (size_t)(K / DQ::BE) * DQ::BB;
     const int nrow = n0 + (tid >> 1);
-    const uint8_t* bp = nrow < N ? W + (size_t)nrow * rb : nullptr;
+    const uint8_t* bp = nrow < N ? W + (size_t)nrow * rb + (size_t)(kofs / DQ::BE) * DQ::BB : nullptr;
     float8 acc[C::TM][C::TN];
 #pragma unroll
     for (int i = 0; i < C::TM; ++i)
 #pragma unroll
         for (int j = 0; j < C::TN; ++j) acc[i][j] = float8{0, 0, 0, 0, 0, 0, 0, 0};
-    mainloop<DQ, BF, BM, BN, WGM, WGN>(ap, bp, K, As, Bs, acc);
+    mainloop<DQ, BF, BM, BN, WGM, WGN>(ap, bp, kcnt < 0 ? K : kcnt, As, Bs, acc);
 #pragma unroll
     for (int tm = 0; tm < C::TM; ++tm)
 #pragma unroll
@@ -129,6 +168,12 @@ __device__ __forceinline__ void gemm_dense(const f16* A, int lda, const uint8_t*
 #define PF_DENSE_S(NAME, DQT, BFF)                                                                                                                 \
     extern "C" __global__ __launch_bounds__(256) void pf_gemm_##NAME##_s(const f16* A, int lda, const uint8_t* W, int M, int N, int K, float* C, int ldc) { \
         gemm_dense<DQT, BFF, 64, 128, 2, 4>(A, lda, W, M, N, K, C, ldc);                                                                           \
+    }
+// M6.3 split-K: 64-row tiles, blockIdx.z selects a K slice of kslice elements; slice z writes its partial sum to C + z * pstride (summed by the consumer, pf_hc_lo).
+#define PF_DENSE_SK(NAME, DQT, BFF)                                                                                                                \
+    extern "C" __global__ __launch_bounds__(256) void pf_gemm_##NAME##_sk(const f16* A, int lda, const uint8_t* W, int M, int N, int K, float* C, int ldc, int kslice, \
+                                                                           unsigned long long pstride) {                                                 \
+        gemm_dense<DQT, BFF, 64, 128, 2, 4>(A, lda, W, M, N, K, C + (size_t)blockIdx.z * pstride, ldc, (int)blockIdx.z * kslice, kslice);              \
     }
 PF_DENSE(q8_0, DQ_Q8_0, false)
 PF_DENSE(q5_k, DQ_Q5_K, false)
@@ -152,6 +197,18 @@ PF_DENSE_S(iq2_xxs, DQ_IQ2_XXS, false)
 PF_DENSE_S(iq2_xs, DQ_IQ2_XS, false)
 PF_DENSE_S(iq2_s, DQ_IQ2_S, false)
 PF_DENSE_S(bf16, DQ_BF16, true)
+PF_DENSE_SK(q8_0, DQ_Q8_0, false)
+PF_DENSE_SK(q5_k, DQ_Q5_K, false)
+PF_DENSE_SK(q6_k, DQ_Q6_K, false)
+PF_DENSE_SK(q4_k, DQ_Q4_K, false)
+PF_DENSE_SK(iq4_xs, DQ_IQ4_XS, false)
+PF_DENSE_SK(iq3_xxs, DQ_IQ3_XXS, false)
+PF_DENSE_SK(iq3_s, DQ_IQ3_S, false)
+PF_DENSE_SK(iq2_xxs, DQ_IQ2_XXS, false)
+PF_DENSE_SK(iq2_xs, DQ_IQ2_XS, false)
+PF_DENSE_SK(iq2_s, DQ_IQ2_S, false)
+
+
 
 // ---- F32 x F32 (router: near-tie sensitive, plan section 11) --------------------------------------------------------------------------------------------
 // C[m][n] = sum_k A[m][k] W[n][k]; 64 x 64 tile, 16 x 16 threads, 4 x 4 per thread, K tiles of 32 through LDS. grid = (ceil(M / 64), ceil(N / 64)).
@@ -189,19 +246,20 @@ extern "C" __global__ __launch_bounds__(256) void pf_sgemm_f32(const float* A, c
 }
 
 // ---- grouped experts ------------------------------------------------------------------------------------------------------------------------------------
-// Tile table (built by pf_sort): tile_e[t] expert, tile_r0[t] first sorted pair row, tile_cnt[t] rows (<= 64). eptr: resolved expert pointers [256][3] (gate, up, down).
-// gate/up: C tile rows = 64 pair rows, tile columns 0..63 = gate rows n0.., 64..127 = up rows n0..; epilogue h = silu(g) * u, F16.
+// Tile table (built by pf_sort): tile_e[t] expert, tile_r0[t] first sorted pair row, tile_cnt[t] rows (<= 128, M6.3: was 64). eptr: resolved expert pointers [256][3] (gate, up, down).
+// WMMA sub-tiles of 16 rows beyond tile_cnt are skipped, so a tile costs its dequantisation plus ceil(cnt / 16) row groups of WMMA.
+// gate/up: tile columns are 8 groups of 16 weight rows ordered g0 u0 g1 u1 ...; wave wn owns groups 2wn, 2wn+1 = gate and up of the same 16 hidden columns n0 + 16wn..,
+// so h = silu(g) * u is formed in registers (no LDS staging of the C tile).
 template <class DQ>
 __device__ __forceinline__ void moe_gu(const f16* a16, const int* pair_tok, const int* tile_e, const int* tile_r0, const int* tile_cnt, const int* ntiles,
                                        const unsigned long long* eptr, f16* h16) {
-    constexpr int BM = 64, BN = 128, WGM = 2, WGN = 4;
+    constexpr int BM = 128, BN = 128, WGM = 2, WGN = 4;
     using C = Cfg<BM, BN, WGM, WGN>;
-    constexpr size_t SM_T = (size_t)(BM + BN) * LDK * 2, SM_C = (size_t)BM * (BN + 4) * 4;
-    __shared__ __attribute__((aligned(16))) uint8_t smem[SM_T > SM_C ? SM_T : SM_C];
+    __shared__ __attribute__((aligned(16))) f16 smem[(BM + BN) * LDK];
     const int tile = blockIdx.x;
     if (tile >= *ntiles) return;
-    f16* As = reinterpret_cast<f16*>(smem);
-    f16* Bs = As + BM * LDK;
+    f16* As = smem;
+    f16* Bs = smem + BM * LDK;
     const int e = tile_e[tile], r0 = tile_r0[tile], cnt = tile_cnt[tile], n0 = blockIdx.y * 64;
     const int tid = threadIdx.x, w = tid >> 5, l = tid & 31;
     const int wm = w / WGN, wn = w % WGN;
@@ -212,44 +270,37 @@ __device__ __forceinline__ void moe_gu(const f16* a16, const int* pair_tok, cons
         ap[i] = row < cnt ? a16 + (size_t)pair_tok[r0 + row] * 2048 : nullptr;
     }
     const size_t rb = (size_t)(2048 / DQ::BE) * DQ::BB;
-    const int brow = tid >> 1;
-    const uint8_t* wbase = reinterpret_cast<const uint8_t*>(eptr[e * 3 + (brow < 64 ? 0 : 1)]);
-    const uint8_t* bp = wbase + (size_t)(n0 + (brow & 63)) * rb;
+    const int brow = tid >> 1, grp = brow >> 4;
+    const uint8_t* wbase = reinterpret_cast<const uint8_t*>(eptr[e * 3 + (grp & 1)]);
+    const uint8_t* bp = wbase + (size_t)(n0 + (grp >> 1) * 16 + (brow & 15)) * rb;
     float8 acc[C::TM][C::TN];
 #pragma unroll
     for (int i = 0; i < C::TM; ++i)
 #pragma unroll
         for (int j = 0; j < C::TN; ++j) acc[i][j] = float8{0, 0, 0, 0, 0, 0, 0, 0};
-    mainloop<DQ, false, BM, BN, WGM, WGN>(ap, bp, 2048, As, Bs, acc);
-    float* Cs = reinterpret_cast<float*>(smem);   // staged C tile [64][BN + 4]
-    __syncthreads();
+    mainloop<DQ, false, BM, BN, WGM, WGN>(ap, bp, 2048, As, Bs, acc, cnt);
+    const int n = n0 + wn * 16 + (l & 15);
 #pragma unroll
     for (int tm = 0; tm < C::TM; ++tm)
 #pragma unroll
-        for (int tn = 0; tn < C::TN; ++tn)
-#pragma unroll
-            for (int i = 0; i < 8; ++i)
-                Cs[(wm * (BM / WGM) + tm * 16 + 2 * i + (l >> 4)) * (BN + 4) + wn * (BN / WGN) + tn * 16 + (l & 15)] = acc[tm][tn][i];
-    __syncthreads();
-    for (int v = tid; v < cnt * 64; v += 256) {
-        const int r = v >> 6, c = v & 63;
-        const float g = Cs[r * (BN + 4) + c], u = Cs[r * (BN + 4) + 64 + c];
-        h16[(size_t)(r0 + r) * 512 + n0 + c] = (f16)(silu_f(g) * u);
-    }
+        for (int i = 0; i < 8; ++i) {
+            const int r = wm * (BM / WGM) + tm * 16 + 2 * i + (l >> 4);
+            if (r < cnt) h16[(size_t)(r0 + r) * 512 + n] = (f16)(silu_f(acc[tm][0][i]) * acc[tm][1][i]);
+        }
 }
 
 // down: A = h16 rows r0.. [512 wide], B rows = down rows n0.. (128 per block), out ypair[(r0 + r)][n]
 template <class DQ>
 __device__ __forceinline__ void moe_dn(const f16* h16, const int* tile_e, const int* tile_r0, const int* tile_cnt, const int* ntiles, const unsigned long long* eptr,
-                                       float* ypair) {
-    constexpr int BM = 64, BN = 128, WGM = 2, WGN = 4;
+                                       f16* ypair, int c0, int nc) {
+    constexpr int BM = 128, BN = 128, WGM = 2, WGN = 4;
     using C = Cfg<BM, BN, WGM, WGN>;
     __shared__ __attribute__((aligned(16))) f16 smem[(BM + BN) * LDK];
     const int tile = blockIdx.x;
     if (tile >= *ntiles) return;
     f16* As = smem;
     f16* Bs = smem + BM * LDK;
-    const int e = tile_e[tile], r0 = tile_r0[tile], cnt = tile_cnt[tile], n0 = blockIdx.y * 128;
+    const int e = tile_e[tile], r0 = tile_r0[tile], cnt = tile_cnt[tile], n0 = c0 + blockIdx.y * 128;
     const int tid = threadIdx.x, w = tid >> 5, l = tid & 31;
     const int wm = w / WGN, wn = w % WGN;
     const f16* ap[C::AV];
@@ -265,29 +316,19 @@ __device__ __forceinline__ void moe_dn(const f16* h16, const int* tile_e, const 
     for (int i = 0; i < C::TM; ++i)
 #pragma unroll
         for (int j = 0; j < C::TN; ++j) acc[i][j] = float8{0, 0, 0, 0, 0, 0, 0, 0};
-    mainloop<DQ, false, BM, BN, WGM, WGN>(ap, bp, 512, As, Bs, acc);
-#pragma unroll
-    for (int tm = 0; tm < C::TM; ++tm)
-#pragma unroll
-        for (int tn = 0; tn < C::TN; ++tn) {
-            const int n = n0 + wn * (BN / WGN) + tn * 16 + (l & 15);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int r = wm * (BM / WGM) + tm * 16 + 2 * i + (l >> 4);
-                if (r < cnt) ypair[(size_t)(r0 + r) * 2048 + n] = acc[tm][tn][i];
-            }
-        }
+    mainloop<DQ, false, BM, BN, WGM, WGN>(ap, bp, 512, As, Bs, acc, cnt);
+    store_tile_f16<C::TM, C::TN>(acc, reinterpret_cast<float*>(smem), wm * (BM / WGM), 0, cnt, blockIdx.y * 128 + wn * (BN / WGN), nc, ypair + (size_t)r0 * nc, nc, 0.125f);
 }
 
 #define PF_MOE(NAME, DQT)                                                                                                                              \
-    extern "C" __global__ __launch_bounds__(256) void pf_moe_gu_##NAME(const f16* a16, const int* pair_tok, const int* tile_e, const int* tile_r0,   \
+    extern "C" __global__ __launch_bounds__(256) PF_OCC void pf_moe_gu_##NAME(const f16* a16, const int* pair_tok, const int* tile_e, const int* tile_r0,   \
                                                                        const int* tile_cnt, const int* ntiles, const unsigned long long* eptr,       \
                                                                        f16* h16) {                                                                   \
         moe_gu<DQT>(a16, pair_tok, tile_e, tile_r0, tile_cnt, ntiles, eptr, h16);                                                                    \
     }                                                                                                                                                \
-    extern "C" __global__ __launch_bounds__(256) void pf_moe_dn_##NAME(const f16* h16, const int* tile_e, const int* tile_r0, const int* tile_cnt,    \
-                                                                       const int* ntiles, const unsigned long long* eptr, float* ypair) {            \
-        moe_dn<DQT>(h16, tile_e, tile_r0, tile_cnt, ntiles, eptr, ypair);                                                                            \
+    extern "C" __global__ __launch_bounds__(256) PF_OCC void pf_moe_dn_##NAME(const f16* h16, const int* tile_e, const int* tile_r0, const int* tile_cnt,    \
+                                                                       const int* ntiles, const unsigned long long* eptr, f16* ypair, int c0, int nc) { \
+        moe_dn<DQT>(h16, tile_e, tile_r0, tile_cnt, ntiles, eptr, ypair, c0, nc);                                                                            \
     }
 PF_MOE(iq4_xs, DQ_IQ4_XS)
 PF_MOE(q4_k, DQ_Q4_K)

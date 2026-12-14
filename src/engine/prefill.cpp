@@ -101,6 +101,12 @@ struct Prefiller::Impl {
     bool score_w = true, topk2 = true;        // WMMA indexer scores, histogram top-k (MAAVO_PF_SCORE=fma, MAAVO_PF_TOPK=bit select the M6.1 kernels for A/B tests)
     bool small_tiles = true;                  // 64-row GEMM tiles when 128-row tiles would fill fewer than 200 blocks (MAAVO_PF_SMALLTILE=0: off)
     bool attn_w = true;                       // WMMA attention (MAAVO_PF_ATTN=fma selects the FMA kernel for A/B tests)
+    bool hcfuse = true;                       // M6.3: split-K down GEMM and combine fused with the next norm (MAAVO_PF_HCFUSE=0: the M6.2 kernels)
+    bool xn_ready = false;                    // xn16 / rs hold the norm of the current H for the next hc_mix (written by pf_combine_norm)
+    float* rs = nullptr;                      // RMS scale of every (token, stream) row of H [T][4]
+    int attn_qt = 2;                          // M6.3: tokens per attention block (union of selections): 4, 2, or 1 = per-token pf_qsa_attn_w (MAAVO_PF_ATTN=q4|q2|w|fma)
+    unsigned* ub = nullptr;                   // union lists [ceil(C / qt)][qt * 513] and their sizes
+    int* nub = nullptr;
     std::uint64_t n_staged = 0, n_zero_copy = 0;
     int gather_threads = 16;                 // MAAVO_PF_GATHER_THREADS
     const std::int32_t* nxt_tokens = nullptr;   // next chunk of the run (for touch_next), history of the run
@@ -129,7 +135,9 @@ struct Prefiller::Impl {
     float *Qf, *Kp, *Vp, *Ik, *Iq, *Qn, *IQn, *scores;
     std::uint16_t* O16;
     int *sel, *nsel;
-    float *rlog, *wts, *sgate, *shg, *shu, *shout, *ypair;
+    float *rlog, *wts, *sgate, *shg, *shu, *shout;
+    std::uint16_t* ypair;   // F16, y / 8, one column pass (M6.3)
+    int dn_split = 4;       // column passes of the down projection + combine (env MAAVO_PF_DNSPLIT, 1 / 2 / 4 / 8 / 16)
     int *ids, *counts, *offsets, *tile_e, *tile_r0, *tile_cnt, *ntiles, *pair_tok, *slot_pos;
     std::uint16_t *h16, *shh16;
     int score_stride = 0, max_tiles = 0;
@@ -155,7 +163,15 @@ struct Prefiller::Impl {
 
     Impl(PrefillBinding bb, int chunk, bool profile) : b(std::move(bb)), cfg(*b.cfg), C(chunk), prof(profile), st(b.stream) {
         eps = cfg.rms_eps;
-        if (const char* e = std::getenv("MAAVO_PF_ATTN")) attn_w = std::string(e) != "fma";
+        if (const char* e = std::getenv("MAAVO_PF_HCFUSE")) hcfuse = std::string(e) != "0";
+        if (const char* e = std::getenv("MAAVO_PF_DNSPLIT")) { dn_split = std::atoi(e); if (dn_split < 1 || E % (dn_split * 128) != 0) throw std::runtime_error("prefill: MAAVO_PF_DNSPLIT must divide E / 128"); }
+        if (const char* e = std::getenv("MAAVO_PF_ATTN")) {
+            const std::string v = e;
+            attn_w = v != "fma";
+            attn_qt = v == "q2" ? 2 : v == "q4" ? 4 : 1;
+        }
+        if (attn_qt > 1 && b.max_ctx / 4 + 1 >= 32 * 1056)
+            throw std::runtime_error("prefill: the multi-token attention kernels support contexts up to 135,000 positions (max_ctx " + std::to_string(b.max_ctx) + "); set MAAVO_PF_ATTN=w for the per-token kernel");
         if (const char* e = std::getenv("MAAVO_PF_SCORE")) score_w = std::string(e) != "fma";
         if (const char* e = std::getenv("MAAVO_PF_TOPK")) topk2 = std::string(e) != "bit";
         if (const char* e = std::getenv("MAAVO_PF_SMALLTILE")) small_tiles = std::string(e) != "0";
@@ -164,7 +180,7 @@ struct Prefiller::Impl {
         n_layer = static_cast<int>(b.layers.size());
         if (C < 1 || C > 8192) throw std::runtime_error("prefill: chunk size " + std::to_string(C) + " outside 1..8192");
         score_stride = b.max_ctx / 4 + 16;
-        max_tiles = C * 8 / 64 + 256;
+        max_tiles = C * 8 / 128 + 256;
         int n_ple = 0;
         for (const PfLayer& L : b.layers) {
             n_ple += L.has_ple;
@@ -245,7 +261,8 @@ struct Prefiller::Impl {
         H = m.take<float>(T * HD);
         xn16 = m.take<std::uint16_t>(T * HD);
         gate32 = m.take<float>(T * HD);
-        z = m.take<float>(T * 272);
+        z = m.take<float>(std::size_t(4) * T * 272);   // up to 4 split-K partial sums [4][T][272]
+        rs = m.take<float>(T * 4);
         lo16 = m.take<std::uint16_t>(T * 256);
         inj = m.take<float>(T * 4);
         a32 = m.take<float>(T * E);
@@ -294,6 +311,8 @@ struct Prefiller::Impl {
             scores = m.take<float>(T * score_stride);
             sel = m.take<int>(T * kSelStride);
             nsel = m.take<int>(T);
+            ub = m.take<unsigned>(std::size_t(T + 4) * 513);   // ceil(T / qt) tiles of qt * 513 entries
+            nub = m.take<int>(T / 2 + 2);
             O16 = m.take<std::uint16_t>(T * 4096);
             fin();
         }
@@ -311,7 +330,7 @@ struct Prefiller::Impl {
             pair_tok = m.take<int>(T * 8);
             slot_pos = m.take<int>(T * 8);
             h16 = m.take<std::uint16_t>(T * 8 * FF);
-            ypair = m.take<float>(T * 8 * E);
+            ypair = m.take<std::uint16_t>(std::size_t(T) * 8 * (E / dn_split));
             shg = m.take<float>(T * FF);
             shu = m.take<float>(T * FF);
             shh16 = m.take<std::uint16_t>(T * FF);
@@ -369,11 +388,21 @@ struct Prefiller::Impl {
 
     // a = hyper-connection mix of the rows Hs[T][8192]; inj [T][4] when the down projection has inject rows. abf may be null.
     void hc_mix(const PfHc& w, const float* Hs, int T, std::uint16_t* a16_, std::uint16_t* abf_) {
-        lo("pf_hc_norm", dim3((T * HC + 7) / 8), 256, Hs, w.norm, xn16, eps, T * HC);
-        tick("hc norm");
-        gemm(w.down, xn16, HD, T, z, w.down.rows);
+        if (!xn_ready) {
+            lo("pf_hc_norm", dim3((T * HC + 7) / 8), 256, Hs, w.norm, xn16, eps, T * HC, rs);
+            tick("hc norm");
+        }
+        xn_ready = false;
+        const bool sk = hcfuse && w.down.kind == PfLin::Quant && w.down.cols % 1024 == 0;
+        const unsigned long long pstride = static_cast<unsigned long long>(T) * 272;
+        if (sk) {   // split-K: 4 slices of K / 4 (the 260-column GEMM alone fills fewer than 100 tiles)
+            const std::string k = std::string("pf_gemm_") + gpu::wtype_info(w.down.wt).name + "_sk";
+            G.launch(k.c_str(), dim3((T + 63) / 64, (w.down.rows + 127) / 128, 4), 256, st, static_cast<const void*>(xn16), HD, w.down.w, T, w.down.rows, w.down.cols, z, 272, w.down.cols / 4, pstride);
+        } else {
+            gemm(w.down, xn16, HD, T, z, 272);
+        }
         tick("hc down gemm");
-        lo("pf_hc_lo", dim3(T), 256, static_cast<const float*>(z), w.down.rows, w.down.rows, lo16, inj);
+        lo("pf_hc_lo", dim3(T), 256, static_cast<const float*>(z), 272, w.down.rows, lo16, inj, sk ? 4 : 1, pstride);
         gemm(w.up, lo16, 256, T, gate32, HD);
         tick("hc up gemm");
         lo("pf_hc_mix", dim3(T), 256, Hs, w.norm, static_cast<const float*>(gate32), eps, a32, a16_, abf_);
@@ -438,9 +467,34 @@ struct Prefiller::Impl {
         tick("qsa score");
         lo(topk2 ? "pf_qsa_topk2" : "pf_qsa_topk", dim3(T), 1024, static_cast<const float*>(scores), score_stride, pos0, kTop, sel, kSelStride, nsel);
         tick("qsa topk");
-        lo(attn_w ? "pf_qsa_attn_w" : "pf_qsa_attn", dim3(T, 2), 256, static_cast<const float*>(Qn), static_cast<const float*>(Qf), static_cast<const void*>(L.Kc), static_cast<const void*>(L.Vc),
-           static_cast<const int*>(sel), kSelStride, static_cast<const int*>(nsel), O16, pos0, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), static_cast<const void*>(L.Ks),
-           static_cast<const void*>(L.Vs), static_cast<int>(b.kv_i8));
+        if (std::getenv("MAAVO_PF_SELSTAT") && pos0 >= 12000 && (pos0 + T) / 4 > kTop) {   // debug: overlap of the selected blocks of consecutive tokens
+            MAAVO_HIP(hipStreamSynchronize(st));
+            std::vector<int> hs(std::size_t(T) * kSelStride), hn(T);
+            MAAVO_HIP(hipMemcpy(hs.data(), sel, hs.size() * 4, hipMemcpyDeviceToHost));
+            MAAVO_HIP(hipMemcpy(hn.data(), nsel, T * 4, hipMemcpyDeviceToHost));
+            for (int G : {4, 8, 16, 32}) {
+                double sum = 0; int cnt = 0;
+                for (int t0 = 0; t0 + G <= T; t0 += G) {
+                    std::vector<int> all;
+                    for (int t = t0; t < t0 + G; ++t) all.insert(all.end(), hs.begin() + std::size_t(t) * kSelStride, hs.begin() + std::size_t(t) * kSelStride + hn[t]);
+                    std::sort(all.begin(), all.end());
+                    all.erase(std::unique(all.begin(), all.end()), all.end());
+                    sum += double(all.size()) / hn[t0]; ++cnt;
+                }
+                std::fprintf(stderr, "selstat pos0 %d G=%d: mean union / own-count %.3f (nsel[0]=%d)\n", pos0, G, sum / cnt, hn[0]);
+            }
+        }
+        if (attn_qt > 1) {
+            const int ntile = (T + attn_qt - 1) / attn_qt, ubs = attn_qt * 513;
+            const char* ku = attn_qt == 2 ? "pf_qsa_union_q2" : "pf_qsa_union_q4";
+            const char* ka = attn_qt == 2 ? "pf_qsa_attn_q2" : "pf_qsa_attn_q4";
+            lo(ku, dim3(ntile), 256, static_cast<const int*>(sel), kSelStride, static_cast<const int*>(nsel), T, pos0, ub, ubs, nub);
+            lo(ka, dim3(ntile, 2), 256, static_cast<const float*>(Qn), static_cast<const float*>(Qf), static_cast<const void*>(L.Kc), static_cast<const void*>(L.Vc), static_cast<const unsigned*>(ub), ubs,
+               static_cast<const int*>(nub), O16, T, pos0, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), static_cast<const void*>(L.Ks), static_cast<const void*>(L.Vs), static_cast<int>(b.kv_i8));
+        } else
+            lo(attn_w ? "pf_qsa_attn_w" : "pf_qsa_attn", dim3(T, 2), 256, static_cast<const float*>(Qn), static_cast<const float*>(Qf), static_cast<const void*>(L.Kc), static_cast<const void*>(L.Vc),
+               static_cast<const int*>(sel), kSelStride, static_cast<const int*>(nsel), O16, pos0, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), static_cast<const void*>(L.Ks),
+               static_cast<const void*>(L.Vs), static_cast<int>(b.kv_i8));
         tick("qsa attn");
         gemm(L.o, O16, 4096, T, y, E);
         tick("qsa gemm out");
@@ -504,36 +558,60 @@ struct Prefiller::Impl {
            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(stage_buf) + (std::size_t(il & 1) * b.stage_cap) * stage_stride), static_cast<unsigned long long>(stage_stride),
            static_cast<unsigned>(gm ? gm->off[0] : 0), static_cast<unsigned>(gm ? gm->off[1] : 0), static_cast<unsigned>(gm ? gm->off[2] : 0), eptr, bad);
         tick("moe route+sort");
+        if (const char* ts = std::getenv("MAAVO_PF_TILESTAT")) {   // debug: expert row-count histogram of this layer and chunk
+            (void)ts;
+            MAAVO_HIP(hipStreamSynchronize(st));
+            int hc[256], hn = 0;
+            MAAVO_HIP(hipMemcpy(hc, counts, 256 * 4, hipMemcpyDeviceToHost));
+            MAAVO_HIP(hipMemcpy(&hn, ntiles, 4, hipMemcpyDeviceToHost));
+            static long long sp = 0, st64 = 0, st32 = 0, st16 = 0, n = 0, big = 0, mx = 0;
+            for (int e = 0; e < 256; ++e) { sp += hc[e]; st64 += (hc[e] + 63) / 64; st32 += (hc[e] + 31) / 32; st16 += (hc[e] + 15) / 16; if (hc[e] > 64) ++big; if (hc[e] > mx) mx = hc[e]; }
+            if (++n % 40 == 0) std::fprintf(stderr, "tilestat T=%d: pairs/layer %.0f, tiles64 %.1f (fill %.3f), tiles32-eq fill %.3f, tiles16 fill %.3f, experts >64 rows %.1f, max rows %lld\n", T, double(sp) / n, double(st64) / n, double(sp) / (st64 * 64.0), double(sp) / (st32 * 32.0), double(sp) / (st16 * 16.0), double(big) / n, mx);
+        }
         const std::string kgu = std::string("pf_moe_gu_") + gu_name(L.moe_kind), kdn = std::string("pf_moe_dn_") + dn_name(L.moe_kind);
         G.launch(kgu.c_str(), dim3(max_tiles, FF / 64), 256, st, static_cast<const void*>(a16), static_cast<const int*>(pair_tok), static_cast<const int*>(tile_e),
                  static_cast<const int*>(tile_r0), static_cast<const int*>(tile_cnt), static_cast<const int*>(ntiles), static_cast<const unsigned long long*>(eptr), h16);
         tick("moe gate/up");
-        G.launch(kdn.c_str(), dim3(max_tiles, E / 128), 256, st, static_cast<const void*>(h16), static_cast<const int*>(tile_e), static_cast<const int*>(tile_r0),
-                 static_cast<const int*>(tile_cnt), static_cast<const int*>(ntiles), static_cast<const unsigned long long*>(eptr), ypair);
-        tick("moe down");
-        if (staged) MAAVO_HIP(hipEventRecord(ev_used[il & 1], st));
         gemm(L.sh_gate, a16, E, T, shg, FF);
         gemm(L.sh_up, a16, E, T, shu, FF);
         lo("pf_swiglu", dim3((T * FF + 255) / 256), 256, static_cast<const float*>(shg), static_cast<const float*>(shu), shh16, T * FF);
         gemm(L.sh_down, shh16, FF, T, shout, E);
         tick("moe shared gemms");
-        lo("pf_moe_combine", dim3(T), 256, static_cast<const float*>(ypair), static_cast<const int*>(slot_pos), static_cast<const float*>(wts), static_cast<const float*>(shout),
-           static_cast<const float*>(sgate), y);
+        // M6.3: down projection + combine in dn_split column passes, so that the F16 pair outputs of one pass (T * 8 * E / dn_split * 2 bytes) stay inside the 64 MB MALL
+        const int nc = E / dn_split;
+        for (int ps = 0; ps < dn_split; ++ps) {
+            G.launch(kdn.c_str(), dim3(max_tiles, nc / 128), 256, st, static_cast<const void*>(h16), static_cast<const int*>(tile_e), static_cast<const int*>(tile_r0),
+                     static_cast<const int*>(tile_cnt), static_cast<const int*>(ntiles), static_cast<const unsigned long long*>(eptr), ypair, ps * nc, nc);
+            tick("moe down");
+            if (staged && ps == dn_split - 1) MAAVO_HIP(hipEventRecord(ev_used[il & 1], st));
+            lo("pf_moe_combine", dim3(T), 256, static_cast<const void*>(ypair), static_cast<const int*>(slot_pos), static_cast<const float*>(wts), static_cast<const float*>(shout),
+               static_cast<const float*>(sgate), y, ps * nc, nc);
+        }
         tick("moe combine");
+    }
+
+    // H += y * 2 sigmoid(inj); with `next_norm` (the gamma of the hyper-connection op that follows) the RMS norm of the new H is produced in the same pass (M6.3)
+    void combine(const float* next_norm, int T) {
+        if (hcfuse && next_norm) {
+            lo("pf_combine_norm", dim3(T), 256, H, static_cast<const float*>(y), static_cast<const float*>(inj), next_norm, xn16, rs, eps);
+            xn_ready = true;
+        } else {
+            lo("pf_combine", dim3(T), 256, H, static_cast<const float*>(y), static_cast<const float*>(inj));
+        }
     }
 
     void layer(int il, int T, int pos0, bool last_chunk) {
         const PfLayer& L = b.layers[il];
         if (il == 0) prefetch(0, T);
         prefetch(il + 1, T);
-        if (L.has_ple) ple_layer(L, T, pos0);
+        if (L.has_ple) { ple_layer(L, T, pos0); xn_ready = false; }
         hc_mix(L.hc_attn, H, T, a16, abf);
         if (L.gdn) gdn_layer(L, T, pos0);
         else qsa_layer(L, T, pos0);
-        lo("pf_combine", dim3(T), 256, H, static_cast<const float*>(y), static_cast<const float*>(inj));
+        combine(L.hc_ffn.norm, T);
         hc_mix(L.hc_ffn, H, T, a16, abf);
         moe_layer(L, il, T, pos0, last_chunk);
-        lo("pf_combine", dim3(T), 256, H, static_cast<const float*>(y), static_cast<const float*>(inj));
+        combine(il + 1 < n_layer && !b.layers[il + 1].has_ple ? b.layers[il + 1].hc_attn.norm : nullptr, T);
         tick("combine");
         if (tap) {
             tap_buf.resize(std::size_t(T) * HD);
@@ -645,6 +723,7 @@ struct Prefiller::Impl {
         if (b.cache) b.cache->check();
         ExpertCache::PassGuard pg(b.cache);
         tick("start");
+        xn_ready = false;
         for (int il = 0; il < n_layer; ++il) layer(il, T, pos0, last);
         touch_next();   // the GPU is busy with this chunk for most of a second: page in the next chunk's rows meanwhile
         // logits of the requested range inside this chunk, then the argmax of the last position
@@ -764,9 +843,14 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
         MAAVO_HIP(hipMemsetAsync(I.ext_mem, 0, I.total, I.st));
         st.zero_ms = since(t);
     }
-    for (int c0 = 0; c0 < n; c0 += I.C) {
+    // M6.3: the attention kernels evaluate tokens in pairs (2k, 2k + 1 of the chunk) that share their K/V tiles, so the rounding of a token depends on its partner. With the
+    // prefix cache on, a run that ends on an odd position evaluates its last token as a chunk of its own: the chunk hook (the engine's checkpoint) then sees the even position
+    // n - 1, and a later run resumed from that checkpoint pairs the tokens exactly as one uninterrupted run does.
+    const bool lone_last = I.chunk_hook && ((pos0 + n) & 1) != 0 && n > 1;
+    for (int c0 = 0, T = 0; c0 < n; c0 += T) {
         if (I.cancel && I.cancel()) { st.cancelled = true; break; }
-        const int T = std::min(I.C, n - c0);
+        T = std::min(I.C, n - c0);
+        if (lone_last && c0 + T == n && T > 1) --T;
         I.hist_ref = &history;
         I.nxt_T = std::min(I.C, n - c0 - T);
         I.nxt_tokens = I.nxt_T > 0 ? tokens + c0 + T : nullptr;

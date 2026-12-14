@@ -637,6 +637,7 @@ struct Engine::Impl {
         ckpts.resize(k);
     }
     // Takes the snapshot of the current state at position `pos` (= history.size()). protect: end-of-run snapshots are never the eviction victim of a grid snapshot.
+    int pf_end = 0;   // end position of the running prefill() call
     void ckpt_take(int pos) {
         if (opt.prefix_cache_mib <= 0) return;
         if (pos < 1 || pos != static_cast<int>(history.size())) return;
@@ -2459,7 +2460,7 @@ void Engine::Impl::setup_prefill() {
     const int pb_stage = pb.stage_cap;
     pf = std::make_unique<Prefiller>(std::move(pb), opt.prefill_chunk, opt.prefill_prof);
     if (opt.prefix_cache_mib > 0 && opt.prefix_interval > 0)
-        pf->set_chunk_hook([this](int pos_end) { if (pos_end % opt.prefix_interval == 0) ckpt_take(pos_end); });
+        pf->set_chunk_hook([this](int pos_end) { if (pos_end % opt.prefix_interval == 0 || pos_end + 1 == pf_end) ckpt_take(pos_end); });   // pf_end: an odd end of the run is cut off one token early (M6.3)
     if (opt.verbose)
         std::fprintf(stderr, "engine: batched prefill, chunk %d tokens, scratch %.0f MiB%s\n", opt.prefill_chunk, pf->scratch_bytes() / 1048576.0,
                      pb_stage ? (", expert staging " + std::to_string(2 * pb_stage) + " x " + std::to_string(cgeom[0].g.stride >> 20) + " MiB").c_str() : "");
@@ -2487,6 +2488,7 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     PrefillStats ps;
     if (n > 0) { try { I.kv_ensure(I.n_past + n); } catch (const std::runtime_error& e) { throw std::runtime_error("prefill: " + std::string(e.what())); } }
     I.pf->bind_cache(I.cache.get());
+    I.pf_end = I.n_past + n;
     I.pf->run(tokens, n, I.n_past, I.history, argmax_last, want ? &w : nullptr, ps);
     const int done = ps.tokens_done;
     I.n_past += done;
@@ -2510,7 +2512,9 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     I.pf_info.lend_sync_ms = ps.lend_sync_ms;
     I.pf_info.tokens_done = done;
     I.pf_info.cancelled = ps.cancelled;
-    if (I.opt.prefix_cache_mib > 0 && done > 0) I.ckpt_take(I.n_past);   // end of the prompt: the checkpoint the next turn of a conversation resumes from
+    // end of the prompt: the checkpoint the next turn of a conversation resumes from. Not at an odd position (M6.3): the paired attention kernels make a run that starts there round
+    // differently from one uninterrupted run; the chunk hook took the checkpoint one token earlier.
+    if (I.opt.prefix_cache_mib > 0 && done > 0 && (I.n_past & 1) == 0) I.ckpt_take(I.n_past);
     return done;
 }
 
@@ -2538,7 +2542,9 @@ int Engine::prefix_restore(const std::int32_t* tokens, int n) {
     I.pfx.lcp = lcp;
     int kept = 0;
     const char* how = "reset";
-    if (lcp == hs && hs == I.n_past && hs >= 1 && hs <= cap && (!I.mtp.on || I.mtp.n == I.n_past)) {   // the whole timeline is a prefix of the prompt: continue it
+    // the whole timeline is a prefix of the prompt: continue it. Only from an even position (M6.3): the paired attention kernels make a run that starts on an odd position round
+    // differently from one uninterrupted run; the checkpoint one token earlier (taken at the end of an odd-length prefill) serves instead.
+    if (lcp == hs && hs == I.n_past && hs >= 1 && hs <= cap && (hs & 1) == 0 && (!I.mtp.on || I.mtp.n == I.n_past)) {
         kept = hs;
         how = "continue";
     } else {

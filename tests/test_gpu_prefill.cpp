@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -14,6 +15,9 @@
 #include "gpu/device.h"
 #include "gpu/gemv.h"
 #include "gpu/prefill_launch.h"
+#include "core/gguf/gguf.h"
+#include "engine/engine.h"
+#include "gpu_pool.h"
 #include "test_framework.h"
 
 using namespace maavo;
@@ -240,7 +244,7 @@ MAAVO_TEST(prefill_moe_grouped) {
     auto dA = up(A16), dIds = up(ids);
 
     // --- sort
-    const int maxTiles = NP / 64 + 256;
+    const int maxTiles = NP / 128 + 256;
     DeviceBuffer dCnt(256 * 4), dOff(257 * 4), dTE(maxTiles * 4), dTR(maxTiles * 4), dTC(maxTiles * 4), dNT(4), dPT(NP * 4), dSP(NP * 4);
     std::vector<int> zero(256, 0);
     dCnt.upload(zero.data(), 256 * 4);
@@ -255,7 +259,7 @@ MAAVO_TEST(prefill_moe_grouped) {
     auto te = down<int>(dTE, nt), tr = down<int>(dTR, nt), tc = down<int>(dTC, nt);
     CHECK(off[256] == NP);
     int tiles_expected = 0;
-    for (int e = 0; e < 256; ++e) tiles_expected += (off[e + 1] - off[e] + 63) / 64;
+    for (int e = 0; e < 256; ++e) tiles_expected += (off[e + 1] - off[e] + 127) / 128;
     CHECK(nt == tiles_expected);
     int rows_in_tiles = 0;
     for (int i = 0; i < nt; ++i) rows_in_tiles += tc[i];
@@ -286,15 +290,19 @@ MAAVO_TEST(prefill_moe_grouped) {
             for (int k = 0; k < 3; ++k) eptr[e * 3 + k] = reinterpret_cast<unsigned long long>(dbufs[e * 3 + k].as<std::uint8_t>());
         }
         auto dEp = up(eptr);
-        DeviceBuffer dH(std::size_t(NP) * 512 * 2), dY(std::size_t(NP) * 2048 * 4);
+        DeviceBuffer dH(std::size_t(NP) * 512 * 2), dY(std::size_t(NP) * 2048 * 2);   // F16, y / 8
         const std::string kgu = std::string("pf_moe_gu_") + gsuf[ti_], kdn = std::string("pf_moe_dn_") + gsuf[ti_];
         G.launch(kgu.c_str(), dim3(maxTiles, 8), 256, nullptr, dA.as<std::uint16_t>(), dPT.as<int>(), dTE.as<int>(), dTR.as<int>(), dTC.as<int>(), dNT.as<int>(),
                  dEp.as<unsigned long long>(), dH.as<std::uint16_t>());
         G.launch(kdn.c_str(), dim3(maxTiles, 16), 256, nullptr, dH.as<std::uint16_t>(), dTE.as<int>(), dTR.as<int>(), dTC.as<int>(), dNT.as<int>(),
-                 dEp.as<unsigned long long>(), dY.as<float>());
+                 dEp.as<unsigned long long>(), dY.as<std::uint16_t>(), 0, 2048);
         sync();
         auto H = down<std::uint16_t>(dH, std::size_t(NP) * 512);
-        auto Y = down<float>(dY, std::size_t(NP) * 2048);
+        std::vector<float> Y(std::size_t(NP) * 2048);
+        {
+            auto Y16 = down<std::uint16_t>(dY, Y.size());
+            for (std::size_t i = 0; i < Y.size(); ++i) Y[i] = h2f(Y16[i]) * 8.0f;
+        }
 
         // CPU reference (dequantised experts, F64 accumulation)
         const std::size_t rbg = std::size_t(2048 / ti.block_elems) * ti.block_bytes, rbd = std::size_t(512 / ti.block_elems) * ti.block_bytes;
@@ -333,8 +341,8 @@ MAAVO_TEST(prefill_moe_grouped) {
 // WMMA attention vs the FMA attention kernel (same inputs): sparse selection (512 blocks) + tail at a late position, and an all-cells case at an early one.
 MAAVO_TEST(prefill_qsa_attn_wmma_vs_fma) {
     PfLauncher O("prefill_ops");
-    for (int pos0 : {3, 5001}) {
-        const int T = 6, ctx = pos0 + T + 8, nblk_total = (pos0 + T) / 4;
+    for (int pos0 : {3, 5001, 5002, 5003}) {
+        const int T = pos0 == 5002 ? 7 : 6, ctx = pos0 + T + 8, nblk_total = (pos0 + T) / 4;
         std::mt19937 g(77 + pos0);
         std::normal_distribution<float> nd(0.f, 1.f);
         std::vector<float> Qn(std::size_t(T) * 4096), Qf(std::size_t(T) * 8192);
@@ -370,6 +378,21 @@ MAAVO_TEST(prefill_qsa_attn_wmma_vs_fma) {
         const double e = rms_rel(af.data(), bd.data(), af.size());
         std::printf("  pos0 %d: wmma vs fma rms relative %.3e\n", pos0, e);
         CHECK(e < 5e-3);
+        // M6.3: multi-token kernels (union of the selections of QT tokens) against the same FMA reference
+        for (int qt : {2, 4}) {
+            const int ntile = (T + qt - 1) / qt, ubs = qt * 513;
+            DeviceBuffer dub(std::size_t(ntile) * ubs * 4), dnub(std::size_t(ntile) * 4), o3(std::size_t(T) * 4096 * 2);
+            O.launch(qt == 2 ? "pf_qsa_union_q2" : "pf_qsa_union_q4", dim3(ntile), 256, nullptr, dSel.as<int>(), stride, dN.as<int>(), T, pos0, dub.as<unsigned>(), ubs, dnub.as<int>());
+            O.launch(qt == 2 ? "pf_qsa_attn_q2" : "pf_qsa_attn_q4", dim3(ntile, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), dK.as<std::uint16_t>(), dV.as<std::uint16_t>(), dub.as<unsigned>(), ubs,
+                     dnub.as<int>(), o3.as<std::uint16_t>(), T, pos0, 1.0f / 16.0f, static_cast<const void*>(nullptr), static_cast<const void*>(nullptr), 0);
+            sync();
+            auto c = down<std::uint16_t>(o3, std::size_t(T) * 4096);
+            std::vector<double> cd(c.size());
+            for (std::size_t i = 0; i < c.size(); ++i) cd[i] = h2f(c[i]);
+            const double e3 = rms_rel(af.data(), cd.data(), af.size());
+            std::printf("  pos0 %d T %d: QT=%d union kernel vs fma rms relative %.3e\n", pos0, T, qt, e3);
+            CHECK(e3 < 5e-3);
+        }
     }
 }
 
@@ -427,6 +450,39 @@ MAAVO_TEST(prefill_gdn_scan) {
     CHECK(es < 1e-5);
 }
 
+// M6.3 micro benchmark (MAAVO_PF_PERF=1): GDN scan of one 2048-token chunk.
+MAAVO_TEST(prefill_perf_scan) {
+    if (!std::getenv("MAAVO_PF_PERF")) { std::printf("  skipped (MAAVO_PF_PERF not set)\n"); return; }
+    PfLauncher O("prefill_ops");
+    const int T = 2048, D = 128;
+    std::mt19937 g(5);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_real_distribution<float> ud(0.f, 1.f);
+    std::vector<float> u(std::size_t(T) * 8192), beta(T * 32), gdec(T * 32), S(std::size_t(32) * D * D);
+    for (auto& v : u) v = nd(g) * 0.3f;
+    for (auto& v : beta) v = ud(g);
+    for (auto& v : gdec) v = -ud(g) * 0.5f;
+    for (auto& v : S) v = nd(g) * 0.05f;
+    auto dU = up(u), dB = up(beta), dG = up(gdec), dS = up(S);
+    DeviceBuffer dSo(S.size() * 4), dO(std::size_t(T) * 4096 * 4);
+    hipEvent_t e0, e1;
+    MAAVO_HIP(hipEventCreate(&e0));
+    MAAVO_HIP(hipEventCreate(&e1));
+    for (int variant = 0; variant < 1; ++variant) {
+        float best = 1e9f;
+        for (int rep = 0; rep < 60; ++rep) {
+            MAAVO_HIP(hipEventRecord(e0, nullptr));
+            O.launch("pf_gdn_scan", dim3(64), 128, nullptr, dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo.as<float>(), dO.as<float>(), T);
+            MAAVO_HIP(hipEventRecord(e1, nullptr));
+            MAAVO_HIP(hipEventSynchronize(e1));
+            float ms = 0;
+            MAAVO_HIP(hipEventElapsedTime(&ms, e0, e1));
+            best = std::min(best, ms);
+        }
+        std::printf("  scan variant %d: best of 60 = %.3f ms per 2048-token chunk\n", variant, best);
+    }
+}
+
 
 // ---- M6.2: the parts M6.1 covered only end to end ---------------------------------------------------------------------------------------------------------
 namespace {
@@ -442,8 +498,8 @@ MAAVO_TEST(prefill_hc_ops) {
     auto H = rnd(std::size_t(T) * HD, 1, 2.f, 0.1f), gamma = pos_rnd(HD, 2, 0.5f, 1.5f), z = rnd(std::size_t(T) * 260, 3, 2.f), gate = rnd(std::size_t(T) * HD, 4, 2.f), y = rnd(std::size_t(T) * E, 5);
     auto dH = up(H), dg = up(gamma), dz = up(z), dgate = up(gate), dy = up(y);
     DeviceBuffer dxn(std::size_t(T) * HD * 2), dlo(std::size_t(T) * 256 * 2), dinj(std::size_t(T) * 4 * 4), da32(std::size_t(T) * E * 4), da16(std::size_t(T) * E * 2), dabf(std::size_t(T) * E * 2);
-    O.launch("pf_hc_norm", dim3((T * 4 + 7) / 8), 256, nullptr, dH.as<float>(), dg.as<float>(), dxn.as<std::uint16_t>(), eps, T * 4);
-    O.launch("pf_hc_lo", dim3(T), 256, nullptr, dz.as<float>(), 260, 260, dlo.as<std::uint16_t>(), dinj.as<float>());
+    O.launch("pf_hc_norm", dim3((T * 4 + 7) / 8), 256, nullptr, dH.as<float>(), dg.as<float>(), dxn.as<std::uint16_t>(), eps, T * 4, static_cast<float*>(nullptr));
+    O.launch("pf_hc_lo", dim3(T), 256, nullptr, dz.as<float>(), 260, 260, dlo.as<std::uint16_t>(), dinj.as<float>(), 1, 0ull);
     O.launch("pf_hc_mix", dim3(T), 256, nullptr, dH.as<float>(), dg.as<float>(), dgate.as<float>(), eps, da32.as<float>(), da16.as<std::uint16_t>(), dabf.as<std::uint16_t>());
     DeviceBuffer dHc(std::size_t(T) * HD * 4);
     dHc.upload(H.data(), H.size() * 4);
@@ -567,9 +623,11 @@ MAAVO_TEST(prefill_router_tail) {
     for (int i = 0; i < NP; ++i) perm[i] = i;
     std::shuffle(perm.begin(), perm.end(), g);
     auto yp = rnd(std::size_t(NP) * E, 64), sh = rnd(std::size_t(T) * E, 65);
-    auto dyp = up(yp), dsh = up(sh), dperm = up(perm);
+    std::vector<std::uint16_t> yp16(yp.size());
+    for (std::size_t i = 0; i < yp.size(); ++i) { yp16[i] = f2h(yp[i] * 0.125f); yp[i] = h2f(yp16[i]) * 8.0f; }   // the kernel input is F16 y / 8
+    auto dyp = up(yp16), dsh = up(sh), dperm = up(perm);
     DeviceBuffer dy(std::size_t(T) * E * 4);
-    O.launch("pf_moe_combine", dim3(T), 256, nullptr, dyp.as<float>(), dperm.as<int>(), dw.as<float>(), dsh.as<float>(), dsg.as<float>(), dy.as<float>());
+    O.launch("pf_moe_combine", dim3(T), 256, nullptr, dyp.as<std::uint16_t>(), dperm.as<int>(), dw.as<float>(), dsh.as<float>(), dsg.as<float>(), dy.as<float>(), 0, 2048);
     sync();
     auto y = down<float>(dy, std::size_t(T) * E);
     std::vector<float> ry(y.size());
@@ -669,4 +727,220 @@ MAAVO_TEST(prefill_qsa_vs_ref) {
     CHECK(sel_mismatch == 0);
     CHECK(worst_dense < 5e-3);
     CHECK(bad_sparse <= 3);
+}
+
+// ---- M6.3: fused hyper-connection kernels (combine + next norm, split-K down GEMM) against the unfused ones, plus a timing mode (MAAVO_PF_PERF=1) ----------------------------------------------------
+MAAVO_TEST(prefill_hc_fused) {
+    PfLauncher OP("prefill_ops"), LG("prefill_gemm");
+    const bool perf = std::getenv("MAAVO_PF_PERF") != nullptr;
+    const int T = perf ? 2048 : 197, HDm = 8192, Em = 2048;
+    const float eps = 1e-6f;
+    auto H0 = rnd(std::size_t(T) * HDm, 1), gam = pos_rnd(HDm, 2, 0.5f, 1.5f), y = rnd(std::size_t(T) * Em, 3), injv = rnd(std::size_t(T) * 4, 4);
+    auto dH = up(H0), dgam = up(gam), dy = up(y), dinj = up(injv);
+    hipEvent_t e0, e1;
+    MAAVO_HIP(hipEventCreate(&e0));
+    MAAVO_HIP(hipEventCreate(&e1));
+    auto timeit = [&](const char* what, int reps, auto&& fn) {
+        float best = 1e9f;
+        for (int r = 0; r < reps; ++r) {
+            MAAVO_HIP(hipEventRecord(e0, nullptr));
+            fn();
+            MAAVO_HIP(hipEventRecord(e1, nullptr));
+            MAAVO_HIP(hipEventSynchronize(e1));
+            float ms = 0;
+            MAAVO_HIP(hipEventElapsedTime(&ms, e0, e1));
+            best = std::min(best, ms);
+        }
+        std::printf("  perf %-34s %.3f ms\n", what, best);
+    };
+    // 1. combine + norm fused vs pf_combine then pf_hc_norm
+    {
+        DeviceBuffer dHa(std::size_t(T) * HDm * 4), dHb(std::size_t(T) * HDm * 4), xa(std::size_t(T) * HDm * 2), xb(std::size_t(T) * HDm * 2), rsa(std::size_t(T) * 16), rsb(std::size_t(T) * 16);
+        auto run_ref = [&] {
+            MAAVO_HIP(hipMemcpy(dHa.as<float>(), dH.as<float>(), std::size_t(T) * HDm * 4, hipMemcpyDeviceToDevice));
+            OP.launch("pf_combine", dim3(T), 256, nullptr, dHa.as<float>(), dy.as<float>(), dinj.as<float>());
+            OP.launch("pf_hc_norm", dim3((T * 4 + 7) / 8), 256, nullptr, dHa.as<float>(), dgam.as<float>(), xa.as<std::uint16_t>(), eps, T * 4, rsa.as<float>());
+        };
+        auto run_new = [&] {
+            MAAVO_HIP(hipMemcpy(dHb.as<float>(), dH.as<float>(), std::size_t(T) * HDm * 4, hipMemcpyDeviceToDevice));
+            OP.launch("pf_combine_norm", dim3(T), 256, nullptr, dHb.as<float>(), dy.as<float>(), dinj.as<float>(), dgam.as<float>(), xb.as<std::uint16_t>(), rsb.as<float>(), eps);
+        };
+        run_ref();
+        run_new();
+        sync();
+        auto Ha = down<float>(dHa, std::size_t(T) * HDm), Hb = down<float>(dHb, std::size_t(T) * HDm), ra = down<float>(rsa, T * 4), rb2 = down<float>(rsb, T * 4);
+        auto xa_h = down<std::uint16_t>(xa, std::size_t(T) * HDm), xb_h = down<std::uint16_t>(xb, std::size_t(T) * HDm);
+        std::vector<float> xaf(xa_h.size()), xbf(xb_h.size());
+        for (std::size_t i = 0; i < xa_h.size(); ++i) { xaf[i] = h2f(xa_h[i]); xbf[i] = h2f(xb_h[i]); }
+        const double eh = rms_rel_f(Hb.data(), Ha.data(), Ha.size()), ex = rms_rel_f(xbf.data(), xaf.data(), xaf.size()), er = rms_rel_f(rb2.data(), ra.data(), ra.size());
+        std::printf("  combine_norm vs combine + hc_norm: H %.3e xn %.3e rs %.3e\n", eh, ex, er);
+        CHECK(eh < 1e-6);
+        CHECK(ex < 2e-3);
+        CHECK(er < 1e-5);
+        if (perf) {
+            timeit("combine + hc_norm", 5, run_ref);
+            timeit("combine_norm", 5, run_new);
+        }
+    }
+    // 2. split-K down GEMM (Q8_0, N = 260, K = 8192) vs the plain GEMM
+    {
+        auto w = rand_weights(WType::Q8_0, 260, HDm, 11);
+        auto dW = up(w);
+        std::vector<std::uint16_t> A16(std::size_t(T) * HDm);
+        auto Af = rnd(A16.size(), 12);
+        for (std::size_t i = 0; i < A16.size(); ++i) A16[i] = f2h(Af[i]);
+        auto dA = up(A16);
+        DeviceBuffer dC(std::size_t(T) * 272 * 4), dP(std::size_t(4) * T * 272 * 4), dLo1(std::size_t(T) * 256 * 2), dLo2(std::size_t(T) * 256 * 2), dI1(std::size_t(T) * 16), dI2(std::size_t(T) * 16);
+        const unsigned long long ps = (unsigned long long)T * 272;
+        auto ref = [&] {
+            const bool small = true;
+            LG.launch(small ? "pf_gemm_q8_0_s" : "pf_gemm_q8_0", dim3((T + 63) / 64, 3), 256, nullptr, dA.as<std::uint16_t>(), HDm, dW.as<std::uint8_t>(), T, 260, HDm, dC.as<float>(), 272);
+        };
+        auto skn = [&] {
+            LG.launch("pf_gemm_q8_0_sk", dim3((T + 63) / 64, 3, 4), 256, nullptr, dA.as<std::uint16_t>(), HDm, dW.as<std::uint8_t>(), T, 260, HDm, dP.as<float>(), 272, HDm / 4, ps);
+        };
+        ref();
+        skn();
+        OP.launch("pf_hc_lo", dim3(T), 256, nullptr, dC.as<float>(), 272, 260, dLo1.as<std::uint16_t>(), dI1.as<float>(), 1, 0ull);
+        OP.launch("pf_hc_lo", dim3(T), 256, nullptr, dP.as<float>(), 272, 260, dLo2.as<std::uint16_t>(), dI2.as<float>(), 4, ps);
+        sync();
+        auto l1 = down<std::uint16_t>(dLo1, std::size_t(T) * 256), l2 = down<std::uint16_t>(dLo2, std::size_t(T) * 256);
+        auto i1 = down<float>(dI1, T * 4), i2 = down<float>(dI2, T * 4);
+        std::vector<float> l1f(l1.size()), l2f(l2.size());
+        for (std::size_t i = 0; i < l1.size(); ++i) { l1f[i] = h2f(l1[i]); l2f[i] = h2f(l2[i]); }
+        const double el = rms_rel_f(l2f.data(), l1f.data(), l1f.size()), ei = rms_rel_f(i2.data(), i1.data(), i1.size());
+        std::printf("  split-K hc down + hc_lo vs plain: lo %.3e inj %.3e\n", el, ei);
+        CHECK(el < 1e-3);
+        CHECK(ei < 2e-4);
+        if (perf) {
+            timeit("down GEMM q8_0 64-row tiles", 8, ref);
+            timeit("down GEMM q8_0 split-K x4", 8, skn);
+        }
+    }
+}
+
+// M6.3 micro benchmark (MAAVO_PF_PERF=1): grouped expert GEMMs at T = 2048 with a skewed synthetic routing (IQ4_XS experts).
+MAAVO_TEST(prefill_perf_moe) {
+    if (!std::getenv("MAAVO_PF_PERF")) { std::printf("  skipped (MAAVO_PF_PERF not set)\n"); return; }
+    PfLauncher G("prefill_gemm"), O("prefill_ops");
+    const int T = 2048, NP = T * 8, NE = 256;
+    std::mt19937 g(31);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<double> pe(NE);
+    for (auto& p : pe) p = std::exp(0.9 * nd(g));
+    std::vector<int> ids(NP);
+    for (int t = 0; t < T; ++t) {
+        std::vector<double> w = pe;
+        for (int k = 0; k < 8; ++k) {   // 8 distinct experts, sampled without replacement by weight
+            std::discrete_distribution<int> d(w.begin(), w.end());
+            const int e = d(g);
+            ids[t * 8 + k] = e;
+            w[e] = 0.0;
+        }
+    }
+    std::vector<std::uint16_t> A16(std::size_t(T) * 2048);
+    for (auto& v : A16) v = f2h(nd(g));
+    auto dA = up(A16), dIds = up(ids);
+    const int maxTiles = NP / 128 + 256;
+    DeviceBuffer dCnt(256 * 4), dOff(257 * 4), dTE(maxTiles * 4), dTR(maxTiles * 4), dTC(maxTiles * 4), dNT(4), dPT(NP * 4), dSP(NP * 4);
+    std::vector<int> zero(256, 0);
+    dCnt.upload(zero.data(), 256 * 4);
+    O.launch("pf_sort_count", dim3((NP + 255) / 256), 256, nullptr, dIds.as<int>(), NP, dCnt.as<int>());
+    O.launch("pf_sort_prefix", dim3(1), 256, nullptr, dCnt.as<int>(), dOff.as<int>(), dTE.as<int>(), dTR.as<int>(), dTC.as<int>(), dNT.as<int>());
+    O.launch("pf_sort_scatter", dim3(256), 256, nullptr, dIds.as<int>(), NP, dOff.as<int>(), dPT.as<int>(), dSP.as<int>());
+    sync();
+    const int nt = down<int>(dNT, 1)[0];
+    std::printf("  routing: %d tiles for %d pairs\n", nt, NP);
+    std::vector<DeviceBuffer> dbufs;
+    std::vector<unsigned long long> eptr(256 * 3, 0);
+    dbufs.reserve(NE * 3);
+    for (int e = 0; e < NE; ++e) {
+        dbufs.push_back(up(rand_weights(WType::IQ4_XS, 512, 2048, 1000 + e, 0.03f)));
+        dbufs.push_back(up(rand_weights(WType::IQ4_XS, 512, 2048, 2000 + e, 0.03f)));
+        dbufs.push_back(up(rand_weights(WType::IQ4_XS, 2048, 512, 3000 + e, 0.1f)));
+        for (int k = 0; k < 3; ++k) eptr[e * 3 + k] = reinterpret_cast<unsigned long long>(dbufs[e * 3 + k].as<std::uint8_t>());
+    }
+    auto dEp = up(eptr);
+    DeviceBuffer dH(std::size_t(NP) * 512 * 2), dY(std::size_t(NP) * 2048 * 2);
+    hipEvent_t e0, e1;
+    MAAVO_HIP(hipEventCreate(&e0));
+    MAAVO_HIP(hipEventCreate(&e1));
+    for (int which = 0; which < 2; ++which) {
+        float best = 1e9f;
+        for (int rep = 0; rep < 20; ++rep) {
+            MAAVO_HIP(hipEventRecord(e0, nullptr));
+            if (which == 0)
+                G.launch("pf_moe_gu_iq4_xs", dim3(maxTiles, 8), 256, nullptr, dA.as<std::uint16_t>(), dPT.as<int>(), dTE.as<int>(), dTR.as<int>(), dTC.as<int>(), dNT.as<int>(), dEp.as<unsigned long long>(),
+                         dH.as<std::uint16_t>());
+            else
+                G.launch("pf_moe_dn_iq4_xs", dim3(maxTiles, 16), 256, nullptr, dH.as<std::uint16_t>(), dTE.as<int>(), dTR.as<int>(), dTC.as<int>(), dNT.as<int>(), dEp.as<unsigned long long>(), dY.as<std::uint16_t>(), 0, 2048);
+            MAAVO_HIP(hipEventRecord(e1, nullptr));
+            MAAVO_HIP(hipEventSynchronize(e1));
+            float ms = 0;
+            MAAVO_HIP(hipEventElapsedTime(&ms, e0, e1));
+            best = std::min(best, ms);
+        }
+        const double flop = (which == 0 ? 2.0 : 1.0) * 2.0 * NP * 2048.0 * 512.0;
+        std::printf("  %s: best of 20 = %.3f ms (%.1f TFLOP/s useful)\n", which == 0 ? "moe gate/up" : "moe down", best, flop / best / 1e9);
+    }
+}
+
+// M6.3: the logits of a prefill must not depend on how the prompt is cut into prefill() calls and chunks as long as every cut is at an even position (the attention kernels
+// evaluate token pairs (2k, 2k + 1) together), and a prefix-cache resume from the checkpoint of an odd-length run must equal one uninterrupted run (the M7.2 replay compares
+// that bit for bit). UD-IQ2_XXS, 340 tokens.
+MAAVO_TEST(prefill_split_identity) {
+    gputest::pool_close();
+    const std::string path = gputest::find_iq2_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
+    std::string err;
+    auto file = gguf::GgufFile::open(path, err);
+    CHECK(file != nullptr);
+    const int N = 340;
+    std::vector<std::int32_t> ids(N);
+    std::mt19937 g(11);
+    for (auto& v : ids) v = std::int32_t(1000 + g() % 20000);
+    // mode 0: one call; 1: calls of split and N - split; 2: a call of `split` tokens, prefix_restore, the rest (prefix cache on)
+    auto run = [&](int chunk, int mode, int split) {
+        engine::EngineOptions eo;
+        eo.verbose = false;
+        eo.exec = engine::ExecMode::Window;
+        eo.persistent_coop = true;
+        eo.kv_int8 = 0;
+        eo.max_ctx = 1024;
+        eo.prefill_chunk = chunk;
+        if (mode == 2) eo.prefix_cache_mib = 256;
+        auto e = gputest::open_engine(*file, eo, err);
+        CHECK(e != nullptr);
+        std::vector<float> out;
+        if (!e) return out;
+        engine::Engine::PrefillLogits w;
+        w.lo = N - 1;
+        w.hi = N;
+        w.fn = [&](int, const float* l) { out.assign(l, l + e->config().n_vocab); };
+        if (mode == 0) {
+            CHECK(e->prefill(ids.data(), N, nullptr, &w) == N);
+        } else if (mode == 1) {
+            CHECK(e->prefill(ids.data(), split) == split);
+            CHECK(e->prefill(ids.data() + split, N - split, nullptr, &w) == N - split);
+        } else {
+            CHECK(e->prefill(ids.data(), split) == split);
+            const int kept = e->prefix_restore(ids.data(), N);
+            std::printf("  prefix_restore kept %d of %d\n", kept, split);
+            CHECK(kept == (split & ~1));
+            CHECK(e->prefill(ids.data() + kept, N - kept, nullptr, &w) == N - kept);
+        }
+        return out;
+    };
+    const auto a = run(2048, 0, 0), b = run(2048, 1, 138), c = run(64, 0, 0), d = run(2048, 2, 201);
+    CHECK(!a.empty() && a.size() == b.size() && a.size() == c.size() && a.size() == d.size());
+    std::size_t db = 0, dc = 0, dd = 0;
+    for (std::size_t i = 0; i < a.size() && i < b.size() && i < c.size() && i < d.size(); ++i) {
+        db += std::memcmp(&a[i], &b[i], 4) != 0;
+        dc += std::memcmp(&a[i], &c[i], 4) != 0;
+        dd += std::memcmp(&a[i], &d[i], 4) != 0;
+    }
+    std::printf("  logits differing from the single call: split 138 + 202 %zu, chunks of 64 %zu, odd run of 201 + prefix resume %zu (of %zu)\n", db, dc, dd, a.size());
+    CHECK(db == 0);
+    CHECK(dc == 0);
+    CHECK(dd == 0);
 }

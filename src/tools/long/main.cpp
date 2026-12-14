@@ -790,11 +790,11 @@ int run_quick(Ctx& c) {
         std::int32_t first = -1;
         {
             const double t0 = now_s();
-            e.prefill(prompt.data(), Ld - 1, nullptr);   // checkpoint at Ld - 1
-            e.prefill(prompt.data() + Ld - 1, 1, &first);
+            e.prefill(prompt.data(), Ld - 2, nullptr);   // checkpoint at Ld - 2 (even: M6.3, the paired attention kernels need resumes at even positions)
+            e.prefill(prompt.data() + Ld - 2, 2, &first);
             dpre_ms = (now_s() - t0) * 1000.0;
         }
-        std::printf("  prefill L=%d: %.1f ms (%.1f tok/s, two calls: %d + 1 tokens, checkpoint at %d)\n", Ld, dpre_ms, Ld / (dpre_ms / 1000.0), Ld - 1, Ld - 1);
+        std::printf("  prefill L=%d: %.1f ms (%.1f tok/s, two calls: %d + 2 tokens, checkpoint at %d)\n", Ld, dpre_ms, Ld / (dpre_ms / 1000.0), Ld - 2, Ld - 2);
         std::vector<std::int32_t> plain_ref;
         bool first_run = true;
         for (int mode = 0; mode < 2; ++mode) {
@@ -802,7 +802,7 @@ int run_quick(Ctx& c) {
                 std::int32_t am = first;
                 if (!first_run) {
                     const int kept = e.prefix_restore(prompt.data(), Ld);
-                    if (kept != Ld - 1) { std::fprintf(stderr, "quick: prefix_restore kept %d of %d (expected %d)\n", kept, Ld, Ld - 1); return 1; }
+                    if (kept != Ld - 2) { std::fprintf(stderr, "quick: prefix_restore kept %d of %d (expected %d)\n", kept, Ld, Ld - 2); return 1; }
                     e.prefill(prompt.data() + kept, Ld - kept, &am);
                     if (am != first) { d_exact = false; std::printf("  depth restore: first token %d != %d\n", am, first); }
                 }
