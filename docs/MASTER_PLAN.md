@@ -775,3 +775,12 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - **New hazard:** KV beyond `kv_pos` is mapped, aliasing live expert slots, so a stray KV access corrupts silently instead of faulting. A cheap debug guard is still to do.
   - **Not tested:** the capacity-limited path, needles, server, forced int8 at small ctx.
   - **Next:** commit the backlog per area, run the combined headless benchmark (run2), then M7.5 (test speed).
+- **2026-12-14:** headless run2 on the combined tree (build_m74c = M7.3 v16 + M7.4c; `bench/results/headless/run2/`).
+  - **Short decode, 12 prompts, all exact:**
+    - ctx 4096: plain 101.16, spec 132.45 (run1: 101.72 / 136.08);
+    - ctx 131344: plain 101.13, spec 128.98.
+  - **Prefill 4K / 32K:** 2,769.8 / 2,621.9. The 16K median of 2,291.6 is skewed by one 13.4 s run; min 2,622.3. Swap peaked at 11.7 GB during the run because of other load on the host, so treat prefill here as noisy.
+  - **Depth, ctx 131344 (int8-auto / F16):**
+    - 4K: plain 98.49 / 95.90, spec 118.16 / 117.78;
+    - 32K: plain 94.68 / 94.61, spec 113.90 / 117.15 (run1: 84.0 / 83.1 and 105.9 / 107.8).
+  - **Result:** depth decode improved about 10 tok/s plain at 32K. The 120 spec target at 32K is still not met (best: F16 117.15). Short spec is −2.7%, M7.3 open item 5.
