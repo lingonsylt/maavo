@@ -6,3 +6,16 @@ bench/results/*
 !bench/results/README.md
 *.obj
 build-native/
+
+# reference builds (llama.cpp copy, build outputs, logs)
+/ref/
+build_gpu/
+build_m51/
+build_m*/
+bench/spikes/m3.9/build/
+
+# build logs and caches
+/build_m*.log
+/build_m*.cfg.log
+__pycache__/
+bench/spikes/*/build/
