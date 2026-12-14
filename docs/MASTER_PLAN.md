@@ -784,3 +784,15 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     - 4K: plain 98.49 / 95.90, spec 118.16 / 117.78;
     - 32K: plain 94.68 / 94.61, spec 113.90 / 117.15 (run1: 84.0 / 83.1 and 105.9 / 107.8).
   - **Result:** depth decode improved about 10 tok/s plain at 32K. The 120 spec target at 32K is still not met (best: F16 117.15). Short spec is −2.7%, M7.3 open item 5.
+- **2026-12-14:** M7.5 done and accepted (`docs/reports/task_m7.5_report.md`, commit 5de51cd).
+  - **Engine open:** 90–108 s → 16–31 s. `hipHostMalloc` of the pinned store was the cost; fixed by pinning first and dropping competing page-cache pages.
+  - **Tests:** pooled test engines. Full ctest 817 s (was 21–29 min); `ctest -L quick` 112.7 s.
+  - **Quick bench:** `scripts/bench/quick.sh` takes about 2 min. Its 32K spec number is noisy (102.3 vs 115.7 in two runs).
+  - **State files:** `--save-state/--load-state` are exact.
+  - **Coverage reduced:** specsmp n 1000 → 500, MTP vocab 8192 in that test. Follow-up: the full tier should test the production vocab 32768.
+  - **Open:** sharing the pinned store between live engines hung in amdgpu_amdkfd_gpuvm_map_memory_to_gpu, so it is off (opt-in `MAAVO_STORE_SHARE`). Not pursued.
+  - **Iteration workflow from now on:** `ctest -L quick` plus `quick.sh` while iterating; full ctest plus `headless_full.sh` once per accepted milestone.
+  - **\[DECISION\]** M7.6: verify-kernel register pressure. Static VGPR spills are n1 55, n2 249, n3 236, n4 159 (75–87 before split-K).
+    - (a) Host-selected N≥2 variants without split-K code when every token in the window is below M73_THR, which recovers the −2.7% short spec.
+    - (b) Attribute and cut the 218–249 spills of n2/n3, present since before M7.3: live state across the layer loop, per-phase register peaks.
+    - Measured with quick.sh, exact.
