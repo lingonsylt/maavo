@@ -796,3 +796,19 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     - (a) Host-selected N≥2 variants without split-K code when every token in the window is below M73_THR, which recovers the −2.7% short spec.
     - (b) Attribute and cut the 218–249 spills of n2/n3, present since before M7.3: live state across the layer loop, per-phase register peaks.
     - Measured with quick.sh, exact.
+- **2026-12-14:** M7.6 accepted, part (a) only (commit 4174efb).
+  - **Headless run3** (build_m76, `bench/results/headless/run3/`, swap peak 4.5 GB):
+    - ctx 4096: plain 102.22, spec 134.19 (2.302 tokens/round), all 12 exact;
+    - ctx 131344: plain 102.41, spec 131.60;
+    - prefill 4K / 16K / 32K: 2,768.0 / 2,661.7 / 2,617.8;
+    - depth 32K, int8 / F16: plain 94.34 / 94.04, spec 111.84 / 116.92.
+  - **Short spec is +1.3% vs run2** but still below run1's 136.08. Adaptive spec has ±2–3% run-to-run acceptance variance, so this is within noise.
+  - **Part (b):** cutting the n2/n3 spills (index arithmetic hoisted out of the layer loop) made it slower, 6–9% at N=3, cause unknown (I-cache?). Shelved.
+  - **\[DECISION\]** Next: M6.3 prefill to ≥3,100 tok/s at 16K and 32K. M6.2's breakdown at 16K (6,152 ms, needs 5,285):
+    - MoE gate/up + down 1,419 ms at about 23 TFLOP/s, against 42 for the dense GEMMs;
+    - QSA attention 786 ms, bandwidth-bound on logical K/V traffic with no reuse across the queries of a chunk;
+    - GDN scan 773 ms;
+    - hc phases 1,004 ms, including the `pf_hc_norm` regression of about 40 ms;
+    - GDN input GEMM 652 ms.
+
+    Levers: MoE grouped-GEMM efficiency, K/V block reuse in QSA prefill attention (tile by selected block, flash-style), revert or retune pf_hc_norm. Gate: the KL parity gate on the batched path.
