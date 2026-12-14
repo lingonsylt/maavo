@@ -412,7 +412,7 @@ __device__ __forceinline__ void gemv_wg2(const uint8_t* const (&wbase)[NMAT], si
                                          const Remap& rm = Remap(), int rg_force = -1, unsigned tmask = 0xFu) {
     using V = V2<T>;
     constexpr int NA = NMAT * RPW * N;
-    const int lane = threadIdx.x & 31, wave = (threadIdx.x >> 5);
+    const int lane = M76_TG & 31, wave = (M76_TG >> 5);
     const int rg = rg_force >= 0 ? rg_force : wave;
     const int lr = lane & ((1 << lrow_log2) - 1), rs = lane >> lrow_log2;
     const int RS = 32 >> lrow_log2;
@@ -535,7 +535,7 @@ __device__ __forceinline__ void gemv_pipe(const TF& tf, int t_first, int t_end, 
     using Ep = decltype(tf.make_ep(0));
     constexpr int NR = RPW * NMAT;
     constexpr int NA = NR * N;
-    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int lane = M76_TG & 31, wave = M76_TG >> 5;
     const int lr = lane & ((1 << ll) - 1), rs = lane >> ll;
     const int RS = 32 >> ll;
     const int bslot = lr / T::LPB, sub = lr % T::LPB;
@@ -654,7 +654,7 @@ __device__ __forceinline__ void gemv_pipe_d(const TF& tf, int t_first, int t_end
     constexpr int NR = RPW * NMAT;
     constexpr int NA = NR * N;
     static_assert(DEP >= 2, "ring depth");
-    const int lane = threadIdx.x & 31, wave = (threadIdx.x >> 5);
+    const int lane = M76_TG & 31, wave = (M76_TG >> 5);
     const int lr = lane & ((1 << ll) - 1), rs = lane >> ll;
     const int RS = 32 >> ll;
     const int bslot = lr / T::LPB, sub = lr % T::LPB;

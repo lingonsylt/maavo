@@ -201,6 +201,7 @@ struct Engine::Impl {
     // ---- window kernel (M3.4) -------------------------------------------------------------------
     std::unique_ptr<gpu::Module> wmod;
     hipFunction_t wfn[4] = {nullptr, nullptr, nullptr, nullptr};   // decode_window_n1 / n2 / n3 / n4
+    hipFunction_t wfn_ns[4] = {nullptr, nullptr, nullptr, nullptr};   // M7.6: decode_window_ns1 / ns2 / ns3 / ns4 (no split-K code)
     std::unique_ptr<gpu::Module> pbmod;                            // M3.8: phase_bench (loaded on first use)
     hipFunction_t pbfn[4] = {nullptr, nullptr, nullptr, nullptr};
     DeviceBuffer pgw_dev;
@@ -1687,6 +1688,12 @@ void Engine::Impl::setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::
     wfn[1] = wmod->function("decode_window_n2");
     wfn[2] = wmod->function("decode_window_n3");
     wfn[3] = wmod->function("decode_window_n4");
+    if (!std::getenv("MAAVO_NO_NS_KERNELS")) {   // M7.6 A/B switch: with it set every window runs the split-K kernels, as before
+        wfn_ns[0] = wmod->function("decode_window_ns1");
+        wfn_ns[1] = wmod->function("decode_window_ns2");
+        wfn_ns[2] = wmod->function("decode_window_ns3");
+        wfn_ns[3] = wmod->function("decode_window_ns4");
+    }
     int dev = 0, nmp = 0, coop = 0;
     MAAVO_HIP(hipGetDevice(&dev));
     MAAVO_HIP(hipDeviceGetAttribute(&nmp, hipDeviceAttributeMultiprocessorCount, dev));
@@ -1695,9 +1702,11 @@ void Engine::Impl::setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::
     pwgs = opt.persistent_wgs > 0 ? opt.persistent_wgs : 60;
     if (pwgs > kProfWg) throw std::runtime_error("unsupported: window kernel supports at most " + std::to_string(kProfWg) + " workgroups");
     int occ = 0;
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < 8; ++k) {   // the four split-K kernels and, when present, the four M7.6 variants without the split-K code
+        hipFunction_t f = k < 4 ? wfn[k] : wfn_ns[k - 4];
+        if (!f) continue;
         int o = 0;
-        MAAVO_HIP(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&o, wfn[k], 256, 0));
+        MAAVO_HIP(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&o, f, 256, 0));
         occ = k == 0 ? o : std::min(occ, o);
     }
     if (opt.persistent_coop && !coop) throw std::runtime_error("unavailable: --coop requested but the device reports no cooperative launch support");
@@ -2231,6 +2240,11 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     const PGlobalW* gp = reinterpret_cast<const PGlobalW*>(pgw_dev.data());
     void* argv[2] = {&gp, &tk};
     hipFunction_t fn = wfn[n - 1];   // 1..4 tokens: decode_window_n1 .. n4
+    if (wfn_ns[n - 1]) {   // M7.6: no token of the window reaches M73_THR cells -> the variant without the split-K code (same per-head path, same bits)
+        bool all_short = true;
+        for (int i = 0; i < n; ++i) all_short = all_short && qsa_ncell_max_pos(start_pos + i, static_cast<int>(pgw.idx_top_blocks)) < M73_THR;
+        if (all_short) fn = wfn_ns[n - 1];
+    }
     ExpertCache::PassGuard pg(cache.get());
     if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
     else MAAVO_HIP(hipModuleLaunchKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));

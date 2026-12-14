@@ -41,7 +41,7 @@ __device__ __forceinline__ QW quant_wave(float v) {
 #pragma unroll
     for (int m = 1; m <= 8; m <<= 1) s += xs(s, m);
     const float so = xs(s, 16);
-    const bool lo = (threadIdx.x & 31) < 16;
+    const bool lo = (M76_TG & 31) < 16;
     o.q0 = (int8_t)q;
     o.m0.d = d;
     o.m0.s0 = (int16_t)(int)(lo ? s : so);
@@ -67,7 +67,7 @@ __device__ __forceinline__ QW quant_wave(float v) {
 template <int N>
 __device__ __forceinline__ void quant_wave_n(const float (&v)[N], QW (&o)[N]) {
 #pragma clang fp contract(off)
-    const bool lo = (threadIdx.x & 31) < 16;
+    const bool lo = (M76_TG & 31) < 16;
     float amax[N], s[N], so[N], q[N], r[N], rmax[N], s2[N], so2[N];
 #pragma unroll
     for (int j = 0; j < N; ++j) amax[j] = fabsf(v[j]);
@@ -132,7 +132,7 @@ __device__ __forceinline__ void put_q(int8_t* xq, XMeta* xm, int cols, int elem,
     const int nb = cols >> 5;
     xq[elem] = q.q0;
     xq[cols + elem] = q.q1;
-    if ((threadIdx.x & 31) == 0) {
+    if ((M76_TG & 31) == 0) {
         xm[blk] = q.m0;
         xm[nb + blk] = q.m1;
     }

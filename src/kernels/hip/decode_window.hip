@@ -19,10 +19,13 @@
 #include "window_common.h"
 
 // ---------------------------------------------------------------------------------------------
-template <int NT>
+// SPLITK = false (M7.6): the variant without the split-K attention code. The host launches it only when every token of the window has fewer than
+// M73_THR cells, i.e. when the split-K kernels would run the per-head path for all tokens (and no barrier): the same qsa_attn_head calls, so the
+// same bits, with the register budget of the kernel before M7.3.
+template <int NT, bool SPLITK>
 __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PTokenW tk) {
-    const int t = threadIdx.x, wg = blockIdx.x, nwg = gridDim.x;
-    const int w = (t >> 5), lane = t & 31;
+    const int wg = blockIdx.x, nwg = gridDim.x;
+    int t = M76_T, w = (t >> 5), lane = t & 31;
     const int nl = G->n_layer;
     const int ntok = tk.ntok, pos0 = tk.pos0;
     Sync S;
@@ -58,6 +61,9 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
             else kind = W_A0F + (k - o - 3 - m);
             if ((kind == W_Q3 || kind == W_Q4) && ((pos0 + ntok) >> 2) <= G->idx_top_blocks) continue;   // no token of the window needs the top-k selection
 
+#if M76_TID & 8
+            t = M76_T; w = t >> 5; lane = t & 31;   // M7.6: re-derived per phase (opaque), not one value live across the whole kernel
+#endif
             PfPlan pfp{nullptr, 0};
             if constexpr (M37_PFNEXT != 0) {
                 int nkind;
@@ -154,7 +160,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
                 break;
             }
             case W_Q5: {
-                if constexpr (M73_SPLIT_WIN != 0) {   // M7.3: split-K units + in-phase barrier + merge
+                if constexpr (M73_SPLIT_WIN != 0 && SPLITK) {   // M7.3: split-K units + in-phase barrier + merge
                     if (!qsa_attn_split<NT == 1>(G, *Ly, ntok, pos0, kq_scale, S)) return;
                 } else {
                 float* sc = reinterpret_cast<float*>(s_act);
@@ -345,7 +351,12 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
     }
 }
 
-extern "C" __global__ __launch_bounds__(256) void decode_window_n1(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<1>(G, tk); }
-extern "C" __global__ __launch_bounds__(256) void decode_window_n2(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<2>(G, tk); }
-extern "C" __global__ __launch_bounds__(256) void decode_window_n3(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<3>(G, tk); }
-extern "C" __global__ __launch_bounds__(256) void decode_window_n4(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<4>(G, tk); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_n1(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<1, true>(G, tk); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_n2(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<2, true>(G, tk); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_n3(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<3, true>(G, tk); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_n4(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<4, true>(G, tk); }
+// M7.6: variants without the split-K code (selected by the host when every token has fewer than M73_THR cells)
+extern "C" __global__ __launch_bounds__(256) void decode_window_ns1(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<1, false>(G, tk); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_ns2(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<2, false>(G, tk); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_ns3(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<3, false>(G, tk); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_ns4(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<4, false>(G, tk); }

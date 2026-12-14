@@ -19,3 +19,4 @@ bench/spikes/m3.9/build/
 /build_m*.cfg.log
 __pycache__/
 bench/spikes/*/build/
+/tmp/

@@ -4,6 +4,10 @@
 #pragma once
 #include "persistent_params.h"
 
+#ifndef M73_THR
+#define M73_THR 256      // tokens with fewer cells use the per-head path (qsa_attn_head): its cost grows with the cells, split-K has a fixed floor
+#endif                   // (extra barrier + merge), so short contexts were slower. A function of the token's own position only (window invariance)
+
 namespace maavo_pk {
 
 constexpr int kWMax = 4;      // tokens per pass (scratch capacity)
@@ -21,6 +25,11 @@ constexpr int kAttnMaxUnits = 256;        // M7.3: split-K attention units per p
 constexpr int kAttnMlFloats = kAttnMaxUnits * 16;
 constexpr int kAttnPartFloats = kAttnMlFloats + kAttnMaxUnits * 2048;
 constexpr int kAttnDbgFloats = 64;   // M7.3 debug record after the partials (written only by -DM73_DBGREC=1 builds, read by MAAVO_M73_DBG=1)
+// M7.6: cells of a token at position pos, as the kernel's qsa_ncell_max computes them (a function of the position only; host and device must agree)
+constexpr int qsa_ncell_max_pos(int pos, int idx_top_blocks) {
+    const int nv = (pos + 1) >> 2;
+    return (nv < idx_top_blocks ? nv : idx_top_blocks) * 4 + (pos + 1 - nv * 4);
+}
 constexpr int kLogLayers = 41;            // M4.1: routing log capacity per token: block index 0..40 (window kernel: [token][block][8]; MTP kernel: [step][8], steps <= 12)
 
 struct PGlobalW {

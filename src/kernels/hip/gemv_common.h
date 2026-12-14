@@ -25,6 +25,7 @@
 #include <hip/hip_runtime.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "tid.h"
 
 #include "core/quant/blocks.h"
 
@@ -701,7 +702,7 @@ __device__ __forceinline__ void gemv_wg(const uint8_t* const (&wbase)[NMAT], siz
     static_assert(kWaves % KS == 0, "KS");
     constexpr int RG = kWaves / KS;
     constexpr int NA = NMAT * RPW * N;
-    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int lane = M76_TG & 31, wave = M76_TG >> 5;
     const int rg = rg_force >= 0 ? rg_force : wave / KS, ks = wave % KS;
     const int lr = lane & ((1 << lrow_log2) - 1), rs = lane >> lrow_log2;
     const int RS = 32 >> lrow_log2;
@@ -803,7 +804,7 @@ __device__ __forceinline__ void gemv_wg(const uint8_t* const (&wbase)[NMAT], siz
         }
         __syncthreads();
         const int V = RS * NA;
-        for (int t = threadIdx.x; t < RG * V; t += blockDim.x) {
+        for (int t = M76_TG; t < RG * V; t += blockDim.x) {
             const int g = t / V, v = t % V;
             const int a = v / RS, s = v % RS;
             float sum = 0.f;

@@ -115,7 +115,7 @@ __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x));
 // block sum over the 256 threads, fixed order (identical to ops.hip block_sum); result on all threads.
 __device__ __forceinline__ float block_sum(float v, float* sh) {
     for (int m = 16; m > 0; m >>= 1) v += xs(v, m);
-    const int w = (threadIdx.x >> 5), l = threadIdx.x & 31;
+    const int w = (M76_T >> 5), l = M76_T & 31;
     __syncthreads();
     if (l == 0) sh[w] = v;
     __syncthreads();
@@ -144,7 +144,7 @@ __device__ __forceinline__ bool gsync_old(Sync& S) {
     __syncthreads();
     ++S.target;
     ++S.barriers;
-    if (threadIdx.x == 0) {
+    if (M76_T == 0) {
         int ok = 1;
         const unsigned old = __hip_atomic_fetch_add(&S.c->count, 1u, __ATOMIC_RELAXED, AGENT);
         if (old == S.G - 1) {
@@ -201,8 +201,8 @@ __device__ __forceinline__ bool gsync_new(Sync& S) {
     wg_barrier();
     ++S.barriers;
     S.target += S.G;   // monotonic arrival count that releases this barrier
-    if (__builtin_amdgcn_readfirstlane(threadIdx.x >> 5) == 0) {   // wave 0 (wave-uniform branch, stated explicitly: the scalar loads below need uniform operands)
-        if ((threadIdx.x & 31) == 0) __hip_atomic_fetch_add(&S.c->count, 1u, __ATOMIC_RELAXED, AGENT);
+    if (__builtin_amdgcn_readfirstlane(M76_T >> 5) == 0) {   // wave 0 (wave-uniform branch, stated explicitly: the scalar loads below need uniform operands)
+        if ((M76_T & 31) == 0) __hip_atomic_fetch_add(&S.c->count, 1u, __ATOMIC_RELAXED, AGENT);
         int ok = 1;
         if (sload_glc(&S.c->count) < S.target) {
             unsigned spins = 0;
@@ -210,14 +210,14 @@ __device__ __forceinline__ bool gsync_new(Sync& S) {
             while (sload_glc(&S.c->count) < S.target) {
                 if (((++spins) & 63u) == 0) {
                     if (sload_glc(&S.c->abort) || wall_clock64() - t0 > M37_BAR_TIMEOUT) {
-                        if ((threadIdx.x & 31) == 0) __hip_atomic_store(&S.c->abort, 1u, __ATOMIC_RELAXED, SYSTEM);
+                        if ((M76_T & 31) == 0) __hip_atomic_store(&S.c->abort, 1u, __ATOMIC_RELAXED, SYSTEM);
                         ok = 0;
                         break;
                     }
                 }
             }
         }
-        if ((threadIdx.x & 31) == 0) s_ok = ok;
+        if ((M76_T & 31) == 0) s_ok = ok;
     }
     wait_lds_stores();
     wg_barrier();
@@ -276,7 +276,7 @@ __device__ __forceinline__ void pf_flood(unsigned (&v)[NP], int nseg, int seg_li
     const int total = nseg * seg_lines;
 #pragma unroll
     for (int k = 0; k < NP; ++k) {
-        int f = (int)threadIdx.x + k * 256;
+        int f = (int)M76_T + k * 256;
         f = f < total ? f : total - 1;
         if (total <= 0) f = 0;
         const int sg = f / seg_lines, i = f - sg * seg_lines;
@@ -380,8 +380,8 @@ __device__ __forceinline__ bool x_fits(int cols, int nvt) { return xq_bytes(cols
 __device__ __forceinline__ void stage_x(const int8_t* xq, const XMeta* xm, int cols, int nvt) {
     const size_t qb = (size_t)nvt * cols, mb = (size_t)nvt * (cols / 32) * 8, moff = xq_bytes(cols, nvt);
     __syncthreads();
-    for (size_t i = (size_t)threadIdx.x * 16; i < qb; i += 256 * 16) *reinterpret_cast<u32x4a*>(s_x + i) = ldx16(reinterpret_cast<const char*>(xq) + i);
-    for (size_t i = (size_t)threadIdx.x * 8; i < mb; i += 256 * 8) *reinterpret_cast<u32x2a*>(s_x + moff + i) = ldx8(reinterpret_cast<const char*>(xm) + i);
+    for (size_t i = (size_t)M76_T * 16; i < qb; i += 256 * 16) *reinterpret_cast<u32x4a*>(s_x + i) = ldx16(reinterpret_cast<const char*>(xq) + i);
+    for (size_t i = (size_t)M76_T * 8; i < mb; i += 256 * 8) *reinterpret_cast<u32x2a*>(s_x + moff + i) = ldx8(reinterpret_cast<const char*>(xm) + i);
     __syncthreads();
 }
 
@@ -417,7 +417,7 @@ __device__ __forceinline__ void tiles_ep(const PLin L, const int8_t* xq, const X
     }
     {
         // waves >= trows have no row in a balanced tile (wave-uniform: no barrier inside the loop)
-        const int wv = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
+        const int wv = __builtin_amdgcn_readfirstlane((int)(M76_T >> 5));
         if (trows == 0 || wv < trows)
             for (int t = first_local; t < end_local; t += step)
                 WGEMV(P, NT, RPW, 1, (wb, rb, xq, xm, L.cols, ntok, L.rows, ll, 2, t * rpt, nullptr, ep));
@@ -446,8 +446,8 @@ template <int NT>
 __device__ __forceinline__ void tile_f32(const JobW& jb, int ntok, int tile) {
     const PLin& L = *jb.L;
     const int tr = jb.trows > 0 ? jb.trows : 8;
-    const int row = tile * tr + ((threadIdx.x >> 5)), lane = threadIdx.x & 31;
-    if (row < L.rows && (int)(threadIdx.x >> 5) < tr) {
+    const int row = tile * tr + ((M76_T >> 5)), lane = M76_T & 31;
+    if (row < L.rows && (int)(M76_T >> 5) < tr) {
         const float* wr = (const float*)L.w + (size_t)(M38_ALIAS ? (row & 7) : row) * L.cols;
         float acc[NT];
 #pragma unroll
@@ -475,8 +475,8 @@ template <int NT>
 __device__ __forceinline__ void tile_bf16(const JobW& jb, int ntok, int tile) {
     const PLin& L = *jb.L;
     const int tr = jb.trows > 0 ? jb.trows : 8;
-    const int row = tile * tr + ((threadIdx.x >> 5)), lane = threadIdx.x & 31;
-    if (row < L.rows && (int)(threadIdx.x >> 5) < tr) {
+    const int row = tile * tr + ((M76_T >> 5)), lane = M76_T & 31;
+    if (row < L.rows && (int)(M76_T >> 5) < tr) {
         const uint16_t* wr = (const uint16_t*)L.w + (size_t)(M38_ALIAS ? (row & 7) : row) * L.cols;
         float acc[NT];
 #pragma unroll
@@ -664,7 +664,7 @@ __shared__ int s_dyn;
 #define M37_STAMP 0   // diagnostic: in-kernel stamps of WG 0 (1 = MoE gate/up phase, 2 = MoE down phase), printed by --prof with --bench-window (last stamped layer)
 #endif
 __shared__ unsigned long long* s_stp;
-#define ST(i) do { if (M37_STAMP && s_stp && threadIdx.x == 0) s_stp[i] = wall_clock64(); } while (0)
+#define ST(i) do { if (M37_STAMP && s_stp && M76_T == 0) s_stp[i] = wall_clock64(); } while (0)
 template <int NT, int RPW, class Ep>
 __device__ __forceinline__ void job_tiles_dyn(const PLin& L, const JobW& jb, int ntok, const Ep& ep, int total_tiles) {
     const int nvt = 2 * ntok;
@@ -672,7 +672,7 @@ __device__ __forceinline__ void job_tiles_dyn(const PLin& L, const JobW& jb, int
     if (stage) stage_x(jb.xq, jb.xm, L.cols, nvt);
     for (;;) {
         __syncthreads();   // everyone is done with the previous chunk (and has read s_dyn)
-        if (threadIdx.x == 0) s_dyn = (int)__hip_atomic_fetch_add(jb.dyn, (unsigned)M36_HEAD_CHUNK, __ATOMIC_RELAXED, AGENT);
+        if (M76_T == 0) s_dyn = (int)__hip_atomic_fetch_add(jb.dyn, (unsigned)M36_HEAD_CHUNK, __ATOMIC_RELAXED, AGENT);
         __syncthreads();
         const int base = s_dyn;
         if (base >= total_tiles) break;
@@ -745,7 +745,7 @@ __device__ __forceinline__ void run_jobs_t(const PGlobalW* G, const PLayer* Ly, 
     const int nj = n_jobs(kind);
     if constexpr ((M39_WMMA & 2) && NT >= M39_MINN_DENSE) {
         if ((int)blockIdx.x >= wg0) {
-            const int slot = ((int)(threadIdx.x >> 5)) * nw + ((int)blockIdx.x - wg0);
+            const int slot = ((int)(M76_T >> 5)) * nw + ((int)blockIdx.x - wg0);
 #pragma unroll
             for (int q = 0; q < kMaxJobs; ++q) {
                 if (q < nj) {
@@ -821,7 +821,7 @@ __device__ __forceinline__ void prefetch_lin(const PLin& L, int part, int nparts
     const size_t lo = lines * (size_t)part / (size_t)nparts, hi = lines * (size_t)(part + 1) / (size_t)nparts;
     unsigned acc = 0;
 #pragma unroll 4
-    for (size_t i = lo + threadIdx.x; i < hi; i += 256) acc += *reinterpret_cast<const volatile unsigned*>(b + i * 128);
+    for (size_t i = lo + M76_T; i < hi; i += 256) acc += *reinterpret_cast<const volatile unsigned*>(b + i * 128);
     asm volatile("" : : "v"(acc));
 }
 
@@ -887,7 +887,7 @@ template <int NP>
 __device__ __forceinline__ void pf_touch(const PfPlan& pl, unsigned (&v)[NP]) {
 #pragma unroll
     for (int i = 0; i < NP; ++i) {
-        int f = (int)threadIdx.x + i * 256;
+        int f = (int)M76_T + i * 256;
         f = f < pl.lines ? f : pl.lines - 1;
         v[i] = pl.lines > 0 ? ld_touch(reinterpret_cast<uintptr_t>(pl.base + (size_t)f * 128)) : 0u;
     }
@@ -898,7 +898,7 @@ __device__ __forceinline__ void pf_touch(const PfPlan& pl, unsigned (&v)[NP]) {
 // Loads stream s of token n of the residual (this thread: elements t + 256 m, m < 8) and applies the pending update of the previous
 // half layer: 1 = hc_combine with the mixer output, 2 = moe_finish with the routed + shared expert output (shared gate sg).
 __device__ __forceinline__ void load_stream(const PGlobalW* G, int pend, int n, const float* Hsrc, int s, float (&h)[8]) {
-    const int t = threadIdx.x;
+    const int t = M76_T;
     if (pend == 0) {
 #pragma unroll
         for (int m = 0; m < 8; ++m) h[m] = Hsrc[s * kE + t + 256 * m];
@@ -927,7 +927,7 @@ __device__ __forceinline__ void load_stream(const PGlobalW* G, int pend, int n, 
 // A0: one (token n, stream s) per workgroup: apply the pending update, RMSNorm scale, write the updated stream to the other
 // residual buffer, quantize the normalized stream (two-term int8) into xq_h / xm_h.
 __device__ __forceinline__ void a0_unit(const PGlobalW* G, const PHc& hc, int hidx, int pend, int cur, int n, int s) {
-    const int t = threadIdx.x, w = (t >> 5);
+    const int t = M76_T, w = (t >> 5);
     const float* Hsrc = G->Hb + ((size_t)cur * kWMax + n) * kHD;
     float hn[8];
     load_stream(G, pend, n, Hsrc, s, hn);
@@ -970,9 +970,9 @@ __device__ __forceinline__ void up_tile(const PLin& L, int i0, const int8_t* xq,
 }
 template <int NT>
 __device__ __forceinline__ void a2_phase(const PGlobalW* G, const PHc& hc, int hidx, int cur, int ntok, unsigned long long* stp) {
-    const int t = threadIdx.x, w = (t >> 5), lane = t & 31, nwg = gridDim.x, wg = blockIdx.x;
+    const int t = M76_T, w = (t >> 5), lane = t & 31, nwg = gridDim.x, wg = blockIdx.x;
     if (wg >= 64) return;
-#define A2STAMP(i) do { if (stp && threadIdx.x == 0) stp[i] = wall_clock64(); } while (0)
+#define A2STAMP(i) do { if (stp && M76_T == 0) stp[i] = wall_clock64(); } while (0)
     A2STAMP(0);
     // lo = silu(z / 4) of the 256 low-rank entries of every token, quantized (8 blocks of 32: one per wave)
     int8_t* lq = reinterpret_cast<int8_t*>(s_act);                       // [NT][2][256]
@@ -1021,7 +1021,7 @@ __device__ __forceinline__ void a2_phase(const PGlobalW* G, const PHc& hc, int h
 // sums. The state row is read from the snapshot slot of position p - 1 and written to the slot of p.
 __device__ __forceinline__ void gdn_head(const PGlobalW* G, const PLayer& Ly, int j, int n, int pos0, float* qs, float* ks, float* sh) {
     constexpr int D = 128;
-    const int t = threadIdx.x, c = t & 127, kh = j & 15;
+    const int t = M76_T, c = t & 127, kh = j & 15;
     const bool act = t < 128;
     const float* ba = G->ba + (size_t)n * 64;
     const float beta = sigm(ba[j]);
@@ -1091,7 +1091,7 @@ __device__ __forceinline__ void block_sum_multi(float (&v)[M], float* sh) {
 #pragma unroll
     for (int m = 0; m < M; ++m)
         for (int mm = 16; mm > 0; mm >>= 1) v[m] += xs(v[m], mm);
-    const int w = (threadIdx.x >> 5), l = threadIdx.x & 31;
+    const int w = (M76_T >> 5), l = M76_T & 31;
     __syncthreads();
     if (l == 0) {
 #pragma unroll
@@ -1121,9 +1121,9 @@ __device__ __forceinline__ void block_sum_multi(float (&v)[M], float* sh) {
 template <int NT>
 __device__ GDN_FN void gdn_head_win(const PGlobalW* G, const PLayer& Ly, int j, int ntok, int pos0, float* ls, float* sh, unsigned long long* stp) {
     constexpr int D = 128;
-#define GSTAMP(i) do { if (stp && threadIdx.x == 0) stp[i] = wall_clock64(); } while (0)
+#define GSTAMP(i) do { if (stp && M76_T == 0) stp[i] = wall_clock64(); } while (0)
     GSTAMP(0);
-    const int t = threadIdx.x, c = t & 127, kh = j & 15;
+    const int t = M76_T, c = t & 127, kh = j & 15;
     const bool act = t < 128;
     float4 S4[D / 4];
     if (act) {
@@ -1230,7 +1230,7 @@ __device__ __forceinline__ float rms_block(float v, float w, int n, float eps, f
     return v * (1.0f / sqrtf(sq / (float)n + eps)) * w;
 }
 __device__ __forceinline__ void rope_lds(float* xs_, int n_rot, int pos, float theta_scale) {
-    const int t = threadIdx.x;
+    const int t = M76_T;
     if (t < n_rot / 2) {
         float theta = (float)pos;
         for (int k = 0; k < t; ++k) theta *= theta_scale;
@@ -1242,7 +1242,7 @@ __device__ __forceinline__ void rope_lds(float* xs_, int n_rot, int pos, float t
 }
 // task b of 24 of token n (position pos0 + n): 0..15 q heads, 16..17 kv groups, 18..21 indexer q heads, 22 raw indexer key, 23 pooled key (when due)
 __device__ __forceinline__ void qsa_prep_task(const PGlobalW* G, const PLayer& Ly, int b, int n, int pos0, float* xs_, float* sh) {
-    const int t = threadIdx.x;
+    const int t = M76_T;
     const int pos = pos0 + n;
     const float eps = G->rms_eps, ts = G->theta_scale;
     const int n_rot = G->n_rot;
@@ -1319,7 +1319,7 @@ __device__ __forceinline__ unsigned fkey(float f) {
 }
 __device__ __forceinline__ int block_sum_i(int v, int* sh) {
     for (int m = 16; m > 0; m >>= 1) v += xs(v, m);
-    const int w = (threadIdx.x >> 5), l = threadIdx.x & 31;
+    const int w = (M76_T >> 5), l = M76_T & 31;
     __syncthreads();
     if (l == 0) sh[w] = v;
     __syncthreads();
@@ -1328,7 +1328,7 @@ __device__ __forceinline__ int block_sum_i(int v, int* sh) {
     return r;
 }
 __device__ __forceinline__ int scan_incl256(int* s, int v) {
-    const int t = threadIdx.x;
+    const int t = M76_T;
     __syncthreads();
     s[t] = v;
     __syncthreads();
@@ -1345,7 +1345,7 @@ __device__ __forceinline__ int scan_incl256(int* s, int v) {
 // three histogram passes (11 + 11 + 10 bits, LDS atomics) find the threshold key, then the selected indices are written in ascending order. The selection is bit-identical
 // to the previous implementation (threshold = the `top`-th largest key, the first `ties_needed` equal keys by index). LDS: s_a needs 2048 + 256 + 64 ints.
 __device__ __forceinline__ void qsa_topk_wg(const float* scores, int nv, int top, int* sel, int* nsel, int* s_a, int* ish) {
-    const int t = threadIdx.x, w = t >> 5, l = t & 31;
+    const int t = M76_T, w = t >> 5, l = t & 31;
     int* hist = s_a;                 // 2048 bins
     int* scan = s_a + 2048;          // 256
     int* wc = s_a + 2304;            // 2 x 2 x 8 wave counts (double buffered)
@@ -1423,9 +1423,9 @@ __device__ __forceinline__ void qsa_topk_wg(const float* scores, int nv, int top
 }
 // scores of 8 pooled blocks of token n per workgroup tile (one wave per block)
 __device__ __forceinline__ void qsa_score_tile(const PGlobalW* G, const PLayer& Ly, int n, int tile, int nv, float* qv) {
-    for (int i = threadIdx.x; i < 512; i += 256) qv[i] = G->IQn[(size_t)n * 512 + i];
+    for (int i = M76_T; i < 512; i += 256) qv[i] = G->IQn[(size_t)n * 512 + i];
     __syncthreads();
-    const int b = tile * 8 + ((threadIdx.x >> 5)), lane = threadIdx.x & 31;
+    const int b = tile * 8 + ((M76_T >> 5)), lane = M76_T & 31;
     if (b < nv) {
         const f16* kp = reinterpret_cast<const f16*>(Ly.pooled) + (size_t)b * 128 + lane * 4;
         const float k0 = (float)kp[0], k1 = (float)kp[1], k2 = (float)kp[2], k3 = (float)kp[3];
@@ -1444,8 +1444,8 @@ __device__ __forceinline__ void qsa_score_tile(const PGlobalW* G, const PLayer& 
 // M7.1: the same scores for all blocks 0..nv-1 of token n, no barriers inside: the query (512 floats) is already in LDS (qv); every wave of the grid takes blocks gw, gw + 8 * nwg, ...
 // Same arithmetic as qsa_score_tile (bit-identical scores). Four blocks per iteration keep their pooled-key loads in flight together.
 __device__ __forceinline__ void qsa_score_loop(const PGlobalW* G, const PLayer& Ly, int n, int nv, const float* qv) {
-    const int lane = threadIdx.x & 31;
-    const int gw = blockIdx.x * 8 + (threadIdx.x >> 5), nW = gridDim.x * 8;
+    const int lane = M76_T & 31;
+    const int gw = blockIdx.x * 8 + (M76_T >> 5), nW = gridDim.x * 8;
     const f16* pooled = reinterpret_cast<const f16*>(Ly.pooled);
     const float wgt = 1.0f / sqrtf(128.0f);
     float4 q4[4];
@@ -1488,7 +1488,7 @@ __device__ __forceinline__ void qsa_score_loop(const PGlobalW* G, const PLayer& 
 // M3.6: the cell list of the head (selected blocks x 4 + tail) is computed once into LDS (cl), so the score and value loops have no dependent global
 // load (sel -> K / V) per iteration and their independent K / V loads can be issued ahead; the arithmetic and its order are unchanged.
 __device__ __forceinline__ void qsa_attn_head(const PGlobalW* G, const PLayer& Ly, int h, int n, int pos, float kq_scale, float* sc, float* qh, int* cl, float* sh) {
-    const int g = h >> 3, t = threadIdx.x, w = (t >> 5), lane = t & 31;
+    const int g = h >> 3, t = M76_T, w = (t >> 5), lane = t & 31;
     const int nv = (pos + 1) >> 2;
     const int nb = (int)sload_glc(G->nsel + n);   // coherent: a plain uniform load may be served stale by the scalar cache (written by another workgroup in an earlier phase)
     const int ntail = pos + 1 - nv * 4;
@@ -1586,9 +1586,7 @@ __device__ __forceinline__ void qsa_attn_head(const PGlobalW* G, const PLayer& L
 #ifndef M73_MINC
 #define M73_MINC 32      // smallest chunk (cells) per unit: S = min(nwg / 2, M73_SMAX, ceil(ncell / M73_MINC)), so 30 chunks per group on 60 workgroups
 #endif
-#ifndef M73_THR
-#define M73_THR 256      // tokens with fewer cells use the per-head path (qsa_attn_head): its cost grows with the cells, split-K has a fixed floor
-#endif                   // (extra barrier + merge), so short contexts were slower. A function of the token's own position only (window invariance)
+// M73_THR (cells below which a token uses the per-head path): defined in window_params.h, the host selects kernels with it (M7.6)
 static_assert(M73_SMAX <= 32, "merge: one partial per lane");
 static_assert(M73_THR <= 2080, "qsa_attn_head holds at most 2080 scores in LDS");
 constexpr int kAttnTile = 144;                 // cells per LDS tile of a unit (a unit with more cells loops over tiles, online softmax)
@@ -1648,7 +1646,7 @@ __device__ __noinline__ void m73_rec(const PGlobalW* G, int type, int i0, int i1
     if (atomicCAS(r, 0, type) != 0) return;
     const int iv[8] = {i0, i1, i2, i3, i4, i5, i6, i7};
     for (int k = 0; k < 8; ++k) r[1 + k] = iv[k];
-    r[9] = (int)blockIdx.x; r[10] = (int)threadIdx.x;
+    r[9] = (int)blockIdx.x; r[10] = (int)M76_T;
     float* f = reinterpret_cast<float*>(r + 16);
     f[0] = f0; f[1] = f1; f[2] = f2; f[3] = f3;
     __threadfence_system();
@@ -1656,7 +1654,7 @@ __device__ __noinline__ void m73_rec(const PGlobalW* G, int type, int i0, int i1
 __device__ __forceinline__ bool m73_bad(float x) { return !(x * 0.f == 0.f); }
 template <bool I8>
 __device__ __forceinline__ void qsa_attn_unit_t(const PGlobalW* G, const PLayer& Ly, int n, int g, int pos, int c0, int c1, float kq_scale, int u, char* lds, int nb4) {
-    const int t = threadIdx.x, w = t >> 5, lane = t & 31;
+    const int t = M76_T, w = t >> 5, lane = t & 31;
     const int nv = (pos + 1) >> 2;
     const int* sel = G->sel + (size_t)n * kSelStride;
     float* qs = reinterpret_cast<float*>(lds);                  // [8][256]
@@ -1914,7 +1912,7 @@ __device__ __forceinline__ void qsa_attn_unit_t(const PGlobalW* G, const PLayer&
 // qsa_attn_head. m and l are loaded lane-parallel (lane j: partial j), the weights w_j = exp(m_j - M) computed once per lane and broadcast with readlane;
 // all acc loads of the wave are issued together (index clamped, masked by w = 0). `gate` = Qf gate value, loaded before the barrier (Qf is not written in this phase).
 __device__ __forceinline__ void qsa_attn_merge(const float* apart, int8_t* xq_O, XMeta* xm_O, int n, int h, int blk, int u0, int S, float gate) {
-    const int lane = threadIdx.x & 31;
+    const int lane = M76_T & 31;
     const int hh = h & 7;
     const int d = blk * 32 + lane;
     const int ul = u0 + min(lane, S - 1);
@@ -2006,7 +2004,7 @@ __device__ __forceinline__ void qsa_attn_units_b(const PGlobalW* G, const PLayer
         const int nact = nb4 + (pos0 + n + 1 - nv * 4);   // cells actually selected (<= ncn): later chunks may be empty
         const int c0 = j * chunk, c1 = min(nact, c0 + chunk);
         if (c0 >= c1) {
-            if (threadIdx.x < 8) apart[u * 16 + threadIdx.x] = -INFINITY;
+            if (M76_T < 8) apart[u * 16 + M76_T] = -INFINITY;
             continue;
         }
         if (!(M73_DIAG & 16)) {
@@ -2027,14 +2025,14 @@ __device__ __forceinline__ void qsa_attn_merges_b(const PGlobalW* G, int ntok, i
     qsa_attn_plan(G, ntok, pos0, nwg, P);
     if (M37_STAMP == 3) ST(5);
     const int nW = nwg * 8;
-    for (int jb = (threadIdx.x >> 5) * nwg + wg; !(M73_DIAG & 32) && jb < ntok * 128; jb += nW) {
+    for (int jb = (M76_T >> 5) * nwg + wg; !(M73_DIAG & 32) && jb < ntok * 128; jb += nW) {
         const int n = jb >> 7, h = (jb >> 3) & 15;
         int Sn = P.sn[0], b = 0;
 #pragma unroll
         for (int q = 1; q < kWMax; ++q)
             if (q == n) { Sn = P.sn[q]; b = P.ub[q]; }
         if (Sn == 0) continue;   // per-head token: its output is already stored
-        const float gate = Qf[(size_t)n * 8192 + h * 512 + 256 + (jb & 7) * 32 + (threadIdx.x & 31)];
+        const float gate = Qf[(size_t)n * 8192 + h * 512 + 256 + (jb & 7) * 32 + (M76_T & 31)];
         qsa_attn_merge(apart, xq_O, xm_O, n, h, jb & 7, b + (h >> 3) * Sn, Sn, gate);
     }
     if (M37_STAMP == 3) { lds_sync(); ST(7); }
@@ -2064,7 +2062,7 @@ __device__ __forceinline__ bool qsa_attn_split(const PGlobalW* G, const PLayer& 
 __constant__ int8_t kv_iq4nl_p[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
 __device__ __forceinline__ void ple_dequant(const PGlobalW* G, int n) {
-    const int t = threadIdx.x;
+    const int t = M76_T;
     float* Eg = G->ple_eg + (size_t)n * kE;
     for (int m2 = 0; m2 < 8; ++m2) {
         const int idx = t + 256 * m2;
@@ -2079,7 +2077,7 @@ __device__ __forceinline__ void ple_dequant(const PGlobalW* G, int n) {
 }
 __device__ __forceinline__ void ple_inject_stream(const PGlobalW* G, const PLayer& Ly, int s, int n, int pos0, int pend, int cur, float* sh) {
     constexpr int PER = 8, HD = 8192;
-    const int t = threadIdx.x;
+    const int t = M76_T;
     const float eps = G->rms_eps;
     const float* Hsrc = G->Hb + ((size_t)cur * kWMax + n) * kHD;
     float* Hdst = G->Hb + ((size_t)(cur ^ 1) * kWMax + n) * kHD;
@@ -2203,8 +2201,8 @@ __device__ __forceinline__ PExpert ld_expert(const PGlobalW* G, const PLayer* Ly
 
 // union of the experts selected by the window (first occurrence order over (token, rank)): s_uid[u], s_umap[n * 8 + k], s_U
 __device__ __forceinline__ void build_union(const PGlobalW* G, int ntok, const PLayer* Ly = nullptr) {
-    if (threadIdx.x < 32) {
-        const int l = threadIdx.x;
+    if (M76_TM < 32) {
+        const int l = M76_TM;
         const bool act = l < ntok * 8;
         const int id = act ? G->ids[l] : -1 - l;
         int f = l;
@@ -2222,11 +2220,11 @@ __device__ __forceinline__ void build_union(const PGlobalW* G, int ntok, const P
         if (l == 0) s_U = __popc(m);
     }
     __syncthreads();
-    if ((int)threadIdx.x < s_U) {
+    if ((int)M76_TM < s_U) {
         unsigned mk = 0;
-        for (int l = 0; l < ntok * 8; ++l) mk |= s_umap[l] == (int)threadIdx.x ? 1u << (l >> 3) : 0u;
-        s_umask[threadIdx.x] = mk;
-        if (Ly) s_eptr[threadIdx.x] = ld_expert(G, Ly, s_uid[threadIdx.x]);
+        for (int l = 0; l < ntok * 8; ++l) mk |= s_umap[l] == (int)M76_TM ? 1u << (l >> 3) : 0u;
+        s_umask[M76_TM] = mk;
+        if (Ly) s_eptr[M76_TM] = ld_expert(G, Ly, s_uid[M76_TM]);
     }
     __syncthreads();
 }
@@ -2289,7 +2287,7 @@ __device__ __forceinline__ void moe_gu_run(const PGlobalW* G, const PLayer& Ly, 
     if constexpr (!GRP && (M39_WMMA & 1) && NT >= M39_MINN_GU) {
         // M3.9: one wave owns a 32-row group of one expert (gate and up together); tasks are dealt over all waves of the grid, workgroup index fastest
         constexpr int NGRP = ROWS / 32;
-        const int wv = (int)(threadIdx.x >> 5), nwg = (int)gridDim.x;
+        const int wv = (int)(M76_TM >> 5), nwg = (int)gridDim.x;
         for (int tk = wv * nwg + (int)blockIdx.x; tk < U * NGRP; tk += 8 * nwg) {
             const int u = tk / NGRP, rg = tk - u * NGRP;
             const PExpert ep = s_eptr[u];
@@ -2326,7 +2324,7 @@ __device__ __forceinline__ void moe_dn_run(const PGlobalW* G, const PLayer& Ly, 
     const int ll = lrow_of<TD>(COLS);
     const int rpt = (32 >> ll) * RPW;   // rows per tile = rows per wave (every wave works on another expert)
     const size_t rb = (size_t)(COLS / TD::BE) * TD::BB;
-    const int w = (threadIdx.x >> 5);
+    const int w = (M76_TM >> 5);
     constexpr int NPD = NT == 1 ? 2 : NT == 2 ? 3 : 4;
     unsigned pfv[NPD];
     if constexpr ((M37_FLOOD & 2) != 0) {
@@ -2350,7 +2348,7 @@ __device__ __forceinline__ void moe_dn_run(const PGlobalW* G, const PLayer& Ly, 
                 wmma_rowgroup<TD, NT, 1, COLS>(wb, G->xq_hq + (size_t)u * kWMax * 2 * 512, (const XMeta*)G->xm_hq + (size_t)u * kWMax * 2 * 16, ntok, ROWS, row0, tab, e);
             }
             __syncthreads();
-            const int n = threadIdx.x >> 5, r = threadIdx.x & 31;
+            const int n = M76_TM >> 5, r = M76_TM & 31;
             if (n < ntok) {
                 float acc = 0.f;
                 for (int k = 0; k < 8; ++k) acc += G->wts[n * 8 + k] * pr[(s_umap[n * 8 + k] * NT + n) * 32 + r];
@@ -2369,7 +2367,7 @@ __device__ __forceinline__ void moe_dn_run(const PGlobalW* G, const PLayer& Ly, 
                                    tab, e, IdentityRemap(), 0, umask_of<NT>(u)));
         }
         __syncthreads();
-        const int n = threadIdx.x >> 3, r = threadIdx.x & 7;
+        const int n = M76_TM >> 3, r = M76_TM & 7;
         if (n < ntok && r < rpt) {
             float acc = 0.f;
             for (int k = 0; k < 8; ++k) acc += G->wts[n * 8 + k] * pr[(s_umap[n * 8 + k] * NT + n) * 8 + r];
@@ -2384,7 +2382,7 @@ __device__ __forceinline__ void moe_dn_run(const PGlobalW* G, const PLayer& Ly, 
 // Router softmax + top-8 selection of one token (same arithmetic as moe_route_k; the 8 sequential argmax rounds are replaced by a
 // rank count, which selects the same experts in the same order). Publishes ids / weights of the token.
 __device__ __forceinline__ void moe_top8(const PGlobalW* G, int n, float* sh, int PK_AS * log = nullptr) {
-    const int t = threadIdx.x, w = (t >> 5), lane = t & 31;
+    const int t = M76_T, w = (t >> 5), lane = t & 31;
     const float l = G->rlog[(size_t)n * 256 + t];
     float mx = l;
     for (int m = 16; m > 0; m >>= 1) mx = fmaxf(mx, xs(mx, m));
