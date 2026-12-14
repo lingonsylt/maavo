@@ -704,6 +704,8 @@ MapResult map_file_readonly(const std::string& path, MapAdvice) {
 }
 
 void unmap_file(MappedFile& f) { f = MappedFile{}; }
+void evict_file_cache(const std::string&) {}   // M7.5: a hint, no equivalent used here
+void release_mapped_pages(const MappedFile&) {}   // M7.5: a hint; this platform's reads go through a plain read into memory (no mapping to release)
 
 LockResult lock_memory(void* ptr, std::size_t bytes) {
     LockResult out;

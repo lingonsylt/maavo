@@ -9,6 +9,7 @@
 #include "engine/engine.h"
 #include "engine/spec.h"
 #include "server/engine_backend.h"
+#include "gpu_pool.h"
 #include "test_framework.h"
 
 namespace fs = std::filesystem;
@@ -26,6 +27,7 @@ std::string find_model() {
 } // namespace
 
 MAAVO_TEST(backend_prefill_cancel) {
+    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
     std::string err;
@@ -39,7 +41,7 @@ MAAVO_TEST(backend_prefill_cancel) {
     eo.prefill_chunk = 256;
     eo.exec = engine::ExecMode::Window;
     eo.persistent_coop = true;
-    auto eng = engine::Engine::open(*file, eo, err);
+    auto eng = gputest::open_engine(*file, eo, err);
     if (!eng) { std::printf("SKIPPED or failed: %s\n", err.c_str()); return; }
     server::EngineBackendOptions bo;
     bo.ctx = 2048;

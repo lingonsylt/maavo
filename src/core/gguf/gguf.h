@@ -136,6 +136,10 @@ public:
 
     const std::string& path() const { return path_; }
     const std::vector<ShardInfo>& shards() const { return shards_; }
+    // M7.5: drops this process's page-table entries of every shard's mapping (platform::release_mapped_pages); the data stays readable
+    // M7.5: release_mapped_pages(), then asks the OS to drop every shard's clean pages from its page cache (platform::evict_file_cache)
+    void evict_cache() const { release_mapped_pages(); for (const ShardInfo& s : shards_) platform::evict_file_cache(s.path); }
+    void release_mapped_pages() const { for (const ShardInfo& s : shards_) platform::release_mapped_pages(s.map); }
     // KVs of the first shard (shard 1 carries the model metadata).
     const std::vector<Kv>& kvs() const { return shards_.front().kvs; }
     const Kv* kv(const std::string& key) const;  // nullptr if absent

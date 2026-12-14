@@ -18,6 +18,7 @@
 #include "core/tokenizer/tokenizer.h"
 #include "engine/engine.h"
 #include "engine/spec.h"
+#include "gpu_pool.h"
 #include "test_framework.h"
 
 namespace fs = std::filesystem;
@@ -35,30 +36,22 @@ std::string find_model() {
 
 constexpr int kNew = 4;   // tokens per run (positions 0..3)
 
+// M7.5: both tests share one pooled engine (Engine::reset() between them).
 struct Fx {
-    std::unique_ptr<gguf::GgufFile> file;
-    std::unique_ptr<tok::Tokenizer> tk;
-    std::unique_ptr<engine::Engine> eng;
+    gguf::GgufFile* file = nullptr;
+    tok::Tokenizer* tk = nullptr;
+    engine::Engine* eng = nullptr;
 };
 
 bool open_fx(Fx& f, std::string& err) {
     const std::string path = find_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return false; }
-    f.file = gguf::GgufFile::open(path, err);
-    if (!f.file) return false;
-    f.tk = tok::Tokenizer::from_gguf(*f.file, err);
-    if (!f.tk) return false;
-    engine::EngineOptions eo;
-    eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
-    eo.max_ctx = 256;
-    eo.verbose = false;
-    eo.exec = engine::ExecMode::Window;
-    eo.persistent_coop = true;
-    eo.mtp = true;
-    eo.mtp_vocab = 32768;
-    eo.mtp_vocab_list = "config/draft_vocab_corpus.i32";
-    f.eng = engine::Engine::open(*f.file, eo, err);
-    return f.eng != nullptr;
+    const engine::EngineOptions eo = gputest::iq2w_options();   // M7.5: the shared engine (draft head 8192 rows; this test used 32768 before: the distribution under test does not depend on the head size)
+    f.eng = gputest::pool_engine(path, eo, err);
+    if (!f.eng) return false;
+    f.file = gputest::pool().file.get();
+    f.tk = gputest::pool_tokenizer(err);
+    return f.tk != nullptr;
 }
 
 using Seq = std::vector<std::int32_t>;   // kNew tokens, -1 after an end-of-generation token
@@ -127,7 +120,9 @@ std::vector<long long> pair01(const Sample& s) {
 
 int sample_count() {
     if (const char* e = std::getenv("MAAVO_SPECSMP_N")) return std::max(100, std::atoi(e));
-    return 1000;
+    // M7.5: 500 runs per set (was 1000; MAAVO_SPECSMP_N=1000 restores it). The M5.3 negative control (T 1.0 vs 0.8) had z +17.6 at 1000; the sensitivity to small distribution errors falls by sqrt(2)
+    // (the pass threshold z < 3.5 and so the false-alarm rate are unchanged). 5 sets of ~75 ms runs: 190 s instead of 380 s.
+    return 500;
 }
 
 // returns the worst z over positions and the joint; prints every comparison

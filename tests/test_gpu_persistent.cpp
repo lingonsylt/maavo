@@ -11,6 +11,7 @@
 
 #include "core/gguf/gguf.h"
 #include "engine/engine.h"
+#include "gpu_pool.h"
 #include "test_framework.h"
 
 namespace fs = std::filesystem;
@@ -41,7 +42,7 @@ bool run_greedy(const gguf::GgufFile& file, engine::ExecMode mode, const std::ve
     eo.verbose = false;
     eo.exec = mode;
     eo.persistent_coop = mode == engine::ExecMode::Persistent;
-    auto eng = engine::Engine::open(file, eo, err);
+    auto eng = gputest::open_engine(file, eo, err);
     if (!eng) return false;
     std::int32_t next = -1;
     for (std::size_t i = 0; i < prompt.size(); ++i) eng->eval(prompt[i], static_cast<int>(i), nullptr, i + 1 == prompt.size() ? &next : nullptr);
@@ -59,6 +60,7 @@ bool run_greedy(const gguf::GgufFile& file, engine::ExecMode mode, const std::ve
 } // namespace
 
 MAAVO_TEST(persistent_matches_ops_iq2xxs) {
+    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_iq2_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
     std::string err;

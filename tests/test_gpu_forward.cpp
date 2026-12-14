@@ -9,6 +9,7 @@
 #include "core/gguf/gguf.h"
 #include "cpu/ref/model.h"
 #include "engine/engine.h"
+#include "gpu_pool.h"
 #include "test_framework.h"
 
 namespace fs = std::filesystem;
@@ -30,6 +31,8 @@ std::string find_model() {
 } // namespace
 
 MAAVO_TEST(forward_vs_ref_iq4xs) {
+    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
+    gputest::pool_release_store();   // the CPU reference model and this test's host-pinned engine need the host memory that a store of an earlier subtest holds
     const std::string path = find_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing\n"); return; }
     std::string err;
@@ -55,7 +58,7 @@ MAAVO_TEST(forward_vs_ref_iq4xs) {
     eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
     eo.max_ctx = 64;
     eo.verbose = false;
-    auto eng = engine::Engine::open(*file, eo, err);
+    auto eng = gputest::open_engine(*file, eo, err);
     if (!eng) { std::printf("SKIPPED: engine unavailable: %s\n", err.c_str()); return; }
     const auto& cfg = eng->config();
     std::map<int, double> d2, r2;

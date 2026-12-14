@@ -7,47 +7,38 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <vector>
 
 #include "core/gguf/gguf.h"
 #include "engine/engine.h"
+#include "gpu_pool.h"
 #include "test_framework.h"
 
 namespace fs = std::filesystem;
 using namespace maavo;
 
 namespace {
-std::string find_iq2_model() {
-    if (const char* e = std::getenv("MAAVO_IQ2_MODEL")) return e;
-    const char* home = std::getenv("HOME");
-    if (!home) return {};
-    const fs::path c = fs::path(home) / "ai/models/gguf/unsloth-qwen4/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf";
-    std::error_code ec;
-    return fs::exists(c, ec) ? c.string() : std::string();
-}
+using gputest::find_iq2_model;
 
 const std::vector<std::int32_t> kPrompt = {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 814, 20139, 1204, 264,
                                            5010, 1898, 13325, 264, 869, 11, 2583, 45776, 321, 799, 2526, 3010, 13, 248046, 198, 248045, 74455, 198, 248068};
 
+// M7.5: the three window tests share one pooled engine (they used to open four). max_ctx 2304 serves all of them: the long-context test needs it, the others only use positions < 256
+// (the KV is addressed by position, so the capacity does not change what a short sequence computes).
 struct Fx {
-    std::unique_ptr<gguf::GgufFile> file;
-    std::unique_ptr<engine::Engine> eng;
+    gguf::GgufFile* file = nullptr;
+    engine::Engine* eng = nullptr;
     std::size_t V = 0;
 };
 bool open_fx(Fx& f, std::string& err) {
     const std::string path = find_iq2_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return false; }
-    f.file = gguf::GgufFile::open(path, err);
-    if (!f.file) return false;
-    engine::EngineOptions eo;
-    eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
-    eo.max_ctx = 256;
-    eo.verbose = false;
-    eo.exec = engine::ExecMode::Window;
-    eo.persistent_coop = true;
-    f.eng = engine::Engine::open(*f.file, eo, err);
+    const engine::EngineOptions eo = gputest::iq2w_options();   // with the MTP block loaded (the production configuration; the window pass then also keeps its hidden states)
+    f.eng = gputest::pool_engine(path, eo, err);
     if (!f.eng) return false;
+    f.file = gputest::pool().file.get();
     f.V = f.eng->config().n_vocab;
     return true;
 }
@@ -226,27 +217,27 @@ MAAVO_TEST(window_long_context_topk) {
     Fx f;
     std::string err;
     if (!open_fx(f, err)) { CHECK(err.empty()); return; }
-    f.eng.reset();
-    {
-        engine::EngineOptions eo;
-        eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
-        eo.max_ctx = 2304;
-        eo.verbose = false;
-        eo.exec = engine::ExecMode::Window;
-        eo.persistent_coop = true;
-        f.eng = engine::Engine::open(*f.file, eo, err);
-        CHECK(f.eng != nullptr);
-        if (!f.eng) return;
-    }
     const int P = 2042, G = 14;   // window tokens at positions 2042 .. 2055
     auto tok = [&](int i) { return static_cast<std::int32_t>((std::int64_t(i) * 7919 + 13) % 200000 + 100); };
+    // M7.5: the 2042-position context is built by window passes once (about 9 s) and saved with Engine::save_state; every later fill() restores that state (20 ms). The restored state
+    // is bit-identical to the filled one (window_state_roundtrip), so every comparison below starts from the same state as before; the fill used to run 6 times.
+    const std::string state_file = (fs::temp_directory_path() / ("maavo_window_topk_" + std::to_string(P) + ".state")).string();
+    bool filled = false;
     auto fill = [&]() {
+        if (filled) {
+            std::vector<std::int32_t> note;
+            CHECK(f.eng->load_state(state_file, note, err));
+            CHECK(f.eng->n_past() == P);
+            return;
+        }
         f.eng->reset();
         for (int i = 0; i < P; i += 4) {
             std::int32_t t[4] = {tok(i), tok(i + 1), tok(i + 2), tok(i + 3)};
             const int n = std::min(4, P - i);
             f.eng->eval_window(t, n, i, nullptr, nullptr);
         }
+        CHECK(f.eng->save_state(state_file, {}, err));
+        filled = true;
     };
     fill();
     std::vector<std::int32_t> toks(G);
@@ -294,4 +285,50 @@ MAAVO_TEST(window_long_context_topk) {
     }
     std::printf("       rollback across position 2048: mismatching rows %zu of 3\n", bad);
     CHECK(bad == 0);
+    std::remove(state_file.c_str());
+}
+
+// Engine::save_state / load_state (M7.5) are exact: after 40 window-pass positions of a deterministic sequence the state is saved; the logits of 8 further sequential steps are recorded, the
+// engine is reset (and used for something else), the state is loaded, and the same 8 steps must give bit-identical logits and ids; so must a window pass and a rollback from the loaded state.
+MAAVO_TEST(window_state_roundtrip) {
+    Fx f;
+    std::string err;
+    if (!open_fx(f, err)) { CHECK(err.empty()); return; }
+    const std::string state_file = (fs::temp_directory_path() / "maavo_window_roundtrip.state").string();
+    const int P = static_cast<int>(kPrompt.size());
+    f.eng->reset();
+    for (int i = 0; i < P; i += 4) f.eng->eval_window(kPrompt.data() + i, std::min(4, P - i), i, nullptr, nullptr);
+    CHECK(f.eng->save_state(state_file, {7, 9}, err));
+    std::vector<std::int32_t> cont(8), am_a, am_b;
+    for (int i = 0; i < 8; ++i) cont[i] = static_cast<std::int32_t>(1000 + 37 * i);
+    std::vector<float> lg_a, lg_b;
+    seq_eval(f, cont, P, am_a, lg_a);
+    f.eng->reset();
+    for (int i = 0; i < 12; ++i) f.eng->eval(kPrompt[i], i, nullptr, nullptr);   // something else in the engine
+    std::vector<std::int32_t> note;
+    CHECK(f.eng->load_state(state_file, note, err));
+    CHECK(note.size() == 2 && note[0] == 7 && note[1] == 9);
+    CHECK(f.eng->n_past() == P);
+    CHECK(f.eng->sequence() == std::vector<std::int32_t>(kPrompt.begin(), kPrompt.end()));
+    seq_eval(f, cont, P, am_b, lg_b);
+    double w;
+    const std::size_t bad = count_bit_diff(lg_a.data(), lg_b.data(), lg_a.size(), w);
+    std::printf("       state saved after %d positions, restored: %zu of %zu logits differ, ids %s\n", P, bad, lg_a.size(), am_a == am_b ? "equal" : "DIFFER");
+    CHECK(bad == 0);
+    CHECK(am_a == am_b);
+    // a restored engine continues like a live one: window pass + rollback
+    CHECK(f.eng->load_state(state_file, note, err));
+    std::int32_t am4[4];
+    f.eng->eval_window(cont.data(), 4, P, am4, nullptr);
+    f.eng->rollback(P + 2);
+    CHECK(f.eng->n_past() == P + 2);
+    // a state of another shape is refused with a reason, and the engine is left reset
+    {
+        std::ofstream bad_file(state_file, std::ios::binary | std::ios::trunc);
+        bad_file << "not a state file";
+    }
+    CHECK(!f.eng->load_state(state_file, note, err));
+    CHECK(!err.empty());
+    CHECK(f.eng->n_past() == 0);
+    std::remove(state_file.c_str());
 }

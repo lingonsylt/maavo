@@ -15,6 +15,7 @@
 #include "core/gguf/gguf.h"
 #include "engine/engine.h"
 #include "gpu/vmm.h"
+#include "gpu_pool.h"
 #include "test_framework.h"
 
 namespace fs = std::filesystem;
@@ -104,6 +105,7 @@ engine::EngineOptions base_opts(engine::ExpertMode m) {
 } // namespace
 
 MAAVO_TEST(cache_vmm_multi_engine) {
+    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_iq2_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
     std::string err;
@@ -119,7 +121,7 @@ MAAVO_TEST(cache_vmm_multi_engine) {
         eo.prefill_chunk = 0;
         eo.max_ctx = 1024;
         if (cache) eo.cache_slots = 8;
-        auto e = engine::Engine::open(*file, eo, err);
+        auto e = gputest::open_engine(*file, eo, err);
         if (!e) { std::printf("failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
         Trace t;
         run_trace(*e, t);
@@ -132,6 +134,7 @@ MAAVO_TEST(cache_vmm_multi_engine) {
 }
 
 MAAVO_TEST(cache_vmm_reset_returns_slots) {
+    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_iq4xs_model();   // the batched prefill needs uniform expert record sizes (not the IQ2 model)
     if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing (set MAAVO_IQ4XS_MODEL)\n"); return; }
     std::string err;
@@ -145,7 +148,7 @@ MAAVO_TEST(cache_vmm_reset_returns_slots) {
     int slots0 = 0, slots_grown = 0, slots_reset = 0;
     std::size_t kv0 = 0, kv_grown = 0, kv_reset = 0;
     {
-        auto e = engine::Engine::open(*file, eo, err);
+        auto e = gputest::open_engine(*file, eo, err);
         if (!e) { std::printf("failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
         slots0 = e->stats().cache_slots;
         kv0 = e->stats().kv_mapped_bytes;
@@ -168,7 +171,7 @@ MAAVO_TEST(cache_vmm_reset_returns_slots) {
         p_after = prefill_logits(*e);   // first batched prefill after the rows came back
     }
     {
-        auto e = engine::Engine::open(*file, eo, err);
+        auto e = gputest::open_engine(*file, eo, err);
         if (!e) { std::printf("failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
         run_trace(*e, t_new);
         p_new = prefill_logits(*e);
@@ -190,6 +193,7 @@ MAAVO_TEST(cache_vmm_reset_returns_slots) {
 // prefill return the invalid argmax 0x7fffffff, "token id outside the vocabulary", in 13 of 30 runs; M7.4c made retire / unretire logical so that the driver is never called). Every prefill
 // must return a valid token, and the first token of the same prompt must be the same after every reset.
 MAAVO_TEST(cache_vmm_regrow_cycles) {
+    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_iq4xs_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing (set MAAVO_IQ4XS_MODEL)\n"); return; }
     std::string err;
@@ -199,7 +203,7 @@ MAAVO_TEST(cache_vmm_regrow_cycles) {
     eo.max_ctx = 131344;
     eo.cache_reserve_mib = std::getenv("MAAVO_VMM_RESERVE") ? std::atoi(std::getenv("MAAVO_VMM_RESERVE")) : 524;
     const auto t_open = std::chrono::steady_clock::now();
-    auto e = engine::Engine::open(*file, eo, err);
+    auto e = gputest::open_engine(*file, eo, err);
     if (!e) { std::printf("failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
     auto secs = [](std::chrono::steady_clock::time_point a) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count(); };
     std::printf("open: %.1f s\n", secs(t_open));

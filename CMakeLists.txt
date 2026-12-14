@@ -227,24 +227,24 @@ if(MAAVO_GPU)
         tests/test_gpu_prefill.cpp)
     target_link_libraries(maavo_gpu_tests PRIVATE maavo_engine maavo_gpu maavo_formats maavo_ref maavo_tokenizer)
     target_compile_options(maavo_gpu_tests PRIVATE -Wall -Wextra -Wpedantic -O2)
-    # Registered as separate ctest entries; each skips with a reason when no free gfx1101 is present.
-    add_test(NAME gpu_gemv COMMAND maavo_gpu_tests gemv_
+    # Registered as separate ctest entries (M7.5: a leading ^ in the filter means a prefix match, so that an area does not also run the tests whose names merely contain its prefix); each skips with a reason when no free gfx1101 is present.
+    add_test(NAME gpu_gemv COMMAND maavo_gpu_tests ^gemv_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME gpu_moe COMMAND maavo_gpu_tests moe_
+    add_test(NAME gpu_moe COMMAND maavo_gpu_tests ^moe_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME gpu_ops COMMAND maavo_gpu_tests ops_
+    add_test(NAME gpu_ops COMMAND maavo_gpu_tests ^ops_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME gpu_forward COMMAND maavo_gpu_tests forward_
+    add_test(NAME gpu_forward COMMAND maavo_gpu_tests ^forward_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME gpu_persistent COMMAND maavo_gpu_tests persistent_
+    add_test(NAME gpu_persistent COMMAND maavo_gpu_tests ^persistent_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME gpu_window COMMAND maavo_gpu_tests window_
+    add_test(NAME gpu_window COMMAND maavo_gpu_tests ^window_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME gpu_spec COMMAND maavo_gpu_tests spec_
+    add_test(NAME gpu_spec COMMAND maavo_gpu_tests ^spec_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME gpu_cache COMMAND maavo_gpu_tests cache_
+    add_test(NAME gpu_cache COMMAND maavo_gpu_tests ^cache_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME gpu_prefill COMMAND maavo_gpu_tests prefill_
+    add_test(NAME gpu_prefill COMMAND maavo_gpu_tests ^prefill_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(gpu_gemv gpu_moe gpu_ops gpu_forward gpu_persistent gpu_window gpu_spec gpu_cache gpu_prefill PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
 endif()
@@ -254,3 +254,28 @@ include(cmake/maavo_server.cmake)
 
 # Token sampling, exact speculative sampling (task M5.3).
 include(cmake/maavo_sampling.cmake)
+
+# ---- ctest tiers (task M7.5, docs/RUNBOOK_tests.md) ----------------------------------------------------------------------------------------------------------
+#   ctest -L quick   the CPU tests plus gpu_quick: ONE maavo_gpu_tests process that runs a curated subtest list, at least one GPU test per subsystem, about 3 minutes
+#   ctest -L full    everything: the CPU tests and every per-area GPU entry (gpu_quick is not part of it: its subtests are all inside the per-area entries)
+# The per-area entries stay separate processes (a failing area is named by ctest, and `ctest -R gpu_spec` still works).
+set(MAAVO_CPU_TESTS unit_tests tokenizer_parity chat_template_parity schema_validation sampling_cpu server_api)
+set(MAAVO_GPU_AREA_TESTS gpu_gemv gpu_moe gpu_ops gpu_forward gpu_persistent gpu_window gpu_spec gpu_cache gpu_prefill gpu_sampling gpu_spec_sampling gpu_backend)
+foreach(t ${MAAVO_CPU_TESTS})
+    if(TEST ${t})
+        set_tests_properties(${t} PROPERTIES LABELS "quick;full")
+    endif()
+endforeach()
+foreach(t ${MAAVO_GPU_AREA_TESTS})
+    if(TEST ${t})
+        set_tests_properties(${t} PROPERTIES LABELS "full")
+    endif()
+endforeach()
+if(MAAVO_GPU)
+    # The quick tier: the subtests of the list, in this order (grouped by engine configuration so that the pooled engine is opened as few times as possible; tests/gpu_pool.h).
+    # Filter items are name substrings, comma separated.
+    set(MAAVO_GPU_QUICK_FILTER "gemv_quantize_x,gemv_synthetic_q4_k,gemv_synthetic_iq2_xxs,gemv_real_ud_iq4_xs,moe_real_experts_iq2_xxs,ops_rmsnorm,ops_gdn_step,ops_gemv_f32_bf16,prefill_sgemm_f32,prefill_gdn_scan,prefill_hc_ops,smpgpu_sample_matches_cpu_reference,smpgpu_verify_matches_cpu_reference,persistent_matches_ops_iq2xxs,window_matches_sequential,window_rollback,window_state_roundtrip,quick_spec_exact,specsmp_window_rows_follow_the_model,backend_draft_controller_settles,forward_vs_ref_iq4xs,cache_spec_exact")
+    add_test(NAME gpu_quick COMMAND maavo_gpu_tests "${MAAVO_GPU_QUICK_FILTER}"
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(gpu_quick PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE LABELS "quick")
+endif()

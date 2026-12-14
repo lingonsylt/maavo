@@ -5,6 +5,10 @@
 //                   positions go through the decode window kernel in windows of W tokens instead of the batched prefill (M7.3)
 //   --mode cmp      compares two dump files: mean KL, top-1 agreement, max |logit error|
 //   --mode prefix   multi-turn agentic replay with and without prefix reuse
+//   --save-state FILE / --load-state FILE (depth mode, one --lens value): after the prefill of the first run the engine state (KV, GDN / conv states, positions, first token) is written to FILE;
+//                   with --load-state every run restores it instead of prefilling (M7.5; bit-exact, see --mode statecheck)
+//   --mode statecheck  prefill L tokens, save the state, decode 32 tokens and hash their logits; reset, load the state, decode again: the logits and tokens must be bit-identical
+//   --mode quick    M7.5: the quick benchmark in ONE engine process (scripts/bench/quick.sh): plain and adaptive-spec decode on short prompts, prefill, plain and spec decode at depth
 // Corpus: --text FILE (default bench/long/long_corpus.txt, multilingual text, specifications and technical reports).
 #include <algorithm>
 #include <chrono>
@@ -36,8 +40,9 @@ double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock:
 
 struct Args {
     std::string model, mode = "depth", text = "bench/long/long_corpus.txt", cache_profile, mtp_file, mtp_list = "config/draft_vocab_corpus.i32";
+    std::string save_state, load_state, qprompts = "bench/prompts/chat_1.txt,bench/prompts/code_1.txt,bench/prompts/math_1.txt", summary_file;
     std::string lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script;
-    int n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 2048, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, cache_thread = 1;
+    int n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 2048, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, cache_thread = 1, qprefill = 16384, qdepth = 32768;
     bool spec = true, plain = true, mtp = true, prof = false;
 };
 
@@ -53,6 +58,12 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--cache-profile") { if (!nx(a.cache_profile)) return false; }
         else if (s == "--mtp-file") { if (!nx(a.mtp_file)) return false; }
         else if (s == "--mtp-list") { if (!nx(a.mtp_list)) return false; }
+        else if (s == "--save-state") { if (!nx(a.save_state)) return false; }
+        else if (s == "--load-state") { if (!nx(a.load_state)) return false; }
+        else if (s == "--qprompts") { if (!nx(a.qprompts)) return false; }
+        else if (s == "--summary-file") { if (!nx(a.summary_file)) return false; }
+        else if (s == "--qprefill") { if (!ni(a.qprefill)) return false; }
+        else if (s == "--qdepth") { if (!ni(a.qdepth)) return false; }
         else if (s == "--lens") { if (!nx(a.lens)) return false; }
         else if (s == "--out") { if (!nx(a.out)) return false; }
         else if (s == "--in1") { if (!nx(a.in1)) return false; }
@@ -211,11 +222,23 @@ int run_depth(Ctx& c) {
         for (int mode = 0; mode < 2; ++mode) {
             if ((mode == 0 && !a.plain) || (mode == 1 && !a.spec)) continue;
             for (int r = 0; r < a.runs; ++r) {
-                e.reset();
                 std::int32_t am = -1;
                 const double t0 = now_s();
-                e.prefill(prompt.data(), L, &am);
+                if (!a.load_state.empty()) {   // M7.5: restore the prefilled sequence instead of prefilling it
+                    std::vector<std::int32_t> note;
+                    if (!e.load_state(a.load_state, note, err)) { std::fprintf(stderr, "load-state: %s\n", err.c_str()); return 1; }
+                    if (note.empty() || e.sequence() != prompt) { std::fprintf(stderr, "load-state: the state file does not hold this prompt (%d tokens, --lens %d, --text-off / corpus must match)\n", e.n_past(), L); return 1; }
+                    am = note[0];
+                } else {
+                    e.reset();
+                    e.prefill(prompt.data(), L, &am);
+                }
                 const double tp = (now_s() - t0) * 1000.0;
+                if (!a.save_state.empty() && mode == 0 && r == 0) {
+                    std::string e2;
+                    if (!e.save_state(a.save_state, {am}, e2)) { std::fprintf(stderr, "save-state: %s\n", e2.c_str()); return 1; }
+                    std::printf("  state saved to %s (%d tokens)\n", a.save_state.c_str(), L);
+                }
                 if (mode == 0) pre_ms.push_back(tp);
                 if (vram_after < 0) vram_after = vram_used_mib(a);
                 if (e.has_expert_cache()) { e.cache_sync(); e.cache_reset_stats(); }
@@ -237,7 +260,7 @@ int run_depth(Ctx& c) {
                 for (std::size_t w0 = 1; w0 + 128 <= stamp.size(); w0 += 128) { char b[32]; std::snprintf(b, sizeof b, "%.1f ", 128.0 / (stamp[w0 + 127] - stamp[w0 - 1])); win += b; }
                 (mode == 0 ? plain_tps : spec_tps).push_back(tps);
                 if (mode == 1) spec_tpr.push_back(ss.rounds ? double(ss.committed) / ss.rounds : 0.0);
-                std::printf("  L=%d %s run %d: prefill %.1f ms (%.1f tok/s), decode %.2f tok/s (%ld tokens in %.3f s; per 128 tokens: %s)%s", L, mode == 0 ? "plain" : "spec-adaptive", r + 1, tp, L / (tp / 1000.0), tps,
+                std::printf("  L=%d %s run %d: %s %.1f ms (%.1f tok/s), decode %.2f tok/s (%ld tokens in %.3f s; per 128 tokens: %s)%s", L, mode == 0 ? "plain" : "spec-adaptive", r + 1, a.load_state.empty() ? "prefill" : "state load", tp, L / (tp / 1000.0), tps,
                             o.n_generated, o.decode_s, win.c_str(), mode == 1 ? "" : "\n");
                 if (mode == 1) std::printf(", %.3f committed/round over %ld rounds, rounds by k: %ld/%ld/%ld\n", ss.rounds ? double(ss.committed) / ss.rounds : 0.0, ss.rounds, ss.rounds_k[1], ss.rounds_k[2], ss.rounds_k[3]);
                 if (r + 1 == a.runs) print_cache(e, mode == 0 ? "plain decode" : "spec decode");
@@ -640,15 +663,272 @@ int run_kvstat(Ctx& c) {
     return 0;
 }
 
+// ---- quick: the M7.5 quick benchmark (one engine process) ---------------------------------------------------------------------------------------------------------
+// Short prompts (chat template, thinking on, like maavo-run): plain and adaptive-spec decode, run 0 is a warm-up and is not counted, runs 1..R are; the spec output must equal the
+// plain output. Then batched prefill at --qprefill tokens (R runs) and decode at depth --qdepth: the prompt is prefilled once up to its last token (prefix checkpoint), every later
+// run restores that checkpoint (Engine::prefix_restore) and prefills only the last token, so a depth run costs the decode only. Every run's first token and, in plain mode, the
+// whole output must equal the first run's (an exactness check of the restore).
+// median that averages the two middle values of an even count (med() above takes the upper one)
+double qmed(std::vector<double> v) { std::sort(v.begin(), v.end()); if (v.empty()) return 0.0; return v.size() % 2 ? v[v.size() / 2] : 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]); }
+
+std::vector<std::int32_t> quick_prompt_ids(Ctx& c, const std::string& path, std::string& err) {
+    const std::string body = read_file(path);
+    if (body.empty()) { err = "cannot read " + path; return {}; }
+    std::string t = body;
+    while (!t.empty() && (t.back() == '\n' || t.back() == '\r')) t.pop_back();
+    tok::ChatRequest req;
+    tok::ChatMessage m;
+    m.role = "user";
+    m.content = t;
+    req.messages.push_back(m);
+    req.add_generation_prompt = true;
+    std::string text;
+    if (!tok::render_chat(req, text, err)) return {};
+    return c.tk->encode(text, true, false);
+}
+
+int run_quick(Ctx& c) {
+    Args& a = c.a;
+    const int Lp = a.qprefill, Ld = a.qdepth;
+    std::string err;
+    if (a.prefix_mib <= 0) a.prefix_mib = 256;
+    a.prefix_interval = 1 << 30;   // only the end-of-prefill checkpoints
+    const int ctx = std::max(Lp, Ld) + a.n + 16;
+    const double t_all = now_s();
+    if (!open_all(c, a.ctx > 0 ? a.ctx : ctx, true, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    const double open_s = now_s() - t_all;
+    engine::Engine& e = *c.eng;
+    if (static_cast<int>(c.corpus.size()) < std::max(Lp, Ld)) { std::fprintf(stderr, "corpus has only %zu tokens\n", c.corpus.size()); return 1; }
+    std::printf("quick: max_ctx %d, cache %d slots/layer, kv_int8 %d, engine open %.1f s\n", a.ctx > 0 ? a.ctx : ctx, e.stats().cache_slots, e.stats().kv_int8_resolved ? 1 : 0, open_s);
+    auto eog = [&](std::int32_t t) { return c.tk->is_eog(t); };
+    std::vector<std::string> files;
+    for (std::size_t p0 = 0; p0 < a.qprompts.size();) {
+        const std::size_t p1 = a.qprompts.find(',', p0);
+        files.push_back(a.qprompts.substr(p0, p1 == std::string::npos ? std::string::npos : p1 - p0));
+        p0 = p1 == std::string::npos ? a.qprompts.size() : p1 + 1;
+    }
+    char b[512];
+    std::string tbl;
+    int exact_bad = 0;
+    auto row = [&](const char* fmt, auto... v) { std::snprintf(b, sizeof b, fmt, v...); tbl += b; tbl += "\n"; };
+    // warm-up: module load, code cache
+    e.reset();
+    e.prefill(c.corpus.data(), 512, nullptr);
+
+    // ---- short prompts
+    row("%-28s %12s %12s %8s %10s %7s", "short prompt decode", "plain tok/s", "spec tok/s", "speedup", "tok/round", "exact");
+    std::vector<double> all_plain, all_spec;
+    for (const std::string& f : files) {
+        const std::vector<std::int32_t> ids = quick_prompt_ids(c, f, err);
+        if (ids.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        std::vector<double> ptps, stps;
+        std::vector<std::int32_t> ref;
+        bool exact = true;
+        engine::SpecStats st_all;
+        for (int r = 0; r <= a.runs; ++r) {   // run 0: warm-up
+            engine::GenParams gp;
+            gp.max_new = a.n;
+            std::vector<std::int32_t> out;
+            const engine::GenOutcome o = engine::generate(e, ids, gp, eog, nullptr, nullptr, {}, &out);
+            if (r == 0) { ref = out; if (e.has_expert_cache()) { e.cache_sync(); e.cache_reset_stats(); } continue; }
+            if (out != ref) exact = false;
+            ptps.push_back((o.n_generated > 1 ? o.n_generated - 1 : 0) / o.decode_s);
+        }
+        for (int r = 0; r <= a.runs; ++r) {
+            engine::GenParams gp;
+            gp.max_new = a.n;
+            engine::SpecConfig sc;
+            sc.adaptive = true;
+            engine::SpecStats ss;
+            std::vector<std::int32_t> out;
+            const engine::GenOutcome o = engine::generate(e, ids, gp, eog, &sc, &ss, {}, &out);
+            if (out != ref) exact = false;
+            if (r == 0) { if (e.has_expert_cache()) { e.cache_sync(); e.cache_reset_stats(); } continue; }
+            stps.push_back((o.n_generated > 1 ? o.n_generated - 1 : 0) / o.decode_s);
+            st_all.rounds += ss.rounds; st_all.committed += ss.committed;
+        }
+        exact_bad += !exact;
+        all_plain.push_back(qmed(ptps)); all_spec.push_back(qmed(stps));
+        std::string nm = f.substr(f.rfind('/') == std::string::npos ? 0 : f.rfind('/') + 1);
+        row("%-28s %12.2f %12.2f %7.3fx %10.3f %7s", (nm + " (" + std::to_string(ids.size()) + " tok)").c_str(), qmed(ptps), qmed(stps), qmed(stps) / qmed(ptps),
+            st_all.rounds ? double(st_all.committed) / st_all.rounds : 0.0, exact ? "yes" : "NO");
+        std::printf("  %s: plain runs", nm.c_str());
+        for (double v : ptps) std::printf(" %.2f", v);
+        std::printf("; spec runs");
+        for (double v : stps) std::printf(" %.2f", v);
+        std::printf("; %zu reference tokens\n", ref.size());
+        std::fflush(stdout);
+    }
+    row("%-28s %12.2f %12.2f %7.3fx", "median over prompts", qmed(all_plain), qmed(all_spec), qmed(all_spec) / qmed(all_plain));
+
+    // ---- prefill at Lp
+    std::vector<double> pre_ms;
+    {
+        std::vector<std::int32_t> prompt = build_prompt(c, Lp, 0, kQuestion, err);
+        if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        std::int32_t first0 = -1;
+        for (int r = 0; r < a.runs; ++r) {
+            e.reset();
+            std::int32_t am = -1;
+            const double t0 = now_s();
+            e.prefill(prompt.data(), Lp, &am);
+            pre_ms.push_back((now_s() - t0) * 1000.0);
+            if (r == 0) first0 = am; else if (am != first0) exact_bad++;
+            std::printf("  prefill L=%d run %d: %.1f ms (%.1f tok/s)\n", Lp, r + 1, pre_ms.back(), Lp / (pre_ms.back() / 1000.0));
+            std::fflush(stdout);
+        }
+    }
+
+    // ---- depth
+    double dpre_ms = 0;
+    std::vector<double> d_plain, d_spec, d_tpr;
+    bool d_exact = true;
+    {
+        std::vector<std::int32_t> prompt = build_prompt(c, Ld, 0, kQuestion, err);
+        if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        e.reset();
+        std::int32_t first = -1;
+        {
+            const double t0 = now_s();
+            e.prefill(prompt.data(), Ld - 1, nullptr);   // checkpoint at Ld - 1
+            e.prefill(prompt.data() + Ld - 1, 1, &first);
+            dpre_ms = (now_s() - t0) * 1000.0;
+        }
+        std::printf("  prefill L=%d: %.1f ms (%.1f tok/s, two calls: %d + 1 tokens, checkpoint at %d)\n", Ld, dpre_ms, Ld / (dpre_ms / 1000.0), Ld - 1, Ld - 1);
+        std::vector<std::int32_t> plain_ref;
+        bool first_run = true;
+        for (int mode = 0; mode < 2; ++mode) {
+            for (int r = 0; r < a.runs; ++r) {
+                std::int32_t am = first;
+                if (!first_run) {
+                    const int kept = e.prefix_restore(prompt.data(), Ld);
+                    if (kept != Ld - 1) { std::fprintf(stderr, "quick: prefix_restore kept %d of %d (expected %d)\n", kept, Ld, Ld - 1); return 1; }
+                    e.prefill(prompt.data() + kept, Ld - kept, &am);
+                    if (am != first) { d_exact = false; std::printf("  depth restore: first token %d != %d\n", am, first); }
+                }
+                first_run = false;
+                if (e.has_expert_cache()) { e.cache_sync(); e.cache_reset_stats(); }
+                engine::GenParams gp;
+                gp.max_new = a.n;
+                gp.ctx_limit = e.n_past() + a.n + 8;
+                engine::SpecConfig sc;
+                sc.adaptive = true;
+                engine::SpecStats ss;
+                std::vector<std::int32_t> out;
+                const engine::GenOutcome o = engine::decode(e, prompt, am, gp, [](std::int32_t) { return false; }, mode == 1 ? &sc : nullptr, mode == 1 ? &ss : nullptr, {}, &out);
+                const double tps = (o.n_generated > 1 ? o.n_generated - 1 : 0) / o.decode_s;
+                if (mode == 0) { if (plain_ref.empty()) plain_ref = out; else if (out != plain_ref) d_exact = false; d_plain.push_back(tps); }
+                else { if (out != plain_ref) d_exact = false; d_spec.push_back(tps); d_tpr.push_back(ss.rounds ? double(ss.committed) / ss.rounds : 0.0); }
+                std::printf("  depth %d %s run %d: decode %.2f tok/s (%ld tokens)%s\n", Ld, mode == 0 ? "plain" : "spec-adaptive", r + 1, tps, o.n_generated, mode == 1 ? "" : "");
+                std::fflush(stdout);
+            }
+        }
+        exact_bad += !d_exact;
+    }
+    row("");
+    row("%-28s %12s", "prefill", "tok/s");
+    row("%-28s %12.1f   (median of %zu runs, %.1f ms)", ("L=" + std::to_string(Lp)).c_str(), Lp / (qmed(pre_ms) / 1000.0), pre_ms.size(), qmed(pre_ms));
+    row("%-28s %12.1f   (1 run, %.1f ms)", ("L=" + std::to_string(Ld)).c_str(), Ld / (dpre_ms / 1000.0), dpre_ms);
+    row("");
+    row("%-28s %12s %12s %8s %10s %7s", ("decode at depth " + std::to_string(Ld)).c_str(), "plain tok/s", "spec tok/s", "speedup", "tok/round", "exact");
+    row("%-28s %12.2f %12.2f %7.3fx %10.3f %7s", ("median of " + std::to_string(a.runs) + " runs").c_str(), qmed(d_plain), qmed(d_spec), qmed(d_spec) / qmed(d_plain), qmed(d_tpr), d_exact ? "yes" : "NO");
+    const double total_s = now_s() - t_all;
+    std::printf("\nQUICK SUMMARY (max_ctx %d, %d runs per cell, %d new tokens, engine open %.1f s, whole run %.1f s)\n%s", a.ctx > 0 ? a.ctx : ctx, a.runs, a.n, open_s, total_s, tbl.c_str());
+    std::printf("exactness: %s\n", exact_bad == 0 ? "all checks passed (spec == plain, restored depth runs == first run)" : "MISMATCH (see the table)");
+    if (!a.summary_file.empty()) {
+        std::ofstream sf(a.summary_file);
+        sf << "QUICK SUMMARY (max_ctx " << (a.ctx > 0 ? a.ctx : ctx) << ", " << a.runs << " runs per cell, " << a.n << " new tokens, engine open " << open_s << " s, whole run " << total_s << " s)\n" << tbl;
+    }
+    return exact_bad == 0 ? 0 : 3;
+}
+
+// ---- statecheck: Engine::save_state / load_state are exact (M7.5) ----------------------------------------------------------------------------------------------
+int run_statecheck(Ctx& c) {
+    const Args& a = c.a;
+    const int L = split_ints(a.lens).front();
+    const std::string file = a.save_state.empty() ? (a.out.empty() ? "statecheck.state" : a.out) : a.save_state;
+    std::string err;
+    if (!open_all(c, a.ctx > 0 ? a.ctx : L + 128, true, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    engine::Engine& e = *c.eng;
+    std::vector<std::int32_t> prompt = build_prompt(c, L, a.text_off, kQuestion, err);
+    if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    const int V = e.n_vocab();
+    constexpr int kSteps = 32;
+    auto fnv = [](const void* p, std::size_t n, std::uint64_t h) { const auto* b = static_cast<const std::uint8_t*>(p); for (std::size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; } return h; };
+    struct Out { std::vector<std::int32_t> tok; std::vector<std::uint64_t> hash; std::vector<std::int32_t> spec; };
+    // N plain steps with the full logits hashed, then (the state restored again by the caller) a speculative decode of 64 tokens
+    auto steps = [&](std::int32_t first) {
+        Out o;
+        std::vector<float> lg(static_cast<std::size_t>(V));
+        std::int32_t t = first;
+        for (int i = 0; i < kSteps; ++i) {
+            std::int32_t am = -1;
+            e.eval(t, e.n_past(), lg.data(), &am);
+            o.hash.push_back(fnv(lg.data(), lg.size() * 4, 1469598103934665603ull));
+            o.tok.push_back(am);
+            t = am;
+        }
+        return o;
+    };
+    auto spec_run = [&](std::int32_t first) {
+        engine::GenParams gp;
+        gp.max_new = 64;
+        gp.ctx_limit = e.n_past() + 64 + 8;
+        engine::SpecConfig sc;
+        sc.adaptive = true;
+        engine::SpecStats ss;
+        std::vector<std::int32_t> out;
+        engine::decode(e, prompt, first, gp, [](std::int32_t) { return false; }, &sc, &ss, {}, &out);
+        return out;
+    };
+    e.reset();
+    std::int32_t first = -1;
+    double t0 = now_s();
+    e.prefill(prompt.data(), L, &first);
+    const double prefill_ms = (now_s() - t0) * 1000.0;
+    std::printf("statecheck: prefill of %d tokens %.1f ms, first token %d\n", L, prefill_ms, first);
+    t0 = now_s();
+    if (!e.save_state(file, {first}, err)) { std::fprintf(stderr, "save-state: %s\n", err.c_str()); return 1; }
+    const double save_ms = (now_s() - t0) * 1000.0;
+    std::ifstream sz(file, std::ios::binary | std::ios::ate);
+    const long long fbytes = sz ? static_cast<long long>(sz.tellg()) : -1;
+    std::printf("saved %lld bytes to %s in %.1f ms\n", fbytes, file.c_str(), save_ms);
+    const Out A = steps(first);
+    e.reset();   // (the loader resets as well; this makes sure nothing of the first run survives except through the file)
+    std::vector<std::int32_t> note;
+    t0 = now_s();
+    if (!e.load_state(file, note, err)) { std::fprintf(stderr, "load-state: %s\n", err.c_str()); return 1; }
+    const double load_ms = (now_s() - t0) * 1000.0;
+    const bool seq_ok = e.sequence() == prompt && !note.empty() && note[0] == first && e.n_past() == L;
+    const Out B = steps(note.empty() ? -1 : note[0]);
+    // speculative decode after a load must equal plain greedy decode after the same load
+    e.reset();
+    if (!e.load_state(file, note, err)) { std::fprintf(stderr, "load-state: %s\n", err.c_str()); return 1; }
+    const std::vector<std::int32_t> S = spec_run(note[0]);
+    // decode() delivers the first token (note[0]) as token 0, then the greedy continuation: S[i + 1] must equal the plain step i
+    bool spec_ok = S.size() > static_cast<std::size_t>(kSteps) && S[0] == note[0];
+    for (int i = 0; i < kSteps && spec_ok; ++i) spec_ok = S[static_cast<std::size_t>(i) + 1] == A.tok[static_cast<std::size_t>(i)];
+    int bad_h = 0, bad_t = 0;
+    for (int i = 0; i < kSteps; ++i) { bad_h += A.hash[static_cast<std::size_t>(i)] != B.hash[static_cast<std::size_t>(i)]; bad_t += A.tok[static_cast<std::size_t>(i)] != B.tok[static_cast<std::size_t>(i)]; }
+    std::printf("load %.1f ms (prefill was %.1f ms); sequence/note/n_past match: %s; %d steps: logits bit-identical in %d of %d, tokens equal in %d of %d; speculative decode after load equals plain greedy: %s\n", load_ms,
+                prefill_ms, seq_ok ? "yes" : "NO", kSteps, kSteps - bad_h, kSteps, kSteps - bad_t, kSteps, spec_ok ? "yes" : "NO");
+    const bool ok = seq_ok && bad_h == 0 && bad_t == 0 && spec_ok;
+    std::printf("STATECHECK %s\n", ok ? "PASS: restored state is exact" : "FAIL");
+    if (a.save_state.empty()) std::remove(file.c_str());
+    return ok ? 0 : 3;
+}
+
 }   // namespace
 
 int main(int argc, char** argv) {
     Ctx c;
     if (!parse(argc, argv, c.a)) {
-        std::fprintf(stderr, "usage: maavo-long --model GGUF --mode depth|needle|dump|cmp|prefix [options]\n");
+        std::fprintf(stderr, "usage: maavo-long --model GGUF --mode depth|needle|dump|cmp|prefix|quick [options]\n");
         return 2;
     }
     if (c.a.mode == "depth") return run_depth(c);
+    if (c.a.mode == "statecheck") return run_statecheck(c);
+    if (c.a.mode == "quick") return run_quick(c);
     if (c.a.mode == "needle") return run_needle(c);
     if (c.a.mode == "kvstat") return run_kvstat(c);
     if (c.a.mode == "prof") return run_prof(c);

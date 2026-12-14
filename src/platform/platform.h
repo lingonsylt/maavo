@@ -227,6 +227,14 @@ struct MapResult {
 };
 MapResult map_file_readonly(const std::string& path, MapAdvice advice = MapAdvice::Normal);
 void unmap_file(MappedFile& f);
+// M7.5: drops this process's page-table entries of the mapping (the file's data stays in the OS page cache and is read back on the next access). A mapping whose pages were all touched
+// (a reference run, a copy of the whole model) makes the kernel's reclaim slow when a big allocation follows: measured 37 s instead of 12 s for the 17 GB pinned expert store. A hint;
+// a no-op where the platform has no such call.
+void release_mapped_pages(const MappedFile& f);
+// M7.5: asks the OS to drop the file's clean pages from its page cache (pages that are still mapped by a process stay: call release_mapped_pages first). Pinning 17 GB for the GPU takes 28 s
+// instead of 9 to 15 s while another 17 GB of clean page cache fills the memory (bench/spikes/m7.5/open_probe.cpp); the pinned copy of the experts makes the cache copy useless anyway.
+// A hint; a no-op where the platform has no such call.
+void evict_file_cache(const std::string& path);
 
 // ---------- direct (unbuffered) I/O ----------
 // Files opened through this interface bypass the page cache; buffers and

@@ -17,6 +17,7 @@
 #include "core/tokenizer/tokenizer.h"
 #include "engine/engine.h"
 #include "engine/spec.h"
+#include "gpu_pool.h"
 #include "test_framework.h"
 
 namespace fs = std::filesystem;
@@ -81,7 +82,7 @@ std::unique_ptr<engine::Engine> open_engine(const gguf::GgufFile& f, engine::Exp
     eo.mtp = mtp;
     eo.mtp_vocab = 8192;
     eo.mtp_vocab_list = "config/draft_vocab_corpus.i32";
-    return engine::Engine::open(f, eo, err);
+    return gputest::open_engine(f, eo, err);
 }
 
 std::string slurp(const std::string& p) {
@@ -95,6 +96,7 @@ std::string slurp(const std::string& p) {
 } // namespace
 
 MAAVO_TEST(cache_miss_lane_bit_exact) {
+    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_iq2_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
     std::string err;
@@ -134,6 +136,7 @@ MAAVO_TEST(cache_miss_lane_bit_exact) {
 }
 
 MAAVO_TEST(cache_spec_exact) {
+    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_iq2_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
     std::string err;

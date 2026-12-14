@@ -106,6 +106,10 @@ struct EngineStats {
     std::size_t kv_aliased_bytes = 0;   // M7.4c: KV VA mapped to the physical chunks of the arena's top slot rows
     int cache_slots_returned = 0;       // M7.4: slot rows given back to the cache by reset() so far
     bool kv_int8_resolved = false;
+    // M7.5: wall time of the phases of Engine::open (name, ms), in order
+    std::vector<std::pair<std::string, double>> open_phases_ms;
+    double open_total_ms = 0;
+    bool shared_store_reused = false;   // M7.5: the pinned expert store (cache mode) came from another engine of this process (Engine::expert_store_handle)
 };
 
 class Engine {
@@ -118,6 +122,10 @@ public:
     const model::ModelConfig& config() const;
     ExpertMode expert_mode() const;      // the mode in use (never Auto)
     const EngineStats& stats() const;
+    // M7.5: cache mode: the pinned expert store (17 GB for UD-IQ4_XS), shared by every engine of this process that runs the same model files. The store lives as long as any engine or any copy of
+    // this handle does, so a program (or the test pool) that closes an engine and opens the next one for the same model keeps the handle in between and skips the 9 to 15 s of pinning.
+    // nullptr in the other expert modes. Hold at most one at a time: two models do not fit the host memory.
+    std::shared_ptr<void> expert_store_handle() const;
 
     // Forget the sequence (KV, indexer, GDN and conv states, PLE history).
     void reset();
@@ -186,6 +194,17 @@ public:
         long taken = 0, evicted = 0;
     };
     PrefixInfo prefix_info() const;
+
+    // ---- save / restore of a prefilled sequence (M7.5) ------------------------------------------------------------------------------------------
+    // save_state() writes everything a later decode needs after n_past() tokens to `path`: the token history, the recurrent state after the last position (GDN S / conv of every GDN layer,
+    // PLE history, the MTP hidden state), and the KV / indexer / pooled-key rows [0, n_past) of every QSA layer (the MTP block's: [0, MTP positions), which is n_past after a prefill and less after plain window passes). `note` is an int32 payload of the caller (the
+    // greedy token after the prefill, for example). load_state() does reset() and then restores exactly that; the logits of the next evaluation are bit-identical to those of an engine that
+    // evaluated the same tokens (checked by `maavo-long --mode statecheck`). The file is valid for the same model file, the same KV type (int8 / F16) and MTP on / off; a fingerprint of the
+    // model shapes and the options is checked, a mismatch fails with a reason. Not available without the window exec mode.
+    // sequence(): the token history of the live state.
+    bool save_state(const std::string& path, const std::vector<std::int32_t>& note, std::string& error);
+    bool load_state(const std::string& path, std::vector<std::int32_t>& note, std::string& error);
+    std::vector<std::int32_t> sequence() const;
     // Debug: called after every layer of every prefill chunk with the residual H [T][8192] (host copy; slow). Needs prefill_chunk > 0.
     void set_prefill_tap(std::function<void(int il, int T, int pos0, const float* H)> f);
     bool prefill_available() const;

@@ -9,10 +9,10 @@ add_test(NAME sampling_cpu COMMAND maavo_tests samp_
 if(MAAVO_GPU)
     target_sources(maavo_engine PRIVATE src/engine/sampler.cpp)
     target_sources(maavo_gpu_tests PRIVATE tests/test_gpu_sampling.cpp)
-    add_test(NAME gpu_sampling COMMAND maavo_gpu_tests smpgpu_
+    add_test(NAME gpu_sampling COMMAND maavo_gpu_tests ^smpgpu_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     target_sources(maavo_gpu_tests PRIVATE tests/test_gpu_spec_sampling.cpp)
-    add_test(NAME gpu_spec_sampling COMMAND maavo_gpu_tests specsmp_
+    add_test(NAME gpu_spec_sampling COMMAND maavo_gpu_tests ^specsmp_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(gpu_spec_sampling PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
     set_tests_properties(gpu_sampling PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)

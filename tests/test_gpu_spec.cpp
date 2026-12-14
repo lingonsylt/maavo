@@ -13,6 +13,7 @@
 #include "core/tokenizer/tokenizer.h"
 #include "engine/engine.h"
 #include "engine/spec.h"
+#include "gpu_pool.h"
 #include "test_framework.h"
 
 namespace fs = std::filesystem;
@@ -56,30 +57,22 @@ const char* kPrompts[] = {"bench/prompts/chat_1.txt", "bench/prompts/chat_2.txt"
                           "bench/prompts/math_1.txt", "bench/prompts/math_2.txt", "bench/prompts/math_3.txt", "bench/mtp_study/prompts/ml_de.txt", "bench/mtp_study/prompts/ml_zh.txt",
                           "bench/mtp_study/prompts/ml_sv.txt"};
 
+// M7.5: the engine comes from the shared pool (gpu_pool.h): a subtest asking for the same model and options as the previous one reuses the open engine after reset().
 struct Fx {
-    std::unique_ptr<gguf::GgufFile> file;
-    std::unique_ptr<tok::Tokenizer> tk;
-    std::unique_ptr<engine::Engine> eng;
+    gguf::GgufFile* file = nullptr;
+    tok::Tokenizer* tk = nullptr;
+    engine::Engine* eng = nullptr;
 };
 
 bool open_fx(Fx& f, int mtp_vocab, std::string& err, bool iq4xs = false) {
     const std::string path = iq4xs ? find_iq4xs_model() : find_model();
     if (path.empty()) { std::printf("SKIPPED: %s model missing (set %s)\n", iq4xs ? "UD-IQ4_XS" : "UD-IQ2_XXS", iq4xs ? "MAAVO_IQ4XS_MODEL" : "MAAVO_IQ2_MODEL"); return false; }
-    f.file = gguf::GgufFile::open(path, err);
-    if (!f.file) return false;
-    f.tk = tok::Tokenizer::from_gguf(*f.file, err);
-    if (!f.tk) return false;
-    engine::EngineOptions eo;
-    eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
-    eo.max_ctx = 1024;
-    eo.verbose = false;
-    eo.exec = engine::ExecMode::Window;
-    eo.persistent_coop = true;
-    eo.mtp = true;
-    eo.mtp_vocab = mtp_vocab;
-    eo.mtp_vocab_list = "config/draft_vocab_corpus.i32";
-    f.eng = engine::Engine::open(*f.file, eo, err);
-    return f.eng != nullptr;
+    const engine::EngineOptions eo = gputest::iq2w_options(mtp_vocab);   // M7.5: canonical options, so that the reduced-head test shares its engine with the window and spec-sampling tests
+    f.eng = gputest::pool_engine(path, eo, err);
+    if (!f.eng) return false;
+    f.file = gputest::pool().file.get();
+    f.tk = gputest::pool_tokenizer(err);
+    return f.tk != nullptr;
 }
 
 std::vector<std::int32_t> prompt_ids(Fx& f, const std::string& path) {
@@ -184,4 +177,36 @@ MAAVO_TEST(spec_iq4xs_q5k_hc_up) {
     CHECK(out == ref);
     CHECK(st.reached[1] > 20);
     CHECK(st.accepted[1] * 10 >= st.reached[1] * 3);
+}
+
+// Quick tier only (M7.5; not part of the gpu_spec ctest entry, whose prefix is spec_): the same exactness property on 3 prompts, fixed k = 2 and adaptive k, 64 tokens, on the shared engine.
+// spec_exact_reduced_head covers 12 prompts, k = 1, 2, 3 and adaptive with 192 tokens each.
+MAAVO_TEST(quick_spec_exact) {
+    Fx f;
+    std::string err;
+    if (!open_fx(f, 8192, err)) {
+        if (!err.empty()) std::printf("SKIPPED or failed: %s\n", err.c_str());
+        CHECK(err.empty());
+        return;
+    }
+    CHECK(f.eng->mtp_enabled());
+    long rounds = 0;
+    int bad = 0;
+    auto eog = [&](std::int32_t t) { return f.tk->is_eog(t); };
+    for (std::size_t pi : {std::size_t(0), std::size_t(3), std::size_t(6)}) {   // chat_1, code_1, math_1
+        const std::vector<std::int32_t> ids = prompt_ids(f, kPrompts[pi]);
+        const std::vector<std::int32_t> ref = engine::generate_plain(*f.eng, ids, 64, eog);
+        CHECK(ref.size() >= 16);
+        for (int k : {2, 0}) {
+            engine::SpecConfig sc;
+            if (k) sc.k = k; else sc.adaptive = true;
+            engine::SpecStats st;
+            const std::vector<std::int32_t> out = engine::generate_spec(*f.eng, ids, 64, eog, sc, st);
+            rounds += st.rounds;
+            if (out != ref) { ++bad; std::printf("MISMATCH %s k=%d\n", kPrompts[pi], k); }
+        }
+    }
+    std::printf("quick spec: %ld rounds, %d mismatching runs\n", rounds, bad);
+    CHECK(rounds > 30);
+    CHECK(bad == 0);
 }

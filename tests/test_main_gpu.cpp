@@ -5,6 +5,7 @@
 #include <string>
 
 #include "gpu/device.h"
+#include "gpu_pool.h"
 #include "test_framework.h"
 
 namespace gputest {
@@ -35,5 +36,8 @@ int main(int argc, char** argv) {
         std::printf("SKIPPED: GPU runtime unavailable: %s\n", e.what());
         return 0;
     }
-    return mft::run_all(argc > 1 ? argv[1] : nullptr);
+    const int rc = mft::run_all(argc > 1 ? argv[1] : nullptr);
+    gputest::pool_close();   // M7.5: the shared engine and the pinned store are destroyed while the HIP runtime is still alive
+    gputest::pool_release_store();
+    return rc;
 }

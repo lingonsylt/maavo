@@ -708,6 +708,17 @@ MapResult map_file_readonly(const std::string& path, MapAdvice advice) {
     return out;
 }
 
+void evict_file_cache(const std::string& path) {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);   // clean pages only; a hint
+    close(fd);
+}
+
+void release_mapped_pages(const MappedFile& f) {
+    if (f.handle && f.size) (void)madvise(f.handle, static_cast<std::size_t>(f.size), MADV_DONTNEED);   // read-only private file mapping: the data is re-read from the page cache on access
+}
+
 void unmap_file(MappedFile& f) {
     if (f.handle && f.size) munmap(f.handle, static_cast<std::size_t>(f.size));
     f = MappedFile{};

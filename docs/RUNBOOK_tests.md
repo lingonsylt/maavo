@@ -1,0 +1,38 @@
+# RUNBOOK: tests and quick benchmark (task M7.5)
+
+## ctest tiers
+
+| command | what runs | wall time (measured, build_m75) |
+|---|---|---|
+| `ctest -L quick` | the 6 CPU tests plus `gpu_quick` | 112.7 s |
+| `ctest -L full` | the CPU tests plus every per-area GPU entry (`gpu_gemv`, `gpu_moe`, `gpu_ops`, `gpu_forward`, `gpu_persistent`, `gpu_window`, `gpu_spec`, `gpu_cache`, `gpu_prefill`, `gpu_sampling`, `gpu_spec_sampling`, `gpu_backend`) | see docs/reports/task_m7.5_report.md |
+
+`gpu_quick` is ONE `maavo_gpu_tests` process with a curated, ordered subtest list (`MAAVO_GPU_QUICK_FILTER` in CMakeLists.txt). It has at least one GPU test per subsystem
+(gemv, moe, ops, prefill kernels, sampling, persistent, window, spec, backend, forward, cache). It is a smoke tier, not a replacement for `full`: run `full` once on the final build.
+
+GPU rules (AGENTS.md): while the Strata server runs, GPU tests are forbidden. When several agents share the GPU, go through `scripts/gpu_run.sh`, for example
+`scripts/gpu_run.sh ctest -L quick` (from the build directory: `../scripts/gpu_run.sh ctest -L quick`). Keep one lock hold under about 15 minutes: run `full` in two chunks,
+`ctest -R 'gpu_(gemv|moe|ops|forward|persistent|window|prefill|sampling|backend)$'` and then `ctest -R 'gpu_(spec|cache|spec_sampling)$'`.
+
+## Running subtests directly
+
+`maavo_gpu_tests <filter>`: a comma list of name substrings, run in list order; an item starting with `^` is a prefix (`^cache_`). `--list` prints nothing without a model; read the names from
+`MAAVO_TEST(...)` in tests/test_gpu_*.cpp. Set `MAAVO_OPEN_PROFILE=1` to print the per-phase engine open timings.
+
+## How engines are shared (tests/gpu_pool.h)
+
+Subtests get an engine from a one-slot pool keyed by the options. A request with the same options returns the open engine after `Engine::reset()` (exact since M7.4c); other options close it first.
+Two engines never coexist (VRAM, and RAM: a pinned expert store is 13 to 17 GB on a 30 GB machine). Subtests that test open/close or VMM cycles open their own engines through `gputest::open_engine`.
+Sharing the pinned store between engines (`MAAVO_STORE_SHARE=1`) is off: it hung in the kernel's KFD map step (see the report). Do not enable it.
+
+## Quick benchmark
+
+`scripts/bench/quick.sh <build dir> [tag]` runs one engine process (`maavo-long --mode quick`): plain and adaptive-spec decode on chat_1, code_1 and math_1 (warm-up plus 2 counted runs),
+16K batched prefill, and plain and spec decode at 32K depth. It prints one summary table and writes `bench/results/quick/<tag>/{run.log,summary.txt,open_profile.txt,info.txt}`.
+It takes the GPU lock itself (`MAAVO_GPU_LOCKED=1` if the caller holds it). Environment: `RUNS`, `N`, `QPREFILL`, `QDEPTH`, `MODEL`, `MTP_FILE`, `EXTRA`.
+The spec output must equal the plain output (the `exact` column).
+
+## maavo-long state files
+
+`maavo-long --mode depth ... --save-state <file>` writes the engine state (KV, recurrent state, positions) after the prefill; `--load-state <file>` restores it, so a long-context
+measurement skips the prefill. The restored state gives bit-identical logits (checked by `maavo-long --mode statecheck` and the `window_state_roundtrip` subtest).

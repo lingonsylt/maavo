@@ -32,7 +32,7 @@ if(MAAVO_GPU)
     # M5.5: EngineBackend GPU test (prefill cancellation)
     target_sources(maavo_gpu_tests PRIVATE tests/test_gpu_backend.cpp)
     target_link_libraries(maavo_gpu_tests PRIVATE maavo_server_engine)
-    add_test(NAME gpu_backend COMMAND maavo_gpu_tests backend_
+    add_test(NAME gpu_backend COMMAND maavo_gpu_tests ^backend_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(gpu_backend PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
 endif()
