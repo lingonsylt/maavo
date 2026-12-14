@@ -50,10 +50,10 @@ struct EngineOptions {
     bool cache_dma_quiesce = false;     // with cache_dma: table writes only while no pass runs (torn-pointer A/B, M4.1c)
     bool cache_audit = false;           // debug: compare the device tables with the policy's view after every pass (slow; off by default)
     bool cache_thread = true;           // false: the policy runs inside cache_sync() (deterministic tests)
-    // M6.1 / M6.2 batched prefill (Engine::prefill): prompt tokens per chunk (default 2048; 0: no prefill scratch, prefill() throws and the caller evaluates teacher-forced). The scratch
+    // M6.1 / M6.2 batched prefill (Engine::prefill): prompt tokens per chunk (default 4096 since M6.3; 0: no prefill scratch, prefill() throws and the caller evaluates teacher-forced). The scratch
     // is about 450 MiB at 2048 tokens plus the expert staging area. In cache mode (prefill_lend) both live in the top slots of the expert cache, lent for the duration of a prefill()
     // call and returned afterwards (ExpertCache::lend / unlend), so decode keeps every slot; otherwise they are allocated in open() before the cache arena is sized.
-    int prefill_chunk = 2048;
+    int prefill_chunk = 4096;
     bool prefill_lend = true;           // cache mode: lend cache slots for the scratch (false: allocate it separately, costing slots for good: A/B)
     int prefill_stage_experts = 96;     // cache mode: experts per buffer of the 2-buffer VRAM staging area that batched prefill copies the non-resident experts of a layer into (one layer ahead); 0: read misses zero-copy over PCIe
     bool prefill_prof = false;          // GPU time per phase (hipEvents between the phases; adds a few hundred events per chunk)

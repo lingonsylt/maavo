@@ -58,7 +58,7 @@ struct Args {
     std::string prefill = "batched";   // M6.2: batched (Engine::prefill, the default) | teacher (one token at a time through the decode kernel)
     int kv_int8 = -1;   // M7.2: 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
     int prefill_lend = 1;              // M6.2: cache mode: lend cache slots for the prefill scratch (0: allocate it separately, costing slots for good)
-    int prefill_chunk = 2048;
+    int prefill_chunk = 4096;
     int prefill_stage = 96;            // M6.1: experts per staging buffer in cache mode (0: zero-copy misses)
     bool cmp_state = false;            // M6.2: final state after the prompt, batched vs teacher-forced prefill, per layer; then --n greedy tokens from both with the top-2 logit gaps
     int cmp_prefill = 0;               // M6.1 debug: compare the residual after every layer of N corpus tokens, teacher-forced vs batched (ops exec)

@@ -42,7 +42,7 @@ struct Args {
     std::string model, mode = "depth", text = "bench/long/long_corpus.txt", cache_profile, mtp_file, mtp_list = "config/draft_vocab_corpus.i32";
     std::string save_state, load_state, qprompts = "bench/prompts/chat_1.txt,bench/prompts/code_1.txt,bench/prompts/math_1.txt", summary_file;
     std::string lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script;
-    int n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 2048, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, cache_thread = 1, qprefill = 16384, qdepth = 32768;
+    int n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, cache_thread = 1, qprefill = 16384, qdepth = 32768;
     bool spec = true, plain = true, mtp = true, prof = false;
 };
 
