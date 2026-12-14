@@ -1,0 +1,4 @@
+# Linux parser fixture. Dynamic values are examples only.
+/sys/module/amdgpu exists: /sys/module/amdgpu
+/sys/module/amdgpu/version: cat: /sys/module/amdgpu/version: No such file or directory
+kernel: 7.3.7-2-cachyos

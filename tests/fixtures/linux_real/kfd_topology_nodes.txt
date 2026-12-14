@@ -1,0 +1,11 @@
+# Linux parser fixture. Dynamic values are examples only.
+kfd topology nodes:
+0
+1
+2
+drm card dev numbers:
+card0/dev = 226:0
+card1/dev = 226:1
+render nodes:
+/sys/class/drm/renderD128
+/sys/class/drm/renderD129

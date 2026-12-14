@@ -1,0 +1,12 @@
+# Linux parser fixture. Dynamic values are examples only.
+path: /sys/class/drm/card0/device (device root)
+pp_dpm_sclk:
+0: 400Mhz 
+1: 600Mhz *
+2: 2200Mhz 
+pp_dpm_mclk:
+0: 3000Mhz *
+power_dpm_force_performance_level:
+auto
+power_dpm_state:
+performance

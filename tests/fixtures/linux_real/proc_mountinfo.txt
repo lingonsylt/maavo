@@ -1,0 +1,43 @@
+# Linux parser fixture. Dynamic values are examples only.
+707 440 0:36 /@ / ro,nosuid,nodev,noatime master:1 - btrfs /dev/nvme0n1p7 rw,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=256,subvol=/@
+708 707 0:9 / /dev ro,nosuid,nodev master:2 - devtmpfs devtmpfs rw,size=4096k,nr_inodes=3964078,mode=755,inode64,huge=advise
+709 708 0:28 / /dev/shm ro,nosuid,nodev master:3 - tmpfs tmpfs rw,inode64,huge=advise,usrquota
+710 708 0:29 / /dev/pts ro,nosuid,nodev,noexec,relatime master:4 - devpts devpts rw,gid=5,mode=600,ptmxmode=000
+711 708 0:40 / /dev/hugepages ro,nosuid,nodev,relatime master:14 - hugetlbfs hugetlbfs rw,pagesize=2M
+712 708 0:24 / /dev/mqueue ro,nosuid,nodev,noexec,relatime master:16 - mqueue mqueue rw
+713 707 0:27 / /sys ro,nosuid,nodev,noexec,relatime master:5 - sysfs sysfs rw
+714 713 0:10 / /sys/kernel/security ro,nosuid,nodev,noexec,relatime master:6 - securityfs securityfs rw
+715 713 0:31 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime master:7 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot,memory_hugetlb_accounting
+716 715 0:75 / /sys/fs/cgroup/net_cls ro,nosuid,nodev,relatime master:573 - cgroup net_cls rw,net_cls
+717 713 0:32 / /sys/fs/pstore ro,nosuid,nodev,noexec,relatime master:8 - pstore none rw
+718 713 0:33 / /sys/firmware/efi/efivars ro,nosuid,nodev,noexec,relatime master:9 - efivarfs efivarfs rw
+719 713 0:34 / /sys/fs/bpf ro,nosuid,nodev,noexec,relatime master:10 - bpf bpf rw,mode=700
+720 713 0:16 / /sys/kernel/tracing ro,nosuid,nodev,noexec,relatime master:15 - tracefs tracefs rw
+721 713 0:11 / /sys/kernel/debug ro,nosuid,nodev,noexec,relatime master:17 - debugfs debugfs rw
+722 713 0:22 / /sys/kernel/config ro,nosuid,nodev,noexec,relatime master:18 - configfs configfs rw
+723 713 0:41 / /sys/fs/fuse/connections ro,nosuid,nodev,noexec,relatime master:19 - fusectl fusectl rw
+727 707 0:26 / /proc ro,nosuid,nodev,noexec,relatime master:11 - proc proc rw
+782 727 0:35 / /proc/sys/fs/binfmt_misc ro,nosuid,nodev,relatime master:13 - autofs systemd-1 rw,fd=44,pgrp=0,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=14472
+783 782 0:64 / /proc/sys/fs/binfmt_misc ro,nosuid,nodev,noexec,relatime master:239 - binfmt_misc binfmt_misc rw
+784 707 0:30 / /run ro,nosuid,nodev master:12 - tmpfs tmpfs rw,size=6381348k,nr_inodes=819200,mode=755,inode64,huge=advise
+791 707 0:36 /@srv /srv ro,nosuid,nodev,noatime master:191 - btrfs /dev/nvme0n1p7 rw,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=259,subvol=/@srv
+792 707 0:36 /@root /root ro,nosuid,nodev,noatime master:197 - btrfs /dev/nvme0n1p7 rw,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=258,subvol=/@root
+793 707 0:36 /@home /home ro,nosuid,nodev,noatime master:203 - btrfs /dev/nvme0n1p7 rw,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+794 707 0:60 / /tmp ro,nosuid,nodev,noatime master:209 - tmpfs tmpfs rw,inode64,huge=advise
+795 707 0:36 /@cache /var/cache ro,nosuid,nodev,noatime master:215 - btrfs /dev/nvme0n1p7 rw,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=260,subvol=/@cache
+796 707 0:36 /@log /var/log ro,nosuid,nodev,noatime master:221 - btrfs /dev/nvme0n1p7 rw,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=262,subvol=/@log
+797 707 0:36 /@tmp /var/tmp ro,nosuid,nodev,noatime master:227 - btrfs /dev/nvme0n1p7 rw,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=261,subvol=/@tmp
+798 707 259:5 / /boot ro,nosuid,nodev,relatime master:233 - vfat /dev/nvme0n1p5 rw,fmask=0077,dmask=0077,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro
+799 708 0:144 / /dev rw,nosuid,nodev,relatime - tmpfs tmpfs rw,mode=755,uid=1000,gid=1000,inode64,huge=advise
+800 799 0:9 /null /dev/null rw,nosuid master:2 - devtmpfs devtmpfs rw,size=4096k,nr_inodes=3964078,mode=755,inode64,huge=advise
+801 799 0:9 /zero /dev/zero rw,nosuid master:2 - devtmpfs devtmpfs rw,size=4096k,nr_inodes=3964078,mode=755,inode64,huge=advise
+802 799 0:9 /full /dev/full rw,nosuid master:2 - devtmpfs devtmpfs rw,size=4096k,nr_inodes=3964078,mode=755,inode64,huge=advise
+803 799 0:9 /random /dev/random rw,nosuid master:2 - devtmpfs devtmpfs rw,size=4096k,nr_inodes=3964078,mode=755,inode64,huge=advise
+804 799 0:9 /urandom /dev/urandom rw,nosuid master:2 - devtmpfs devtmpfs rw,size=4096k,nr_inodes=3964078,mode=755,inode64,huge=advise
+805 799 0:9 /tty /dev/tty rw,nosuid master:2 - devtmpfs devtmpfs rw,size=4096k,nr_inodes=3964078,mode=755,inode64,huge=advise
+806 799 0:145 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,mode=620,ptmxmode=666
+808 793 0:36 /@home/example/src/maavo /home/example/src/maavo rw,nosuid,nodev,noatime master:203 - btrfs /dev/nvme0n1p7 rw,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+809 808 0:36 /@home/example/src/maavo/.git /home/example/src/maavo/.git ro,nosuid,nodev,noatime master:203 - btrfs /dev/nvme0n1p7 rw,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+813 794 0:60 / /tmp rw,nosuid,nodev,noatime master:209 - tmpfs tmpfs rw,inode64,huge=advise
+815 813 0:152 / /tmp/.git ro,nosuid,nodev,relatime - tmpfs tmpfs rw,mode=555,uid=1000,gid=1000,inode64,huge=advise
+820 727 0:156 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw

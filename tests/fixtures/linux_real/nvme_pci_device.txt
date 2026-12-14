@@ -1,0 +1,57 @@
+# Linux parser fixture. Dynamic values are examples only.
+path: /sys/class/nvme/nvme0/device -> /sys/devices/pci0000:00/0000:00:01.2/0000:04:00.0
+resolution: /sys/block/nvme0n1/device -> /sys/devices/pci0000:00/0000:00:01.2/0000:04:00.0/nvme/nvme0; + /device -> /sys/devices/pci0000:00/0000:00:01.2/0000:04:00.0
+listing:
+aer
+aer_dev_correctable
+aer_dev_fatal
+aer_dev_nonfatal
+ari_enabled
+broken_parity_status
+class
+config
+consistent_dma_mask_bits
+current_link_speed
+current_link_width
+d3cold_allowed
+device
+dma_mask_bits
+driver
+driver_override
+enable
+firmware_node
+iommu
+iommu_group
+irq
+link
+local_cpulist
+local_cpus
+max_link_speed
+max_link_width
+modalias
+msi_bus
+msi_irqs
+numa_node
+nvme
+pools
+power
+power_state
+remove
+rescan
+reset
+reset_method
+resource
+resource0
+revision
+subsystem
+subsystem_device
+subsystem_vendor
+uevent
+vendor
+wakeup
+vendor = 0x144d
+device = 0xa80c
+current_link_speed = 16.0 GT/s PCIe
+current_link_width = 4
+max_link_speed = 16.0 GT/s PCIe
+max_link_width = 4

@@ -1,0 +1,21 @@
+# Linux parser fixture. Dynamic values are examples only.
+path: /sys/class/drm/card0/device/hwmon/hwmon2 (name: amdgpu)
+listing:
+device
+freq1_input
+freq1_label
+in0_input
+in0_label
+in1_input
+in1_label
+name
+power
+power1_input
+power1_label
+subsystem
+temp1_input
+temp1_label
+uevent
+power1_cap = ABSENT
+power1_cap_max = ABSENT
+power1_average = ABSENT

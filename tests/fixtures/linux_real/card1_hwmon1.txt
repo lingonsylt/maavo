@@ -1,0 +1,50 @@
+# Linux parser fixture. Dynamic values are examples only.
+path: /sys/class/drm/card1/device/hwmon/hwmon1 (name: amdgpu)
+listing:
+device
+fan1_enable
+fan1_input
+fan1_max
+fan1_min
+fan1_target
+freq1_input
+freq1_label
+freq2_input
+freq2_label
+in0_input
+in0_label
+name
+power
+power1_average
+power1_cap
+power1_cap_default
+power1_cap_max
+power1_cap_min
+power1_label
+pwm1
+pwm1_enable
+pwm1_max
+pwm1_min
+subsystem
+temp1_crit
+temp1_crit_hyst
+temp1_emergency
+temp1_input
+temp1_label
+temp2_crit
+temp2_crit_hyst
+temp2_emergency
+temp2_input
+temp2_label
+temp3_crit
+temp3_crit_hyst
+temp3_emergency
+temp3_input
+temp3_label
+uevent
+power1_cap = 212000000
+power1_cap_max = 244000000
+power1_cap_default = 212000000
+power1_cap_min = 190000000
+power1_average = 188000000
+power1_input = ABSENT
