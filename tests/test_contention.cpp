@@ -292,3 +292,52 @@ MAAVO_TEST(name_matches_llm_patterns) {
     CHECK(!name_matches_llm_patterns("x", {""})); // empty patterns skipped
     CHECK(name_matches_llm_patterns("MY-OLLAMA-THING", {"ollama"}));
 }
+// ---------------------------------------------------------------------------
+// Multi-GPU contention (task 0.2c): every GPU is evaluated, reasons name it.
+// ---------------------------------------------------------------------------
+MAAVO_TEST(evaluate_every_gpu_not_just_the_first) {
+    DoctorConfig cfg = require_config(kValidConfig);
+    GpuContentionSample igpu = clean_gpu();
+    igpu.label = "card0 0000:0f:00.0";
+    GpuContentionSample dgpu = clean_gpu();
+    dgpu.label = "card1 0000:03:00.0";
+    dgpu.is_primary = true;
+    // The server is on the dGPU (primary): 16 GiB in use and busy.
+    dgpu.vram_used_bytes = 16996143104ll;
+    dgpu.util_percent = 81.0;
+    ContentionResult r = evaluate_contention(cfg, std::vector<GpuContentionSample>{igpu, dgpu},
+                                             clean_cpu(), 0, {});
+    CHECK(r.verdict == VerdictKind::Contaminated);
+    CHECK(contains(r.reasons, "GPU card1 0000:03:00.0 (primary) VRAM in use"));
+    CHECK(contains(r.reasons, "GPU card1 0000:03:00.0 (primary) utilization"));
+    CHECK(!contains(r.reasons, "card0"));
+
+    // Contention on a non-primary card also contaminates, and says which card.
+    igpu.vram_used_bytes = 900ll * 1024 * 1024;
+    dgpu.vram_used_bytes = 0;
+    dgpu.util_percent = 0.0;
+    r = evaluate_contention(cfg, std::vector<GpuContentionSample>{igpu, dgpu}, clean_cpu(), 0, {});
+    CHECK(r.verdict == VerdictKind::Contaminated);
+    CHECK(contains(r.reasons, "GPU card0 0000:0f:00.0 VRAM in use"));
+
+    // Everything idle on every GPU: clean. A failed probe on any GPU: unknown.
+    igpu.vram_used_bytes = 0;
+    r = evaluate_contention(cfg, std::vector<GpuContentionSample>{igpu, dgpu}, clean_cpu(), 0, {});
+    CHECK(r.verdict == VerdictKind::Clean);
+    igpu.probe_failed = true;
+    igpu.probe_error = "no files";
+    r = evaluate_contention(cfg, std::vector<GpuContentionSample>{igpu, dgpu}, clean_cpu(), 0, {});
+    CHECK(r.verdict == VerdictKind::Unknown);
+    CHECK(contains(r.unknowns, "card0"));
+}
+
+MAAVO_TEST(config_hip_candidate_paths_optional) {
+    DoctorConfig base = require_config(kValidConfig);
+    CHECK(base.hip_candidate_paths.empty());
+    const std::string with_hip = std::string(kValidConfig).substr(0, std::string(kValidConfig).rfind('}'))
+        + R"(, "hip": {"candidate_paths": {"linux": ["~/a/libamdhip64.so"], "windows": []}}})";
+    DoctorConfig c = require_config(with_hip);
+    CHECK_EQ(c.hip_candidate_paths.at("linux").size(), (std::size_t)1);
+    CHECK_EQ(c.hip_candidate_paths.at("linux")[0], std::string("~/a/libamdhip64.so"));
+    CHECK(c.hip_candidate_paths.at("windows").empty());
+}

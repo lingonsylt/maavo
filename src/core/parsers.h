@@ -208,23 +208,7 @@ struct CpuCapacitySummary {
 };
 CpuCapacitySummary summarize_cpu_capacities(const std::vector<CpuCapacityEntry>& entries);
 
-// ---------- CPUID words -> ISA flags ----------
-struct CpuidWords {
-    uint32_t leaf1_ecx = 0;
-    uint32_t leaf7_0_ebx = 0;
-    uint32_t leaf7_1_eax = 0;
-};
-struct IsaFlags {
-    bool avx = false;        // CPUID.1:ECX[28] (OSXSAVE[27] required by caller)
-    bool f16c = false;       // CPUID.1:ECX[29]
-    bool avx2 = false;       // CPUID.7.0:EBX[5]
-    bool avx512f = false;    // CPUID.7.0:EBX[16]
-    bool avx512_bf16 = false; // CPUID.7.1:EAX[5]
-    bool avx512_vnni = false; // CPUID.7.1:EAX[11]
-    // AVX-VNNI (VEX-encoded) is deliberately absent: its CPUID bit position
-    // could not be verified offline. Doctor reports it as unavailable.
-};
-IsaFlags cpu_flags_from_cpuid(const CpuidWords& words);
+// CPUID decoding lives in core/cpu_features.h (task 0.2c).
 
 // ---------- uname -a ----------
 struct UnameInfo {

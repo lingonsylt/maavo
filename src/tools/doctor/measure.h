@@ -5,13 +5,16 @@
 #include <vector>
 
 #include "core/contention.h"
+#include "core/gpu_info.h"
 #include "core/json.h"
 
 namespace maavo::doctor {
 
 struct Options {
     std::string json_path;      // empty -> auto-named file in ./doctor_out
-    std::string scratch_dir;    // empty -> OS temp dir
+    std::string scratch_dir;    // required for the I/O test (unless --skip-io / --dry-run)
+    std::string gpu_selector;   // --gpu: "cardN" or PCI BDF; empty -> largest VRAM
+    std::string hip_lib;        // --hip-lib: explicit HIP runtime path
     long scratch_size_mb = 0;   // 0 -> config default (capped by config max)
     bool skip_io = false;
     bool quiet = false;
@@ -32,7 +35,11 @@ struct RawSink {
 // Contention check result plus the raw samples it was computed from.
 struct ContentionBundle {
     ContentionResult result;
-    GpuContentionSample gpu;
+    GpuContentionSample gpu;                    // the primary GPU's sample
+    std::vector<GpuContentionSample> gpus;      // one per GPU, primary included
+    std::vector<std::string> gpu_ids;           // "card1 0000:03:00.0", parallel to gpus
+    std::vector<std::string> gpu_busy_summaries; // format_summary of the busy samples
+    std::string gpu_selection_how;
     CpuContentionSample cpu;
     long long ram_available_bytes = -1; // -1 = unknown
     std::vector<ProcessSnapshot> processes_delta;
@@ -42,7 +49,14 @@ struct ContentionBundle {
 
 // Runs the mandatory contention check: process snapshots around the
 // configured sampling window, CPU busy percent, GPU sample, RAM available.
-ContentionBundle run_contention_check(const DoctorConfig& config);
+ContentionBundle run_contention_check(const DoctorConfig& config, const Options& opts);
+
+// Validates --gpu against the cards found on this machine (fast, read-only).
+bool validate_gpu_selector(const Options& opts, std::string& error);
+// Checks --scratch-dir against the filesystem policy (RAM-backed and network
+// filesystems are refused). On refusal `message` says why. Returns true when
+// the directory may be used or when the platform has no policy.
+bool check_scratch_dir(const Options& opts, std::string& message);
 
 // Serialises the quality block for the top of the JSON document.
 mj::Value quality_to_json(const ContentionBundle& bundle);

@@ -10,7 +10,13 @@
 #               (JSON, summary, raw dir, zip) on any machine state. Safe
 #               while the model server runs; takes no measurements.
 #
-# Any extra positional argument is passed to doctor as --scratch-dir.
+# Usage: run_doctor.sh [--dry-run|--test] [--hip-lib <path>] [--gpu <cardN|BDF>] <scratch-dir>
+#
+# <scratch-dir> (one positional argument) is REQUIRED for a real run: it is
+# passed to doctor as --scratch-dir and must be a directory on the NVMe
+# drive (tmpfs/ramfs are refused, /tmp is usually tmpfs). Optional for
+# --dry-run and --test, which do no I/O. --hip-lib and --gpu are passed
+# through to doctor unchanged.
 #
 # The wrapper takes every output path from doctor's machine-readable
 # RESULT_JSON= / RESULT_SUMMARY= / RESULT_RAW= lines, checks each path
@@ -24,13 +30,27 @@ OUT="$REPO/doctor_out"
 
 MODE="real"
 EXTRA=()
-for arg in "$@"; do
-    case "$arg" in
+PASS=()
+while [ $# -gt 0 ]; do
+    case "$1" in
         --dry-run) MODE="dry" ;;
         --test)    MODE="test" ;;
-        *)         EXTRA+=("$arg") ;;
+        --hip-lib|--gpu)
+            if [ $# -lt 2 ]; then echo "error: $1 requires a value" >&2; exit 1; fi
+            PASS+=("$1" "$2")
+            shift ;;
+        -*) echo "error: unknown option '$1'" >&2; exit 1 ;;
+        *)  EXTRA+=("$1") ;;
     esac
+    shift
 done
+
+if [ "$MODE" = "real" ] && [ ${#EXTRA[@]} -eq 0 ]; then
+    echo "error: a scratch directory is required for a real run (the I/O test must not run on tmpfs)." >&2
+    echo "usage: $0 [--hip-lib <path>] [--gpu <cardN|BDF>] <scratch-dir-on-the-NVMe>" >&2
+    echo "example: $0 --hip-lib ~/.unsloth/llama.cpp/build/bin/libamdhip64.so \$HOME/maavo_scratch" >&2
+    exit 1
+fi
 
 DOCTOR=""
 for cand in "$REPO/build/linux-release/doctor" "$REPO/build-native/doctor" "$REPO/build/doctor"; do
@@ -48,6 +68,7 @@ ARGS=()
 if [ "$MODE" != "test" ]; then ARGS+=(--require-clean); fi
 if [ "$MODE" != "real" ]; then ARGS+=(--dry-run); fi
 ARGS+=(--json "$OUT/doctor_${STAMP}.json" --save-raw "$OUT/doctor_${STAMP}_raw")
+if [ ${#PASS[@]} -gt 0 ]; then ARGS+=("${PASS[@]}"); fi
 if [ ${#EXTRA[@]} -gt 0 ]; then
     if [ ${#EXTRA[@]} -ne 1 ]; then
         echo "error: pass at most one positional argument (--scratch-dir), got ${#EXTRA[@]}" >&2

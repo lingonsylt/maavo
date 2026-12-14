@@ -11,6 +11,7 @@
 #include "core/contention.h"
 #include "core/json.h"
 #include "platform/platform.h"
+#include "platform/platform_ext.h"
 #include "tools/doctor/measure.h"
 #include "tools/doctor/report.h"
 
@@ -22,7 +23,12 @@ void print_usage() {
     std::fputs(
 "Usage: doctor [options]\n"
 "  --json <path>          write the JSON profile here (default: doctor_out/<auto-named>)\n"
-"  --scratch-dir <path>   directory for I/O test files (default: OS temp dir)\n"
+"  --scratch-dir <path>   directory for the I/O test file; REQUIRED unless --skip-io or\n"
+"                         --dry-run. Must be on the NVMe drive: tmpfs/ramfs and network\n"
+"                         filesystems are refused.\n"
+"  --gpu <cardN|BDF>      profile this GPU (default: the amdgpu card with the most VRAM)\n"
+"  --hip-lib <path>       HIP runtime library to load (default search: MAAVO_HIP_LIB,\n"
+"                         libamdhip64.so, then the paths in config/doctor.json)\n"
 "  --scratch-size-mb <n>  I/O test file size in MiB (hard cap 4096)\n"
 "  --skip-io              skip the NVMe I/O measurement\n"
 "  --quiet                suppress progress output\n"
@@ -84,6 +90,8 @@ int main(int argc, char** argv) {
             }
             opts.scratch_size_mb = v;
         }
+        else if (a == "--gpu") opts.gpu_selector = need_value("--gpu");
+        else if (a == "--hip-lib") opts.hip_lib = need_value("--hip-lib");
         else if (a == "--skip-io") opts.skip_io = true;
         else if (a == "--quiet") opts.quiet = true;
         else if (a == "--require-clean") opts.require_clean = true;
@@ -92,6 +100,27 @@ int main(int argc, char** argv) {
         else {
             std::fprintf(stderr, "doctor: unknown option '%s'\n", a.c_str());
             print_usage();
+            return 1;
+        }
+    }
+    // Argument validation that must fail fast, before the 10 s contention window.
+    if (!opts.dry_run && !opts.skip_io) {
+        if (opts.scratch_dir.empty() && platform::fs_policy_supported()) {
+            std::fprintf(stderr,
+                "doctor: --scratch-dir is required for the I/O test: pass a directory on the NVMe\n"
+                "drive (not tmpfs, which would measure RAM), or pass --skip-io.\n");
+            return 1;
+        }
+        std::string why;
+        if (!doctor::check_scratch_dir(opts, why)) {
+            std::fprintf(stderr, "doctor: %s\n", why.c_str());
+            return 1;
+        }
+    }
+    {
+        std::string why;
+        if (!doctor::validate_gpu_selector(opts, why)) {
+            std::fprintf(stderr, "doctor: %s\n", why.c_str());
             return 1;
         }
     }
@@ -104,7 +133,7 @@ int main(int argc, char** argv) {
     if (!opts.quiet)
         std::printf("doctor: sampling for contention (window %lld ms)...\n",
                     config.ok ? (long long)config.sample_window_ms : 10000LL);
-    doctor::ContentionBundle bundle = doctor::run_contention_check(config);
+    doctor::ContentionBundle bundle = doctor::run_contention_check(config, opts);
     bundle.config_path = have_config ? config_path : std::string();
     if (!have_config) {
         bundle.config_error = "config/doctor.json not found "
@@ -128,6 +157,8 @@ int main(int argc, char** argv) {
             std::printf("  reason: %s\n", r.c_str());
         for (const std::string& u : bundle.result.unknowns)
             std::printf("  unknown: %s\n", u.c_str());
+        if (!bundle.gpu_selection_how.empty())
+            std::printf("doctor: primary GPU: %s\n", bundle.gpu_selection_how.c_str());
     }
 
     if (opts.require_clean && bundle.result.verdict != VerdictKind::Clean) {

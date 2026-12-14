@@ -20,12 +20,20 @@
       "gpt4all",
       "lmdeploy",
       "tgi",
-      "textgen",
-      "codex"
+      "textgen"
     ]
   },
   "io": {
     "default_scratch_size_mb": 4096,
     "max_scratch_size_mb": 4096
+  },
+  "hip": {
+    "candidate_paths": {
+      "linux": [
+        "~/.unsloth/llama.cpp/build/bin/libamdhip64.so",
+        "~/.cache/uv/archive-v0/d3kqz0KkU9fEsicW/_rocm_sdk_core/lib/libamdhip64.so.7"
+      ],
+      "windows": []
+    }
   }
 }

@@ -5,22 +5,28 @@
 // Only stable C API calls are used; hipDeviceProp_t is intentionally never
 // read (its layout changes between versions).
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <vector>
 
 namespace maavo {
 
-// HIP enum values mirror the long-stable CUDA-style numbering HIP kept.
-// Sanity-check against the first target run; if a value disagrees with the
-// installed ROCm headers, the doctor output flags it.
+// hipDeviceAttribute_t values, taken from the ROCm 7.13 SDK header
+// (hip/hip_runtime_api.h, the Linux SDK) in task 0.2c.
+// The old CUDA-style numbers used before were wrong (MULTIPROCESSOR_COUNT=16
+// is hipDeviceAttributeIntegrated in HIP). The runtime on this machine is
+// 7.18; the enum has been append-only across 7.x, but doctor still prints
+// the CU count next to the KFD value so a mismatch would be visible.
 namespace hip {
-constexpr int WARP_SIZE = 10;
-constexpr int MAX_REGISTERS_PER_BLOCK = 12;
-constexpr int CLOCK_RATE_KHZ = 13;
-constexpr int MEMORY_CLOCK_RATE_KHZ = 36;
-constexpr int GLOBAL_MEMORY_BUS_WIDTH_BITS = 37;
-constexpr int MULTIPROCESSOR_COUNT = 16;
-constexpr int INTEGRATED = 18;
+constexpr int ATTR_CLOCK_RATE_KHZ = 5;
+constexpr int ATTR_INTEGRATED = 16;
+constexpr int ATTR_MEMORY_BUS_WIDTH_BITS = 59;
+constexpr int ATTR_MEMORY_CLOCK_RATE_KHZ = 60;
+constexpr int ATTR_MULTIPROCESSOR_COUNT = 63;
+constexpr int ATTR_PCI_BUS_ID = 67;
+constexpr int ATTR_PCI_DEVICE_ID = 68;    // PCI device (slot) number on the bus
+constexpr int ATTR_PCI_DOMAIN_ID = 69;
+constexpr int ATTR_WARP_SIZE = 87;
 
 // hipMemcpyKind
 constexpr int MEMCOPY_HOST_TO_HOST = 0;
@@ -28,6 +34,9 @@ constexpr int MEMCOPY_HOST_TO_DEVICE = 1;
 constexpr int MEMCOPY_DEVICE_TO_HOST = 2;
 constexpr int MEMCOPY_DEVICE_TO_DEVICE = 3;
 constexpr int MEMCOPY_DEFAULT = 4;
+
+constexpr int HOST_MALLOC_DEFAULT = 0;
+constexpr int HOST_REGISTER_DEFAULT = 0;
 } // namespace hip
 
 struct HipFunctions {
@@ -71,6 +80,12 @@ struct HipFunctions {
     int (*hipRuntimeGetVersion)(int*) = nullptr;
     // hipError_t hipSetDevice(int)
     int (*hipSetDevice)(int) = nullptr;
+    // hipError_t hipHostRegister(void*, size_t, unsigned int)
+    int (*hipHostRegister)(void*, std::size_t, unsigned int) = nullptr;
+    // hipError_t hipHostUnregister(void*)
+    int (*hipHostUnregister)(void*) = nullptr;
+    // const char* hipGetErrorString(hipError_t)
+    const char* (*hipGetErrorString)(int) = nullptr;
 };
 
 // Loader signatures injected by the platform layer (LoadLibrary/dlopen and
@@ -86,6 +101,50 @@ using SymbolLookupFn = void* (*)(void*, const char*);
 // Returns the list of symbols that could not be resolved in `missing`.
 bool hip_load(LibraryLoadFn load_fn, SymbolLookupFn symbol_fn,
               HipFunctions& out, std::string& error, std::vector<std::string>& missing);
+
+// ---------- library search (task 0.2c) ----------
+// Search order: --hip-lib, env MAAVO_HIP_LIB, default dlopen names, then the
+// candidate paths from config/doctor.json. An explicit source (--hip-lib or
+// the env var) is "strict": if it fails, the search stops there and reports
+// the failure instead of quietly loading some other copy.
+struct HipCandidate {
+    std::string path;     // path or soname
+    std::string origin;   // "--hip-lib", "MAAVO_HIP_LIB", "default name", "config"
+    bool strict = false;
+};
+struct HipLoadAttempt {
+    HipCandidate candidate;
+    bool ok = false;
+    std::string error;    // why it failed
+};
+struct HipLoadReport {
+    bool loaded = false;
+    HipCandidate used;            // valid when loaded
+    std::string resolved_path;    // where the loader says the library really is
+    std::vector<HipLoadAttempt> attempts; // every path tried, in order
+    std::string summary() const;  // "loaded X from Y" or every path + reason
+};
+// Builds the ordered, tilde-expanded candidate list. `home` is the user's
+// home directory for "~/" expansion ("" leaves "~" entries failing loudly).
+std::vector<HipCandidate> build_hip_candidates(
+    const std::string& cli_path, const std::string& env_path,
+    const std::vector<std::string>& default_names,
+    const std::vector<std::string>& config_paths, const std::string& home);
+
+struct HipLibraryOps {
+    std::function<void*(const std::string& path, std::string& error)> open;
+    std::function<void*(void* lib, const char* name)> symbol;
+    std::function<void(void* lib)> close;
+    std::function<std::string(void* lib)> path_of;   // optional
+};
+// Tries the candidates in order; the first library that opens AND exports
+// hipGetDeviceCount wins. `report` always lists every attempt.
+bool hip_load_search(const std::vector<HipCandidate>& candidates, const HipLibraryOps& ops,
+                     HipFunctions& out, HipLoadReport& report,
+                     std::vector<std::string>& missing);
+
+// hipRuntimeGetVersion integer -> "7.18.26473" (major*10^7 + minor*10^5 + patch).
+std::string decode_hip_version(int v);
 
 // Minimal hipError_t -> name mapping for the codes doctor may observe.
 const char* hip_error_name(int code);

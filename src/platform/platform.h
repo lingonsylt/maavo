@@ -210,6 +210,24 @@ struct MemlockLimit {
 };
 MemlockLimit memlock_limit();
 
+// ---------- read-only file mapping (GGUF / pack readers) ----------
+// Maps a whole file read-only. The mapping stays valid until unmap_file().
+// Large files are mapped, never read into memory; pages are faulted in on
+// access. Failure is reported as "unavailable: <reason>" in `error`.
+enum class MapAdvice { Normal, Sequential, Random };
+struct MappedFile {
+    const void* data = nullptr;   // nullptr when !ok
+    std::uint64_t size = 0;
+    void* handle = nullptr;       // opaque, owned by the platform layer
+};
+struct MapResult {
+    bool ok = false;
+    std::string error;
+    MappedFile file;
+};
+MapResult map_file_readonly(const std::string& path, MapAdvice advice = MapAdvice::Normal);
+void unmap_file(MappedFile& f);
+
 // ---------- direct (unbuffered) I/O ----------
 // Files opened through this interface bypass the page cache; buffers and
 // offsets must respect kDirectIoAlignment.

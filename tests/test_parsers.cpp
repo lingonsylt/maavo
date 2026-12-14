@@ -1,6 +1,7 @@
 #include <cmath>
 #include <string>
 
+#include "core/cpu_features.h"
 #include "core/parsers.h"
 #include "platform/platform.h"
 #include "test_framework.h"
@@ -271,31 +272,72 @@ MAAVO_TEST(summarize_cpu_capacities) {
     CHECK_EQ(two.distinct_capacities[1], 100L);
 }
 
-MAAVO_TEST(cpu_flags_from_cpuid_bits) {
+MAAVO_TEST(cpu_features_decode_bit_positions) {
     maavo::CpuidWords zero;
-    const maavo::IsaFlags none = maavo::cpu_flags_from_cpuid(zero);
-    CHECK(!none.avx && !none.f16c && !none.avx2 && !none.avx512f);
-    CHECK(!none.avx512_bf16 && !none.avx512_vnni);
+    const maavo::CpuFeatures none = maavo::decode_cpu_features(zero);
+    CHECK(!none.avx && !none.f16c && !none.avx2 && !none.avx512f && !none.fma);
+    CHECK(!none.avx512bf16 && !none.avx512vnni && !none.avx_vnni);
+    CHECK(!none.avx512_usable() && !none.avx2_usable());
 
+    // Each bit is independent and lives in the documented register.
     maavo::CpuidWords w;
-    w.leaf1_ecx = (1u << 28) | (1u << 29);
-    w.leaf7_0_ebx = (1u << 5) | (1u << 16);
-    w.leaf7_1_eax = (1u << 5) | (1u << 11);
-    const maavo::IsaFlags all = maavo::cpu_flags_from_cpuid(w);
-    CHECK(all.avx);
-    CHECK(all.f16c);
-    CHECK(all.avx2);
-    CHECK(all.avx512f);
-    CHECK(all.avx512_bf16);
-    CHECK(all.avx512_vnni);
-
-    // Each bit is independent.
-    maavo::CpuidWords only_vnni;
-    only_vnni.leaf7_1_eax = (1u << 11);
-    const maavo::IsaFlags f = maavo::cpu_flags_from_cpuid(only_vnni);
-    CHECK(!f.avx512_bf16);
-    CHECK(f.avx512_vnni);
+    w.leaf7_0_ecx = (1u << 11);
+    maavo::CpuFeatures f = maavo::decode_cpu_features(w);
+    CHECK(f.avx512vnni && !f.avx512bf16 && !f.avx_vnni);
+    w = maavo::CpuidWords();
+    w.leaf7_1_eax = (1u << 5);
+    f = maavo::decode_cpu_features(w);
+    CHECK(f.avx512bf16 && !f.avx512vnni && !f.avx_vnni);
+    w = maavo::CpuidWords();
+    w.leaf7_1_eax = (1u << 4);
+    f = maavo::decode_cpu_features(w);
+    CHECK(f.avx_vnni && !f.avx512bf16 && !f.avx512vnni);
+    // The old, wrong position (leaf 7.1 EAX bit 11) must mean nothing.
+    w = maavo::CpuidWords();
+    w.leaf7_1_eax = (1u << 11);
+    f = maavo::decode_cpu_features(w);
+    CHECK(!f.avx512vnni && !f.avx512bf16 && !f.avx_vnni);
+    // XCR0 gating.
+    w = maavo::CpuidWords();
+    w.leaf7_0_ebx = (1u << 16);
+    w.have_xcr0 = true;
+    w.xcr0 = 0x6;                        // SSE+AVX only
+    f = maavo::decode_cpu_features(w);
+    CHECK(f.avx512f && f.os_ymm_state && !f.os_zmm_state && !f.avx512_usable());
+    w.xcr0 = 0xe6;                       // + opmask, ZMM_Hi256, Hi16_ZMM
+    f = maavo::decode_cpu_features(w);
+    CHECK(f.os_zmm_state && f.avx512_usable());
 }
+
+MAAVO_TEST(cpu_features_real_cpuid_agrees_with_proc_cpuinfo) {
+    const maavo::CpuidDump dump =
+        maavo::parse_cpuid_dump(fixture("linux_real/cpuid_leaves.txt"));
+    CHECK(dump.ok);
+    CHECK(dump.words.have_xcr0);
+    const maavo::CpuFeatures f = maavo::decode_cpu_features(dump.words);
+    const maavo::ProcCpuinfo ci =
+        maavo::parse_proc_cpuinfo(fixture("linux_real/proc_cpuinfo.txt"));
+    CHECK(ci.ok);
+    // Flag set of the first processor, space-delimited.
+    const std::string flags = " " + ci.flags + " ";
+    int compared = 0;
+    for (const auto& kv : maavo::cpuinfo_flag_view(f)) {
+        const bool in_cpuinfo = flags.find(" " + kv.first + " ") != std::string::npos;
+        if (in_cpuinfo != kv.second)
+            throw mft::CheckFailure("CPUID and /proc/cpuinfo disagree on flag '"
+                                    + kv.first + "'");
+        ++compared;
+    }
+    CHECK(compared >= 16);
+    // The values this machine is known to have (Zen 4, no VEX VNNI).
+    CHECK(f.avx512f && f.avx512dq && f.avx512bw && f.avx512vl && f.avx512ifma);
+    CHECK(f.avx512vbmi && f.avx512vbmi2 && f.avx512vnni && f.avx512bitalg);
+    CHECK(f.avx512vpopcntdq && f.avx512bf16);
+    CHECK(f.avx2 && f.fma && f.f16c);
+    CHECK(!f.avx_vnni);
+    CHECK(f.avx512_usable());
+}
+
 // ---------------------------------------------------------------------------
 // Real captures from the test system (tests/fixtures/linux_real/, task 0.2).
 // Static hardware fields are valid; load/memory-in-use values reflect the

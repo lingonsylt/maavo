@@ -30,11 +30,12 @@ struct Field {
     FieldStatus status = FieldStatus::Unavailable;
     std::string detail;           // reason when unavailable; method when estimated
 
-    static Field ok(std::string value, std::string source) {
+    static Field ok(std::string value, std::string source, std::string detail = std::string()) {
         Field f;
         f.value = std::move(value);
         f.source = std::move(source);
         f.status = FieldStatus::Ok;
+        f.detail = std::move(detail);
         return f;
     }
     static Field estimated(std::string value, std::string source, std::string detail) {

@@ -219,6 +219,34 @@
               "items": {
                 "type": "string"
               }
+            },
+            "selection": {
+              "type": "string",
+              "description": "how the primary GPU was chosen (largest VRAM or --gpu)"
+            },
+            "all_gpus": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "gpu": {
+                    "type": "string"
+                  },
+                  "primary": {
+                    "type": "boolean"
+                  },
+                  "vram_used_peak": {
+                    "type": "string"
+                  },
+                  "busy_percent_samples": {
+                    "type": "string"
+                  },
+                  "probe_error": {
+                    "type": "string"
+                  }
+                }
+              },
+              "description": "one entry per amdgpu card; thresholds are evaluated for every one (task 0.2c)"
             }
           }
         },
@@ -273,6 +301,9 @@
         },
         "compiler": {
           "$ref": "#/$defs/field"
+        },
+        "hip_library": {
+          "$ref": "#/$defs/field"
         }
       }
     },
@@ -314,6 +345,42 @@
             },
             "avx_vnni": {
               "$ref": "#/$defs/field"
+            },
+            "fma": {
+              "$ref": "#/$defs/field"
+            },
+            "avx512dq": {
+              "$ref": "#/$defs/field"
+            },
+            "avx512bw": {
+              "$ref": "#/$defs/field"
+            },
+            "avx512vl": {
+              "$ref": "#/$defs/field"
+            },
+            "avx512ifma": {
+              "$ref": "#/$defs/field"
+            },
+            "avx512vbmi": {
+              "$ref": "#/$defs/field"
+            },
+            "avx512vbmi2": {
+              "$ref": "#/$defs/field"
+            },
+            "avx512bitalg": {
+              "$ref": "#/$defs/field"
+            },
+            "avx512vpopcntdq": {
+              "$ref": "#/$defs/field"
+            },
+            "os_ymm_state": {
+              "$ref": "#/$defs/field"
+            },
+            "os_zmm_state": {
+              "$ref": "#/$defs/field"
+            },
+            "avx512_usable": {
+              "$ref": "#/$defs/field"
             }
           }
         }
@@ -350,6 +417,22 @@
         },
         "multi_threaded_copy": {
           "$ref": "#/$defs/field"
+        },
+        "buffer_bytes_per_array": {
+          "$ref": "#/$defs/field"
+        },
+        "skipped_thread_counts": {
+          "$ref": "#/$defs/field"
+        },
+        "kernels": {
+          "type": [
+            "array",
+            "object"
+          ],
+          "description": "read/write/copy x threads 1,2,4,6,12; entries carry kernel, threads, unit and gbps_{n,min,p50,p90,p99,max,mean}; a field object when not measured"
+        },
+        "runs_per_point": {
+          "type": "integer"
         }
       }
     },
@@ -364,6 +447,87 @@
         },
         "hip_pinned_max": {
           "$ref": "#/$defs/field"
+        },
+        "memlock_limit_soft": {
+          "$ref": "#/$defs/field"
+        },
+        "memlock_limit_hard": {
+          "$ref": "#/$defs/field"
+        },
+        "hip_host_register_max": {
+          "$ref": "#/$defs/field"
+        },
+        "os_locked_steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "bytes": {
+                "type": "integer"
+              },
+              "size": {
+                "type": "string"
+              },
+              "ok": {
+                "type": "boolean"
+              },
+              "error": {
+                "type": "string"
+              },
+              "pin_time_ms": {
+                "type": "number"
+              }
+            }
+          },
+          "description": "one entry per attempted step: success, error string, time taken to pin"
+        },
+        "hip_pinned_steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "bytes": {
+                "type": "integer"
+              },
+              "size": {
+                "type": "string"
+              },
+              "ok": {
+                "type": "boolean"
+              },
+              "error": {
+                "type": "string"
+              },
+              "pin_time_ms": {
+                "type": "number"
+              }
+            }
+          },
+          "description": "one entry per attempted step: success, error string, time taken to pin"
+        },
+        "hip_host_register_steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "bytes": {
+                "type": "integer"
+              },
+              "size": {
+                "type": "string"
+              },
+              "ok": {
+                "type": "boolean"
+              },
+              "error": {
+                "type": "string"
+              },
+              "pin_time_ms": {
+                "type": "number"
+              }
+            }
+          },
+          "description": "one entry per attempted step: success, error string, time taken to pin"
         }
       }
     },
@@ -387,6 +551,9 @@
             },
             "max_width": {
               "$ref": "#/$defs/field"
+            },
+            "note": {
+              "$ref": "#/$defs/field"
             }
           }
         },
@@ -407,6 +574,94 @@
         },
         "vram_used": {
           "$ref": "#/$defs/field"
+        },
+        "primary_gpu": {
+          "$ref": "#/$defs/field"
+        },
+        "inventory": {
+          "$ref": "#/$defs/field"
+        },
+        "pcie_upstream_slot_link": {
+          "$ref": "#/$defs/field"
+        },
+        "all_gpus": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "card": {
+                "type": "string"
+              },
+              "bdf": {
+                "type": "string"
+              },
+              "pci_id": {
+                "type": "string"
+              },
+              "primary": {
+                "type": "boolean"
+              },
+              "vram_total_bytes": {
+                "type": "integer"
+              },
+              "vram_used_bytes": {
+                "type": "integer"
+              },
+              "gpu_busy_percent": {
+                "type": "integer"
+              },
+              "display_connected": {
+                "type": "boolean"
+              },
+              "gfx_target": {
+                "type": "string"
+              },
+              "identity_source": {
+                "type": "string"
+              },
+              "compute_units": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "kfd": {
+          "type": "object",
+          "description": "KFD topology properties of the primary GPU's node; every member is a field"
+        },
+        "hip_crosscheck": {
+          "type": "object",
+          "description": "HIP devices and their match to the primary card (permitted HIP calls only)"
+        },
+        "pcie_chain": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "bdf": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "current_speed": {
+                "type": "string"
+              },
+              "current_width": {
+                "type": "string"
+              },
+              "max_speed": {
+                "type": "string"
+              },
+              "max_width": {
+                "type": "string"
+              },
+              "note": {
+                "type": "string"
+              }
+            }
+          },
+          "description": "root port first, the GPU last; the hop flagged 'upstream slot link' is the link below the root port"
         }
       }
     },
@@ -433,6 +688,19 @@
         },
         "runs_per_measurement": {
           "type": "integer"
+        },
+        "results": {
+          "type": [
+            "array",
+            "object"
+          ],
+          "description": "memory (pinned/pageable) x direction x size; entries carry time_us_* and gbps_* statistics (n,min,p50,p90,p99,max,mean); a field object when not measured"
+        },
+        "warmups_per_measurement": {
+          "type": "integer"
+        },
+        "method": {
+          "$ref": "#/$defs/field"
         }
       }
     },
@@ -474,6 +742,54 @@
         },
         "cleanup_warning": {
           "$ref": "#/$defs/field"
+        },
+        "backing_device": {
+          "$ref": "#/$defs/field"
+        },
+        "filesystem": {
+          "$ref": "#/$defs/field"
+        },
+        "mount_options": {
+          "$ref": "#/$defs/field"
+        },
+        "scratch_policy": {
+          "$ref": "#/$defs/field"
+        },
+        "scratch_dir_note": {
+          "$ref": "#/$defs/field"
+        },
+        "plausibility": {
+          "$ref": "#/$defs/field"
+        },
+        "pcie_chain": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "bdf": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "current_speed": {
+                "type": "string"
+              },
+              "current_width": {
+                "type": "string"
+              },
+              "max_speed": {
+                "type": "string"
+              },
+              "max_width": {
+                "type": "string"
+              },
+              "note": {
+                "type": "string"
+              }
+            }
+          },
+          "description": "root port first, the GPU last; the hop flagged 'upstream slot link' is the link below the root port"
         }
       }
     },
@@ -490,6 +806,36 @@
           "$ref": "#/$defs/field"
         },
         "power_management_level": {
+          "$ref": "#/$defs/field"
+        },
+        "gpu": {
+          "$ref": "#/$defs/field"
+        },
+        "gpu_power_cap_max_w": {
+          "$ref": "#/$defs/field"
+        },
+        "gpu_power_cap_default_w": {
+          "$ref": "#/$defs/field"
+        },
+        "gpu_power_cap_min_w": {
+          "$ref": "#/$defs/field"
+        },
+        "gpu_power_now_w": {
+          "$ref": "#/$defs/field"
+        },
+        "gpu_temperatures": {
+          "$ref": "#/$defs/field"
+        },
+        "gpu_core_clock_hwmon": {
+          "$ref": "#/$defs/field"
+        },
+        "gpu_memory_clock_hwmon": {
+          "$ref": "#/$defs/field"
+        },
+        "power_dpm_force_performance_level": {
+          "$ref": "#/$defs/field"
+        },
+        "power_profile_active": {
           "$ref": "#/$defs/field"
         }
       }

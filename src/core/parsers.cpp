@@ -610,17 +610,6 @@ CpuCapacitySummary summarize_cpu_capacities(
     return s;
 }
 
-IsaFlags cpu_flags_from_cpuid(const CpuidWords& words) {
-    IsaFlags f;
-    f.avx = (words.leaf1_ecx & (1u << 28)) != 0;
-    f.f16c = (words.leaf1_ecx & (1u << 29)) != 0;
-    f.avx2 = (words.leaf7_0_ebx & (1u << 5)) != 0;
-    f.avx512f = (words.leaf7_0_ebx & (1u << 16)) != 0;
-    f.avx512_bf16 = (words.leaf7_1_eax & (1u << 5)) != 0;
-    f.avx512_vnni = (words.leaf7_1_eax & (1u << 11)) != 0;
-    return f;
-}
-
 UnameInfo parse_uname_a(const std::string& text) {
     UnameInfo u;
     // uname -a prints one line; skip fixture header comments.

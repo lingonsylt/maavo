@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace maavo {
 
@@ -45,6 +46,33 @@ void min_max(const std::vector<double>& values, double& out_min, double& out_max
     }
     out_min = *std::min_element(values.begin(), values.end());
     out_max = *std::max_element(values.begin(), values.end());
+}
+
+Summary summarize(const std::vector<double>& values) {
+    Summary s;
+    s.n = values.size();
+    if (values.empty()) {
+        const double nan = std::nan("");
+        s.min = s.median = s.p90 = s.p99 = s.max = s.mean = nan;
+        return s;
+    }
+    min_max(values, s.min, s.max);
+    s.median = percentile(values, 50.0);
+    s.p90 = percentile(values, 90.0);
+    s.p99 = percentile(values, 99.0);
+    s.mean = mean(values);
+    return s;
+}
+
+std::string format_summary(const Summary& s, const char* unit, int decimals) {
+    if (s.n == 0) return "n=0 (no samples)";
+    char buf[320];
+    std::snprintf(buf, sizeof(buf),
+                  "n=%zu min=%.*f p50=%.*f p90=%.*f p99=%.*f max=%.*f mean=%.*f %s",
+                  s.n, decimals, s.min, decimals, s.median, decimals, s.p90,
+                  decimals, s.p99, decimals, s.max, decimals, s.mean,
+                  unit ? unit : "");
+    return std::string(buf);
 }
 
 } // namespace maavo

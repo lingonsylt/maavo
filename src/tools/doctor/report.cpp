@@ -1,5 +1,6 @@
 #include "tools/doctor/report.h"
 
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -14,7 +15,12 @@ bool is_field_object(const mj::Value& v) {
 
 std::string scalar_text(const mj::Value& v) {
     if (v.is_string()) return v.as_string();
-    if (v.is_number()) return std::to_string(v.as_integer());
+    if (v.is_number()) {
+        if (v.is_integer()) return std::to_string(v.as_integer());
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "%.6g", v.as_number());
+        return buf;
+    }
     if (v.is_bool()) return v.as_bool() ? "true" : "false";
     return "?";
 }
@@ -58,6 +64,8 @@ void render_object(std::string& out, const std::string& indent, const mj::Value&
         } else if (val.is_object()) {
             out += indent + kv.first + ":\n";
             render_object(out, indent + "  ", val);
+        } else if (val.is_string() || val.is_number() || val.is_bool()) {
+            out += indent + "- " + kv.first + ": " + scalar_text(val) + "\n";
         } else if (val.is_array() && !val.items().empty()) {
             out += indent + kv.first + ":\n";
             render_array(out, indent + "  ", val);

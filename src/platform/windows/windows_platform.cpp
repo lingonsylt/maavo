@@ -695,6 +695,16 @@ ProcessList list_processes() {
     if (!any) out.error = "no processes could be opened";
     return out;
 }
+// ---------- read-only file mapping ----------
+// Windows file mapping is unimplemented (D11). Report it as unavailable.
+MapResult map_file_readonly(const std::string& path, MapAdvice) {
+    MapResult out;
+    out.error = "unavailable: file mapping is not implemented on Windows yet (" + path + ")";
+    return out;
+}
+
+void unmap_file(MappedFile& f) { f = MappedFile{}; }
+
 LockResult lock_memory(void* ptr, std::size_t bytes) {
     LockResult out;
     if (!ptr || bytes == 0) {

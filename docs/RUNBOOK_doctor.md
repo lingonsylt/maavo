@@ -23,7 +23,15 @@ sudo pacman -S cmake ninja zip
 
 ## Part A. Linux
 
-### A0. Dry run (safe while the AI server is running) — [VERIFIED] 2026-12-08
+### A0. Dry run (safe while the AI server is running) — [VERIFIED] 2026-12-08, re-run 2026-12-11
+
+Since task 0.2c a dry run also reads the sysfs/KFD identity of every GPU,
+so it reports the primary GPU (`gpu.primary_gpu`), gfx target, CU count and
+the TARGET/NONTARGET tag. It calls only the permitted HIP functions
+(`hipGetDeviceCount`, `hipDeviceGetName`, `hipDeviceGetAttribute`,
+`hipRuntimeGetVersion`) when the library loads. Add `--scratch-dir <dir>` to
+see the filesystem policy applied to that directory without writing to it.
+
 
 A dry run takes no measurements (no disk test, no memory probe, no GPU
 allocation). Every field is a real value, `unavailable: <reason>`, or
@@ -82,12 +90,15 @@ If cmake is unavailable, a direct build with g++ works and was verified:
 
 ```bash
 mkdir -p build-native
-g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic \
+g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Isrc \
     src/core/*.cpp src/platform/linux/linux_platform.cpp \
+    src/platform/linux/linux_platform_ext.cpp \
     src/tools/doctor/*.cpp -o build-native/doctor -ldl -lpthread
 ```
 
-**[VERIFIED]** — this produces a working `doctor` (dry-run tested).
+**[VERIFIED]** 2026-12-08 for the older source list; the `-Isrc` flag and the
+`linux_platform_ext.cpp` file were added in task 0.2c and are **[UNVERIFIED]**
+for this direct-g++ route (the cmake build is the verified one).
 
 Unit tests:
 
@@ -137,28 +148,59 @@ if the machine is not idle. The refusal path was verified on 2026-12-08
 
 ### A3. Run doctor (real mode) — [UNVERIFIED]
 
-Only with the AI server STOPPED. One command does everything (contention
-check, measurement, zipping):
+Only with the AI server STOPPED (task 0.2c/0.2d changed what real mode
+does; none of it has been run). The scratch directory is now REQUIRED: it
+must be on the NVMe drive, and doctor refuses tmpfs/ramfs and network
+filesystems. If your home directory is on the NVMe drive, you can use the following command.
 
 ```bash
-./scripts/run_doctor.sh
+./scripts/run_doctor.sh --hip-lib ~/.unsloth/llama.cpp/build/bin/libamdhip64.so \
+                        "$HOME/maavo_scratch"
 ```
 
-Or run doctor directly:
+The HIP runtime search order is
+`--hip-lib`, then env `MAAVO_HIP_LIB`, then `libamdhip64.so` /
+`libamdhip64.so.7` on the loader path, then the paths in
+`config/doctor.json` (`hip.candidate_paths.linux`, tilde allowed; it lists
+the unsloth build and the uv ROCm SDK). The first two are strict: if the
+path you pass does not load, doctor reports why and does not substitute
+another library. The profile (`os.hip_library`) states which library was
+loaded, from which source, and every path tried with the loader's reason.
+
+`--gpu <cardN|PCI BDF>` overrides the automatic choice of the primary GPU
+(the amdgpu card with the most VRAM). Both
+options are passed through by the wrapper.
+
+Direct invocation:
 
 ```bash
-./build/linux-release/doctor --require-clean
+./build/linux-release/doctor --require-clean \
+    --hip-lib ~/.unsloth/llama.cpp/build/bin/libamdhip64.so \
+    --scratch-dir "$HOME/maavo_scratch"
 ```
 
-Expected run time: a few minutes (the disk test writes/reads up to 4 GiB;
-the pinned-memory probe may touch up to 20 GB of RAM but stops early if
-free RAM drops below 3 GB). **[UNVERIFIED]** — real mode has never been
-run on this machine (forbidden while the model server was running).
+What real mode runs (all **implemented but never executed**):
 
-Peak RAM used: up to roughly 20 GB during the pinned-memory probe only
-(it releases everything afterwards; the probe stops at 3 GB free RAM).
-Disk space used: up to 4 GiB temporarily for the NVMe test file, deleted
-automatically afterwards. **[UNVERIFIED]**
+- RAM bandwidth: read, write and copy kernels at 1, 2, 4, 6 and 12 threads,
+  array size min(1 GiB, MemAvailable/4) (two arrays for copy), 1 warm-up
+  and 7 timed runs per point.
+- Pinned-memory probes: mlock, `hipHostMalloc` and `hipHostRegister` at
+  1 MiB doubling to 1 GiB, then 2, 3 ... 20 GiB; each step allocated, timed,
+  released; stops at the first failure or before MemAvailable would fall
+  below 3 GiB.
+- Host to GPU transfers: 4 KiB, 64 KiB, 1,782,579 bytes, 16 MiB, 256 MiB,
+  H2D and D2H, pinned and pageable, `hipMemcpyAsync` timed with events,
+  3 warm-ups and 20 timed runs each.
+- NVMe: up to 4 GiB of random (incompressible) data written and read with
+  O_DIRECT (no buffered fallback), sequential 3 passes, 512 random 4 KiB
+  reads, 64 expert-size reads; a plausibility line flags results above the
+  PCIe link limit or a 4 KiB p50 below 20 us as "suspect".
+
+Expected run time: unknown, never measured. Peak RAM: up to roughly 20 GB
+during the pinned probes (released after every step, the 3 GB floor
+applies); about 2 GiB for the RAM bandwidth arrays. Disk: up to 4 GiB in
+the scratch directory, deleted afterwards. GPU: one 256 MiB allocation.
+**[UNVERIFIED]** for the original dry-run validation.
 
 ### A4. Collect the result — [UNVERIFIED]
 

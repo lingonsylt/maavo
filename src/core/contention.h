@@ -3,6 +3,7 @@
 // pure verdict logic. Shared, platform-independent code (no OS headers here);
 // the platform layer supplies process lists and CPU/GPU samples.
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,9 @@ struct DoctorConfig {
     std::vector<std::string> llm_server_patterns;
     long default_scratch_size_mb = 0;
     long max_scratch_size_mb = 0;
+    // Optional "hip.candidate_paths": per-OS ("linux" / "windows") library
+    // paths tried after the default names. Missing section = empty lists.
+    std::map<std::string, std::vector<std::string>> hip_candidate_paths;
 };
 
 // Parses the whole config/doctor.json document. Missing sections or keys are
@@ -37,6 +41,8 @@ bool parse_doctor_config(const std::string& text, DoctorConfig& out);
 
 // ---------- contention samples (filled by the platform/measure layer) ----------
 struct GpuContentionSample {
+    std::string label;            // "card1 (0000:03:00.0)"; "" for a lone legacy sample
+    bool is_primary = false;
     bool probe_failed = false;
     std::string probe_error;      // reason when probe_failed
     bool have_vram_used = false;
@@ -95,6 +101,14 @@ bool name_matches_llm_patterns(const std::string& name,
 //  - otherwise -> Clean
 // RAM availability is reported but carries no threshold (none is defined in
 // the config); it appears in the quality block either way.
+// Every GPU is evaluated against the same thresholds (task 0.2c): VRAM in use
+// and utilization on ANY card contaminate the run, and the reason names the
+// card (primary marked). The single-GPU overload is kept for old callers.
+ContentionResult evaluate_contention(const DoctorConfig& config,
+                                     const std::vector<GpuContentionSample>& gpus,
+                                     const CpuContentionSample& cpu,
+                                     long long ram_available_bytes,
+                                     const std::vector<ProcessSnapshot>& processes_delta);
 ContentionResult evaluate_contention(const DoctorConfig& config,
                                      const GpuContentionSample& gpu,
                                      const CpuContentionSample& cpu,

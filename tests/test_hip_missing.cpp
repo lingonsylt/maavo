@@ -70,7 +70,7 @@ MAAVO_TEST(hip_load_reports_missing_optional_symbols) {
     CHECK(hip_load(fake_load, fake_symbol_count_only, fns, error, missing));
     CHECK(error.empty());
     CHECK(fns.hipGetDeviceCount != nullptr);
-    CHECK_EQ(missing.size(), (std::size_t)19);
+    CHECK_EQ(missing.size(), (std::size_t)22);   // 19 + hipHostRegister, hipHostUnregister, hipGetErrorString
     bool has_memcpy = false, has_version = false;
     for (const std::string& m : missing) {
         if (m == "hipMemcpy") has_memcpy = true;

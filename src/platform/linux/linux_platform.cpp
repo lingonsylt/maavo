@@ -664,6 +664,55 @@ ProcessList list_processes() {
     if (!any) out.error = "no readable /proc/<pid>/stat entries";
     return out;
 }
+// ---------- read-only file mapping ----------
+MapResult map_file_readonly(const std::string& path, MapAdvice advice) {
+    MapResult out;
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        out.error = "unavailable: open(" + path + ") failed: " + strerror(errno);
+        return out;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        out.error = "unavailable: fstat(" + path + ") failed: " + strerror(errno);
+        close(fd);
+        return out;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        out.error = "unavailable: " + path + " is not a regular file";
+        close(fd);
+        return out;
+    }
+    if (st.st_size <= 0) {
+        out.error = "unavailable: " + path + " is empty";
+        close(fd);
+        return out;
+    }
+    const std::size_t len = static_cast<std::size_t>(st.st_size);
+    void* p = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    const int map_errno = errno;
+    close(fd); // the mapping keeps the file alive
+    if (p == MAP_FAILED) {
+        out.error = "unavailable: mmap(" + path + ", " + std::to_string(len) +
+                    " bytes) failed: " + strerror(map_errno);
+        return out;
+    }
+    int adv = MADV_NORMAL;
+    if (advice == MapAdvice::Sequential) adv = MADV_SEQUENTIAL;
+    else if (advice == MapAdvice::Random) adv = MADV_RANDOM;
+    if (adv != MADV_NORMAL) (void)madvise(p, len, adv); // a hint only; failure is harmless
+    out.ok = true;
+    out.file.data = p;
+    out.file.size = static_cast<std::uint64_t>(len);
+    out.file.handle = p;
+    return out;
+}
+
+void unmap_file(MappedFile& f) {
+    if (f.handle && f.size) munmap(f.handle, static_cast<std::size_t>(f.size));
+    f = MappedFile{};
+}
+
 LockResult lock_memory(void* ptr, std::size_t bytes) {
     LockResult out;
     if (!ptr || bytes == 0) {

@@ -103,6 +103,26 @@ bool parse_doctor_config(const std::string& text, DoctorConfig& out) {
         out.error = "config: default_scratch_size_mb exceeds max_scratch_size_mb";
         return false;
     }
+    // Optional: hip.candidate_paths.{linux,windows}
+    if (const mj::Value* hip = root.find("hip"); hip && hip->is_object()) {
+        if (const mj::Value* cp = hip->find("candidate_paths"); cp && cp->is_object()) {
+            for (const auto& kv : cp->members()) {
+                if (!kv.second.is_array()) {
+                    out.error = "config: hip.candidate_paths." + kv.first + " must be an array";
+                    return false;
+                }
+                out.hip_candidate_paths[kv.first]; // key present even when the list is empty
+                for (const mj::Value& p : kv.second.items()) {
+                    if (!p.is_string() || p.as_string().empty()) {
+                        out.error = "config: hip.candidate_paths." + kv.first
+                                    + " must contain non-empty strings";
+                        return false;
+                    }
+                    out.hip_candidate_paths[kv.first].push_back(p.as_string());
+                }
+            }
+        }
+    }
     out.ok = true;
     return true;
 }
@@ -156,6 +176,15 @@ ContentionResult evaluate_contention(const DoctorConfig& config,
                                      const CpuContentionSample& cpu,
                                      long long ram_available_bytes,
                                      const std::vector<ProcessSnapshot>& processes_delta) {
+    return evaluate_contention(config, std::vector<GpuContentionSample>{gpu}, cpu,
+                               ram_available_bytes, processes_delta);
+}
+
+ContentionResult evaluate_contention(const DoctorConfig& config,
+                                     const std::vector<GpuContentionSample>& gpus,
+                                     const CpuContentionSample& cpu,
+                                     long long ram_available_bytes,
+                                     const std::vector<ProcessSnapshot>& processes_delta) {
     (void)ram_available_bytes; // reported by the caller; no threshold defined
     ContentionResult result;
     result.top_by_cpu = top_processes(processes_delta, 5);
@@ -175,30 +204,34 @@ ContentionResult evaluate_contention(const DoctorConfig& config,
     }
 
     // Probe failures make the run's quality unknown.
-    if (gpu.probe_failed)
-        result.unknowns.push_back("GPU contention probe failed: " + gpu.probe_error);
+    for (const GpuContentionSample& gpu : gpus) {
+        const std::string who = gpu.label.empty() ? std::string("GPU")
+            : "GPU " + gpu.label + (gpu.is_primary ? " (primary)" : "");
+        if (gpu.probe_failed)
+            result.unknowns.push_back(who + " contention probe failed: " + gpu.probe_error);
+        if (gpu.have_vram_used) {
+            double used_mb = static_cast<double>(gpu.vram_used_bytes) / (1024.0 * 1024.0);
+            if (used_mb > config.vram_used_by_other_mb) {
+                result.reasons.push_back(who + " VRAM in use: " + std::to_string((long long)used_mb)
+                                         + " MiB exceeds threshold "
+                                         + std::to_string((long long)config.vram_used_by_other_mb)
+                                         + " MiB");
+            }
+        }
+        if (gpu.have_util_percent && gpu.util_percent > config.gpu_utilization_percent) {
+            result.reasons.push_back(who + " utilization " + std::to_string(gpu.util_percent)
+                                     + "% exceeds threshold "
+                                     + std::to_string(config.gpu_utilization_percent) + "%");
+        }
+        if (!gpu.gpu_processes.empty()) {
+            result.reasons.push_back("processes holding " + (gpu.label.empty() ? std::string("the GPU") : who) + ": " + gpu.gpu_processes[0]);
+            for (std::size_t i = 1; i < gpu.gpu_processes.size(); ++i)
+                result.reasons.back() += ", " + gpu.gpu_processes[i];
+        }
+    }
     if (cpu.probe_failed)
         result.unknowns.push_back("CPU contention probe failed: " + cpu.probe_error);
 
-    if (gpu.have_vram_used) {
-        double used_mb = static_cast<double>(gpu.vram_used_bytes) / (1024.0 * 1024.0);
-        if (used_mb > config.vram_used_by_other_mb) {
-            result.reasons.push_back("GPU VRAM in use: " + std::to_string((long long)used_mb)
-                                     + " MiB exceeds threshold "
-                                     + std::to_string((long long)config.vram_used_by_other_mb)
-                                     + " MiB");
-        }
-    }
-    if (gpu.have_util_percent && gpu.util_percent > config.gpu_utilization_percent) {
-        result.reasons.push_back("GPU utilization " + std::to_string(gpu.util_percent)
-                                 + "% exceeds threshold "
-                                 + std::to_string(config.gpu_utilization_percent) + "%");
-    }
-    if (!gpu.gpu_processes.empty()) {
-        result.reasons.push_back("processes holding the GPU: " + gpu.gpu_processes[0]);
-        for (std::size_t i = 1; i < gpu.gpu_processes.size(); ++i)
-            result.reasons.back() += ", " + gpu.gpu_processes[i];
-    }
     if (cpu.have_busy_percent && cpu.busy_percent > config.cpu_load_percent) {
         result.reasons.push_back("CPU load " + std::to_string(cpu.busy_percent)
                                  + "% exceeds threshold "
