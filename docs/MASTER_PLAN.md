@@ -812,3 +812,13 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     - GDN input GEMM 652 ms.
 
     Levers: MoE grouped-GEMM efficiency, K/V block reuse in QSA prefill attention (tile by selected block, flash-style), revert or retune pf_hc_norm. Gate: the KL parity gate on the batched path.
+- **2026-12-14/15:** M6.3 accepted (`docs/reports/task_m6.3_report.md`, commit 794c1a3). The default prefill chunk is now 4096 (commit 6f7395e); its 904 MiB scratch is lent from the expert cache only during prefill(), so decode keeps every slot.
+  - **Changes:** MoE grouped GEMM with 128-row tiles, SwiGLU in the epilogue and F16 down output in MALL-sized column passes; GDN scan bank-conflict fix; paired-token QSA prefill attention over the union of selected blocks; combine fused with the next RMS norm.
+  - **Prefix cache:** the paired attention makes a run that starts at an odd position round differently. Odd-ending runs evaluate their last token alone and checkpoint one token earlier, and "continue" resumes only from an even position (otherwise the nearest checkpoint is replayed). Open: a cheaper odd-continue path (single-token lead-in) if chat TTFT shows the replay cost.
+  - **Headless run4** (build_m63, chunk 4096, `bench/results/headless/run4/`), against run3:
+    - ctx 4096, medians over 12 prompts: plain 102.48 (102.22), spec adaptive 135.05 (134.19); no errors;
+    - ctx 131344: plain 102.45 (102.41), spec 130.21 (131.60);
+    - prefill 4K / 16K / 32K: 3,312.2 / 3,189.8 / 3,136.6 (2,768.0 / 2,661.7 / 2,617.8). **Target ≥3,100 at 16K and 32K: met.**
+    - depth 32K, auto / F16: plain 93.33 / 94.21 (94.34 / 94.04), spec 110.82 / 113.11 (111.84 / 116.92). The spec differences follow committed tokens per round (1.747 vs 1.962, 2.179 vs 2.297): the paired prefill changes the last bits of the context, so the depth prompt's continuation and its acceptance change. Not a kernel regression.
+  - **Status vs targets:** plain ≥100 met; prefill ≥3,100 met; spec short 135 vs ≥180 not met; spec at 32K 113 vs ≥120 not met; attention 0.42 ms vs 0.3 not met (M7.3: attention per layer is about 31 µs even at 128 cells, so it is fixed cost, not cell count).
+  - **\[DECISION\]** Next: M7.7, the depth cost of a spec round. At the depth prompt a round costs 18.33 ms at 4K and 19.27 ms at 32K (F16, run4: 2.143 and 2.179 committed per round). Attribute the difference across the indexer score and top-k, attention, expert-cache misses (0.031 vs 1.216 per token-evaluation, 189 vs 182 slots) and anything else, then cut the largest items. Measured in ms per pass at fixed k, not in tok/s, because acceptance varies between builds. Short-prompt spec (135 vs 180) stays open; verify flattening is still shelved for lack of a new idea.
