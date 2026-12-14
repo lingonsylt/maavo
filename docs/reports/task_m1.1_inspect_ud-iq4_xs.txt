@@ -1,0 +1,1017 @@
+== maavo-inspect: ~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf ==
+GGUF, 2 shard(s), 912 tensors
+shard 1: ~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+  version 3, size 20516282464 bytes (   20.516 GB    19.107 GiB), 70 KVs, 911 tensors, alignment 32, tensor data starts at 11006560
+shard 2: ~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
+  version 3, size 11520258240 bytes (   11.520 GB    10.729 GiB), 3 KVs, 1 tensors, alignment 32, tensor data starts at 192
+shard 2 KVs: split.no=1 split.count=2 split.tensors.count=912
+
+== KV pairs (shard 1) ==
+general.architecture                             string  "qwen4exp"
+general.type                                     string  "model"
+general.sampling.top_k                           i32     20
+general.sampling.top_p                           f32     0.949999988
+general.sampling.temp                            f32     1
+general.name                                     string  "Qwen4-35B-A3B"
+general.size_label                               string  "256x23B"
+general.license                                  string  "apache-2.0"
+general.quantized_by                             string  "Unsloth"
+general.repo_url                                 string  "https://huggingface.co/unsloth"
+general.tags                                     array   array<string>[1] ["unsloth"]
+qwen4exp.block_count                             u32     41
+qwen4exp.context_length                          u32     1048576
+qwen4exp.embedding_length                        u32     2048
+qwen4exp.attention.head_count                    u32     16
+qwen4exp.attention.head_count_kv                 u32     2
+qwen4exp.rope.dimension_sections                 array   array<i32>[4] [11, 11, 10, 0]
+qwen4exp.rope.freq_base                          f32     10000000
+qwen4exp.attention.layer_norm_rms_epsilon        f32     9.99999997e-07
+qwen4exp.expert_count                            u32     256
+qwen4exp.expert_used_count                       u32     8
+qwen4exp.attention.key_length                    u32     256
+qwen4exp.attention.value_length                  u32     256
+qwen4exp.expert_feed_forward_length              u32     512
+qwen4exp.expert_shared_feed_forward_length       u32     512
+qwen4exp.nextn_predict_layers                    u32     1
+qwen4exp.ssm.conv_kernel                         u32     4
+qwen4exp.ssm.state_size                          u32     128
+qwen4exp.ssm.group_count                         u32     16
+qwen4exp.ssm.time_step_rank                      u32     32
+qwen4exp.ssm.inner_size                          u32     4096
+qwen4exp.attention.recurrent_layers              array   array<bool>[41] [1, 1, 1, 0, 1, 1, 1, 0, ...]
+qwen4exp.full_attention_interval                 u32     4
+qwen4exp.rope.dimension_count                    u32     64
+qwen4exp.hyper_connection.count                  u32     4
+qwen4exp.hyper_connection.low_rank               u32     256
+qwen4exp.attention.indexer.head_count            u32     4
+qwen4exp.attention.indexer.key_length            u32     128
+qwen4exp.attention.indexer.top_k                 u32     2048
+qwen4exp.attention.compress_ratios               array   array<i32>[41] [0, 0, 0, 4, 0, 0, 0, 4, ...]
+qwen4exp.ple.layers                              array   array<i32>[1] [1]
+qwen4exp.ple.ngram_size                          u32     3
+qwen4exp.ple.heads_per_ngram                     u32     8
+qwen4exp.ple.conv_kernel                         u32     4
+qwen4exp.ple.eos_token_id                        u32     248044
+qwen4exp.ple.image_token_id                      u32     248056
+qwen4exp.embedding_length_per_layer_input        u32     128
+qwen4exp.ple.layer_multipliers                   array   array<u64>[3] [23703573157769, 20109073645365, 8052911324071]
+qwen4exp.ple.head_offsets                        array   array<u64>[16] [0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, ...]
+qwen4exp.ple.head_vocab_sizes                    array   array<u64>[16] [10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, ...]
+tokenizer.ggml.model                             string  "gpt2"
+tokenizer.ggml.pre                               string  "qwen4"
+tokenizer.ggml.tokens                            array   array<string>[248320] ["!", """, "#", ...]
+tokenizer.ggml.token_type                        array   array<i32>[248320] [1, 1, 1, 1, 1, 1, 1, 1, ...]
+tokenizer.ggml.merges                            array   array<string>[247587] ["Ġ Ġ", "ĠĠ ĠĠ", "i n", ...]
+tokenizer.ggml.eos_token_id                      u32     248046
+tokenizer.ggml.padding_token_id                  u32     248044
+tokenizer.ggml.add_bos_token                     bool    false
+tokenizer.ggml.add_eos_token                     bool    false
+tokenizer.chat_template                          string  "{#- Qwen4 Jinja chat template for compatibility only. Deliberate omissions:\n    - tool-result ordering is lim...(11373 bytes)"
+tokenizer.ggml.clean_spaces                      bool    false
+general.quantization_version                     u32     2
+general.file_type                                u32     30
+quantize.imatrix.file                            string  "Qwen4-35B-A3B-GGUF/imatrix_unsloth.gguf"
+quantize.imatrix.dataset                         string  "unsloth_calibration_Qwen4-35B-A3B.txt"
+quantize.imatrix.entries_count                   u32     632
+quantize.imatrix.chunks_count                    u32     93
+split.no                                         u16     0
+split.tensors.count                              i32     912
+split.count                                      u16     2
+
+== Tensors ==
+name                                         type       shape                           bytes shard         offset
+blk.0.ffn_gate_inp.weight                    F32        [2048,256]                    2097152     1              0
+blk.0.ffn_gate_inp_shexp.weight              F32        [2048]                           8192     1        2097152
+blk.0.hc_attn_down_inject.weight             Q8_0       [8192,260]                    2263040     1        2105344
+blk.0.hc_attn_norm.weight                    F32        [8192]                          32768     1        4368384
+blk.0.hc_ffn_down_inject.weight              Q8_0       [8192,260]                    2263040     1        4401152
+blk.0.hc_ffn_norm.weight                     F32        [8192]                          32768     1        6664192
+blk.0.ssm_a                                  F32        [32]                              128     1        6696960
+blk.0.ssm_beta_alpha.weight                  Q8_0       [2048,64]                      139264     1        6697088
+blk.0.ssm_conv1d.weight                      F32        [4,8192]                       131072     1        6836352
+blk.0.ssm_dt.bias                            F32        [32]                              128     1        6967424
+blk.0.ssm_norm.weight                        F32        [128]                             512     1        6967552
+blk.1.ffn_gate_inp.weight                    F32        [2048,256]                    2097152     1        6968064
+blk.1.ffn_gate_inp_shexp.weight              F32        [2048]                           8192     1        9065216
+blk.1.hc_attn_down_inject.weight             Q8_0       [8192,260]                    2263040     1        9073408
+blk.1.hc_attn_norm.weight                    F32        [8192]                          32768     1       11336448
+blk.1.hc_ffn_down_inject.weight              Q8_0       [8192,260]                    2263040     1       11369216
+blk.1.hc_ffn_norm.weight                     F32        [8192]                          32768     1       13632256
+blk.1.ple_conv1d.weight                      F16        [4,8192]                        65536     1       13665024
+blk.1.ple_key.weight                         BF16       [2048,8192]                  33554432     1       13730560
+blk.1.ple_norm_conv.weight                   F32        [8192]                          32768     1       47284992
+blk.1.ple_norm_key.weight                    F32        [8192]                          32768     1       47317760
+blk.1.ple_norm_query.weight                  F32        [8192]                          32768     1       47350528
+blk.1.ple_value.weight                       BF16       [2048,2048]                   8388608     1       47383296
+blk.1.ssm_a                                  F32        [32]                              128     1       55771904
+blk.1.ssm_beta_alpha.weight                  Q8_0       [2048,64]                      139264     1       55772032
+blk.1.ssm_conv1d.weight                      F32        [4,8192]                       131072     1       55911296
+blk.1.ssm_dt.bias                            F32        [32]                              128     1       56042368
+blk.1.ssm_norm.weight                        F32        [128]                             512     1       56042496
+blk.10.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1       56043008
+blk.10.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1       58140160
+blk.10.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1       58148352
+blk.10.hc_attn_norm.weight                   F32        [8192]                          32768     1       60411392
+blk.10.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1       60444160
+blk.10.hc_ffn_norm.weight                    F32        [8192]                          32768     1       62707200
+blk.10.ssm_a                                 F32        [32]                              128     1       62739968
+blk.10.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1       62740096
+blk.10.ssm_conv1d.weight                     F32        [4,8192]                       131072     1       62879360
+blk.10.ssm_dt.bias                           F32        [32]                              128     1       63010432
+blk.10.ssm_norm.weight                       F32        [128]                             512     1       63010560
+blk.11.attn_k_norm.weight                    F32        [256]                            1024     1       63011072
+blk.11.attn_q_norm.weight                    F32        [256]                            1024     1       63012096
+blk.11.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1       63013120
+blk.11.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1       65110272
+blk.11.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1       65118464
+blk.11.hc_attn_norm.weight                   F32        [8192]                          32768     1       67381504
+blk.11.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1       67414272
+blk.11.hc_ffn_norm.weight                    F32        [8192]                          32768     1       69677312
+blk.11.indexer.k_norm.weight                 F32        [128]                             512     1       69710080
+blk.11.indexer.k_proj.weight                 BF16       [2048,128]                     524288     1       69710592
+blk.11.indexer.q_norm.weight                 F32        [128]                             512     1       70234880
+blk.11.indexer.q_proj.weight                 BF16       [2048,512]                    2097152     1       70235392
+blk.12.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1       72332544
+blk.12.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1       74429696
+blk.12.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1       74437888
+blk.12.hc_attn_norm.weight                   F32        [8192]                          32768     1       76700928
+blk.12.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1       76733696
+blk.12.hc_ffn_norm.weight                    F32        [8192]                          32768     1       78996736
+blk.12.ssm_a                                 F32        [32]                              128     1       79029504
+blk.12.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1       79029632
+blk.12.ssm_conv1d.weight                     F32        [4,8192]                       131072     1       79168896
+blk.12.ssm_dt.bias                           F32        [32]                              128     1       79299968
+blk.12.ssm_norm.weight                       F32        [128]                             512     1       79300096
+blk.13.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1       79300608
+blk.13.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1       81397760
+blk.13.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1       81405952
+blk.13.hc_attn_norm.weight                   F32        [8192]                          32768     1       83668992
+blk.13.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1       83701760
+blk.13.hc_ffn_norm.weight                    F32        [8192]                          32768     1       85964800
+blk.13.ssm_a                                 F32        [32]                              128     1       85997568
+blk.13.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1       85997696
+blk.13.ssm_conv1d.weight                     F32        [4,8192]                       131072     1       86136960
+blk.13.ssm_dt.bias                           F32        [32]                              128     1       86268032
+blk.13.ssm_norm.weight                       F32        [128]                             512     1       86268160
+blk.14.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1       86268672
+blk.14.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1       88365824
+blk.14.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1       88374016
+blk.14.hc_attn_norm.weight                   F32        [8192]                          32768     1       90637056
+blk.14.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1       90669824
+blk.14.hc_ffn_norm.weight                    F32        [8192]                          32768     1       92932864
+blk.14.ssm_a                                 F32        [32]                              128     1       92965632
+blk.14.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1       92965760
+blk.14.ssm_conv1d.weight                     F32        [4,8192]                       131072     1       93105024
+blk.14.ssm_dt.bias                           F32        [32]                              128     1       93236096
+blk.14.ssm_norm.weight                       F32        [128]                             512     1       93236224
+blk.15.attn_k_norm.weight                    F32        [256]                            1024     1       93236736
+blk.15.attn_q_norm.weight                    F32        [256]                            1024     1       93237760
+blk.15.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1       93238784
+blk.15.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1       95335936
+blk.15.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1       95344128
+blk.15.hc_attn_norm.weight                   F32        [8192]                          32768     1       97607168
+blk.15.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1       97639936
+blk.15.hc_ffn_norm.weight                    F32        [8192]                          32768     1       99902976
+blk.15.indexer.k_norm.weight                 F32        [128]                             512     1       99935744
+blk.15.indexer.k_proj.weight                 BF16       [2048,128]                     524288     1       99936256
+blk.15.indexer.q_norm.weight                 F32        [128]                             512     1      100460544
+blk.15.indexer.q_proj.weight                 BF16       [2048,512]                    2097152     1      100461056
+blk.16.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      102558208
+blk.16.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      104655360
+blk.16.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      104663552
+blk.16.hc_attn_norm.weight                   F32        [8192]                          32768     1      106926592
+blk.16.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      106959360
+blk.16.hc_ffn_norm.weight                    F32        [8192]                          32768     1      109222400
+blk.16.ssm_a                                 F32        [32]                              128     1      109255168
+blk.16.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      109255296
+blk.16.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      109394560
+blk.16.ssm_dt.bias                           F32        [32]                              128     1      109525632
+blk.16.ssm_norm.weight                       F32        [128]                             512     1      109525760
+blk.17.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      109526272
+blk.17.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      111623424
+blk.17.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      111631616
+blk.17.hc_attn_norm.weight                   F32        [8192]                          32768     1      113894656
+blk.17.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      113927424
+blk.17.hc_ffn_norm.weight                    F32        [8192]                          32768     1      116190464
+blk.17.ssm_a                                 F32        [32]                              128     1      116223232
+blk.17.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      116223360
+blk.17.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      116362624
+blk.17.ssm_dt.bias                           F32        [32]                              128     1      116493696
+blk.17.ssm_norm.weight                       F32        [128]                             512     1      116493824
+blk.18.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      116494336
+blk.18.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      118591488
+blk.18.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      118599680
+blk.18.hc_attn_norm.weight                   F32        [8192]                          32768     1      120862720
+blk.18.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      120895488
+blk.18.hc_ffn_norm.weight                    F32        [8192]                          32768     1      123158528
+blk.18.ssm_a                                 F32        [32]                              128     1      123191296
+blk.18.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      123191424
+blk.18.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      123330688
+blk.18.ssm_dt.bias                           F32        [32]                              128     1      123461760
+blk.18.ssm_norm.weight                       F32        [128]                             512     1      123461888
+blk.19.attn_k_norm.weight                    F32        [256]                            1024     1      123462400
+blk.19.attn_q_norm.weight                    F32        [256]                            1024     1      123463424
+blk.19.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      123464448
+blk.19.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      125561600
+blk.19.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      125569792
+blk.19.hc_attn_norm.weight                   F32        [8192]                          32768     1      127832832
+blk.19.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      127865600
+blk.19.hc_ffn_norm.weight                    F32        [8192]                          32768     1      130128640
+blk.19.indexer.k_norm.weight                 F32        [128]                             512     1      130161408
+blk.19.indexer.k_proj.weight                 BF16       [2048,128]                     524288     1      130161920
+blk.19.indexer.q_norm.weight                 F32        [128]                             512     1      130686208
+blk.19.indexer.q_proj.weight                 BF16       [2048,512]                    2097152     1      130686720
+blk.2.ffn_gate_inp.weight                    F32        [2048,256]                    2097152     1      132783872
+blk.2.ffn_gate_inp_shexp.weight              F32        [2048]                           8192     1      134881024
+blk.2.hc_attn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      134889216
+blk.2.hc_attn_norm.weight                    F32        [8192]                          32768     1      137152256
+blk.2.hc_ffn_down_inject.weight              Q8_0       [8192,260]                    2263040     1      137185024
+blk.2.hc_ffn_norm.weight                     F32        [8192]                          32768     1      139448064
+blk.2.ssm_a                                  F32        [32]                              128     1      139480832
+blk.2.ssm_beta_alpha.weight                  Q8_0       [2048,64]                      139264     1      139480960
+blk.2.ssm_conv1d.weight                      F32        [4,8192]                       131072     1      139620224
+blk.2.ssm_dt.bias                            F32        [32]                              128     1      139751296
+blk.2.ssm_norm.weight                        F32        [128]                             512     1      139751424
+blk.20.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      139751936
+blk.20.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      141849088
+blk.20.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      141857280
+blk.20.hc_attn_norm.weight                   F32        [8192]                          32768     1      144120320
+blk.20.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      144153088
+blk.20.hc_ffn_norm.weight                    F32        [8192]                          32768     1      146416128
+blk.20.ssm_a                                 F32        [32]                              128     1      146448896
+blk.20.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      146449024
+blk.20.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      146588288
+blk.20.ssm_dt.bias                           F32        [32]                              128     1      146719360
+blk.20.ssm_norm.weight                       F32        [128]                             512     1      146719488
+blk.21.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      146720000
+blk.21.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      148817152
+blk.21.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      148825344
+blk.21.hc_attn_norm.weight                   F32        [8192]                          32768     1      151088384
+blk.21.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      151121152
+blk.21.hc_ffn_norm.weight                    F32        [8192]                          32768     1      153384192
+blk.21.ssm_a                                 F32        [32]                              128     1      153416960
+blk.21.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      153417088
+blk.21.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      153556352
+blk.21.ssm_dt.bias                           F32        [32]                              128     1      153687424
+blk.21.ssm_norm.weight                       F32        [128]                             512     1      153687552
+blk.22.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      153688064
+blk.22.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      155785216
+blk.22.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      155793408
+blk.22.hc_attn_norm.weight                   F32        [8192]                          32768     1      158056448
+blk.22.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      158089216
+blk.22.hc_ffn_norm.weight                    F32        [8192]                          32768     1      160352256
+blk.22.ssm_a                                 F32        [32]                              128     1      160385024
+blk.22.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      160385152
+blk.22.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      160524416
+blk.22.ssm_dt.bias                           F32        [32]                              128     1      160655488
+blk.22.ssm_norm.weight                       F32        [128]                             512     1      160655616
+blk.23.attn_k_norm.weight                    F32        [256]                            1024     1      160656128
+blk.23.attn_q_norm.weight                    F32        [256]                            1024     1      160657152
+blk.23.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      160658176
+blk.23.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      162755328
+blk.23.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      162763520
+blk.23.hc_attn_norm.weight                   F32        [8192]                          32768     1      165026560
+blk.23.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      165059328
+blk.23.hc_ffn_norm.weight                    F32        [8192]                          32768     1      167322368
+blk.23.indexer.k_norm.weight                 F32        [128]                             512     1      167355136
+blk.23.indexer.k_proj.weight                 BF16       [2048,128]                     524288     1      167355648
+blk.23.indexer.q_norm.weight                 F32        [128]                             512     1      167879936
+blk.23.indexer.q_proj.weight                 BF16       [2048,512]                    2097152     1      167880448
+blk.24.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      169977600
+blk.24.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      172074752
+blk.24.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      172082944
+blk.24.hc_attn_norm.weight                   F32        [8192]                          32768     1      174345984
+blk.24.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      174378752
+blk.24.hc_ffn_norm.weight                    F32        [8192]                          32768     1      176641792
+blk.24.ssm_a                                 F32        [32]                              128     1      176674560
+blk.24.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      176674688
+blk.24.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      176813952
+blk.24.ssm_dt.bias                           F32        [32]                              128     1      176945024
+blk.24.ssm_norm.weight                       F32        [128]                             512     1      176945152
+blk.25.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      176945664
+blk.25.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      179042816
+blk.25.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      179051008
+blk.25.hc_attn_norm.weight                   F32        [8192]                          32768     1      181314048
+blk.25.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      181346816
+blk.25.hc_ffn_norm.weight                    F32        [8192]                          32768     1      183609856
+blk.25.ssm_a                                 F32        [32]                              128     1      183642624
+blk.25.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      183642752
+blk.25.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      183782016
+blk.25.ssm_dt.bias                           F32        [32]                              128     1      183913088
+blk.25.ssm_norm.weight                       F32        [128]                             512     1      183913216
+blk.26.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      183913728
+blk.26.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      186010880
+blk.26.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      186019072
+blk.26.hc_attn_norm.weight                   F32        [8192]                          32768     1      188282112
+blk.26.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      188314880
+blk.26.hc_ffn_norm.weight                    F32        [8192]                          32768     1      190577920
+blk.26.ssm_a                                 F32        [32]                              128     1      190610688
+blk.26.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      190610816
+blk.26.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      190750080
+blk.26.ssm_dt.bias                           F32        [32]                              128     1      190881152
+blk.26.ssm_norm.weight                       F32        [128]                             512     1      190881280
+blk.27.attn_k_norm.weight                    F32        [256]                            1024     1      190881792
+blk.27.attn_q_norm.weight                    F32        [256]                            1024     1      190882816
+blk.27.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      190883840
+blk.27.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      192980992
+blk.27.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      192989184
+blk.27.hc_attn_norm.weight                   F32        [8192]                          32768     1      195252224
+blk.27.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      195284992
+blk.27.hc_ffn_norm.weight                    F32        [8192]                          32768     1      197548032
+blk.27.indexer.k_norm.weight                 F32        [128]                             512     1      197580800
+blk.27.indexer.k_proj.weight                 BF16       [2048,128]                     524288     1      197581312
+blk.27.indexer.q_norm.weight                 F32        [128]                             512     1      198105600
+blk.27.indexer.q_proj.weight                 BF16       [2048,512]                    2097152     1      198106112
+blk.28.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      200203264
+blk.28.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      202300416
+blk.28.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      202308608
+blk.28.hc_attn_norm.weight                   F32        [8192]                          32768     1      204571648
+blk.28.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      204604416
+blk.28.hc_ffn_norm.weight                    F32        [8192]                          32768     1      206867456
+blk.28.ssm_a                                 F32        [32]                              128     1      206900224
+blk.28.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      206900352
+blk.28.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      207039616
+blk.28.ssm_dt.bias                           F32        [32]                              128     1      207170688
+blk.28.ssm_norm.weight                       F32        [128]                             512     1      207170816
+blk.29.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      207171328
+blk.29.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      209268480
+blk.29.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      209276672
+blk.29.hc_attn_norm.weight                   F32        [8192]                          32768     1      211539712
+blk.29.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      211572480
+blk.29.hc_ffn_norm.weight                    F32        [8192]                          32768     1      213835520
+blk.29.ssm_a                                 F32        [32]                              128     1      213868288
+blk.29.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      213868416
+blk.29.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      214007680
+blk.29.ssm_dt.bias                           F32        [32]                              128     1      214138752
+blk.29.ssm_norm.weight                       F32        [128]                             512     1      214138880
+blk.3.attn_k_norm.weight                     F32        [256]                            1024     1      214139392
+blk.3.attn_q_norm.weight                     F32        [256]                            1024     1      214140416
+blk.3.ffn_gate_inp.weight                    F32        [2048,256]                    2097152     1      214141440
+blk.3.ffn_gate_inp_shexp.weight              F32        [2048]                           8192     1      216238592
+blk.3.hc_attn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      216246784
+blk.3.hc_attn_norm.weight                    F32        [8192]                          32768     1      218509824
+blk.3.hc_ffn_down_inject.weight              Q8_0       [8192,260]                    2263040     1      218542592
+blk.3.hc_ffn_norm.weight                     F32        [8192]                          32768     1      220805632
+blk.3.indexer.k_norm.weight                  F32        [128]                             512     1      220838400
+blk.3.indexer.k_proj.weight                  BF16       [2048,128]                     524288     1      220838912
+blk.3.indexer.q_norm.weight                  F32        [128]                             512     1      221363200
+blk.3.indexer.q_proj.weight                  BF16       [2048,512]                    2097152     1      221363712
+blk.30.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      223460864
+blk.30.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      225558016
+blk.30.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      225566208
+blk.30.hc_attn_norm.weight                   F32        [8192]                          32768     1      227829248
+blk.30.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      227862016
+blk.30.hc_ffn_norm.weight                    F32        [8192]                          32768     1      230125056
+blk.30.ssm_a                                 F32        [32]                              128     1      230157824
+blk.30.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      230157952
+blk.30.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      230297216
+blk.30.ssm_dt.bias                           F32        [32]                              128     1      230428288
+blk.30.ssm_norm.weight                       F32        [128]                             512     1      230428416
+blk.31.attn_k_norm.weight                    F32        [256]                            1024     1      230428928
+blk.31.attn_q_norm.weight                    F32        [256]                            1024     1      230429952
+blk.31.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      230430976
+blk.31.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      232528128
+blk.31.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      232536320
+blk.31.hc_attn_norm.weight                   F32        [8192]                          32768     1      234799360
+blk.31.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      234832128
+blk.31.hc_ffn_norm.weight                    F32        [8192]                          32768     1      237095168
+blk.31.indexer.k_norm.weight                 F32        [128]                             512     1      237127936
+blk.31.indexer.k_proj.weight                 BF16       [2048,128]                     524288     1      237128448
+blk.31.indexer.q_norm.weight                 F32        [128]                             512     1      237652736
+blk.31.indexer.q_proj.weight                 BF16       [2048,512]                    2097152     1      237653248
+blk.32.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      239750400
+blk.32.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      241847552
+blk.32.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      241855744
+blk.32.hc_attn_norm.weight                   F32        [8192]                          32768     1      244118784
+blk.32.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      244151552
+blk.32.hc_ffn_norm.weight                    F32        [8192]                          32768     1      246414592
+blk.32.ssm_a                                 F32        [32]                              128     1      246447360
+blk.32.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      246447488
+blk.32.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      246586752
+blk.32.ssm_dt.bias                           F32        [32]                              128     1      246717824
+blk.32.ssm_norm.weight                       F32        [128]                             512     1      246717952
+blk.33.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      246718464
+blk.33.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      248815616
+blk.33.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      248823808
+blk.33.hc_attn_norm.weight                   F32        [8192]                          32768     1      251086848
+blk.33.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      251119616
+blk.33.hc_ffn_norm.weight                    F32        [8192]                          32768     1      253382656
+blk.33.ssm_a                                 F32        [32]                              128     1      253415424
+blk.33.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      253415552
+blk.33.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      253554816
+blk.33.ssm_dt.bias                           F32        [32]                              128     1      253685888
+blk.33.ssm_norm.weight                       F32        [128]                             512     1      253686016
+blk.34.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      253686528
+blk.34.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      255783680
+blk.34.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      255791872
+blk.34.hc_attn_norm.weight                   F32        [8192]                          32768     1      258054912
+blk.34.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      258087680
+blk.34.hc_ffn_norm.weight                    F32        [8192]                          32768     1      260350720
+blk.34.ssm_a                                 F32        [32]                              128     1      260383488
+blk.34.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      260383616
+blk.34.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      260522880
+blk.34.ssm_dt.bias                           F32        [32]                              128     1      260653952
+blk.34.ssm_norm.weight                       F32        [128]                             512     1      260654080
+blk.35.attn_k_norm.weight                    F32        [256]                            1024     1      260654592
+blk.35.attn_q_norm.weight                    F32        [256]                            1024     1      260655616
+blk.35.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      260656640
+blk.35.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      262753792
+blk.35.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      262761984
+blk.35.hc_attn_norm.weight                   F32        [8192]                          32768     1      265025024
+blk.35.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      265057792
+blk.35.hc_ffn_norm.weight                    F32        [8192]                          32768     1      267320832
+blk.35.indexer.k_norm.weight                 F32        [128]                             512     1      267353600
+blk.35.indexer.k_proj.weight                 BF16       [2048,128]                     524288     1      267354112
+blk.35.indexer.q_norm.weight                 F32        [128]                             512     1      267878400
+blk.35.indexer.q_proj.weight                 BF16       [2048,512]                    2097152     1      267878912
+blk.36.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      269976064
+blk.36.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      272073216
+blk.36.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      272081408
+blk.36.hc_attn_norm.weight                   F32        [8192]                          32768     1      274344448
+blk.36.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      274377216
+blk.36.hc_ffn_norm.weight                    F32        [8192]                          32768     1      276640256
+blk.36.ssm_a                                 F32        [32]                              128     1      276673024
+blk.36.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      276673152
+blk.36.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      276812416
+blk.36.ssm_dt.bias                           F32        [32]                              128     1      276943488
+blk.36.ssm_norm.weight                       F32        [128]                             512     1      276943616
+blk.37.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      276944128
+blk.37.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      279041280
+blk.37.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      279049472
+blk.37.hc_attn_norm.weight                   F32        [8192]                          32768     1      281312512
+blk.37.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      281345280
+blk.37.hc_ffn_norm.weight                    F32        [8192]                          32768     1      283608320
+blk.37.ssm_a                                 F32        [32]                              128     1      283641088
+blk.37.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      283641216
+blk.37.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      283780480
+blk.37.ssm_dt.bias                           F32        [32]                              128     1      283911552
+blk.37.ssm_norm.weight                       F32        [128]                             512     1      283911680
+blk.38.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      283912192
+blk.38.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      286009344
+blk.38.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      286017536
+blk.38.hc_attn_norm.weight                   F32        [8192]                          32768     1      288280576
+blk.38.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      288313344
+blk.38.hc_ffn_norm.weight                    F32        [8192]                          32768     1      290576384
+blk.38.ssm_a                                 F32        [32]                              128     1      290609152
+blk.38.ssm_beta_alpha.weight                 Q8_0       [2048,64]                      139264     1      290609280
+blk.38.ssm_conv1d.weight                     F32        [4,8192]                       131072     1      290748544
+blk.38.ssm_dt.bias                           F32        [32]                              128     1      290879616
+blk.38.ssm_norm.weight                       F32        [128]                             512     1      290879744
+blk.39.attn_k_norm.weight                    F32        [256]                            1024     1      290880256
+blk.39.attn_q_norm.weight                    F32        [256]                            1024     1      290881280
+blk.39.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1      290882304
+blk.39.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1      292979456
+blk.39.hc_attn_down_inject.weight            Q8_0       [8192,260]                    2263040     1      292987648
+blk.39.hc_attn_norm.weight                   F32        [8192]                          32768     1      295250688
+blk.39.hc_ffn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      295283456
+blk.39.hc_ffn_norm.weight                    F32        [8192]                          32768     1      297546496
+blk.39.indexer.k_norm.weight                 F32        [128]                             512     1      297579264
+blk.39.indexer.k_proj.weight                 BF16       [2048,128]                     524288     1      297579776
+blk.39.indexer.q_norm.weight                 F32        [128]                             512     1      298104064
+blk.39.indexer.q_proj.weight                 BF16       [2048,512]                    2097152     1      298104576
+blk.4.ffn_gate_inp.weight                    F32        [2048,256]                    2097152     1      300201728
+blk.4.ffn_gate_inp_shexp.weight              F32        [2048]                           8192     1      302298880
+blk.4.hc_attn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      302307072
+blk.4.hc_attn_norm.weight                    F32        [8192]                          32768     1      304570112
+blk.4.hc_ffn_down_inject.weight              Q8_0       [8192,260]                    2263040     1      304602880
+blk.4.hc_ffn_norm.weight                     F32        [8192]                          32768     1      306865920
+blk.4.ssm_a                                  F32        [32]                              128     1      306898688
+blk.4.ssm_beta_alpha.weight                  Q8_0       [2048,64]                      139264     1      306898816
+blk.4.ssm_conv1d.weight                      F32        [4,8192]                       131072     1      307038080
+blk.4.ssm_dt.bias                            F32        [32]                              128     1      307169152
+blk.4.ssm_norm.weight                        F32        [128]                             512     1      307169280
+blk.5.ffn_gate_inp.weight                    F32        [2048,256]                    2097152     1      307169792
+blk.5.ffn_gate_inp_shexp.weight              F32        [2048]                           8192     1      309266944
+blk.5.hc_attn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      309275136
+blk.5.hc_attn_norm.weight                    F32        [8192]                          32768     1      311538176
+blk.5.hc_ffn_down_inject.weight              Q8_0       [8192,260]                    2263040     1      311570944
+blk.5.hc_ffn_norm.weight                     F32        [8192]                          32768     1      313833984
+blk.5.ssm_a                                  F32        [32]                              128     1      313866752
+blk.5.ssm_beta_alpha.weight                  Q8_0       [2048,64]                      139264     1      313866880
+blk.5.ssm_conv1d.weight                      F32        [4,8192]                       131072     1      314006144
+blk.5.ssm_dt.bias                            F32        [32]                              128     1      314137216
+blk.5.ssm_norm.weight                        F32        [128]                             512     1      314137344
+blk.6.ffn_gate_inp.weight                    F32        [2048,256]                    2097152     1      314137856
+blk.6.ffn_gate_inp_shexp.weight              F32        [2048]                           8192     1      316235008
+blk.6.hc_attn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      316243200
+blk.6.hc_attn_norm.weight                    F32        [8192]                          32768     1      318506240
+blk.6.hc_ffn_down_inject.weight              Q8_0       [8192,260]                    2263040     1      318539008
+blk.6.hc_ffn_norm.weight                     F32        [8192]                          32768     1      320802048
+blk.6.ssm_a                                  F32        [32]                              128     1      320834816
+blk.6.ssm_beta_alpha.weight                  Q8_0       [2048,64]                      139264     1      320834944
+blk.6.ssm_conv1d.weight                      F32        [4,8192]                       131072     1      320974208
+blk.6.ssm_dt.bias                            F32        [32]                              128     1      321105280
+blk.6.ssm_norm.weight                        F32        [128]                             512     1      321105408
+blk.7.attn_k_norm.weight                     F32        [256]                            1024     1      321105920
+blk.7.attn_q_norm.weight                     F32        [256]                            1024     1      321106944
+blk.7.ffn_gate_inp.weight                    F32        [2048,256]                    2097152     1      321107968
+blk.7.ffn_gate_inp_shexp.weight              F32        [2048]                           8192     1      323205120
+blk.7.hc_attn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      323213312
+blk.7.hc_attn_norm.weight                    F32        [8192]                          32768     1      325476352
+blk.7.hc_ffn_down_inject.weight              Q8_0       [8192,260]                    2263040     1      325509120
+blk.7.hc_ffn_norm.weight                     F32        [8192]                          32768     1      327772160
+blk.7.indexer.k_norm.weight                  F32        [128]                             512     1      327804928
+blk.7.indexer.k_proj.weight                  BF16       [2048,128]                     524288     1      327805440
+blk.7.indexer.q_norm.weight                  F32        [128]                             512     1      328329728
+blk.7.indexer.q_proj.weight                  BF16       [2048,512]                    2097152     1      328330240
+blk.8.ffn_gate_inp.weight                    F32        [2048,256]                    2097152     1      330427392
+blk.8.ffn_gate_inp_shexp.weight              F32        [2048]                           8192     1      332524544
+blk.8.hc_attn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      332532736
+blk.8.hc_attn_norm.weight                    F32        [8192]                          32768     1      334795776
+blk.8.hc_ffn_down_inject.weight              Q8_0       [8192,260]                    2263040     1      334828544
+blk.8.hc_ffn_norm.weight                     F32        [8192]                          32768     1      337091584
+blk.8.ssm_a                                  F32        [32]                              128     1      337124352
+blk.8.ssm_beta_alpha.weight                  Q8_0       [2048,64]                      139264     1      337124480
+blk.8.ssm_conv1d.weight                      F32        [4,8192]                       131072     1      337263744
+blk.8.ssm_dt.bias                            F32        [32]                              128     1      337394816
+blk.8.ssm_norm.weight                        F32        [128]                             512     1      337394944
+blk.9.ffn_gate_inp.weight                    F32        [2048,256]                    2097152     1      337395456
+blk.9.ffn_gate_inp_shexp.weight              F32        [2048]                           8192     1      339492608
+blk.9.hc_attn_down_inject.weight             Q8_0       [8192,260]                    2263040     1      339500800
+blk.9.hc_attn_norm.weight                    F32        [8192]                          32768     1      341763840
+blk.9.hc_ffn_down_inject.weight              Q8_0       [8192,260]                    2263040     1      341796608
+blk.9.hc_ffn_norm.weight                     F32        [8192]                          32768     1      344059648
+blk.9.ssm_a                                  F32        [32]                              128     1      344092416
+blk.9.ssm_beta_alpha.weight                  Q8_0       [2048,64]                      139264     1      344092544
+blk.9.ssm_conv1d.weight                      F32        [4,8192]                       131072     1      344231808
+blk.9.ssm_dt.bias                            F32        [32]                              128     1      344362880
+blk.9.ssm_norm.weight                        F32        [128]                             512     1      344363008
+output_hc_down.weight                        Q8_0       [8192,256]                    2228224     1      344363520
+output_hc_norm.weight                        F32        [8192]                          32768     1      346591744
+output_hc_up.weight                          Q8_0       [256,8192]                    2228224     1      346624512
+blk.0.ffn_gate_exps.weight                   IQ4_XS     [2048,512,256]              142606336     1      348852736
+blk.0.ffn_up_exps.weight                     IQ4_XS     [2048,512,256]              142606336     1      491459072
+blk.1.ffn_gate_exps.weight                   IQ4_XS     [2048,512,256]              142606336     1      634065408
+blk.1.ffn_up_exps.weight                     IQ4_XS     [2048,512,256]              142606336     1      776671744
+blk.2.ffn_gate_exps.weight                   IQ4_XS     [2048,512,256]              142606336     1      919278080
+blk.2.ffn_up_exps.weight                     IQ4_XS     [2048,512,256]              142606336     1     1061884416
+blk.3.ffn_gate_exps.weight                   IQ4_XS     [2048,512,256]              142606336     1     1204490752
+blk.3.ffn_up_exps.weight                     IQ4_XS     [2048,512,256]              142606336     1     1347097088
+blk.4.ffn_gate_exps.weight                   IQ4_XS     [2048,512,256]              142606336     1     1489703424
+blk.4.ffn_up_exps.weight                     IQ4_XS     [2048,512,256]              142606336     1     1632309760
+blk.5.ffn_gate_exps.weight                   IQ4_XS     [2048,512,256]              142606336     1     1774916096
+blk.5.ffn_up_exps.weight                     IQ4_XS     [2048,512,256]              142606336     1     1917522432
+blk.6.ffn_gate_exps.weight                   IQ4_XS     [2048,512,256]              142606336     1     2060128768
+blk.6.ffn_up_exps.weight                     IQ4_XS     [2048,512,256]              142606336     1     2202735104
+blk.7.ffn_gate_exps.weight                   IQ4_XS     [2048,512,256]              142606336     1     2345341440
+blk.7.ffn_up_exps.weight                     IQ4_XS     [2048,512,256]              142606336     1     2487947776
+blk.10.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     2630554112
+blk.10.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     2773160448
+blk.11.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     2915766784
+blk.11.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     3058373120
+blk.12.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     3200979456
+blk.12.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     3343585792
+blk.13.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     3486192128
+blk.13.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     3628798464
+blk.14.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     3771404800
+blk.14.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     3914011136
+blk.15.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     4056617472
+blk.15.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     4199223808
+blk.8.ffn_gate_exps.weight                   IQ4_XS     [2048,512,256]              142606336     1     4341830144
+blk.8.ffn_up_exps.weight                     IQ4_XS     [2048,512,256]              142606336     1     4484436480
+blk.9.ffn_gate_exps.weight                   IQ4_XS     [2048,512,256]              142606336     1     4627042816
+blk.9.ffn_up_exps.weight                     IQ4_XS     [2048,512,256]              142606336     1     4769649152
+blk.16.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     4912255488
+blk.16.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     5054861824
+blk.17.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     5197468160
+blk.17.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     5340074496
+blk.18.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     5482680832
+blk.18.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     5625287168
+blk.19.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     5767893504
+blk.19.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     5910499840
+blk.20.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     6053106176
+blk.20.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     6195712512
+blk.21.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     6338318848
+blk.21.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     6480925184
+blk.22.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     6623531520
+blk.22.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     6766137856
+blk.23.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     6908744192
+blk.23.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     7051350528
+blk.24.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     7193956864
+blk.24.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     7336563200
+blk.25.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     7479169536
+blk.25.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     7621775872
+blk.26.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     7764382208
+blk.26.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     7906988544
+blk.27.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     8049594880
+blk.27.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     8192201216
+blk.28.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     8334807552
+blk.28.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     8477413888
+blk.29.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     8620020224
+blk.29.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     8762626560
+blk.30.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     8905232896
+blk.30.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     9047839232
+blk.31.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     9190445568
+blk.31.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     9333051904
+blk.32.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     9475658240
+blk.32.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     9618264576
+blk.33.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1     9760870912
+blk.33.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1     9903477248
+blk.34.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1    10046083584
+blk.34.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1    10188689920
+blk.35.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1    10331296256
+blk.35.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1    10473902592
+blk.36.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1    10616508928
+blk.36.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1    10759115264
+blk.37.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1    10901721600
+blk.37.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1    11044327936
+blk.38.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1    11186934272
+blk.38.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1    11329540608
+blk.39.ffn_gate_exps.weight                  IQ4_XS     [2048,512,256]              142606336     1    11472146944
+blk.39.ffn_up_exps.weight                    IQ4_XS     [2048,512,256]              142606336     1    11614753280
+blk.0.ffn_down_exps.weight                   Q4_K       [512,2048,256]              150994944     1    11757359616
+blk.1.ffn_down_exps.weight                   Q4_K       [512,2048,256]              150994944     1    11908354560
+blk.2.ffn_down_exps.weight                   Q4_K       [512,2048,256]              150994944     1    12059349504
+blk.3.ffn_down_exps.weight                   Q4_K       [512,2048,256]              150994944     1    12210344448
+blk.4.ffn_down_exps.weight                   Q4_K       [512,2048,256]              150994944     1    12361339392
+blk.5.ffn_down_exps.weight                   Q4_K       [512,2048,256]              150994944     1    12512334336
+blk.6.ffn_down_exps.weight                   Q4_K       [512,2048,256]              150994944     1    12663329280
+blk.7.ffn_down_exps.weight                   Q4_K       [512,2048,256]              150994944     1    12814324224
+blk.10.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    12965319168
+blk.11.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    13116314112
+blk.12.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    13267309056
+blk.13.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    13418304000
+blk.14.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    13569298944
+blk.15.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    13720293888
+blk.8.ffn_down_exps.weight                   Q4_K       [512,2048,256]              150994944     1    13871288832
+blk.9.ffn_down_exps.weight                   Q4_K       [512,2048,256]              150994944     1    14022283776
+blk.16.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    14173278720
+blk.17.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    14324273664
+blk.18.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    14475268608
+blk.19.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    14626263552
+blk.20.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    14777258496
+blk.21.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    14928253440
+blk.22.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    15079248384
+blk.23.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    15230243328
+blk.24.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    15381238272
+blk.25.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    15532233216
+blk.26.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    15683228160
+blk.27.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    15834223104
+blk.28.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    15985218048
+blk.29.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    16136212992
+blk.30.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    16287207936
+blk.31.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    16438202880
+blk.32.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    16589197824
+blk.33.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    16740192768
+blk.34.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    16891187712
+blk.35.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    17042182656
+blk.36.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    17193177600
+blk.37.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    17344172544
+blk.38.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    17495167488
+blk.39.ffn_down_exps.weight                  Q4_K       [512,2048,256]              150994944     1    17646162432
+blk.0.ffn_down_shexp.weight                  Q8_0       [512,2048]                    1114112     1    17797157376
+blk.0.ffn_gate_shexp.weight                  Q8_0       [2048,512]                    1114112     1    17798271488
+blk.0.ffn_up_shexp.weight                    Q8_0       [2048,512]                    1114112     1    17799385600
+blk.1.ffn_down_shexp.weight                  Q8_0       [512,2048]                    1114112     1    17800499712
+blk.1.ffn_gate_shexp.weight                  Q8_0       [2048,512]                    1114112     1    17801613824
+blk.1.ffn_up_shexp.weight                    Q8_0       [2048,512]                    1114112     1    17802727936
+blk.10.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17803842048
+blk.10.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17804956160
+blk.10.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17806070272
+blk.11.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17807184384
+blk.11.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17808298496
+blk.11.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17809412608
+blk.12.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17810526720
+blk.12.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17811640832
+blk.12.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17812754944
+blk.13.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17813869056
+blk.13.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17814983168
+blk.13.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17816097280
+blk.14.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17817211392
+blk.14.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17818325504
+blk.14.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17819439616
+blk.15.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17820553728
+blk.15.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17821667840
+blk.15.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17822781952
+blk.16.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17823896064
+blk.16.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17825010176
+blk.16.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17826124288
+blk.17.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17827238400
+blk.17.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17828352512
+blk.17.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17829466624
+blk.18.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17830580736
+blk.18.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17831694848
+blk.18.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17832808960
+blk.19.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17833923072
+blk.19.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17835037184
+blk.19.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17836151296
+blk.2.ffn_down_shexp.weight                  Q8_0       [512,2048]                    1114112     1    17837265408
+blk.2.ffn_gate_shexp.weight                  Q8_0       [2048,512]                    1114112     1    17838379520
+blk.2.ffn_up_shexp.weight                    Q8_0       [2048,512]                    1114112     1    17839493632
+blk.20.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17840607744
+blk.20.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17841721856
+blk.20.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17842835968
+blk.21.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17843950080
+blk.21.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17845064192
+blk.21.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17846178304
+blk.22.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17847292416
+blk.22.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17848406528
+blk.22.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17849520640
+blk.23.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17850634752
+blk.23.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17851748864
+blk.23.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17852862976
+blk.24.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17853977088
+blk.24.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17855091200
+blk.24.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17856205312
+blk.25.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17857319424
+blk.25.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17858433536
+blk.25.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17859547648
+blk.26.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17860661760
+blk.26.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17861775872
+blk.26.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17862889984
+blk.27.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17864004096
+blk.27.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17865118208
+blk.27.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17866232320
+blk.28.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17867346432
+blk.28.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17868460544
+blk.28.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17869574656
+blk.29.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17870688768
+blk.29.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17871802880
+blk.29.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17872916992
+blk.3.ffn_down_shexp.weight                  Q8_0       [512,2048]                    1114112     1    17874031104
+blk.3.ffn_gate_shexp.weight                  Q8_0       [2048,512]                    1114112     1    17875145216
+blk.3.ffn_up_shexp.weight                    Q8_0       [2048,512]                    1114112     1    17876259328
+blk.30.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17877373440
+blk.30.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17878487552
+blk.30.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17879601664
+blk.31.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17880715776
+blk.31.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17881829888
+blk.31.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17882944000
+blk.32.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17884058112
+blk.32.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17885172224
+blk.32.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17886286336
+blk.33.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17887400448
+blk.33.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17888514560
+blk.33.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17889628672
+blk.34.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17890742784
+blk.34.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17891856896
+blk.34.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17892971008
+blk.35.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17894085120
+blk.35.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17895199232
+blk.35.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17896313344
+blk.36.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17897427456
+blk.36.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17898541568
+blk.36.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17899655680
+blk.37.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17900769792
+blk.37.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17901883904
+blk.37.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17902998016
+blk.38.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17904112128
+blk.38.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17905226240
+blk.38.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17906340352
+blk.39.ffn_down_shexp.weight                 Q8_0       [512,2048]                    1114112     1    17907454464
+blk.39.ffn_gate_shexp.weight                 Q8_0       [2048,512]                    1114112     1    17908568576
+blk.39.ffn_up_shexp.weight                   Q8_0       [2048,512]                    1114112     1    17909682688
+blk.4.ffn_down_shexp.weight                  Q8_0       [512,2048]                    1114112     1    17910796800
+blk.4.ffn_gate_shexp.weight                  Q8_0       [2048,512]                    1114112     1    17911910912
+blk.4.ffn_up_shexp.weight                    Q8_0       [2048,512]                    1114112     1    17913025024
+blk.5.ffn_down_shexp.weight                  Q8_0       [512,2048]                    1114112     1    17914139136
+blk.5.ffn_gate_shexp.weight                  Q8_0       [2048,512]                    1114112     1    17915253248
+blk.5.ffn_up_shexp.weight                    Q8_0       [2048,512]                    1114112     1    17916367360
+blk.6.ffn_down_shexp.weight                  Q8_0       [512,2048]                    1114112     1    17917481472
+blk.6.ffn_gate_shexp.weight                  Q8_0       [2048,512]                    1114112     1    17918595584
+blk.6.ffn_up_shexp.weight                    Q8_0       [2048,512]                    1114112     1    17919709696
+blk.7.ffn_down_shexp.weight                  Q8_0       [512,2048]                    1114112     1    17920823808
+blk.7.ffn_gate_shexp.weight                  Q8_0       [2048,512]                    1114112     1    17921937920
+blk.7.ffn_up_shexp.weight                    Q8_0       [2048,512]                    1114112     1    17923052032
+blk.8.ffn_down_shexp.weight                  Q8_0       [512,2048]                    1114112     1    17924166144
+blk.8.ffn_gate_shexp.weight                  Q8_0       [2048,512]                    1114112     1    17925280256
+blk.8.ffn_up_shexp.weight                    Q8_0       [2048,512]                    1114112     1    17926394368
+blk.9.ffn_down_shexp.weight                  Q8_0       [512,2048]                    1114112     1    17927508480
+blk.9.ffn_gate_shexp.weight                  Q8_0       [2048,512]                    1114112     1    17928622592
+blk.9.ffn_up_shexp.weight                    Q8_0       [2048,512]                    1114112     1    17929736704
+blk.0.attn_qkv_gate.weight                   Q5_K       [2048,12288]                 17301504     1    17930850816
+blk.1.attn_qkv_gate.weight                   Q5_K       [2048,12288]                 17301504     1    17948152320
+blk.10.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    17965453824
+blk.12.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    17982755328
+blk.13.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18000056832
+blk.14.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18017358336
+blk.16.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18034659840
+blk.17.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18051961344
+blk.18.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18069262848
+blk.2.attn_qkv_gate.weight                   Q5_K       [2048,12288]                 17301504     1    18086564352
+blk.20.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18103865856
+blk.21.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18121167360
+blk.22.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18138468864
+blk.24.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18155770368
+blk.25.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18173071872
+blk.26.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18190373376
+blk.28.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18207674880
+blk.29.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18224976384
+blk.30.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18242277888
+blk.32.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18259579392
+blk.33.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18276880896
+blk.34.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18294182400
+blk.36.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18311483904
+blk.37.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18328785408
+blk.38.attn_qkv_gate.weight                  Q5_K       [2048,12288]                 17301504     1    18346086912
+blk.4.attn_qkv_gate.weight                   Q5_K       [2048,12288]                 17301504     1    18363388416
+blk.5.attn_qkv_gate.weight                   Q5_K       [2048,12288]                 17301504     1    18380689920
+blk.6.attn_qkv_gate.weight                   Q5_K       [2048,12288]                 17301504     1    18397991424
+blk.8.attn_qkv_gate.weight                   Q5_K       [2048,12288]                 17301504     1    18415292928
+blk.9.attn_qkv_gate.weight                   Q5_K       [2048,12288]                 17301504     1    18432594432
+blk.0.ssm_out.weight                         Q8_0       [4096,2048]                   8912896     1    18449895936
+blk.1.ssm_out.weight                         Q8_0       [4096,2048]                   8912896     1    18458808832
+blk.10.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18467721728
+blk.12.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18476634624
+blk.13.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18485547520
+blk.14.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18494460416
+blk.16.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18503373312
+blk.17.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18512286208
+blk.18.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18521199104
+blk.2.ssm_out.weight                         Q8_0       [4096,2048]                   8912896     1    18530112000
+blk.20.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18539024896
+blk.21.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18547937792
+blk.22.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18556850688
+blk.24.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18565763584
+blk.25.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18574676480
+blk.26.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18583589376
+blk.28.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18592502272
+blk.29.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18601415168
+blk.30.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18610328064
+blk.32.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18619240960
+blk.33.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18628153856
+blk.34.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18637066752
+blk.36.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18645979648
+blk.37.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18654892544
+blk.38.ssm_out.weight                        Q8_0       [4096,2048]                   8912896     1    18663805440
+blk.4.ssm_out.weight                         Q8_0       [4096,2048]                   8912896     1    18672718336
+blk.5.ssm_out.weight                         Q8_0       [4096,2048]                   8912896     1    18681631232
+blk.6.ssm_out.weight                         Q8_0       [4096,2048]                   8912896     1    18690544128
+blk.8.ssm_out.weight                         Q8_0       [4096,2048]                   8912896     1    18699457024
+blk.9.ssm_out.weight                         Q8_0       [4096,2048]                   8912896     1    18708369920
+blk.11.attn_k.weight                         Q8_0       [2048,512]                    1114112     1    18717282816
+blk.11.attn_output.weight                    Q8_0       [4096,2048]                   8912896     1    18718396928
+blk.11.attn_q.weight                         Q8_0       [2048,8192]                  17825792     1    18727309824
+blk.11.attn_v.weight                         Q8_0       [2048,512]                    1114112     1    18745135616
+blk.15.attn_k.weight                         Q8_0       [2048,512]                    1114112     1    18746249728
+blk.15.attn_output.weight                    Q8_0       [4096,2048]                   8912896     1    18747363840
+blk.15.attn_q.weight                         Q8_0       [2048,8192]                  17825792     1    18756276736
+blk.15.attn_v.weight                         Q8_0       [2048,512]                    1114112     1    18774102528
+blk.19.attn_k.weight                         Q8_0       [2048,512]                    1114112     1    18775216640
+blk.19.attn_output.weight                    Q8_0       [4096,2048]                   8912896     1    18776330752
+blk.19.attn_q.weight                         Q8_0       [2048,8192]                  17825792     1    18785243648
+blk.19.attn_v.weight                         Q8_0       [2048,512]                    1114112     1    18803069440
+blk.23.attn_k.weight                         Q8_0       [2048,512]                    1114112     1    18804183552
+blk.23.attn_output.weight                    Q8_0       [4096,2048]                   8912896     1    18805297664
+blk.23.attn_q.weight                         Q8_0       [2048,8192]                  17825792     1    18814210560
+blk.23.attn_v.weight                         Q8_0       [2048,512]                    1114112     1    18832036352
+blk.27.attn_k.weight                         Q8_0       [2048,512]                    1114112     1    18833150464
+blk.27.attn_output.weight                    Q8_0       [4096,2048]                   8912896     1    18834264576
+blk.27.attn_q.weight                         Q8_0       [2048,8192]                  17825792     1    18843177472
+blk.27.attn_v.weight                         Q8_0       [2048,512]                    1114112     1    18861003264
+blk.3.attn_k.weight                          Q8_0       [2048,512]                    1114112     1    18862117376
+blk.3.attn_output.weight                     Q8_0       [4096,2048]                   8912896     1    18863231488
+blk.3.attn_q.weight                          Q8_0       [2048,8192]                  17825792     1    18872144384
+blk.3.attn_v.weight                          Q8_0       [2048,512]                    1114112     1    18889970176
+blk.31.attn_k.weight                         Q8_0       [2048,512]                    1114112     1    18891084288
+blk.31.attn_output.weight                    Q8_0       [4096,2048]                   8912896     1    18892198400
+blk.31.attn_q.weight                         Q8_0       [2048,8192]                  17825792     1    18901111296
+blk.31.attn_v.weight                         Q8_0       [2048,512]                    1114112     1    18918937088
+blk.35.attn_k.weight                         Q8_0       [2048,512]                    1114112     1    18920051200
+blk.35.attn_output.weight                    Q8_0       [4096,2048]                   8912896     1    18921165312
+blk.35.attn_q.weight                         Q8_0       [2048,8192]                  17825792     1    18930078208
+blk.35.attn_v.weight                         Q8_0       [2048,512]                    1114112     1    18947904000
+blk.39.attn_k.weight                         Q8_0       [2048,512]                    1114112     1    18949018112
+blk.39.attn_output.weight                    Q8_0       [4096,2048]                   8912896     1    18950132224
+blk.39.attn_q.weight                         Q8_0       [2048,8192]                  17825792     1    18959045120
+blk.39.attn_v.weight                         Q8_0       [2048,512]                    1114112     1    18976870912
+blk.7.attn_k.weight                          Q8_0       [2048,512]                    1114112     1    18977985024
+blk.7.attn_output.weight                     Q8_0       [4096,2048]                   8912896     1    18979099136
+blk.7.attn_q.weight                          Q8_0       [2048,8192]                  17825792     1    18988012032
+blk.7.attn_v.weight                          Q8_0       [2048,512]                    1114112     1    19005837824
+blk.0.hc_attn_up.weight                      Q6_K       [256,8192]                    1720320     1    19006951936
+blk.0.hc_ffn_up.weight                       Q6_K       [256,8192]                    1720320     1    19008672256
+blk.1.hc_attn_up.weight                      Q6_K       [256,8192]                    1720320     1    19010392576
+blk.1.hc_ffn_up.weight                       Q6_K       [256,8192]                    1720320     1    19012112896
+blk.10.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19013833216
+blk.10.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19015553536
+blk.11.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19017273856
+blk.11.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19018994176
+blk.12.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19020714496
+blk.12.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19022434816
+blk.13.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19024155136
+blk.13.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19025875456
+blk.14.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19027595776
+blk.14.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19029316096
+blk.15.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19031036416
+blk.15.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19032756736
+blk.16.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19034477056
+blk.16.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19036197376
+blk.17.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19037917696
+blk.17.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19039638016
+blk.18.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19041358336
+blk.18.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19043078656
+blk.19.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19044798976
+blk.19.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19046519296
+blk.2.hc_attn_up.weight                      Q6_K       [256,8192]                    1720320     1    19048239616
+blk.2.hc_ffn_up.weight                       Q6_K       [256,8192]                    1720320     1    19049959936
+blk.20.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19051680256
+blk.20.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19053400576
+blk.21.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19055120896
+blk.21.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19056841216
+blk.22.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19058561536
+blk.22.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19060281856
+blk.23.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19062002176
+blk.23.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19063722496
+blk.24.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19065442816
+blk.24.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19067163136
+blk.25.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19068883456
+blk.25.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19070603776
+blk.26.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19072324096
+blk.26.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19074044416
+blk.27.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19075764736
+blk.27.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19077485056
+blk.28.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19079205376
+blk.28.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19080925696
+blk.29.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19082646016
+blk.29.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19084366336
+blk.3.hc_attn_up.weight                      Q6_K       [256,8192]                    1720320     1    19086086656
+blk.3.hc_ffn_up.weight                       Q6_K       [256,8192]                    1720320     1    19087806976
+blk.30.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19089527296
+blk.30.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19091247616
+blk.31.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19092967936
+blk.31.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19094688256
+blk.32.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19096408576
+blk.32.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19098128896
+blk.33.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19099849216
+blk.33.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19101569536
+blk.34.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19103289856
+blk.34.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19105010176
+blk.35.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19106730496
+blk.35.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19108450816
+blk.36.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19110171136
+blk.36.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19111891456
+blk.37.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19113611776
+blk.37.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19115332096
+blk.38.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19117052416
+blk.38.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19118772736
+blk.39.hc_attn_up.weight                     Q6_K       [256,8192]                    1720320     1    19120493056
+blk.39.hc_ffn_up.weight                      Q6_K       [256,8192]                    1720320     1    19122213376
+blk.4.hc_attn_up.weight                      Q6_K       [256,8192]                    1720320     1    19123933696
+blk.4.hc_ffn_up.weight                       Q6_K       [256,8192]                    1720320     1    19125654016
+blk.5.hc_attn_up.weight                      Q6_K       [256,8192]                    1720320     1    19127374336
+blk.5.hc_ffn_up.weight                       Q6_K       [256,8192]                    1720320     1    19129094656
+blk.6.hc_attn_up.weight                      Q6_K       [256,8192]                    1720320     1    19130814976
+blk.6.hc_ffn_up.weight                       Q6_K       [256,8192]                    1720320     1    19132535296
+blk.7.hc_attn_up.weight                      Q6_K       [256,8192]                    1720320     1    19134255616
+blk.7.hc_ffn_up.weight                       Q6_K       [256,8192]                    1720320     1    19135975936
+blk.8.hc_attn_up.weight                      Q6_K       [256,8192]                    1720320     1    19137696256
+blk.8.hc_ffn_up.weight                       Q6_K       [256,8192]                    1720320     1    19139416576
+blk.9.hc_attn_up.weight                      Q6_K       [256,8192]                    1720320     1    19141136896
+blk.9.hc_ffn_up.weight                       Q6_K       [256,8192]                    1720320     1    19142857216
+blk.40.attn_k.weight                         Q5_K       [2048,512]                     720896     1    19144577536
+blk.40.attn_k_norm.weight                    F32        [256]                            1024     1    19145298432
+blk.40.attn_output.weight                    Q5_K       [4096,2048]                   5767168     1    19145299456
+blk.40.attn_q.weight                         Q5_K       [2048,8192]                  11534336     1    19151066624
+blk.40.attn_q_norm.weight                    F32        [256]                            1024     1    19162600960
+blk.40.attn_v.weight                         Q5_K       [2048,512]                     720896     1    19162601984
+blk.40.ffn_down_exps.weight                  Q5_K       [512,2048,256]              184549376     1    19163322880
+blk.40.ffn_down_shexp.weight                 Q5_K       [512,2048]                     720896     1    19347872256
+blk.40.ffn_gate_exps.weight                  Q5_K       [2048,512,256]              184549376     1    19348593152
+blk.40.ffn_gate_inp.weight                   F32        [2048,256]                    2097152     1    19533142528
+blk.40.ffn_gate_inp_shexp.weight             F32        [2048]                           8192     1    19535239680
+blk.40.ffn_gate_shexp.weight                 Q5_K       [2048,512]                     720896     1    19535247872
+blk.40.ffn_up_exps.weight                    Q5_K       [2048,512,256]              184549376     1    19535968768
+blk.40.ffn_up_shexp.weight                   Q5_K       [2048,512]                     720896     1    19720518144
+blk.40.hc_attn_down_inject.weight            Q5_K       [8192,260]                    1464320     1    19721239040
+blk.40.hc_attn_norm.weight                   F32        [8192]                          32768     1    19722703360
+blk.40.hc_attn_up.weight                     Q5_K       [256,8192]                    1441792     1    19722736128
+blk.40.hc_ffn_down_inject.weight             Q5_K       [8192,260]                    1464320     1    19724177920
+blk.40.hc_ffn_norm.weight                    F32        [8192]                          32768     1    19725642240
+blk.40.hc_ffn_up.weight                      Q5_K       [256,8192]                    1441792     1    19725675008
+blk.40.indexer.k_norm.weight                 F32        [128]                             512     1    19727116800
+blk.40.indexer.k_proj.weight                 BF16       [2048,128]                     524288     1    19727117312
+blk.40.indexer.q_norm.weight                 F32        [128]                             512     1    19727641600
+blk.40.indexer.q_proj.weight                 BF16       [2048,512]                    2097152     1    19727642112
+blk.40.nextn.eh_proj.weight                  Q5_K       [4096,2048]                   5767168     1    19729739264
+blk.40.nextn.enorm.weight                    F32        [2048]                           8192     1    19735506432
+blk.40.nextn.hc_head_down.weight             Q5_K       [8192,256]                    1441792     1    19735514624
+blk.40.nextn.hc_head_norm.weight             F32        [8192]                          32768     1    19736956416
+blk.40.nextn.hc_head_up.weight               Q5_K       [256,8192]                    1441792     1    19736989184
+blk.40.nextn.hnorm.weight                    F32        [8192]                          32768     1    19738430976
+output.weight                                Q6_K       [2048,248320]               417177600     1    19738463744
+token_embd.weight                            Q5_K       [2048,248320]               349634560     1    20155641344
+per_layer_token_embd.weight                  IQ4_NL     [128,160003584]           11520258048     2              0
+
+== Per-class totals (GB = 1e9 bytes) ==
+routed experts (all layers)           123 tensors      18001952768 bytes      18.002 GB    16.766 GiB
+  of which main layers                120 tensors      17448304640 bytes      17.448 GB    16.250 GiB
+  of which MTP layer                    3 tensors        553648128 bytes       0.554 GB     0.516 GiB
+dense (non-MTP layers + head)         760 tensors       2113450496 bytes       2.113 GB     1.968 GiB
+engram (per_layer_token_embd)           1 tensors      11520258048 bytes      11.520 GB    10.729 GiB
+token_embd                              1 tensors        349634560 bytes       0.350 GB     0.326 GiB
+mtp block (dense, non-expert)          27 tensors         40238080 bytes       0.040 GB     0.037 GiB
+total (all tensors)                   912 tensors      32025533952 bytes      32.026 GB    29.826 GiB
+class sum check: classes add up to 32025533952 bytes; total of tensors 32025533952 bytes -> match
+MTP layer(s) (a layer owning blk.N.nextn.* tensors): 40
+
+== Per-type totals ==
+BF16               24 tensors         70778880 bytes       0.071 GB     0.066 GiB
+F16                 1 tensors            65536 bytes       0.000 GB     0.000 GiB
+F32               335 tensors         93199872 bytes       0.093 GB     0.087 GiB
+IQ4_NL              1 tensors      11520258048 bytes      11.520 GB    10.729 GiB
+IQ4_XS             80 tensors      11408506880 bytes      11.409 GB    10.625 GiB
+Q4_K               40 tensors       6039797760 bytes       6.040 GB     5.625 GiB
+Q5_K               48 tensors       1457696768 bytes       1.458 GB     1.358 GiB
+Q6_K               81 tensors        554803200 bytes       0.555 GB     0.517 GiB
+Q8_0              302 tensors        880427008 bytes       0.880 GB     0.820 GiB

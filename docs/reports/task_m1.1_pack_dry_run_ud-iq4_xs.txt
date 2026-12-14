@@ -1,0 +1,39 @@
+== maavo pack v0 layout plan ==
+source          : ~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf (2 shard(s), 912 tensors)
+arch            : qwen4exp
+header          : 2457584 bytes JSON region (16-byte prefix + header = 2457600, 4096-aligned); data_start = 2457600
+
+regions (offsets relative to data_start; file offset = data_start + offset)
+  region                 offset            bytes    entries   size
+  kvdata                      0          8949396          3   0.009 GB / 0.008 GiB
+  token_embd            8949760        349634560          1   0.350 GB / 0.326 GiB
+  dense               358584320       2113458176        760   2.113 GB / 1.968 GiB
+  mtp                2472042496         40238080         27   0.040 GB / 0.037 GiB
+  experts            2512281600      18001952768      10496   18.002 GB / 16.766 GiB
+  data section total (4096-padded): 20514234368 bytes
+
+tensors by role (source GGUF bytes)
+  dense           760 tensors        2113450496 bytes   2.113 GB / 1.968 GiB
+  engram            1 tensors       11520258048 bytes   11.520 GB / 10.729 GiB
+  expert_unit     123 tensors       18001952768 bytes   18.002 GB / 16.766 GiB
+  mtp              27 tensors          40238080 bytes   0.040 GB / 0.037 GiB
+  token_embd        1 tensors         349634560 bytes   0.350 GB / 0.326 GiB
+
+expert units: 41 layers, 10496 units (one per layer x expert)
+  expert payload 18001952768 bytes (18.002 GB / 16.766 GiB); with 256-B part alignment and 4096-B unit padding: 18001952768 bytes (18.002 GB / 16.766 GiB), overhead 0.000%
+  unit_bytes  1703936 (1664.0 KiB): 40 layer(s) [0,1,2,3,4,5,6,7,8,9,10,11,...]; gate IQ4_XS 557056 B, up IQ4_XS 557056 B, down Q4_K 589824 B per expert (first such layer 0)
+  unit_bytes  2162688 (2112.0 KiB):  1 layer(s) [40]; gate Q5_K 720896 B, up Q5_K 720896 B, down Q5_K 720896 B per expert (first such layer 40)
+  mtp layer(s): 40 (own dense tensors in region 'mtp', experts follow the same unit layout)
+
+KV pairs: 70 in the header; 3 long arrays / non-UTF-8 strings stored as data regions (8949378 bytes)
+  tokenizer.ggml.tokens                        string_u32len      248320 elements      3860078 bytes @ 0
+  tokenizer.ggml.token_type                    i32                248320 elements       993280 bytes @ 3860096
+  tokenizer.ggml.merges                        string_u32len      247587 elements      4096020 bytes @ 4853376
+
+engram reference (NOT copied): per_layer_token_embd.weight, shard 2 (~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf), file offset 192, 11520258048 bytes (11.520 GB / 10.729 GiB), type IQ4_NL
+
+pack file size: 20516691968 bytes (20.517 GB / 19.108 GiB)
+  = prefix+header 2457600 + data section 20514234368
+  copied dense/token_embd/mtp tensor payload: 2503323136 bytes (2.503 GB / 2.331 GiB)
+
+(dry run: nothing written)
