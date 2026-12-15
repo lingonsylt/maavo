@@ -870,3 +870,8 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - First: M7.13, restore the production-vocab (32768) and n=1000 coverage of the sampled-speculation test in the `full` ctest tier (cut in M7.5), Haiku.
 - **2026-12-15:** M7.13 accepted (`docs/reports/task_m7.13_report.md`). The full ctest tier runs `specsmp` at production settings again: n=1000, vocab 32768 (360.9 s; worst z +2.15 / +1.80, negative control +17.58). Quick keeps 500 / 8192. The full chunk `gpu_(spec|cache|spec_sampling)` now takes 820.82 s.
 - **2026-12-15:** [Performance audit](PERF_AUDIT_2026-12-15.md) priorities
+  1. production instrumentation (engram faults, unexplained request time);
+  2. a GPU window for thread trace, a trace of the gaps between kernels, and the D15 clocks;
+  3. the bit-exact B fusions;
+  4. structural decode/verify redesign (n2/n3 spill 243–256 VGPRs).
+- **2026-12-15:** Performance and correctness criteria
