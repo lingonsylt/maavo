@@ -2,6 +2,17 @@
 
 Status: the server, the fake backend and the CPU tests exist and pass. **The real-engine path ran end to end in task M9.2** (`docs/reports/task_m9.2_report.md`; script `bench/results/m9.2/start_server.sh`: UD-IQ4_XS, expert cache, adaptive MTP speculation, batched prefill, ctx 20480, port 8081).
 
+## Quick start (2026-12-15, current defaults)
+
+```
+cmake -S . -B build_release -DCMAKE_BUILD_TYPE=Release -DMAAVO_GPU=ON -DMAAVO_REF_MARCH=znver4 -DMAAVO_ROCM=$HOME/.local/opt/rocm-sdk-7.13
+cmake --build build_release -j4
+systemd-run --user --unit=maavo-server --working-directory=$PWD scripts/serve.sh      # stop: systemctl --user stop maavo-server
+```
+`scripts/serve.sh` runs UD-IQ4_XS with the expert cache, adaptive MTP speculation, batched prefill (chunk 4096), ctx 131344 and prefix reuse across turns, on 127.0.0.1:8081 (extra arguments are passed on, e.g. `--host 0.0.0.0 --api-key KEY`). It holds the GPU lock while it runs, so GPU tests and benchmarks wait. Open takes about 21 s. Checked 2026-12-15: chat, tool calls, Anthropic streaming, a 20,558-token prompt (8.8 s cold) and its follow-up turn with 20,558 tokens reused (0.77 s).
+Clients: OpenAI base URL `http://127.0.0.1:8081/v1`, Anthropic base URL `http://127.0.0.1:8081`, any API key. One request at a time (FIFO queue).
+The "Limits" section below predates M6 and M7: window mode now runs to 131344 positions, and prefix reuse works with speculation (engine checkpoints, M7.1).
+
 ## Build
 
 ```

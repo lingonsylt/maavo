@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Production start of maavo-server on the target PC: UD-IQ4_XS, expert cache, adaptive MTP speculation, batched prefill,
+# 128K context, prefix reuse across turns (agent sessions). Holds the GPU lock for as long as it runs.
+#   scripts/serve.sh [build dir (build_release)] [extra maavo-server args, e.g. --host 0.0.0.0 --api-key KEY]
+# As a background service:
+#   systemd-run --user --unit=maavo-server --working-directory=$PWD scripts/serve.sh
+#   journalctl --user -u maavo-server -f        systemctl --user stop maavo-server
+set -euo pipefail
+cd "$(dirname "$0")/.."
+B=${1:-build_release}; shift || true
+MODEL=$(ls "$HOME"/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf | head -1)
+exec scripts/gpu_run.sh "$B/maavo-server" --model "$MODEL" --model-id qwen4-35b-a3b \
+    --exec window --coop --experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin \
+    --ctx 131344 --spec 3 --spec-adaptive --mtp-vocab 32768 --mtp-list config/draft_vocab_corpus.i32 \
+    --prefix-reuse --port 8081 "$@"
