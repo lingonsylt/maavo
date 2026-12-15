@@ -875,3 +875,14 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   3. the bit-exact B fusions;
   4. structural decode/verify redesign (n2/n3 spill 243–256 VGPRs).
 - **2026-12-15:** Performance and correctness criteria
+  - Optimize everything toward the ceiling. A bigger context is better, but not at the cost of speed.
+  - Concurrency (M10) must serve 2–4 concurrent agents with little loss of context or speed. If the standard mechanisms cannot do that, invent one that can.
+  - **Kernel acceptance.** A change may alter rounding if all of these conditions hold.
+    - it is deterministic (identical output run to run);
+    - it passes the KL gate;
+    - speculation stays exact against plain decode of the same build;
+    - the needles still pass;
+    - a paired, interleaved A/B shows a gain whose 95% confidence interval excludes zero.
+
+    The fixed 0.2–0.3 ms bar is dropped, so small gains count when the statistics show them.
+  - **\[DECISION\] Draft weights** (MTP block, draft head) may use custom quantization, judged on acceptance and net tok/s only (HANDOFF open decision 2). Verification uses the unchanged target model, so the output is unaffected.
