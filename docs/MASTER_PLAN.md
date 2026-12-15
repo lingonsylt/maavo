@@ -833,3 +833,15 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - **Census:** barrier release 0.49 µs per phase (about 286 µs per pass); A0 prep streams 7–8 µs per phase before the split; stage_x 1.3–1.55 µs; union build GU 3.3 / GQ 1.8 / DN 1.4 µs; no LDS table init on this model.
   - **Open:** hc up runs 64 tiles on 60 WGs (about 2 µs per phase); stage_x and the descriptor plan are still on the critical path; the GU union build is not hoisted.
   - **\[DECISION\]** Headless run5 on build_m78. Next: M7.9, the M7.8 open items, same rules: bit-exact, keep only changes worth ≥0.2 ms per pass at N=1 or N=3 in an interleaved A/B.
+- **2026-12-15:** M7.9 done, nothing kept (`docs/reports/task_m7.9_report.md`, commit a51694f). Union built by the router phase, gate/up prologue fusion, a two-matrix shared gate/up job, pointer snapshots, an hc-up tile touch and pipelined dense loops were all below the 0.2 ms bar or slower (A/B noise about ±0.1 ms). hc up cannot go to 60 tiles bit-exactly (one tile = one 32-channel quant block). Producer/consumer counters do not help: every consumer of the candidate pairs needs all producers. Open: the GDN step is the largest per-phase imbalance (13–20 µs per phase); one pass of a discarded variant stalled about 1.4 s in gate/up, cause unknown.
+- **2026-12-15:** headless run5 on build_m78 (M7.8 kernel).
+  - A first attempt aborted once with "grid barrier timed out" (ctx 4096, code_2) and gave bad depth numbers. It is kept as `bench/results/headless/run5_bad/`. The M7.9 scripts were queued under the GPU lock, so the cause is **unknown**. A 4-pass decode stress run on build_m78 follows.
+  - **Clean rerun** (`bench/results/headless/run5/`), against run4:
+    - ctx 4096, medians over 12 prompts: plain **106.81** (102.48), spec adaptive **137.24** (135.05);
+    - ctx 131344: plain 106.94 (102.45), spec 135.17 (130.21);
+    - prefill 4K / 16K / 32K: 3,321.9 / 3,192.4 / 3,138.0;
+    - depth 32K, auto / F16: plain 96.91 / 97.55 (93.33 / 94.21), spec 119.45 / 115.67 at 2.257 / 2.090 committed per round;
+    - depth 4K, auto / F16: spec 115.88 / 120.37.
+  - **Stress:** 4 passes of the 12-prompt decode set on build_m78 (`bench/results/m4.1/stress78_*`), all exit 0, no barrier timeout. The run5_bad abort did not reproduce; it stays an open item (watch for "grid barrier timed out" in every later run).
+  - **Status vs targets:** plain ≥100 met (106.8); prefill ≥3,100 met; spec short 137 vs ≥180 not met; spec at 32K 115.7–119.5 vs ≥120 not met (acceptance-dependent).
+  - **\[DECISION\]** Next: M7.10, the GDN step imbalance (13–20 µs per phase, the largest in the M7.8 census; about 30 GDN layers per pass). Same rules as M7.9: bit-exact, ≥0.2 ms per pass at N=1 or N=3 in an interleaved A/B.
