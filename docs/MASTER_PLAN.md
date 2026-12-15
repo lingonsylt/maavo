@@ -855,3 +855,9 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     - cut what is not needed after open;
     - add a free-memory check to gpu_run.sh and the bench scripts;
     - add the KV-overrun debug guard left open by M7.4c.
+- **2026-12-15:** M7.11 accepted (`docs/reports/task_m7.11_report.md`, commit 7935f05).
+  - **Host RAM:** dense weights now upload through a 32 MiB pinned staging buffer. A hipMemcpy from the mapped file had pinned 2 GB of file pages for good. Mapped pages are also released as they are copied. File-backed RSS: open peak 6.3 → 2.2 GB, after open 4.5 GB → 240 MiB. Open is 6–8 s faster. The pinned expert store (17,072 MiB) is unchanged.
+  - **Speed:** decode is unchanged within noise. KL is exact; ctest full 18/18.
+  - **Memory checks:** `scripts/memcheck.sh` runs from gpu_run.sh, quick.sh and headless_full.sh, and the engine also warns at open. Both warn when MemAvailable is below the pinned store + 5 GiB, and never refuse. The report used 6 GiB; the threshold was lowered so the idle machine (22.7–23.1 GiB available) does not warn every run. The engine's existing refusal below pinned + 4 GiB is unchanged.
+  - **KV overrun guard (closes the M7.4c open item):** host asserts on every KV growth and launch path. A device check in `MAAVO_KV_GUARD=1` builds; the default code objects are byte-identical to before. Test `cache_vmm_kvguard`. The device check does not cover `decode_persistent.hip`, `ops.hip` or the prefill score kernels.
+  - **\[DECISION\]** Next: M7.12, idle-workgroup prefetch. In the GDN step, 28 of 60 WGs idle for 17–27 µs per phase, about 30 times per pass; other phases with idle WGs are listed in the M7.8 census. Those idle WGs warm L2/MALL with the weights of the next phase(s) (ssm_out, the next qkvz). M3.7's prefetch failed because the issuing WGs were on the critical path; idle WGs are not. Bit-exact; keep only ≥0.2 ms per pass at N=1 or N=3.
