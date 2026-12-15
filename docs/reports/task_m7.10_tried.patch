@@ -1,0 +1,205 @@
+diff --git a/src/kernels/hip/window_common.h b/src/kernels/hip/window_common.h
+index e44b618..1b438b1 100644
+--- a/src/kernels/hip/window_common.h
++++ b/src/kernels/hip/window_common.h
+@@ -1145,6 +1145,9 @@ __device__ __forceinline__ void gdn_head(const PGlobalW* G, const PLayer& Ly, in
+         const QW q = quant_wave(o);
+         put_q(G->xq_og + (size_t)n * 2 * 4096, reinterpret_cast<XMeta*>(G->xm_og) + (size_t)n * 2 * 128, 4096, j * D + c, j * 4 + (t >> 5), q);
+     }
++#ifdef M710_DELAY_TICKS
++    if (t == 0) { const unsigned long long t0 = wall_clock64(); while (wall_clock64() - t0 < (unsigned long long)M710_DELAY_TICKS) {} }
++#endif
+     __syncthreads();
+ }
+ 
+@@ -1183,6 +1186,15 @@ __device__ __forceinline__ void block_sum_multi(float (&v)[M], float* sh) {
+ #else
+ #define GDN_FN __attribute__((always_inline))
+ #endif
++#ifndef M710_HOIST
++#define M710_HOIST 1   // M7.10: issue every small global load of the GDN step (ba, dt, A, z, ssm_norm, state pointer) before the state loads, so their latencies overlap instead of queueing behind the barriers and loops
++#endif
++#ifndef M710_ST
++#define M710_ST 0
++#endif
++#ifndef M710_PIPE
++#define M710_PIPE 1   // M7.10: the sum chain of token n+1 runs inside the out loop of token n
++#endif
+ template <int NT>
+ __device__ GDN_FN void gdn_head_win(const PGlobalW* G, const PLayer& Ly, int j, int ntok, int pos0, float* ls, float* sh, unsigned long long* stp) {
+     constexpr int D = 128;
+@@ -1190,9 +1202,27 @@ __device__ GDN_FN void gdn_head_win(const PGlobalW* G, const PLayer& Ly, int j,
+     GSTAMP(0);
+     const int t = M76_T, c = t & 127, kh = j & 15;
+     const bool act = t < 128;
++#if M710_HOIST
++    float* const Sg = Ly.gdn_S;
++    float zv[NT], bt[NT], dc[NT];
++    const float snorm = Ly.ssm_norm[c];
++    const float Aj = Ly.A[j];
++    {
++        const float dtj = Ly.dt[j];
++#pragma unroll
++        for (int n = 0; n < NT; ++n) {
++            const float* ba = G->ba + (size_t)(n < ntok ? n : 0) * 64;
++            bt[n] = ba[j];
++            dc[n] = ba[kNV + j] + dtj;
++            zv[n] = act ? G->qkvz[(size_t)(n < ntok ? n : 0) * 12288 + 8192 + j * D + c] : 0.f;
++        }
++    }
++#else
++    float* const Sg = Ly.gdn_S;
++#endif
+     float4 S4[D / 4];
+     if (act) {
+-        const float* rin = Ly.gdn_S + (size_t)((pos0 + kRing - 1) % kRing) * kSSlot + ((size_t)j * D + c) * D;
++        const float* rin = Sg + (size_t)((pos0 + kRing - 1) % kRing) * kSSlot + ((size_t)j * D + c) * D;
+ #pragma unroll
+         for (int i = 0; i < D / 4; ++i) S4[i] = *reinterpret_cast<const float4*>(rin + 4 * i);
+     }
+@@ -1217,19 +1247,90 @@ __device__ GDN_FN void gdn_head_win(const PGlobalW* G, const PLayer& Ly, int j,
+             ls[(2 * n) * D + c] = qv[n] * (1.0f / sqrtf(red[2 * n] / (float)D + l2eps)) * isq;
+             ls[(2 * n + 1) * D + c] = kv[n] * (1.0f / sqrtf(red[2 * n + 1] / (float)D + l2eps)) * isq;
+         }
++#if M710_PIPE
++        if (t == 0) {
++#pragma unroll
++            for (int n = 0; n < NT; ++n) {
++                const float alpha = dc[n];
++                const float sp = alpha > 20.f ? alpha : log1pf(expf(alpha));
++                ls[2 * NT * D + 2 * n] = expf(sp * Aj);
++                ls[2 * NT * D + 2 * n + 1] = sigm(bt[n]);
++            }
++        }
++#endif
+     }
+     __syncthreads();
+     GSTAMP(2);
+     float outv[NT];
+ #pragma unroll
+     for (int n = 0; n < NT; ++n) outv[n] = 0.f;
++#if M710_PIPE
++    if (act) {
++        // M7.10: the sum chain of token n+1 (over the row after token n) runs inside the out loop of token n: r_i is final there and the two
++        // chains are independent, so a window of NT tokens takes NT + 1 chain lengths instead of 2 NT. Every chain keeps its operation order.
++        const float* dl = ls + 2 * NT * D;   // [token][decay, beta] of the whole window, written above
++        float sum = 0.f;
++        {
++            const float decay = dl[0];
++            const float* ks = ls + D;
++#pragma unroll
++            for (int i = 0; i < D / 4; ++i) {
++                sum = __builtin_fmaf(S4[i].x * decay, ks[4 * i], sum);
++                sum = __builtin_fmaf(S4[i].y * decay, ks[4 * i + 1], sum);
++                sum = __builtin_fmaf(S4[i].z * decay, ks[4 * i + 2], sum);
++                sum = __builtin_fmaf(S4[i].w * decay, ks[4 * i + 3], sum);
++                if ((i & (M36_GDN_CH - 1)) == M36_GDN_CH - 1) __builtin_amdgcn_sched_barrier(0);
++            }
++        }
++        for (int n = 0; n < ntok; ++n) {
++            const float decay = dl[2 * n], beta = dl[2 * n + 1];
++            const int nn = n + 1 < ntok ? n + 1 : n;   // the last token has no successor: its second chain is computed and dropped
++            const float decn = dl[2 * nn];
++            const float* qs = ls + (2 * n) * D;
++            const float* ks = ls + (2 * n + 1) * D;
++            const float* kn = ls + (2 * nn + 1) * D;
++            const float delta = (vc[n] - sum) * beta;
++            float out = 0.f, snx = 0.f;
++            float* rout = Sg + (size_t)((pos0 + n) % kRing) * kSSlot + ((size_t)j * D + c) * D;
++#pragma unroll
++            for (int i = 0; i < D / 4; ++i) {
++                const float r0 = __builtin_fmaf(ks[4 * i], delta, S4[i].x * decay);
++                const float r1 = __builtin_fmaf(ks[4 * i + 1], delta, S4[i].y * decay);
++                const float r2 = __builtin_fmaf(ks[4 * i + 2], delta, S4[i].z * decay);
++                const float r3 = __builtin_fmaf(ks[4 * i + 3], delta, S4[i].w * decay);
++                out = __builtin_fmaf(r0, qs[4 * i], out);
++                out = __builtin_fmaf(r1, qs[4 * i + 1], out);
++                out = __builtin_fmaf(r2, qs[4 * i + 2], out);
++                out = __builtin_fmaf(r3, qs[4 * i + 3], out);
++                snx = __builtin_fmaf(r0 * decn, kn[4 * i], snx);
++                snx = __builtin_fmaf(r1 * decn, kn[4 * i + 1], snx);
++                snx = __builtin_fmaf(r2 * decn, kn[4 * i + 2], snx);
++                snx = __builtin_fmaf(r3 * decn, kn[4 * i + 3], snx);
++                S4[i] = make_float4(r0, r1, r2, r3);
++                *reinterpret_cast<float4*>(rout + 4 * i) = S4[i];
++                if ((i & (M36_GDN_CH - 1)) == M36_GDN_CH - 1) __builtin_amdgcn_sched_barrier(0);
++            }
++            outv[n] = out * isq;
++            sum = snx;
++        }
++    }
++#else
+     if (act) {
+         for (int n = 0; n < ntok; ++n) {
++#if M710_HOIST
++            const float beta = sigm(bt[n]);
++            const float alpha = dc[n];
++#else
+             const float* ba = G->ba + (size_t)n * 64;
+             const float beta = sigm(ba[j]);
+             const float alpha = ba[kNV + j] + Ly.dt[j];
++#endif
+             const float sp = alpha > 20.f ? alpha : log1pf(expf(alpha));
++#if M710_HOIST
++            const float gdec = sp * Aj;
++#else
+             const float gdec = sp * Ly.A[j];
++#endif
+             const float decay = expf(gdec);
+             const float* qs = ls + (2 * n) * D;
+             const float* ks = ls + (2 * n + 1) * D;
+@@ -1244,7 +1345,7 @@ __device__ GDN_FN void gdn_head_win(const PGlobalW* G, const PLayer& Ly, int j,
+             }
+             const float delta = (vc[n] - sum) * beta;
+             float out = 0.f;
+-            float* rout = Ly.gdn_S + (size_t)((pos0 + n) % kRing) * kSSlot + ((size_t)j * D + c) * D;
++            float* rout = Sg + (size_t)((pos0 + n) % kRing) * kSSlot + ((size_t)j * D + c) * D;
+ #pragma unroll
+             for (int i = 0; i < D / 4; ++i) {
+                 const float r0 = __builtin_fmaf(ks[4 * i], delta, S4[i].x * decay);
+@@ -1265,6 +1366,7 @@ __device__ GDN_FN void gdn_head_win(const PGlobalW* G, const PLayer& Ly, int j,
+             outv[n] = out * isq;
+         }
+     }
++#endif
+     GSTAMP(3);
+     float so[NT];
+ #pragma unroll
+@@ -1272,6 +1374,25 @@ __device__ GDN_FN void gdn_head_win(const PGlobalW* G, const PLayer& Ly, int j,
+     block_sum_multi<NT>(so, sh);
+     GSTAMP(4);
+     if (act) {
++#if M710_HOIST
++        float ov[NT];
++        QW qq[NT];
++#pragma unroll
++        for (int n = 0; n < NT; ++n) {
++            const float nsc = 1.0f / sqrtf(so[n] / (float)D + eps);
++            ov[n] = n < ntok ? (outv[n] * nsc * snorm) * sigm(zv[n]) : 0.f;
++        }
++#if M710_ST
++        GSTAMP(6);
++#endif
++        quant_wave_n<NT>(ov, qq);   // the NT blocks of the wave quantized together: their cross-lane chains overlap
++#if M710_ST
++        GSTAMP(7);
++#endif
++#pragma unroll
++        for (int n = 0; n < NT; ++n)
++            if (n < ntok) put_q(G->xq_og + (size_t)n * 2 * 4096, reinterpret_cast<XMeta*>(G->xm_og) + (size_t)n * 2 * 128, 4096, j * D + c, j * 4 + (t >> 5), qq[n]);
++#else
+ #pragma unroll
+         for (int n = 0; n < NT; ++n) {
+             if (n < ntok) {
+@@ -1282,7 +1403,11 @@ __device__ GDN_FN void gdn_head_win(const PGlobalW* G, const PLayer& Ly, int j,
+                 put_q(G->xq_og + (size_t)n * 2 * 4096, reinterpret_cast<XMeta*>(G->xm_og) + (size_t)n * 2 * 128, 4096, j * D + c, j * 4 + (t >> 5), q);
+             }
+         }
++#endif
+     }
++#ifdef M710_DELAY_TICKS
++    if (t == 0) { const unsigned long long t0 = wall_clock64(); while (wall_clock64() - t0 < (unsigned long long)M710_DELAY_TICKS) {} }
++#endif
+     __syncthreads();
+     GSTAMP(5);
+ #undef GSTAMP
