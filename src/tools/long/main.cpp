@@ -761,6 +761,9 @@ int run_passes(Ctx& c) {
                 std::map<int, long> pcnt;
                 struct WgAgg { double work_mean = 0, work_max = 0, work_min = 0, work_med = 0, lag = 0, lat = 0, spread = 0, first_lag = 0, n = 0, cs[4] = {0, 0, 0, 0}, cn[4] = {0, 0, 0, 0}; };   // M7.8 census: per-workgroup timeline per phase kind
                 std::map<int, WgAgg> wgagg;
+                const int wg79_kind = std::getenv("MAAVO_WG_KIND") ? std::atoi(std::getenv("MAAVO_WG_KIND")) : -1;
+                std::vector<double> wg79_sum;
+                int wg79_n = 0;
                 double span = 0, stamps[8] = {};
                 int measured = 0;
                 int fed = 0;
@@ -806,6 +809,11 @@ int run_passes(Ctx& c) {
                                 rmin = std::min(rmin, r); rmax = std::max(rmax, r);
                             }
                             for (int w = 0; w < nw; ++w) { lat += (T(b, w, 1) - max_end) / nw; prev_rel[w] = T(b, w, 1); }
+                            if (wg79_kind >= 0 && kinds[b] == wg79_kind) {   // M7.9 diagnostic (env MAAVO_WG_KIND=<phase kind number>): per-workgroup mean work time of that phase kind
+                                if ((int)wg79_sum.size() != nw) wg79_sum.assign(nw, 0.0);
+                                for (int w = 0; w < nw; ++w) wg79_sum[w] += wk[w];
+                                wg79_n += 1;
+                            }
                             std::sort(wk.begin(), wk.end());
                             WgAgg& g = wgagg[kinds[b]];
                             if (st.wg_stamp78_us.size() >= (b + 1) * nw * 4) {   // M7.8 stamps of the critical (slowest) workgroup, relative to its phase start
@@ -838,6 +846,11 @@ int run_passes(Ctx& c) {
                     if (stamps[1] > 0 || stamps[7] > 0) {   // -DM37_STAMP=5 builds: WG 0 stamps in the top-k of the last QSA layer, us after the top-k entry
                         std::printf("  STAMPS L=%d N=%d (us after the entry of the top-k phase, WG 0): top-k call %.2f | hist0 %.2f scan0 %.2f hist2 %.2f passes-done %.2f end %.2f | barrier released %.2f\n", L, N, stamps[1] / measured, stamps[2] / measured, stamps[3] / measured,
                                     stamps[4] / measured, stamps[5] / measured, stamps[6] / measured, stamps[7] / measured);
+                    }
+                    if (wg79_n > 0) {
+                        std::printf("  WG79 kind %d (%s): per-workgroup mean work us over %d occurrences:", wg79_kind, maavo_pk::phase_name_w(wg79_kind), wg79_n);
+                        for (std::size_t w = 0; w < wg79_sum.size(); ++w) std::printf(" %zu:%.1f", w, wg79_sum[w] / wg79_n);
+                        std::printf("\n");
                     }
                     std::vector<std::pair<double, int>> order;
                     for (const auto& kv : psum) order.push_back({kv.second, kv.first});

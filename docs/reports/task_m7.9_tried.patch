@@ -1,0 +1,146 @@
+diff --git a/src/engine/engine.cpp b/src/engine/engine.cpp
+index 1f7df8c..f330a77 100644
+--- a/src/engine/engine.cpp
++++ b/src/engine/engine.cpp
+@@ -1639,7 +1639,7 @@ void Engine::Impl::make_window_scratch(maavo_pk::PGlobalW& g, DeviceBuffer& buf,
+     want(rlog_, W * 256 * 4); want(shg_, W * 512 * 4); want(shu_, W * 512 * 4);
+     want(moe_h_, kMaxU * W * 512 * 4); want(xq_hq, kMaxU * W * 2 * 512); want(xm_hq, kMaxU * W * 2 * 16 * 8);
+     want(xq_sh, W * 2 * 512); want(xm_sh, W * 2 * 16 * 8);
+-    want(wts_, W * 8 * 4); want(ids_, W * 8 * 4);
++    want(wts_, W * 8 * 4); want(ids_, 2048);   // ids [W][8] ints, then the M7.9 expert-union record (kUniRec ints in, 1536 bytes)
+     want(ple_eg, W * E * 4); want(ple_k, W * HD * 4); want(ple_v, W * E * 4); want(eng, W * 16 * engram_row_bytes);
+     want(lg, W * V * 4); want(cand_i, W * nwg * 4); want(cand_v, W * nwg * 4); want(out_token, W * 4);
+     want(ctl, sizeof(Ctl)); want(prof, std::size_t(kProfWords) * 8);
+diff --git a/src/kernels/hip/decode_window.hip b/src/kernels/hip/decode_window.hip
+index da9c2fd..9c3723e 100644
+--- a/src/kernels/hip/decode_window.hip
++++ b/src/kernels/hip/decode_window.hip
+@@ -17,6 +17,9 @@
+ //    top-k path (more than 512 pooled blocks) is not implemented here (the host refuses such contexts).
+ //  * Head: candidate / argmax per token, optional logits for every token.
+ #include "window_common.h"
++#ifndef M79_UNION
++#define M79_UNION 1   // M7.9: 1 = the router top-8 phase publishes the expert table entries of its 8 experts, the gate/up phase builds the union from ids + entries in one round trip (build_union_p). 0 = M7.8 behaviour (build_union: ids, then the table)
++#endif
+ #ifndef M78_UNION
+ #define M78_UNION 3   // default 3; bit mask, 1: GQ, 2: DN: the combine-quantize (GQ) and down (DN) phases reuse the expert union of the gate/up phase kept in LDS instead of rebuilding it
+ #endif
+@@ -199,6 +202,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
+                 // WG n: router softmax + top-8 of token n; WG ntok + n: shared-expert gate of token n; the others: shared gate/up GEMVs
+                 if (wg < ntok) {
+                     moe_top8(G, wg, s_red, G->route_log ? G->route_log + ((size_t)wg * kLogLayers + il) * 8 : nullptr);
++                    if (M79_UNION && t < 8) publish_ptrs(G, Ly, wg, t, s_ids[t]);
+                 } else if (wg < 2 * ntok) {
+                     const int n = wg - ntok;
+                     float d = 0.f;
+@@ -212,7 +216,8 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
+             }
+             case W_GU: {
+                 if (M37_STAMP == 1) ST(0);
+-                build_union(G, ntok, Ly);
++                if (!M79_UNION) build_union(G, ntok, Ly);
++                else build_union_p(G, ntok);
+                 const int U = s_U;
+                 if (M37_STAMP == 1) ST(1);
+                 if (wg == 0 && t == 0) { atomicAdd(&G->ctl->usum, (unsigned)U); atomicAdd(&G->ctl->ucnt, 1u); }
+diff --git a/src/kernels/hip/window_common.h b/src/kernels/hip/window_common.h
+index e44b618..3aba932 100644
+--- a/src/kernels/hip/window_common.h
++++ b/src/kernels/hip/window_common.h
+@@ -256,6 +256,9 @@ __shared__ __attribute__((aligned(16))) char s_x[kXStage];
+ __shared__ float s_cv[kWMax * 8];
+ __shared__ int s_ci[kWMax * 8];
+ 
++#ifndef M79_A2PF
++#define M79_A2PF 1   // M7.9: workgroups with a second hc-up tile touch its weights at the start of the phase
++#endif
+ #ifndef M78_A0SPLIT
+ #define M78_A0SPLIT 1   // 1 (default): the A0 phase of the window kernel quantizes in parts over several workgroups per (token, stream) (a0_unit_split: 4 parts for N <= 3, 2 parts for N = 4); 0: one workgroup per unit (a0_unit)
+ #endif
+@@ -1036,6 +1039,22 @@ __device__ __forceinline__ void a2_phase(const PGlobalW* G, const PHc& hc, int h
+     if (wg >= 64) return;
+ #define A2STAMP(i) do { if (stp && M76_T == 0) stp[i] = wall_clock64(); } while (0)
+     A2STAMP(0);
++    // M7.9 (M79_A2PF): 64 tiles on 60 workgroups: the workgroups with a second tile touch its weights now (the up matrix rows of its 4 x 32 channels, about 35 KB), so the second
++    // GEMV finds them in L2 instead of starting a cold DRAM round trip after the first tile. Loads only, no effect on the numerics.
++    unsigned pft[2] = {0u, 0u};
++    if (M79_A2PF && nwg < 64 && wg + nwg < 64) {
++        const int i0b = (wg + nwg) * 32;
++        const size_t rowb = lin_bytes(hc.up) / (size_t)hc.up.rows;
++        const int lps = (int)((32 * rowb + 127) / 128);   // cache lines of the 32 consecutive rows of one stream
++#pragma unroll
++        for (int k = 0; k < 2; ++k) {
++            const int f = t + k * 256;
++            const int st = f / lps, ln = f - st * lps;
++            const bool ok = st < 4;
++            const char* a = reinterpret_cast<const char*>(hc.up.w) + ((size_t)(ok ? st : 3) * kE + i0b) * rowb + (size_t)(ok ? ln : 0) * 128;
++            pft[k] = ld_touch(reinterpret_cast<uintptr_t>(a));
++        }
++    }
+     // lo = silu(z / 4) of the 256 low-rank entries of every token, quantized (8 blocks of 32: one per wave)
+     int8_t* lq = reinterpret_cast<int8_t*>(s_act);                       // [NT][2][256]
+     XMeta* lm = reinterpret_cast<XMeta*>(s_act + 2048);                  // [NT][2][8]
+@@ -1057,6 +1076,7 @@ __device__ __forceinline__ void a2_phase(const PGlobalW* G, const PHc& hc, int h
+         else if (hc.up.type == 4) up_tile<PolQ4_K, NT, 4>(hc.up, i0, lq, lm, ntok, gl);
+         else if (hc.up.type == 1) up_tile<PolQ5_K, NT, 4>(hc.up, i0, lq, lm, ntok, gl);
+         else up_tile<PolQ6_K, NT, 2>(hc.up, i0, lq, lm, ntok, gl);
++        if (M79_A2PF) asm volatile("" : : "v"(pft[0]), "v"(pft[1]));   // the touches are consumed here (long landed): keeps the loads alive
+         __syncthreads();
+         A2STAMP(2);
+         ST78(2);
+@@ -2523,6 +2543,55 @@ __device__ __forceinline__ void build_union(const PGlobalW* G, int ntok, const P
+     ST78(3);
+ }
+ 
++// ---- M7.9: expert pointer snapshots published by the router top-8 phase -------------------------------------------------------------
++// The top-8 workgroup of token n reads the table entry (ld_expert: atomic, range-checked) of each of its 8 experts right after the selection and publishes it
++// beside the ids, as 3 u64 at G->ids + kUniRec (entry n * 8 + rank). The gate/up phase then needs ONE round trip (ids and pointers together) instead of two
++// (ids, then the table): build_union_p runs the same first-occurrence dedup as build_union, the token masks come out of the same shuffle loop, and the
++// pointers of the first occurrence are copied to s_eptr. Same s_U / s_uid / s_umap / s_umask / s_eptr contents as build_union.
++constexpr int kUniRec = 64;        // int offset of the pointer record behind G->ids (the ids occupy [W][8] = 32 ints; the record is 32 x 24 bytes)
++__device__ __forceinline__ void publish_ptrs(const PGlobalW* G, const PLayer* Ly, int n, int rank, int id) {
++    const PExpert e = ld_expert(G, Ly, id);
++    unsigned long long* pr = reinterpret_cast<unsigned long long*>(G->ids + kUniRec) + 3 * (n * 8 + rank);
++    pr[0] = reinterpret_cast<unsigned long long>(e.gate);
++    pr[1] = reinterpret_cast<unsigned long long>(e.up);
++    pr[2] = reinterpret_cast<unsigned long long>(e.down);
++}
++__device__ __forceinline__ void build_union_p(const PGlobalW* G, int ntok) {
++    if (M76_TM < 32) {
++        const int l = M76_TM;
++        const bool act = l < ntok * 8;
++        const int id = act ? G->ids[l] : -1 - l;
++        unsigned long long p0 = 0, p1 = 0, p2 = 0;
++        if (act) {
++            const unsigned long long* pr = reinterpret_cast<const unsigned long long*>(G->ids + kUniRec) + 3 * l;
++            p0 = pr[0]; p1 = pr[1]; p2 = pr[2];
++        }
++        int f = l;
++        unsigned mk = 0;
++        for (int l2 = 0; l2 < 32; ++l2) {
++            const int o = __shfl(id, l2, 32);
++            if (l2 < f && o == id) f = l2;
++            if (o == id) mk |= 1u << (l2 >> 3);   // the inactive lanes hold distinct negative ids: they never match an active one
++        }
++        const bool first = f == l && act;
++        const unsigned m = (unsigned)__ballot(first);
++        if (act) {
++            const int idx = __popc(m & ((1u << f) - 1u));
++            s_umap[l] = idx;
++            if (first) {
++                s_uid[idx] = id;
++                s_umask[idx] = mk;
++                PExpert x;
++                x.gate = (const void PK_AS*)p0; x.up = (const void PK_AS*)p1; x.down = (const void PK_AS*)p2;
++                s_eptr[idx] = x;
++            }
++        }
++        if (l == 0) s_U = __popc(m);
++    }
++    __syncthreads();
++    ST78(3);
++}
++
+ struct GuTF {
+     const PExpert* ex; float* h; int tpp, rpt, ntok;
+     __device__ __forceinline__ void desc(int t, const uint8_t* (&wb)[2], int& row0) const {
