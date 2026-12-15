@@ -845,3 +845,13 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - **Stress:** 4 passes of the 12-prompt decode set on build_m78 (`bench/results/m4.1/stress78_*`), all exit 0, no barrier timeout. The run5_bad abort did not reproduce; it stays an open item (watch for "grid barrier timed out" in every later run).
   - **Status vs targets:** plain ≥100 met (106.8); prefill ≥3,100 met; spec short 137 vs ≥180 not met; spec at 32K 115.7–119.5 vs ≥120 not met (acceptance-dependent).
   - **\[DECISION\]** Next: M7.10, the GDN step imbalance (13–20 µs per phase, the largest in the M7.8 census; about 30 GDN layers per pass). Same rules as M7.9: bit-exact, ≥0.2 ms per pass at N=1 or N=3 in an interleaved A/B.
+- **2026-12-15:** M7.10 done, nothing kept (`docs/reports/task_m7.10_report.md`, commit 4b0850b).
+  - **GDN step:** WGs 0..31 run one head each (16.5–17 µs at N=1, 26.9 µs at N=3) while WGs 32..59 idle. It is a latency chain: about 5–7 µs load and block sums, 11 µs update and 4.7 µs quantisation at N=3. Hoisted loads, the register-resident path at N=1 and pipelined chains were not faster. Delaying the step by 5 µs costs +0.23 ms per pass at N=1 and +0.37 to +0.48 ms at N=3, so it is on the critical path, but no cheaper form was found.
+  - **Grid barrier timeout:** it aborted once more, at 09:47. Right before it, the kernel logged a page allocation failure in the engine process during zram swap reclaim, with 17.5 GB shmem in use. Together with run5_bad, the 44 ms pass and M7.9's 1.4 s stall, the suspected cause is host memory pressure: the driver suspends the process queues while it evicts or swaps buffers, and the barrier timer keeps running. Not proven.
+  - **Fix (commit dbb9ed7):** all grid barrier timeouts raised from 3 s to 30 s (window, MTP, persistent and sampler kernels). A pause now costs time instead of aborting; a hung grid is still caught.
+  - **Rule:** no builds or other memory-heavy work on this machine while a timing run holds the GPU lock.
+  - **\[DECISION\]** Per-phase micro-tuning has hit diminishing returns (M7.9 and M7.10 kept nothing). Next: M7.11, host-memory robustness:
+    - break down the engine's host RAM (22.7 GB peak in headless runs, 17.5 GB of it the pinned store);
+    - cut what is not needed after open;
+    - add a free-memory check to gpu_run.sh and the bench scripts;
+    - add the KV-overrun debug guard left open by M7.4c.
