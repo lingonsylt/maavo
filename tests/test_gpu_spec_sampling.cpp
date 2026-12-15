@@ -3,7 +3,8 @@
 // position. Test: two-sample chi-square homogeneity per position (bins with fewer than 10 pooled observations are merged into one) and on the joint of the
 // first two tokens; the statistic is turned into a z-score with the Wilson-Hilferty approximation, a comparison fails at z > 3.5 (p ~ 2e-4 each). A
 // negative control compares plain sampling at two different temperatures with the same N and must be rejected, which shows the test has the power to see a
-// wrong distribution. Also: a seeded run is reproducible, in both modes. N: MAAVO_SPECSMP_N (default 1000). Skips with a reason when the model is missing.
+// wrong distribution. Also: a seeded run is reproducible, in both modes. N: MAAVO_SPECSMP_N (default 500, the quick settings). Draft head rows: MAAVO_SPECSMP_VOCAB
+// (default 8192). The full ctest entry sets N 1000 and 32768 rows, the production configuration (cmake/maavo_sampling.cmake). Skips with a reason when the model is missing.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -43,10 +44,16 @@ struct Fx {
     engine::Engine* eng = nullptr;
 };
 
+// MAAVO_SPECSMP_VOCAB: rows of the MTP draft head. Default 8192 (the quick settings, M7.5); the full ctest entry sets 32768, the production default.
+int draft_vocab() {
+    if (const char* e = std::getenv("MAAVO_SPECSMP_VOCAB")) return std::atoi(e);
+    return 8192;
+}
+
 bool open_fx(Fx& f, std::string& err) {
     const std::string path = find_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return false; }
-    const engine::EngineOptions eo = gputest::iq2w_options();   // M7.5: the shared engine (draft head 8192 rows; this test used 32768 before: the distribution under test does not depend on the head size)
+    const engine::EngineOptions eo = gputest::iq2w_options(draft_vocab());
     f.eng = gputest::pool_engine(path, eo, err);
     if (!f.eng) return false;
     f.file = gputest::pool().file.get();
@@ -151,7 +158,7 @@ MAAVO_TEST(specsmp_spec_distribution_equals_plain) {
     const std::vector<std::int32_t> prompt = f.tk->encode("The best way to spend a rainy afternoon is", false, false);
     CHECK(prompt.size() >= 4);
     const int n = sample_count();
-    std::printf("prompt of %zu tokens, %d runs per set, %d tokens per run\n", prompt.size(), n, kNew);
+    std::printf("prompt of %zu tokens, %d runs per set, %d tokens per run, draft head %d rows\n", prompt.size(), n, kNew, f.eng->mtp_head_rows());
 
     // reproducibility of a seeded run, both modes
     {

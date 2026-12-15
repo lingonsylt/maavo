@@ -15,5 +15,8 @@ if(MAAVO_GPU)
     add_test(NAME gpu_spec_sampling COMMAND maavo_gpu_tests ^specsmp_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(gpu_spec_sampling PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
+    # Full tier, production configuration (task M7.13): 1000 runs per set and the production MTP draft head of 32768 rows. The quick tier does not run this entry;
+    # its one specsmp subtest (specsmp_window_rows_follow_the_model) keeps the test's own defaults, 500 and 8192 rows (tests/test_gpu_spec_sampling.cpp).
+    set_tests_properties(gpu_spec_sampling PROPERTIES ENVIRONMENT "MAAVO_SPECSMP_N=1000;MAAVO_SPECSMP_VOCAB=32768")
     set_tests_properties(gpu_sampling PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
 endif()

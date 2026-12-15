@@ -14,6 +14,11 @@ GPU rules (AGENTS.md): while the Strata server runs, GPU tests are forbidden. Wh
 `scripts/gpu_run.sh ctest -L quick` (from the build directory: `../scripts/gpu_run.sh ctest -L quick`). Keep one lock hold under about 15 minutes: run `full` in two chunks,
 `ctest -R 'gpu_(gemv|moe|ops|forward|persistent|window|prefill|sampling|backend)$'` and then `ctest -R 'gpu_(spec|cache|spec_sampling)$'`.
 
+## Sampled-speculation test settings (task M7.13)
+
+`specsmp_spec_distribution_equals_plain` takes its sample count and MTP draft head from the environment: `MAAVO_SPECSMP_N` (default 500) and `MAAVO_SPECSMP_VOCAB` (default 8192, the quick settings).
+The `full` ctest entry `gpu_spec_sampling` sets the production values, N 1000 and 32768 rows (cmake/maavo_sampling.cmake). The quick tier does not run that entry; its specsmp subtest (`specsmp_window_rows_follow_the_model`) uses the defaults.
+
 ## Running subtests directly
 
 `maavo_gpu_tests <filter>`: a comma list of name substrings, run in list order; an item starting with `^` is a prefix (`^cache_`). `--list` prints nothing without a model; read the names from
