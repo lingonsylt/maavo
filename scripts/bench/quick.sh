@@ -16,6 +16,8 @@ MODEL=${MODEL:-$(ls $HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-
 MTP=${MTP_FILE:-$HOME/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf}
 PROFILE=bench/results/m2.3/expert_profile_iq4xs.bin
 [ -x "$B/maavo-long" ] || { echo "quick.sh: $B/maavo-long not found (build it first)"; exit 2; }
+# M7.11: MemAvailable and swap use at the start, with a warning when too little memory is available for an engine open (never refuses; scripts/memcheck.sh)
+source scripts/memcheck.sh; maavo_memcheck "quick.sh start" 2>&1 | tee -a "$OUT/info.txt"
 LOCK=()
 [ "${MAAVO_GPU_LOCKED:-0}" = 1 ] || LOCK=(scripts/gpu_run.sh)
 { echo "build $B  commit $(git rev-parse --short HEAD 2>/dev/null)  tag $TAG  $(date)"; echo "model $MODEL"; free -m | sed -n 2p; } > "$OUT/info.txt"

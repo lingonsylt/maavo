@@ -36,12 +36,26 @@ public:
     bool has_function(const char* kernel) const;
     // Size in bytes of a __device__ global (e.g. a lookup table) and its address.
     void* global(const char* symbol, std::size_t* bytes = nullptr) const;
+    bool has_global(const char* symbol) const;   // M7.11: false when the code object has no such __device__ global (no throw)
     const std::string& name() const { return name_; }
 
 private:
     hipModule_t m_ = nullptr;
     std::string name_;
 };
+
+// M7.11: KV overrun guard of a code object built with -DMAAVO_KV_GUARD=1 (src/kernels/hip/kv_guard.h). A code object without the guard has no `g_kvg` global: present() is false and the
+// other calls do nothing.
+struct KvGuardHit {
+    int count = 0;    // violations since the last take()
+    int kind = 0;     // first violation: 1 K/V write, 2 raw indexer key write, 3 pooled key write, 4 K/V read, 5 pooled key read, 6 raw indexer key read
+    int value = 0;    // the position (or last position of the block) that was out of range
+    int limit = 0;    // addressable positions at that time
+    int block = 0;    // workgroup of the first violation
+};
+bool kv_guard_present(const Module& m);
+void kv_guard_set_limit(const Module& m, int positions);   // synchronous
+KvGuardHit kv_guard_take(const Module& m);                 // reads and clears the record (synchronous)
 
 // A kernel with a fixed, typed parameter list. The parameter types must match the
 // device function's parameters exactly (pointers as pointers, int as int ...);

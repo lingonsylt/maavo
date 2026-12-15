@@ -18,6 +18,7 @@
 #include "engine/prefill.h"
 #include "engine/sampler.h"
 #include "gpu/device.h"
+#include "platform/platform.h"
 #include "gpu/vmm.h"
 #include "gpu/gemv.h"
 #include "gpu/module.h"
@@ -83,6 +84,9 @@ std::size_t mem_available_kb() {
         if (k == "MemAvailable:") return v;
     return 0;
 }
+
+// M7.11: MemAvailable headroom above the pinned store (plus the refusal floor of 4 GiB) below which open() prints a warning; value justified in docs/reports/task_m7.11_report.md
+constexpr std::size_t kOpenWarnHeadroom = 5ull << 30;   // 6 GiB in the M7.11 report; lowered so an idle target machine (22.7-23.1 GiB available) does not warn on every run
 
 std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) / a * a; }
 
@@ -155,6 +159,16 @@ struct Engine::Impl {
     void kv_map_dedicated(int target);       // allocate(): reserve done; map the first chunks of every region to its own physical memory
     void kv_static_map();                    // open, after setup_cache(): extra dedicated chunks from the free VRAM, the rest aliased to the arena's top chunks
     void kv_ensure(int npos);                // the range check before any kernel touches KV: makes positions [0, npos) addressable (logical growth)
+    // M7.11 KV overrun guard. The KV ranges alias the top slot rows of the expert arena, so a position beyond kv_pos does not fault, it corrupts expert slots.
+    //  - kv_check: host assert at every launch site, independent of kv_ensure: the positions [first, first + n) must be addressable, and every arena chunk that an addressable KV chunk
+    //    aliases must lie in a retired slot row. Always on (a few integer compares per pass).
+    //  - device check: code objects built with MAAVO_KV_GUARD=1 compare every KV access with the limit kvg_push() keeps in their g_kvg; kvg_poll() throws after the pass.
+    void kv_check(int first, int n, const char* who) const;
+    void kvg_push();                         // limit of the device guard := kv_pos (every module that has the guard)
+    void kvg_poll(const char* who);          // after a pass: throws when a guarded kernel reported a KV access beyond the limit
+    bool kvg_device = false;                 // the window code object carries the device guard
+    bool dbg_skip_kv_ensure = false;         // test hook (Engine::debug_skip_kv_ensure): kv_ensure does nothing, as if a path forgot it
+    int dbg_kvg_limit = -1;                  // test hook (Engine::debug_kv_guard_limit): limit pushed to the device guard instead of kv_pos
     void kv_grow_to(int target);
     void kv_zero_active();                   // zero the addressable bytes that were not zeroed yet
     void kv_shrink();                        // reset(): the KV above the initial positions is handed back and the retired slot rows return to the cache
@@ -298,6 +312,14 @@ struct Engine::Impl {
             throw std::runtime_error("tensor " + t->name + " has an unexpected shape");
     }
     std::vector<Slot> plan;
+    // M7.11: pages of a model tensor that has been copied away are dropped from this process's mapping and from the page cache (MAAVO_KEEP_SOURCE_PAGES=1 keeps them, for A/B measurements)
+    static bool keep_source_pages() { static const bool k = [] { const char* e = std::getenv("MAAVO_KEEP_SOURCE_PAGES"); return e && *e && *e != '0'; }(); return k; }
+    void evict_range_any(const void* p, std::uint64_t n) const {
+        if (keep_source_pages()) return;
+        file->evict_range(p, n);
+        if (mtp_gguf) mtp_gguf->evict_range(p, n);
+    }
+    void evict_source(const gguf::TensorInfo* t) const { evict_range_any(t->data, t->n_bytes); }
     void bind_lin(Lin& L, const std::string& name, std::uint64_t n_in, std::uint64_t n_out) {
         const gguf::TensorInfo* t = find(name);
         shape(t, n_in, n_out, 1);
@@ -871,12 +893,44 @@ void Engine::Impl::kv_zero_active() {
 // memory is mapped. Growing hands slot rows to the KV (retire) and zeroes the chunks that come into use.
 void Engine::Impl::kv_ensure(int npos) {
     if (npos > opt.max_ctx) throw std::runtime_error("positions up to " + std::to_string(npos - 1) + " exceed max_ctx " + std::to_string(opt.max_ctx));
+    if (dbg_skip_kv_ensure) return;
     if (npos <= kv_pos) return;
     if (!kv_grow) throw std::logic_error("kv_ensure: positions beyond the mapped range without a growable KV cache");
     if (npos > kv_cap_pos)
         throw std::runtime_error("unavailable: " + std::to_string(npos) + " positions need more KV memory than the expert cache can give (capacity " + std::to_string(kv_cap_pos) + " positions, at least " +
                                  std::to_string(cache_lend + 4) + " slot rows stay in the cache)");
     kv_grow_to(std::min(kv_cap_pos, std::max(npos, kv_pos + std::max(opt.kv_grow_step, 1))));
+}
+
+void Engine::Impl::kv_check(int first, int n, const char* who) const {
+    if (first < 0 || n < 0 || first + n > kv_pos || kv_pos > opt.max_ctx)
+        throw std::logic_error(std::string("KV overrun guard: ") + who + " uses KV positions [" + std::to_string(first) + ", " + std::to_string(first + n) + ") but only " + std::to_string(kv_pos) +
+                               " are addressable (max_ctx " + std::to_string(opt.max_ctx) + "): beyond that the KV range aliases live expert slots");
+    if (kv_grow && cache) {
+        const int need = kv_rows_for(kv_alias_count(kv_pos));
+        if (cache->retired_slots() < need)
+            throw std::logic_error(std::string("KV overrun guard: ") + who + ": " + std::to_string(kv_pos) + " KV positions are addressable but only " + std::to_string(cache->retired_slots()) +
+                                   " slot rows are retired (" + std::to_string(need) + " needed): the KV would overlap live expert slots");
+    }
+}
+
+void Engine::Impl::kvg_push() {
+    if (!kvg_device) return;
+    const int lim = dbg_kvg_limit >= 0 ? dbg_kvg_limit : kv_pos;
+    if (wmod) gpu::kv_guard_set_limit(*wmod, lim);
+    if (mtp.mod) gpu::kv_guard_set_limit(*mtp.mod, lim);
+    if (pf) pf->kv_guard_set_limit(lim);
+}
+
+void Engine::Impl::kvg_poll(const char* who) {
+    if (!kvg_device) return;
+    gpu::KvGuardHit h = wmod ? gpu::kv_guard_take(*wmod) : gpu::KvGuardHit{};
+    if (!h.count && mtp.mod) h = gpu::kv_guard_take(*mtp.mod);
+    if (!h.count && pf) h = pf->kv_guard_take();
+    if (h.count)
+        throw std::logic_error(std::string("KV overrun guard (device): ") + who + ": " + std::to_string(h.count) + " KV access(es) beyond the addressable range; first: kind " + std::to_string(h.kind) +
+                               " (1 K/V write, 2 idx key write, 3 pooled write, 4 K/V read, 5 pooled read, 6 idx key read), position " + std::to_string(h.value) + ", limit " + std::to_string(h.limit) +
+                               ", workgroup " + std::to_string(h.block));
 }
 
 void Engine::Impl::kv_grow_to(int target) {
@@ -893,6 +947,7 @@ void Engine::Impl::kv_grow_to(int target) {
     kv_pos = target;
     kv_zero_active();   // hand-over: the chunks that come into use hold expert slots (or stale KV) and are zeroed before any kernel reads them
     kv_update_stats();
+    kvg_push();
     if (opt.verbose)
         std::fprintf(stderr, "engine: KV addressable for %d positions (%.0f MiB), expert cache slots per layer %d -> %d\n", target, st.kv_mapped_bytes / 1048576.0, slots_before, cache->active_slots());
 }
@@ -910,6 +965,7 @@ void Engine::Impl::kv_shrink() {
         // chunks backed by the arena hold other data from now on: they are zeroed again when they next come into use
         for (std::size_t i = 0; i < kvr.size(); ++i) kv_zeroed[i] = std::min(kv_zeroed[i], std::size_t(kv_nded[i]) * kvr[i].chunk());
         kv_update_stats();
+        kvg_push();
     }
     if (retired > 0) {
         const int s0 = cache->active_slots();
@@ -972,6 +1028,13 @@ void Engine::Impl::allocate(std::string&) {
         if (!reuse && avail < exp_bytes + (4ull << 30))
             throw std::runtime_error("unavailable: pinning " + std::to_string(exp_bytes >> 20) + " MiB of experts would leave less than 4 GiB of RAM (MemAvailable " +
                                      std::to_string(avail >> 20) + " MiB)");
+        // M7.11: between the refusal above and this level the engine opens, but the kernel has to push other processes' pages to swap while the store is pinned and the rest of the run has
+        // little page cache to work with (see docs/reports/task_m7.11_report.md; the same figure is used by scripts/memcheck.sh).
+        if (!reuse && avail < exp_bytes + kOpenWarnHeadroom)
+            std::fprintf(stderr, "engine: warning: MemAvailable is %zu MiB, below the %zu MiB this open wants (%zu MiB pinned expert store + %zu MiB headroom): expect swapping while the store is pinned; "
+                                 "close other programs for steady timings\n", std::size_t(avail >> 20), std::size_t((exp_bytes + kOpenWarnHeadroom) >> 20), std::size_t(exp_bytes >> 20), std::size_t(kOpenWarnHeadroom >> 20));
+        else if (!reuse && opt.verbose)
+            std::fprintf(stderr, "engine: MemAvailable %zu MiB before pinning %zu MiB of experts\n", std::size_t(avail >> 20), std::size_t(exp_bytes >> 20));
     }
 
     double pin_ms = 0;
@@ -1027,12 +1090,25 @@ void Engine::Impl::allocate(std::string&) {
     ph("allocate: checks");
     dense_arena.alloc(dense + 4096);
     {
+        // M7.11: through a small pinned staging buffer, not hipMemcpy straight from the mapped model file. A hipMemcpy from pageable memory makes the HIP runtime pin the source pages for the
+        // GPU (a userptr registration that outlives the copy): the 2 GB of dense tensors in the model file then stayed resident in this process, and the driver faulted them back in
+        // within 0.5 s whenever they were dropped (measured: RssFile 344 MiB right after madvise, 2272 MiB 0.5 s later, docs/reports/task_m7.11_report.md). The bytes are the same.
+        constexpr std::size_t kStage = std::size_t(32) << 20;
+        void* stg = nullptr;
+        MAAVO_HIP(hipHostMalloc(&stg, kStage, hipHostMallocDefault));
         std::size_t off = 0;
-        for (const Slot& s : plan) {
-            MAAVO_HIP(hipMemcpy(dense_arena.as<std::uint8_t>() + off, s.src, s.bytes, hipMemcpyHostToDevice));
-            *s.dst = dense_arena.as<std::uint8_t>() + off;
-            off += align_up(s.bytes, 256);
-        }
+        try {
+            for (const Slot& s : plan) {
+                for (std::size_t o = 0; o < s.bytes; o += kStage) {
+                    const std::size_t n = std::min(kStage, s.bytes - o);
+                    std::memcpy(stg, static_cast<const std::uint8_t*>(s.src) + o, n);
+                    MAAVO_HIP(hipMemcpy(dense_arena.as<std::uint8_t>() + off + o, stg, n, hipMemcpyHostToDevice));
+                }
+                *s.dst = dense_arena.as<std::uint8_t>() + off;
+                off += align_up(s.bytes, 256);
+            }
+        } catch (...) { (void)hipHostFree(stg); throw; }
+        MAAVO_HIP(hipHostFree(stg));
     }
     // The Lin.w pointers were stored through the slots (dst points into LayerW / HcW / Lin members).
 
@@ -1115,6 +1191,9 @@ void Engine::Impl::allocate(std::string&) {
             MAAVO_HIP(hipMemcpy(expert_tables.as<std::uint8_t>() + std::size_t(il) * 256 * sizeof(ExpertPtrsHost), tab.data(),
                                 256 * sizeof(ExpertPtrsHost), hipMemcpyHostToDevice));
         layers[il].experts = reinterpret_cast<const ExpertPtrsHost*>(expert_tables.as<std::uint8_t>() + std::size_t(il) * 256 * sizeof(ExpertPtrsHost));
+        // M7.11: the source bytes of this layer's experts are copied (pinned store or VRAM) and never read again: drop their pages now, so the page cache of the model file does not grow to
+        // the size of the experts (17 GB) while the pinned store of the same size is being filled. Not for a shared store (nothing was read).
+        if (!(mode == ExpertMode::Cache && reuse)) evict_source(e.g), evict_source(e.u), evict_source(e.d);
     }
     st.vram_expert_bytes = mode == ExpertMode::Vram ? exp_bytes : 0;
     if (mode == ExpertMode::Cache && !reuse) {
@@ -1203,10 +1282,19 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
     }
     const auto t_open0 = std::chrono::steady_clock::now();
     auto t_ph = t_open0;
+    const bool open_mem = [] { const char* e = std::getenv("MAAVO_OPEN_PROFILE"); return e && e[0] == '2'; }();
     auto phase = [&](const char* name) {   // M7.5: open-phase timer (EngineStats::open_phases_ms; printed with verbose or MAAVO_OPEN_PROFILE=1)
         const auto t = std::chrono::steady_clock::now();
         I.st.open_phases_ms.emplace_back(name, std::chrono::duration<double, std::milli>(t - t_ph).count());
         t_ph = t;
+        if (open_mem) {   // M7.11: host memory of the process after every open phase (MAAVO_OPEN_PROFILE=2)
+            const platform::ProcessMemory pm = platform::process_memory();
+            if (pm.ok)
+                std::fprintf(stderr, "engine: mem after \"%s\": anon %.0f MiB, file %.0f MiB, shmem (pinned) %.0f MiB, swapped %.0f MiB\n", name, pm.rss_anon / 1048576.0, pm.rss_file / 1048576.0,
+                             pm.rss_shmem / 1048576.0, pm.swap_bytes / 1048576.0);
+            else
+                std::fprintf(stderr, "engine: mem after \"%s\": %s\n", name, pm.error.c_str());
+        }
     };
     I.ph_cb = phase;
     try {
@@ -1239,6 +1327,13 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
         I.kv_zero_active();   // the KV positions that are addressable from the start
         I.reset_state();
         phase("zero KV + reset");
+        I.kvg_device = I.wmod && gpu::kv_guard_present(*I.wmod);   // M7.11: the window code object was built with MAAVO_KV_GUARD=1
+        I.kvg_push();
+        if (I.kvg_device && opt.verbose) std::fprintf(stderr, "engine: KV overrun guard: device checks are compiled in (MAAVO_KV_GUARD=1)\n");
+        for (const Slot& sl : I.plan) I.evict_range_any(sl.src, sl.bytes);   // M7.11: the dense tensors are on the GPU (and the draft head rows were copied by setup_persistent)
+        I.converted.clear();
+        I.converted.shrink_to_fit();
+        phase("release dense source pages");
         if (opt.verbose)
             std::fprintf(stderr, "engine: experts %s, VRAM dense %.0f MiB + experts %.0f MiB + state %.0f MiB + scratch %.0f MiB, pinned host %.0f MiB, max_ctx %d\n",
                          I.mode == ExpertMode::Vram ? "all resident in VRAM" : I.mode == ExpertMode::Cache ? "in pinned host memory + VRAM slot cache" : "in pinned host memory (zero-copy)", I.st.vram_dense_bytes / 1048576.0,
@@ -1265,6 +1360,15 @@ const EngineStats& Engine::stats() const { return impl_->st; }
 void Engine::set_debug_hook(DebugHook hook) { impl_->hook = std::move(hook); }
 int Engine::n_past() const { return impl_->n_past; }
 void Engine::reset() { impl_->reset_state(); }
+bool Engine::kv_guard_device() const { return impl_->kvg_device; }
+void Engine::debug_skip_kv_ensure(bool on) { impl_->dbg_skip_kv_ensure = on; }
+bool Engine::debug_kv_guard_limit(int positions) {
+    if (!impl_->kvg_device) return false;
+    impl_->dbg_kvg_limit = positions;
+    impl_->kvg_push();
+    return true;
+}
+void Engine::debug_kv_check(int first, int n) const { impl_->kv_check(first, n, "debug_kv_check"); }
 
 void Engine::eval(std::int32_t token, int pos, float* host_logits, std::int32_t* argmax) {
     Impl& I = *impl_;
@@ -1496,6 +1600,7 @@ void Engine::Impl::setup_persistent() {
 void Engine::Impl::eval_persistent(std::int32_t token, int pos, float* host_logits, std::int32_t* argmax, int dbg_layer, float* dbg_h, int dbg_stop) {
     using namespace maavo_pk;
     try { kv_ensure(pos + 1); } catch (const std::runtime_error& e) { throw std::runtime_error("eval: " + std::string(e.what())); }
+    kv_check(pos, 1, "eval_persistent");
     if (token < 0 || static_cast<std::uint32_t>(token) >= cfg.n_vocab) throw std::runtime_error("eval: token id outside the vocabulary");
     const auto t0 = std::chrono::steady_clock::now();
     history.push_back(token);
@@ -1867,6 +1972,7 @@ void Engine::Impl::mtp_draft(int pos0, const std::int32_t* ctoks, const int* hse
     // entries above the current position are never read, so stale ones are harmless
     if (pos0 < 0 || pos0 > M.n) throw std::runtime_error("mtp_draft: position " + std::to_string(pos0) + " leaves a gap in the MTP cache (mtp_past = " + std::to_string(M.n) + ")");
     try { kv_ensure(pos0 + ncatch + std::max(nd - 1, 0)); } catch (const std::runtime_error& e) { throw std::runtime_error("mtp_draft: " + std::string(e.what())); }
+    kv_check(pos0, ncatch + std::max(nd - 1, 0), "mtp_draft");
     for (int i = 0; i < ncatch; ++i) {
         if (ctoks[i] < 0 || static_cast<std::uint32_t>(ctoks[i]) >= cfg.n_vocab) {
             if (m73_dbg_on()) { std::fprintf(stderr, "M73DBG bad catch-up token %d at i %d, pos0 %d, last window pos %d n %d\n", ctoks[i], i, pos0, win_start, win_n); m73_dbg_check(pgw.apart, "window", win_start, win_n); m73_dbg_check(M.pg.apart, "mtp", pos0, ncatch); m73_dbg_state(pgw.apart, wlogits, win_n, cfg.n_vocab, h_tok_out); }
@@ -1902,6 +2008,7 @@ void Engine::Impl::mtp_draft(int pos0, const std::int32_t* ctoks, const int* hse
             MAAVO_HIP(hipMemset(M.pg.ctl, 0, sizeof(Ctl)));
             throw std::runtime_error("MTP kernel: grid barrier timed out (abort flag set)");
         }
+        kvg_poll("mtp_draft");
         barriers += M.h_ctl->barriers;
         steps += tk.ncatch + (tk.nd > 1 ? tk.nd - 1 : 0);
         if (tk.prof) {
@@ -2101,6 +2208,7 @@ void Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const 
     if (nd < 1 || nd > 3) throw std::runtime_error("mtp_draft_sampled: " + std::to_string(nd) + " drafts (1..3 supported)");
     if (pos0 < 0 || pos0 > M.n) throw std::runtime_error("mtp_draft_sampled: position " + std::to_string(pos0) + " leaves a gap in the MTP cache (mtp_past = " + std::to_string(M.n) + ")");
     try { kv_ensure(pos0 + ncatch + nd - 1); } catch (const std::runtime_error& e) { throw std::runtime_error("mtp_draft_sampled: " + std::string(e.what())); }
+    kv_check(pos0, ncatch + nd - 1, "mtp_draft_sampled");
     for (int i = 0; i < ncatch; ++i) {
         if (ctoks[i] < 0 || static_cast<std::uint32_t>(ctoks[i]) >= cfg.n_vocab) throw std::runtime_error("mtp_draft_sampled: token id outside the vocabulary");
         if (hsel[i] < -1 || hsel[i] >= kWMax || (hsel[i] >= 0 && (!win_head_valid || hsel[i] >= win_n)))
@@ -2165,6 +2273,7 @@ void Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const 
         if (opt.cache_audit) cache->audit();
         check_bad_ptr(M.h_ctl);
     }
+    kvg_poll("mtp_draft_sampled");
     if (M.h_ctl->abort) {
         MAAVO_HIP(hipMemset(M.pg.ctl, 0, sizeof(Ctl)));
         throw std::runtime_error("MTP kernel: grid barrier timed out (abort flag set)");
@@ -2209,6 +2318,7 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     if (start_pos != n_past)
         throw std::runtime_error("eval_window: position " + std::to_string(start_pos) + " does not continue the sequence (expected " + std::to_string(n_past) + ")");
     try { kv_ensure(start_pos + n); } catch (const std::runtime_error& e) { throw std::runtime_error("eval_window: " + std::string(e.what())); }
+    kv_check(start_pos, n, "eval_window");
     for (int i = 0; i < n; ++i)
         if (tokens[i] < 0 || static_cast<std::uint32_t>(tokens[i]) >= cfg.n_vocab) {
             if (m73_dbg_on()) { std::fprintf(stderr, "M73DBG bad window token %d at i %d, start %d\n", tokens[i], i, start_pos); m73_dbg_check(pgw.apart, "window", win_start, win_n); m73_dbg_check(mtp.pg.apart, "mtp", start_pos, n); m73_dbg_state(pgw.apart, wlogits, win_n, cfg.n_vocab, h_tok_out); }
@@ -2264,6 +2374,7 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
         MAAVO_HIP(hipMemset(pgw.ctl, 0, sizeof(Ctl)));
         throw std::runtime_error("window kernel: grid barrier timed out (abort flag set); the grid was not co-resident or a workgroup hung");
     }
+    kvg_poll("eval_window");
     if (tk.want_head && argmax)
         for (int i = 0; i < n; ++i) argmax[i] = h_tok_out[i];
     n_past = start_pos + n;
@@ -2498,7 +2609,9 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     if (n > 0) { try { I.kv_ensure(I.n_past + n); } catch (const std::runtime_error& e) { throw std::runtime_error("prefill: " + std::string(e.what())); } }
     I.pf->bind_cache(I.cache.get());
     I.pf_end = I.n_past + n;
+    if (n > 0) I.kv_check(I.n_past, n, "prefill");
     I.pf->run(tokens, n, I.n_past, I.history, argmax_last, want ? &w : nullptr, ps);
+    I.kvg_poll("prefill");
     const int done = ps.tokens_done;
     I.n_past += done;
     if (I.mtp.on) I.mtp.n = I.n_past;   // the prefill filled block 40's cache for every position and left h_{n-1} in the kept-hidden buffer

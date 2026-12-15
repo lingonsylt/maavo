@@ -69,3 +69,38 @@ void* Module::global(const char* symbol, std::size_t* bytes) const {
 }
 
 } // namespace maavo::gpu
+
+namespace maavo::gpu {
+
+bool Module::has_global(const char* symbol) const {
+    hipDeviceptr_t p = nullptr;
+    std::size_t n = 0;
+    return hipModuleGetGlobal(&p, &n, m_, symbol) == hipSuccess;
+}
+
+bool kv_guard_present(const Module& m) { return m.has_global("g_kvg"); }
+
+void kv_guard_set_limit(const Module& m, int positions) {
+    if (!m.has_global("g_kvg")) return;
+    MAAVO_HIP(hipMemcpyHtoD(m.global("g_kvg"), &positions, sizeof positions));
+}
+
+KvGuardHit kv_guard_take(const Module& m) {
+    KvGuardHit h;
+    if (!m.has_global("g_kvg")) return h;
+    int rec[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    void* p = m.global("g_kvg");
+    MAAVO_HIP(hipMemcpyDtoH(rec, p, sizeof rec));
+    h.count = rec[1];
+    h.kind = rec[2];
+    h.value = rec[3];
+    h.limit = rec[4];
+    h.block = rec[5];
+    if (rec[1]) {   // clear the record, keep the limit
+        const int zero[7] = {0, 0, 0, 0, 0, 0, 0};
+        MAAVO_HIP(hipMemcpyHtoD(static_cast<char*>(p) + sizeof(int), zero, sizeof zero));
+    }
+    return h;
+}
+
+} // namespace maavo::gpu

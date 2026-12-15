@@ -801,6 +801,8 @@ void Prefiller::bind_cache(ExpertCache* c) { p_->b.cache = c; }
 void Prefiller::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 void Prefiller::set_chunk_hook(std::function<void(int)> f) { p_->chunk_hook = std::move(f); }
 void Prefiller::set_tap(std::function<void(int, int, int, const float*)> f) { p_->tap = std::move(f); }
+void Prefiller::kv_guard_set_limit(int positions) { gpu::kv_guard_set_limit(p_->O.module(), positions); }
+gpu::KvGuardHit Prefiller::kv_guard_take() { return gpu::kv_guard_take(p_->O.module()); }
 
 void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std::int32_t>& history, std::int32_t* argmax_last, const PrefillLogits* want, PrefillStats& st) {
     Impl& I = *p_;

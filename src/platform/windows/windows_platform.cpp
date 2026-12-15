@@ -288,6 +288,12 @@ std::string exe_dir() {
 }
 
 
+ProcessMemory process_memory() {   // M7.11: not implemented on this platform
+    ProcessMemory out;
+    out.error = "unavailable: process_memory is not implemented on this platform";
+    return out;
+}
+
 MemoryStatus memory_status() {
     MemoryStatus out;
     MEMORYSTATUSEX ms;
@@ -705,6 +711,8 @@ MapResult map_file_readonly(const std::string& path, MapAdvice) {
 
 void unmap_file(MappedFile& f) { f = MappedFile{}; }
 void evict_file_cache(const std::string&) {}   // M7.5: a hint, no equivalent used here
+void release_mapped_range(const MappedFile&, const void*, std::uint64_t) {}   // M7.11: a hint; no mapping on this platform
+void evict_file_range(const std::string&, std::uint64_t, std::uint64_t) {}    // M7.11: a hint
 void release_mapped_pages(const MappedFile&) {}   // M7.5: a hint; this platform's reads go through a plain read into memory (no mapping to release)
 
 LockResult lock_memory(void* ptr, std::size_t bytes) {

@@ -236,3 +236,75 @@ MAAVO_TEST(cache_vmm_regrow_cycles) {
     }
     CHECK(bad == 0);
 }
+
+// M7.11 KV overrun guard. The KV ranges alias the top slot rows of the expert cache arena (M7.4c), so a KV position beyond the grown range would corrupt expert slots silently. This test provokes
+// overruns on the real UD-IQ4_XS cache-mode engine and expects the guard to fire:
+//  1. host: debug_kv_check on a position beyond the addressable range throws "KV overrun guard";
+//  2. host, launch paths: with kv_ensure disabled (debug_skip_kv_ensure: a path that forgot its range check) the batched prefill past the initial positions and a window pass at the end of the
+//     addressable range both throw before any kernel runs, and the engine works again afterwards;
+//  3. device (only in a build with -DMAAVO_HIP_DEFS=-DMAAVO_KV_GUARD=1): a valid run reports no violation, and with the device limit forced below the used positions the window pass and the prefill
+//     throw "KV overrun guard (device)". Without the device checks this part prints that it was not run.
+MAAVO_TEST(cache_vmm_kvguard) {
+    gputest::pool_close();
+    const std::string path = find_iq4xs_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing (set MAAVO_IQ4XS_MODEL)\n"); return; }
+    std::string err;
+    auto file = gguf::GgufFile::open(path, err);
+    CHECK(file != nullptr);
+    engine::EngineOptions eo = base_opts(engine::ExpertMode::Cache);
+    eo.max_ctx = 40960;
+    eo.kv_initial_positions = 2048;   // the KV starts at 2048 positions: everything beyond needs a growth (retired slot rows)
+    auto e = gputest::open_engine(*file, eo, err);
+    if (!e) { std::printf("failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
+    auto throws_guard = [&](const char* what, const char* needle, auto&& fn) {
+        bool fired = false;
+        std::string msg;
+        try { fn(); } catch (const std::logic_error& ex) { fired = true; msg = ex.what(); } catch (const std::exception& ex) { msg = std::string("other exception: ") + ex.what(); }
+        const bool ok = fired && msg.find(needle) != std::string::npos;
+        std::printf("  %-52s %s%s%s\n", what, ok ? "guard fired: " : "NOT FIRED ", msg.substr(0, 150).c_str(), msg.size() > 150 ? " ..." : "");
+        CHECK(ok);
+    };
+    std::printf("KV guard test: device checks %s\n", e->kv_guard_device() ? "compiled in" : "NOT compiled in (host checks only)");
+    // 1. the check function
+    const int kvp = static_cast<int>(e->stats().kv_positions);
+    CHECK(kvp >= 2048);
+    e->debug_kv_check(0, kvp);   // the whole addressable range is fine
+    throws_guard("debug_kv_check(addressable end, 1)", "KV overrun guard", [&] { e->debug_kv_check(kvp, 1); });
+    throws_guard("debug_kv_check(-1, 1)", "KV overrun guard", [&] { e->debug_kv_check(-1, 1); });
+    // 2. launch paths without kv_ensure
+    std::vector<std::int32_t> ids;
+    for (int i = 0; i < 3000; ++i) ids.push_back(kPrompt[std::size_t(i) % (kPrompt.size() - 1)]);
+    e->reset();
+    e->debug_skip_kv_ensure(true);
+    throws_guard("prefill of 3000 tokens past 2048 addressable", "KV overrun guard: prefill", [&] { e->prefill(ids.data(), 3000); });
+    e->reset();
+    CHECK(e->prefill(ids.data(), kvp) == kvp);   // exactly the addressable range: allowed
+    std::int32_t tok = kPrompt.back(), am = -1;
+    throws_guard("window pass at the first position beyond the range", "KV overrun guard: eval_window", [&] { e->eval_window(&tok, 1, kvp, &am, nullptr); });
+    e->debug_skip_kv_ensure(false);
+    e->reset();
+    {   // the engine is intact: the same window pass after a normal growth works
+        CHECK(e->prefill(ids.data(), 3000) == 3000);
+        e->eval_window(&tok, 1, 3000, &am, nullptr);
+        CHECK(am >= 0);
+    }
+    // 3. device checks
+    if (e->kv_guard_device()) {
+        // the valid runs above (prefill past the growth, window pass) raised nothing. Now the limit is forced below the positions in use.
+        CHECK(e->debug_kv_guard_limit(100));
+        e->reset();
+        throws_guard("device: prefill with the limit at 100 positions", "KV overrun guard (device): prefill", [&] { e->prefill(ids.data(), 300); });
+        e->reset();
+        e->debug_kv_guard_limit(-1);
+        CHECK(e->prefill(ids.data(), 300) == 300);
+        CHECK(e->debug_kv_guard_limit(100));
+        throws_guard("device: window pass at position 300, limit 100", "KV overrun guard (device): eval_window", [&] { e->eval_window(&tok, 1, 300, &am, nullptr); });
+        e->debug_kv_guard_limit(-1);
+        e->reset();
+        CHECK(e->prefill(ids.data(), 300) == 300);   // limit restored: a clean run again, the record was cleared by the throw
+        e->eval_window(&tok, 1, 300, &am, nullptr);
+        CHECK(am >= 0);
+    } else {
+        std::printf("  device checks not run (this build has no -DMAAVO_KV_GUARD=1 code objects)\n");
+    }
+}

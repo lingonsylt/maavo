@@ -209,6 +209,33 @@ MemoryStatus memory_status() {
     return out;
 }
 
+ProcessMemory process_memory() {
+    ProcessMemory out;
+    TextRead tr = read_file_text("/proc/self/status");
+    if (!tr.ok) {
+        out.error = "/proc/self/status unreadable: " + tr.error;
+        return out;
+    }
+    size_t pos = 0;
+    int found = 0;
+    while (pos < tr.text.size()) {
+        size_t eol = tr.text.find('\n', pos);
+        if (eol == std::string::npos) eol = tr.text.size();
+        const std::string line = tr.text.substr(pos, eol - pos);
+        pos = eol + 1;
+        unsigned long long* dst = nullptr;
+        size_t skip = 0;
+        if (line.rfind("RssAnon:", 0) == 0) { dst = &out.rss_anon; skip = 8; }
+        else if (line.rfind("RssFile:", 0) == 0) { dst = &out.rss_file; skip = 8; }
+        else if (line.rfind("RssShmem:", 0) == 0) { dst = &out.rss_shmem; skip = 9; }
+        else if (line.rfind("VmSwap:", 0) == 0) { dst = &out.swap_bytes; skip = 7; }
+        if (dst) { *dst = strtoull(line.c_str() + skip, nullptr, 10) * 1024ull; ++found; }
+    }
+    if (found < 4) { out.error = "/proc/self/status lacks the Rss fields"; return out; }
+    out.ok = true;
+    return out;
+}
+
 DiskFree disk_free_bytes(const std::string& path) {
     DiskFree out;
     struct statvfs vfs;
@@ -717,6 +744,26 @@ void evict_file_cache(const std::string& path) {
 
 void release_mapped_pages(const MappedFile& f) {
     if (f.handle && f.size) (void)madvise(f.handle, static_cast<std::size_t>(f.size), MADV_DONTNEED);   // read-only private file mapping: the data is re-read from the page cache on access
+}
+
+void release_mapped_range(const MappedFile& f, const void* p, std::uint64_t bytes) {
+    if (!f.handle || !f.size || !p || !bytes) return;
+    const std::uintptr_t page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(f.handle), end_map = base + static_cast<std::uintptr_t>(f.size);
+    std::uintptr_t a = reinterpret_cast<std::uintptr_t>(p), b = a + static_cast<std::uintptr_t>(bytes);
+    a = (a + page - 1) / page * page;   // whole pages inside the range only: a neighbouring tensor may share the edge pages
+    b = b / page * page;
+    if (a < base) a = base;
+    if (b > end_map) b = end_map;
+    if (b > a) (void)madvise(reinterpret_cast<void*>(a), static_cast<std::size_t>(b - a), MADV_DONTNEED);   // read-only private file mapping: re-read from the file on access
+}
+
+void evict_file_range(const std::string& path, std::uint64_t offset, std::uint64_t bytes) {
+    if (!bytes) return;
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    (void)posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(bytes), POSIX_FADV_DONTNEED);   // clean, unmapped pages only; a hint
+    close(fd);
 }
 
 void unmap_file(MappedFile& f) {

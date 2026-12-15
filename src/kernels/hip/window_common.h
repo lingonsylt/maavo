@@ -5,6 +5,7 @@
 #include "gemv_v2.h"
 #include "gemv_wmma.h"
 #include "iq_lds_init.h"
+#include "kv_guard.h"
 #include "pk_quant.h"
 #include "window_params.h"
 
@@ -1325,6 +1326,7 @@ __device__ __forceinline__ void qsa_prep_task(const PGlobalW* G, const PLayer& L
         __syncthreads();
         rope_lds(xs_, n_rot, pos, ts);
         __syncthreads();
+        if (t == 0) KVG(1, pos);
         if (Ly.kv_i8) {   // M7.1: int8 rows with one F16 scale per (position, group): scale = f16(amax / 127), q = round(x / scale)
             const float kx = xs_[t], vx = G->Vp[(size_t)n * 512 + g * 256 + t];
             float ka = fabsf(kx), va = fabsf(vx);
@@ -1354,11 +1356,13 @@ __device__ __forceinline__ void qsa_prep_task(const PGlobalW* G, const PLayer& L
         __syncthreads();
         if (t < 128) G->IQn[(size_t)n * 512 + h * 128 + t] = xs_[t];
     } else if (b == 22) {
+        if (t == 0) KVG(2, pos);
         if (t < 128) Ly.idxraw[(size_t)pos * 128 + t] = __builtin_bit_cast(uint16_t, (f16)G->Ik[(size_t)n * 128 + t]);
     } else {
         // pooled key of the block completed by token pos (pos % 4 == 3): the raw keys of the block come from the cache, except for
         // the positions of this window, which are read from Ik (rounded to F16 like the stored ones) because the same phase writes idxraw
         const int blk = pos >> 2;
+        if (t == 0) { KVG(3, blk * 4 + 3); KVG(6, blk * 4); }
         const f16* r0 = reinterpret_cast<const f16*>(Ly.idxraw);
         float s = 0.f, m = 0.f;
         if (t < 128) {
@@ -1651,6 +1655,7 @@ __device__ __forceinline__ void qsa_score_tile(const PGlobalW* G, const PLayer& 
     __syncthreads();
     const int b = tile * 8 + ((M76_T >> 5)), lane = M76_T & 31;
     if (b < nv) {
+        if (lane == 0) KVG(5, b * 4 + 3);
         const f16* kp = reinterpret_cast<const f16*>(Ly.pooled) + (size_t)b * 128 + lane * 4;
         const float k0 = (float)kp[0], k1 = (float)kp[1], k2 = (float)kp[2], k3 = (float)kp[3];
         const float w = 1.0f / sqrtf(128.0f);
@@ -1669,6 +1674,7 @@ __device__ __forceinline__ void qsa_score_tile(const PGlobalW* G, const PLayer& 
 // Same arithmetic as qsa_score_tile (bit-identical scores). Four blocks per iteration keep their pooled-key loads in flight together.
 __device__ __forceinline__ void qsa_score_loop(const PGlobalW* G, const PLayer& Ly, int n, int nv, const float* qv) {
     const int lane = M76_T & 31;
+    if (M76_T == 0 && nv > 0) KVG(5, nv * 4 - 1);   // the highest pooled block read (the loop reads blocks 0..nv-1)
     const int gw = blockIdx.x * 8 + (M76_T >> 5), nW = gridDim.x * 8;
     const f16* pooled = reinterpret_cast<const f16*>(Ly.pooled);
     const float wgt = 1.0f / sqrtf(128.0f);
@@ -1727,6 +1733,7 @@ __device__ __forceinline__ void qsa_score_loop_multi(const PGlobalW* G, const PL
         const int nvn = (pos0 + n + 1) >> 2;
         if (nvn > G->idx_top_blocks) nvmax = max(nvmax, nvn);
     }
+    if (M76_T == 0 && nvmax > 0) KVG(5, nvmax * 4 - 1);
     if (gw >= nvmax) return;
     // the keys of one iteration are loaded as one 8-byte load per block, clamped to the last block (no branch: all loads of an iteration are in flight together), and the
     // loads of the next iteration are issued before the scores of this one are computed
@@ -1795,7 +1802,7 @@ __device__ __forceinline__ void qsa_attn_head(const PGlobalW* G, const PLayer& L
     const f16* Vsc = reinterpret_cast<const f16*>(Ly.Vs);
     const int* sel = G->sel + (size_t)n * kSelStride;
     qh[t] = G->Qn[(size_t)n * 4096 + h * 256 + t];
-    for (int c = t; c < ncell; c += 256) cl[c] = c < nb * 4 ? sel[c >> 2] * 4 + (c & 3) : nv * 4 + (c - nb * 4);
+    for (int c = t; c < ncell; c += 256) { cl[c] = c < nb * 4 ? sel[c >> 2] * 4 + (c & 3) : nv * 4 + (c - nb * 4); KVG(4, cl[c]); }
     __syncthreads();
     float qr[8];
     for (int k = 0; k < 8; ++k) qr[k] = qh[lane * 8 + k];
@@ -1993,6 +2000,7 @@ __device__ __forceinline__ void qsa_attn_unit_t(const PGlobalW* G, const PLayer&
             if (i < tn) {
                 cell = (M73_DIAG & 8) ? c : c < nb4 ? sel[c >> 2] * 4 + (c & 3) : nv * 4 + (c - nb4);
                 if (M73_DIAG & 64) cell &= 63;
+                KVG(4, cell);
             }
             cl[i] = cell;
             vsc[i] = I8 ? (float)Vsc[(size_t)cell * 2 + g] : 1.0f;

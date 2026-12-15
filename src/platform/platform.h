@@ -53,6 +53,15 @@ struct MemoryStatus {
 };
 MemoryStatus memory_status();
 
+// M7.11: host memory of this process. rss_anon / rss_file / rss_shmem are the resident bytes by kind (Linux: RssAnon, RssFile and RssShmem of /proc/self/status; the pinned host memory of the
+// GPU runtime shows up as shmem), swap_bytes what the OS has swapped out of it. ok = false with `error` set when the platform cannot tell.
+struct ProcessMemory {
+    bool ok = false;
+    std::string error;
+    unsigned long long rss_anon = 0, rss_file = 0, rss_shmem = 0, swap_bytes = 0;
+};
+ProcessMemory process_memory();
+
 struct DiskFree {
     bool ok = false;
     std::string error;
@@ -235,6 +244,12 @@ void release_mapped_pages(const MappedFile& f);
 // instead of 9 to 15 s while another 17 GB of clean page cache fills the memory (bench/spikes/m7.5/open_probe.cpp); the pinned copy of the experts makes the cache copy useless anyway.
 // A hint; a no-op where the platform has no such call.
 void evict_file_cache(const std::string& path);
+// M7.11: the same two hints for a byte range. release_mapped_range drops the page-table entries of the whole pages inside [p, p + bytes) of a mapping made by map_file_readonly;
+// evict_file_range asks the OS to drop the clean cached pages of the file range [offset, offset + bytes) (pages that are still mapped stay: release first). Used while the expert store is
+// copied out of the model file (a layer's source pages are useless once copied) and after open (dense tensors are on the GPU), so the page cache of the source never grows to the model size.
+// Hints; no-ops where the platform has no such call.
+void release_mapped_range(const MappedFile& f, const void* p, std::uint64_t bytes);
+void evict_file_range(const std::string& path, std::uint64_t offset, std::uint64_t bytes);
 
 // ---------- direct (unbuffered) I/O ----------
 // Files opened through this interface bypass the page cache; buffers and

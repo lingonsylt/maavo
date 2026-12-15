@@ -131,6 +131,12 @@ public:
 
     // Forget the sequence (KV, indexer, GDN and conv states, PLE history).
     void reset();
+    // M7.11 KV overrun guard (docs/reports/task_m7.11_report.md). The KV ranges alias the top slot rows of the expert cache, so a KV access beyond the addressable range corrupts expert slots
+    // silently. Every launch path checks its position range on the host (throws std::logic_error "KV overrun guard"); code objects built with -DMAAVO_KV_GUARD=1 also check on the device.
+    bool kv_guard_device() const;                 // the device checks are compiled into the window code object
+    void debug_skip_kv_ensure(bool on);           // test hook: kv_ensure does nothing (simulates a path that forgot the range check)
+    bool debug_kv_guard_limit(int positions);     // test hook: the device limit is `positions` instead of the addressable range; false without device checks (-1 restores)
+    void debug_kv_check(int first, int n) const;  // test hook: the host check for the positions [first, first + n)
     int n_past() const;
 
     // Evaluates `token` at position `pos` (must equal n_past()). If host_logits != nullptr it receives n_vocab floats;

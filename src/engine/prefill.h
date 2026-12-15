@@ -16,6 +16,7 @@
 #include "core/quant/dequant.h"
 #include "gpu/gemv.h"
 #include "gpu/moe.h"
+#include "gpu/module.h"
 
 namespace maavo::engine {
 
@@ -117,6 +118,9 @@ public:
     void set_cancel(std::function<bool()> f);
     // M7.1: called after every chunk with the position after it (the chunk's kernels are enqueued, not necessarily finished); the engine takes prefix checkpoints there.
     void set_chunk_hook(std::function<void(int pos_end)> f);
+    // M7.11: KV overrun guard of the prefill code object (a no-op when it was built without MAAVO_KV_GUARD=1): the limit is the number of addressable KV positions.
+    void kv_guard_set_limit(int positions);
+    gpu::KvGuardHit kv_guard_take();
     // Debug: called after every layer of every chunk with the residual H [T][8192] on the host (the stream is synchronised first: slow).
     void set_tap(std::function<void(int il, int T, int pos0, const float* H)> f);   // the cache is created after the scratch; set before run()
     // Evaluates tokens[0..n) at positions pos0 .. pos0 + n - 1. `history` holds the tokens of positions < pos0 on entry and every token on return. The greedy token of

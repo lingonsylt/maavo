@@ -7,6 +7,8 @@ cd "$(dirname "$0")/../.."
 B=${1:-build_m72}; TAG=${2:-run1}
 OUT=bench/results/headless/$TAG
 mkdir -p "$OUT"
+# M7.11: MemAvailable and swap use at the start, with a warning when too little memory is available for an engine open (never refuses; scripts/memcheck.sh)
+source scripts/memcheck.sh; maavo_memcheck "headless_full.sh start" 2>&1 | tee "$OUT/memcheck.txt"
 MTP=$HOME/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf
 IQ4=$(ls $HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf)
 PROFILE=bench/results/m2.3/expert_profile_iq4xs.bin

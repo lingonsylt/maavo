@@ -20,6 +20,7 @@ public:
         ++launches;
     }
     bool has(const char* kernel) const { return mod_.has_function(kernel); }
+    const Module& module() const { return mod_; }
     mutable std::uint64_t launches = 0;
 
 private:

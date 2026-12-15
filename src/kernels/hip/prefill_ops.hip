@@ -6,6 +6,7 @@
 
 #include "persistent_params.h"
 #include "prefill_common.h"
+#include "kv_guard.h"
 
 using namespace pf;
 
@@ -430,6 +431,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_prep(const float* Qf, c
         __syncthreads();
         rope_lds(xs, n_rot, pos, theta_scale);
         __syncthreads();
+        if (tid == 0) KVG(1, pos);
         if (kv_i8) {   // M7.1: int8 rows, one F16 scale per (position, group) = f16(amax / 127) (same rule as qsa_prep_task of the window kernel)
             const float kx = xs[tid], vx = Vp[(size_t)t * 512 + g * 256 + tid];
             float ka = fabsf(kx), va = fabsf(vx);
@@ -458,6 +460,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_prep(const float* Qf, c
         __syncthreads();
         if (tid < 128) IQn[(size_t)t * 512 + h * 128 + tid] = xs[tid];
     } else {
+        if (tid == 0) KVG(2, pos);
         if (tid < 128) idxraw[(size_t)pos * 128 + tid] = (f16)Ik[(size_t)t * 128 + tid];
     }
 }
@@ -466,6 +469,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_prep(const float* Qf, c
 extern "C" __global__ __launch_bounds__(128) void pf_qsa_pool(const f16* idxraw, f16* pooled, const float* kn, int b0, float theta_scale, int n_rot, float eps) {
     __shared__ float xs[128], sh[32];
     const int t = threadIdx.x, blk = b0 + blockIdx.x;
+    if (t == 0) { KVG(3, blk * 4 + 3); KVG(6, blk * 4); }
     const f16* r0 = idxraw + (size_t)(blk * 4) * 128;
     float s = (float)r0[t];
     s = s + (float)r0[128 + t];
@@ -730,6 +734,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_attn(const float* Qn, c
         if (tid < TL) {
             const int c = c0 + tid;
             ci[tid] = c < ncell ? (c < nb * 4 ? sel[c >> 2] * 4 + (c & 3) : nv * 4 + (c - nb * 4)) : 0;
+            if (c < ncell) KVG(4, ci[tid]);
         }
         __syncthreads();
         // K tile: TL cells x 256 halves (32 16-byte vectors per cell)
@@ -834,6 +839,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_attn_w(const float* Qn,
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int r = cell_row(c0 + kcc + 8 * i);
+            if (r >= 0) KVG(4, r);
             if (r < 0) kr[i] = make_uint4(0, 0, 0, 0);
             else if (kv_i8) kr[i] = dq8(*reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(Kc) + (size_t)r * 512 + g * 256 + kpart * 8), (float)Ks[(size_t)r * 2 + g]);
             else kr[i] = *reinterpret_cast<const uint4*>(Kc + (size_t)r * 512 + g * 256 + kpart * 8);
@@ -1056,6 +1062,7 @@ __device__ __forceinline__ void qsa_attn2(const float* Qn, const float* Qf, cons
 #pragma unroll
         for (int i = 0; i < KI; ++i) {
             const int r = cell_row(c0 + kcc + 8 * i);
+            if (r >= 0) KVG(4, r);
             if (r < 0) kr[i] = make_uint4(0, 0, 0, 0);
             else if (kv_i8) kr[i] = dq8(*reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(Kc) + (size_t)r * 512 + g * 256 + kpart * 8), (float)Ks[(size_t)r * 2 + g]);
             else kr[i] = *reinterpret_cast<const uint4*>(Kc + (size_t)r * 512 + g * 256 + kpart * 8);
