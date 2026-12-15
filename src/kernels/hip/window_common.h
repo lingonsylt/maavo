@@ -136,7 +136,7 @@ __shared__ int s_ok;
 #define M37_BAR 1   // 0: M3.2..M3.6 barrier (compiler fences: waits for all outstanding loads), 1: M3.7 barrier that leaves vector loads in flight
 #endif
 #ifndef M37_BAR_TIMEOUT
-#define M37_BAR_TIMEOUT 300000000ull   // wall_clock64 ticks (100 MHz): 3 s
+#define M37_BAR_TIMEOUT 3000000000ull   // wall_clock64 ticks (100 MHz): 30 s. Was 3 s; under host memory pressure the driver can suspend the queues for seconds (suspected cause of the run5_bad and M7.10 aborts), so 3 s turned such a pause into an abort
 #endif
 
 __device__ __forceinline__ bool gsync_old(Sync& S) {
@@ -155,7 +155,7 @@ __device__ __forceinline__ bool gsync_old(Sync& S) {
             const unsigned long long t0 = wall_clock64();
             while ((int)(__hip_atomic_load(&S.c->gen, __ATOMIC_RELAXED, AGENT) - S.target) < 0) {
                 if (((++spins) & 255u) == 0) {
-                    if (__hip_atomic_load(&S.c->abort, __ATOMIC_RELAXED, AGENT) || wall_clock64() - t0 > 300000000ull) {
+                    if (__hip_atomic_load(&S.c->abort, __ATOMIC_RELAXED, AGENT) || wall_clock64() - t0 > M37_BAR_TIMEOUT) {
                         __hip_atomic_store(&S.c->abort, 1u, __ATOMIC_RELAXED, SYSTEM);
                         ok = 0;
                         break;

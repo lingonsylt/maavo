@@ -139,7 +139,7 @@ __device__ __forceinline__ bool gsync(Sync& S) {
                 const unsigned long long t0 = wall_clock64();
                 while ((int)(__hip_atomic_load(&S.c->gen, __ATOMIC_RELAXED, AGENT) - S.target) < 0) {
                     if (((++spins) & 255u) == 0) {
-                        if (__hip_atomic_load(&S.c->abort, __ATOMIC_RELAXED, AGENT) || wall_clock64() - t0 > 300000000ull) {
+                        if (__hip_atomic_load(&S.c->abort, __ATOMIC_RELAXED, AGENT) || wall_clock64() - t0 > 3000000000ull) {
                             __hip_atomic_store(&S.c->abort, 1u, __ATOMIC_RELAXED, SYSTEM);
                             ok = 0;
                             break;
@@ -164,7 +164,7 @@ __device__ __forceinline__ bool gsync(Sync& S) {
             const unsigned long long t0 = wall_clock64();
             while ((int)(__hip_atomic_load(&S.c->gen, __ATOMIC_RELAXED, AGENT) - S.target) < 0) {
                 if (((++spins) & 255u) == 0) {
-                    if (__hip_atomic_load(&S.c->abort, __ATOMIC_RELAXED, AGENT) || wall_clock64() - t0 > 300000000ull) {
+                    if (__hip_atomic_load(&S.c->abort, __ATOMIC_RELAXED, AGENT) || wall_clock64() - t0 > 3000000000ull) {
                         __hip_atomic_store(&S.c->abort, 1u, __ATOMIC_RELAXED, SYSTEM);
                         ok = 0;
                         break;
