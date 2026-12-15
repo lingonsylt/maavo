@@ -170,14 +170,18 @@ __device__ __forceinline__ void mtp_kernel(const PGlobalW* __restrict__ G, const
                 const int nvn = (pos0 + 1) >> 2;
                 for (int i = t; i < 512; i += 256) qv[i] = G->IQn[i];
                 __syncthreads();
+#if M77_SCORE
+                qsa_score_loop_multi(G, *Ly, 1, pos0, qv);
+#else
                 qsa_score_loop(G, *Ly, 0, nvn, qv);
+#endif
                 __syncthreads();
                 break;
             }
             case W_Q4: {
                 if (wg == 0) {
                     const int nvn = (pos0 + 1) >> 2;
-                    qsa_topk_wg(G->scores, nvn, G->idx_top_blocks, G->sel, G->nsel, reinterpret_cast<int*>(s_act), reinterpret_cast<int*>(s_red));
+                    qsa_topk_sel(G->scores, nvn, G->idx_top_blocks, G->sel, G->nsel, reinterpret_cast<int*>(s_act), reinterpret_cast<int*>(s_red));
                 }
                 break;
             }

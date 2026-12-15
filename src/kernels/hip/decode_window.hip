@@ -36,7 +36,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     if (M36_HEAD_CHUNK > 0 && wg == 0 && t == 0) __hip_atomic_store(&G->ctl->head_next, 0u, __ATOMIC_RELAXED, AGENT);   // read by the head phase, hundreds of barriers later
     unsigned long long* prof = tk.prof ? G->prof : nullptr;
-    if (t == 0) s_stp = (M37_STAMP && prof && wg == 0) ? G->prof + 2 * kProfPairs + (size_t)kProfBar * kProfWg * 2 : nullptr;
+    if (t == 0) s_stp = ((M37_STAMP || M77_STAMP) && prof && wg == 0) ? G->prof + 2 * kProfPairs + (size_t)kProfBar * kProfWg * 2 : nullptr;
     int nprof = 0;
     if (prof && wg == 0 && t == 0) { prof[0] = wall_clock64(); prof[1] = 0xFFFF; nprof = 1; }
 
@@ -143,18 +143,23 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
                 float* qv = reinterpret_cast<float*>(s_act);   // M7.1: the queries of all tokens once, then barrier-free score loops
                 for (int i = t; i < ntok * 512; i += 256) qv[i] = G->IQn[i];
                 __syncthreads();
+#if M77_SCORE
+                qsa_score_loop_multi(G, *Ly, ntok, pos0, qv);
+#else
                 for (int n = 0; n < ntok; ++n) {
                     const int nvn = (pos0 + n + 1) >> 2;
                     if (nvn > G->idx_top_blocks) qsa_score_loop(G, *Ly, n, nvn, qv + n * 512);
                 }
+#endif
                 __syncthreads();
                 break;
             }
             case W_Q4: {
+                if (M77_STAMP) { if (wg == 0 && t == 0) s_stp[0] = wall_clock64(); }   // slot 0: entry of the top-k phase (slots 1..6: inside the top-k; 7: barrier released)
                 if (wg < ntok) {
                     const int nvn = (pos0 + wg + 1) >> 2;
                     if (nvn > G->idx_top_blocks)
-                        qsa_topk_wg(G->scores + (size_t)wg * G->score_stride, nvn, G->idx_top_blocks, G->sel + (size_t)wg * kSelStride, G->nsel + wg,
+                        qsa_topk_sel(G->scores + (size_t)wg * G->score_stride, nvn, G->idx_top_blocks, G->sel + (size_t)wg * kSelStride, G->nsel + wg,
                                     reinterpret_cast<int*>(s_act), reinterpret_cast<int*>(s_red));
                 }
                 break;
@@ -324,6 +329,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
             if constexpr (M37_PFNEXT != 0) pf_sink<2>(pfn);   // consumed after the barrier: the touches had the arrival wait to land, and no loop-carried copy forces an early wait
             if ((M37_STAMP == 1 || M37_STAMP == 2) && kind == (M37_STAMP == 1 ? W_GU : W_DN)) ST(6);
             if (prof && t == 0 && S.barriers <= kProfBar) prof[2 * kProfPairs + ((size_t)(S.barriers - 1) * kProfWg + wg) * 2 + 1] = wall_clock64();
+            if (M77_STAMP && kind == W_Q4 && wg == 0 && t == 0) s_stp[7] = wall_clock64();   // slot 7: barrier after the top-k released
             if (prof && wg == 0 && t == 0 && nprof < kProfPairs - 1) { prof[2 * nprof] = wall_clock64(); prof[2 * nprof + 1] = kind; ++nprof; }
 
             if (kind == W_HEAD && wg == 0 && w < ntok) {

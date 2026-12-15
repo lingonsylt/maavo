@@ -15,6 +15,7 @@ constexpr int kRing = 5;      // recurrent-state snapshots: the state after posi
 constexpr int kSSlot = kNV * 128 * 128;   // floats of the GDN delta-rule state of one layer
 constexpr int kCSlot = kCD * 3;           // floats of the conv state of one layer
 constexpr int kHistSlot = 9 * 8192;       // floats of the PLE history of one snapshot
+constexpr int kQsaTopkMaxBlocks = 33792;   // M7.7: the top-k bitmaps hold this many pooled blocks (135168 positions); the engine refuses a larger max_ctx
 constexpr int kSelStride = 528;   // selected-block list capacity per token (512 + slack)
 constexpr int kMaxU = 8 * kWMax;          // distinct experts of a window layer
 constexpr int kProfPairs = 8192;          // WG 0 marks: [2][kProfPairs] u64

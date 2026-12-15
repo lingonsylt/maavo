@@ -665,6 +665,10 @@ __shared__ int s_dyn;
 #endif
 __shared__ unsigned long long* s_stp;
 #define ST(i) do { if (M37_STAMP && s_stp && M76_T == 0) s_stp[i] = wall_clock64(); } while (0)
+#ifndef M77_STAMP
+#define M77_STAMP 0   // M7.7 diagnostic: in-kernel stamps of WG 0 inside the QSA top-k (printed by maavo-long --mode passes --prof)
+#endif
+#define ST7(i) do { if (M77_STAMP && s_stp && M76_T == 0) s_stp[i] = wall_clock64(); } while (0)
 template <int NT, int RPW, class Ep>
 __device__ __forceinline__ void job_tiles_dyn(const PLin& L, const JobW& jb, int ntok, const Ep& ep, int total_tiles) {
     const int nvt = 2 * ntok;
@@ -1351,6 +1355,7 @@ __device__ __forceinline__ void qsa_topk_wg(const float* scores, int nv, int top
     int* wc = s_a + 2304;            // 2 x 2 x 8 wave counts (double buffered)
     unsigned prefix = 0;
     int need = top;
+    if (M77_STAMP) ST7(1);
 #pragma unroll 1
     for (int pass = 0; pass < 3; ++pass) {
         const int shift = pass == 0 ? 21 : pass == 1 ? 10 : 0;
@@ -1362,6 +1367,8 @@ __device__ __forceinline__ void qsa_topk_wg(const float* scores, int nv, int top
             if (pass == 0 || (k >> (shift + width)) == prefix) atomicAdd(&hist[(k >> shift) & ((1u << width) - 1u)], 1);
         }
         __syncthreads();
+        if (M77_STAMP && pass == 0) ST7(2);
+        if (M77_STAMP && pass == 2) ST7(4);
         // thread t owns bins 8r .. 8r + 7 with r = 255 - t; the inclusive scan over t is the count of all bins >= 8r
         const int r = 255 - t;
         int c8[8], sv = 0;
@@ -1383,7 +1390,9 @@ __device__ __forceinline__ void qsa_topk_wg(const float* scores, int nv, int top
         need -= ish[1];
         prefix = (prefix << width) | static_cast<unsigned>(ish[0]);
         __syncthreads();
+        if (M77_STAMP && pass == 0) ST7(3);
     }
+    if (M77_STAMP) ST7(5);
     const unsigned thr = prefix;
     const int ties_needed = need;
     int base = 0, tie_base = 0;
@@ -1420,7 +1429,161 @@ __device__ __forceinline__ void qsa_topk_wg(const float* scores, int nv, int top
     }
     __syncthreads();
     if (t == 0) *nsel = base;
+    if (M77_STAMP) ST7(6);
 }
+// ---------------------------------------------------------------------------------------------
+// M7.7: the same top-k selection with a much shorter dependent chain (the single-workgroup radix select of M7.1 took 19 us more at 32K than at 4K, and 11 us at 4K).
+// Measured on WG 0 (the stamps of -DM77_STAMP=1), M7.1 at 32K: histogram sweep 5.3 us, scan 1.8, passes 1 and 2 8.1, scan 1.2, gather 12.9 (one barrier per 256 blocks), barrier 0.8.
+//   * the scans over the 2048 bins use wave shuffles and one barrier (scan_incl256 took 16 barriers; 3 scans per call);
+//   * every sweep over the scores issues eight loads per thread before the first is used (the address is clamped, no branch around a load: a guarded load is waited for at once);
+//   * the selected set is written as bitmaps (one ballot per wave and 32 blocks) and expanded to the ascending index list by a per-thread scan (instead of a barrier per 256 blocks).
+// The selection is bit-identical to qsa_topk_wg: the threshold key is the `top`-th largest key (same three histogram passes), keys above it are taken, and of the keys equal to it the
+// ones with the lowest indices (when more keys equal the threshold than are needed, the lowest `need` of them are kept by an ordered scan of the equality bitmap).
+// Code size matters in this phase: it runs once per layer on one workgroup and its instructions are fetched cold every time (about 0.4 us per 64 bytes), so the sweeps are loops.
+// LDS: s_a needs 2048 (histogram) + 2 x 1056 (bitmaps) + 16 (scan totals) ints = 16704 B of the 20480 B of s_act.
+#ifndef M77_TOPK
+#define M77_TOPK 0       // 1: compact top-k (qsa_topk_fast); NOT default, see docs/reports/task_m7.7_report.md
+#endif
+constexpr int kTkWords = kQsaTopkMaxBlocks / 32;   // bitmap words: at most 33792 pooled blocks = 135168 positions
+// inclusive scan of one int per thread over the 256 threads; `wt` holds 8 wave totals and must not be reused by another scan without a barrier in between
+__device__ __forceinline__ int tk_scan_incl(int v, int* wt) {
+    const int w = M76_T >> 5, l = M76_T & 31;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int o = __shfl_up(v, d, 32);
+        if (l >= d) v += o;
+    }
+    if (l == 31) wt[w] = v;
+    __syncthreads();
+    int add = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) add += i < w ? wt[i] : 0;
+    return v + add;
+}
+__device__ __forceinline__ void qsa_topk_fast(const float* scores, int nv, int top, int* sel, int* nsel, int* s_a, int* ish) {
+    const int t = M76_T, l = t & 31, w = t >> 5;
+    int* hist = s_a;
+    unsigned* gtb = reinterpret_cast<unsigned*>(s_a + 2048);
+    unsigned* eqb = gtb + kTkWords;
+    int* wt0 = s_a + 2048 + 2 * kTkWords;
+    int* wt1 = wt0 + 8;
+    unsigned prefix = 0;
+    int need = top, ecount = 0;
+    if (M77_STAMP) ST7(1);
+#pragma unroll 1
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = pass == 0 ? 21 : pass == 1 ? 10 : 0;
+        const int width = pass == 2 ? 10 : 11;
+        const unsigned wmask = (1u << width) - 1u;
+        for (int i = t; i < 2048; i += 256) hist[i] = 0;
+        __syncthreads();
+#pragma unroll 1
+        for (int b0 = t; b0 < nv; b0 += 2048) {
+            float v[8];
+#pragma unroll
+            for (int q = 0; q < 8; ++q) v[q] = scores[min(b0 + 256 * q, nv - 1)];
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                const unsigned k = fkey(v[q]);
+                if (b0 + 256 * q < nv && (pass == 0 || (k >> (shift + width)) == prefix)) atomicAdd(&hist[(k >> shift) & wmask], 1);
+            }
+        }
+        __syncthreads();
+        if (M77_STAMP && pass == 0) ST7(2);
+        if (M77_STAMP && pass == 2) ST7(4);
+        // thread t owns bins 8r .. 8r + 7 with r = 255 - t; the inclusive scan over t is the count of all bins >= 8r
+        const int r = 255 - t;
+        int c8[8], sv = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { c8[i] = hist[8 * r + i]; sv += c8[i]; }
+        const int cum_incl = tk_scan_incl(sv, wt0);
+        const int cum_excl = cum_incl - sv;
+        if (cum_incl >= need && cum_excl < need) {
+            int above = cum_excl, bin = 8 * r, cnt = c8[0];
+#pragma unroll
+            for (int i = 7; i >= 0; --i) {
+                if (above + c8[i] >= need) { bin = 8 * r + i; cnt = c8[i]; break; }
+                above += c8[i];
+            }
+            ish[0] = bin;
+            ish[1] = above;
+            ish[2] = cnt;
+        }
+        __syncthreads();
+        if (M77_STAMP && pass == 0) ST7(3);
+        need -= ish[1];
+        ecount = ish[2];
+        prefix = (prefix << width) | static_cast<unsigned>(ish[0]);
+    }
+    if (M77_STAMP) ST7(5);
+    const unsigned thr = prefix;        // the `top`-th largest key; `need` of the `ecount` keys equal to it are selected (the lowest indices)
+    const bool ties = ecount > need;
+    // classification: one ballot per wave and 32 blocks; word (c0 + 256 q) / 32 + w of the group of 256 blocks c0 + 256 q
+#pragma unroll 1
+    for (int c0 = 0; c0 < nv; c0 += 2048) {
+        float v[8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) v[q] = scores[min(c0 + 256 * q + t, nv - 1)];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const bool ok = c0 + 256 * q + t < nv;
+            const unsigned k = fkey(v[q]);
+            const unsigned mg = static_cast<unsigned>(__ballot(ok && k > thr)), me = static_cast<unsigned>(__ballot(ok && k == thr));
+            if (l == 0 && c0 + 256 * q < nv) { gtb[((c0 + 256 * q) >> 5) + w] = mg; eqb[((c0 + 256 * q) >> 5) + w] = me; }
+        }
+    }
+    __syncthreads();
+    const int nw = (nv + 31) >> 5;
+    const int per = (nw + 255) >> 8;
+    const int wb = min(t * per, nw), we = min(wb + per, nw);
+    int eq_before = 0;
+    if (ties) {   // rare: more keys equal the threshold than are needed; the lowest indices win, found by an ordered scan of the equality bitmap
+        int ce = 0;
+        for (int i = wb; i < we; ++i) ce += __popc(eqb[i]);
+        eq_before = tk_scan_incl(ce, wt1) - ce;
+    }
+    int cnt = 0;
+    for (int i = wb; i < we; ++i) {
+        unsigned q = eqb[i];
+        if (ties) {
+            const int rem = need - eq_before;
+            if (rem <= 0) q = 0;
+            else {
+                if (__popc(q) > rem) {
+                    unsigned keep = 0, qq = q;
+                    for (int sidx = 0; sidx < rem; ++sidx) { const unsigned low = qq & (0u - qq); keep |= low; qq ^= low; }
+                    q = keep;
+                }
+                eq_before += __popc(q);
+            }
+        }
+        const unsigned m = gtb[i] | q;
+        gtb[i] = m;
+        cnt += __popc(m);
+    }
+    const int incl = tk_scan_incl(cnt, wt0);   // wt0 was last used by the pass-3 scan, several barriers ago
+    int base = incl - cnt;
+    for (int i = wb; i < we; ++i) {
+        unsigned m = gtb[i];
+        while (m) {
+            sel[base++] = i * 32 + __builtin_ctz(m);
+            m &= m - 1u;
+        }
+    }
+    if (t == 255) *nsel = incl;
+    __syncthreads();
+    if (M77_STAMP) ST7(6);
+}
+
+// top-k entry point of the window and MTP kernels
+__device__ __forceinline__ void qsa_topk_sel(const float* scores, int nv, int top, int* sel, int* nsel, int* s_a, int* ish) {
+#if M77_TOPK
+    qsa_topk_fast(scores, nv, top, sel, nsel, s_a, ish);   // the engine refuses contexts above 135168 positions (nv <= kTkWords * 32)
+#else
+    qsa_topk_wg(scores, nv, top, sel, nsel, s_a, ish);
+#endif
+}
+
 // scores of 8 pooled blocks of token n per workgroup tile (one wave per block)
 __device__ __forceinline__ void qsa_score_tile(const PGlobalW* G, const PLayer& Ly, int n, int tile, int nv, float* qv) {
     for (int i = M76_T; i < 512; i += 256) qv[i] = G->IQn[(size_t)n * 512 + i];
@@ -1480,6 +1643,75 @@ __device__ __forceinline__ void qsa_score_loop(const PGlobalW* G, const PLayer& 
         for (int j = 0; j < 4; ++j) {
             const int b = b0 + j * nW;
             if (lane == 0 && b < nv) out[b] = sc[j];
+        }
+    }
+}
+
+// M7.7: the scores of all tokens of the window in ONE sweep over the pooled keys (the per-token loop above re-read the keys once per token): each key block is loaded once
+// and scored against every token's query (read from LDS). The per-token arithmetic is the same expression as qsa_score_loop's, so the scores are bit-identical.
+// Tokens with at most idx_top_blocks pooled blocks select all of them and are skipped. Eight blocks per iteration keep their pooled-key loads in flight together.
+#ifndef M77_SCORE
+#define M77_SCORE 0      // 1: one score sweep for all tokens (qsa_score_loop_multi); NOT default, see the M7.7 report
+#endif
+#ifndef M77_SB
+#define M77_SB 4         // blocks per wave and iteration
+#endif
+__device__ __forceinline__ void qsa_score_loop_multi(const PGlobalW* G, const PLayer& Ly, int ntok, int pos0, const float* qv) {
+    const int lane = M76_T & 31;
+    const int gw = blockIdx.x * 8 + (M76_T >> 5), nW = gridDim.x * 8;
+    const f16* pooled = reinterpret_cast<const f16*>(Ly.pooled);
+    const float wgt = 1.0f / sqrtf(128.0f);
+    int nvmax = 0;
+    for (int n = 0; n < ntok; ++n) {
+        const int nvn = (pos0 + n + 1) >> 2;
+        if (nvn > G->idx_top_blocks) nvmax = max(nvmax, nvn);
+    }
+    if (gw >= nvmax) return;
+    // the keys of one iteration are loaded as one 8-byte load per block, clamped to the last block (no branch: all loads of an iteration are in flight together), and the
+    // loads of the next iteration are issued before the scores of this one are computed
+    uint2 kr[M77_SB], kn[M77_SB];
+#pragma unroll
+    for (int j = 0; j < M77_SB; ++j) kn[j] = *reinterpret_cast<const uint2*>(pooled + (size_t)min(gw + j * nW, nvmax - 1) * 128 + lane * 4);
+#pragma unroll 1
+    for (int b0 = gw; b0 < nvmax; b0 += M77_SB * nW) {
+#pragma unroll
+        for (int j = 0; j < M77_SB; ++j) kr[j] = kn[j];
+#pragma unroll
+        for (int j = 0; j < M77_SB; ++j) kn[j] = *reinterpret_cast<const uint2*>(pooled + (size_t)min(b0 + (M77_SB + j) * nW, nvmax - 1) * 128 + lane * 4);
+        float k[M77_SB][4];
+#pragma unroll
+        for (int j = 0; j < M77_SB; ++j) {
+            k[j][0] = (float)__builtin_bit_cast(f16, (unsigned short)(kr[j].x & 0xffffu));
+            k[j][1] = (float)__builtin_bit_cast(f16, (unsigned short)(kr[j].x >> 16));
+            k[j][2] = (float)__builtin_bit_cast(f16, (unsigned short)(kr[j].y & 0xffffu));
+            k[j][3] = (float)__builtin_bit_cast(f16, (unsigned short)(kr[j].y >> 16));
+        }
+#pragma unroll 1
+        for (int n = 0; n < ntok; ++n) {
+            const int nvn = (pos0 + n + 1) >> 2;
+            if (nvn <= G->idx_top_blocks) continue;
+            float sc[M77_SB];
+#pragma unroll
+            for (int j = 0; j < M77_SB; ++j) sc[j] = 0.f;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const float4 q = *reinterpret_cast<const float4*>(qv + n * 512 + h * 128 + lane * 4);
+                float d[M77_SB];
+#pragma unroll
+                for (int j = 0; j < M77_SB; ++j) d[j] = q.x * k[j][0] + q.y * k[j][1] + q.z * k[j][2] + q.w * k[j][3];
+#pragma unroll
+                for (int m = 16; m > 0; m >>= 1)
+#pragma unroll
+                    for (int j = 0; j < M77_SB; ++j) d[j] += xs(d[j], m);
+#pragma unroll
+                for (int j = 0; j < M77_SB; ++j) sc[j] += fmaxf(d[j], 0.f) * wgt;
+            }
+            float* out = G->scores + (size_t)n * G->score_stride;
+#pragma unroll
+            for (int j = 0; j < M77_SB; ++j) {
+                const int b = b0 + j * nW;
+                if (lane == 0 && b < nvn) out[b] = sc[j];
+            }
         }
     }
 }

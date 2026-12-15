@@ -1631,6 +1631,7 @@ void Engine::Impl::make_window_scratch(maavo_pk::PGlobalW& g, DeviceBuffer& buf,
     want(qkvz_, W * 12288 * 4); want(ba_, W * 64 * 4); want(u_, W * 8192 * 4);
     want(xq_og, W * 2 * 4096); want(xm_og, W * 2 * 128 * 8);
     want(Qf_, W * 8192 * 4); want(Kp_, W * 512 * 4); want(Vp_, W * 512 * 4); want(Ik_, W * 128 * 4); want(Iq_, W * 512 * 4); want(Qn_, W * 4096 * 4); want(IQn_, W * 512 * 4);
+    if (opt.max_ctx / 4 > kQsaTopkMaxBlocks) throw std::runtime_error("unavailable: max_ctx " + std::to_string(opt.max_ctx) + " exceeds the " + std::to_string(4 * kQsaTopkMaxBlocks) + " positions the window kernel top-k bitmaps hold");
     const std::size_t score_stride = std::size_t(opt.max_ctx) / 4 + 16;
     float* scores_;
     want(sel_, W * kSelStride * 4); want(nsel_, W * 4); want(scores_, W * score_stride * 4);

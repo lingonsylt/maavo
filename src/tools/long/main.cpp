@@ -8,6 +8,8 @@
 //   --save-state FILE / --load-state FILE (depth mode, one --lens value): after the prefill of the first run the engine state (KV, GDN / conv states, positions, first token) is written to FILE;
 //                   with --load-state every run restores it instead of prefilling (M7.5; bit-exact, see --mode statecheck)
 //   --mode statecheck  prefill L tokens, save the state, decode 32 tokens and hash their logits; reset, load the state, decode again: the logits and tokens must be bit-identical
+//   --mode passes   M7.7: ms per window pass at fixed N (--ns 1,2,3,4) at depth --lens L, replaying the greedy continuation (all drafts "accepted"), with cache counters and, with --prof,
+//                   the per-phase profile; --fixk K (1..3) in depth mode runs fixed-k speculation and prints draft / verify ms per round
 //   --mode quick    M7.5: the quick benchmark in ONE engine process (scripts/bench/quick.sh): plain and adaptive-spec decode on short prompts, prefill, plain and spec decode at depth
 // Corpus: --text FILE (default bench/long/long_corpus.txt, multilingual text, specifications and technical reports).
 #include <algorithm>
@@ -41,8 +43,9 @@ double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock:
 struct Args {
     std::string model, mode = "depth", text = "bench/long/long_corpus.txt", cache_profile, mtp_file, mtp_list = "config/draft_vocab_corpus.i32";
     std::string save_state, load_state, qprompts = "bench/prompts/chat_1.txt,bench/prompts/code_1.txt,bench/prompts/math_1.txt", summary_file;
-    std::string lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script;
-    int n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, cache_thread = 1, qprefill = 16384, qdepth = 32768;
+    std::string ns = "1,2,3,4", lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script;
+    double halflife = 125.0;
+    int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, cache_thread = 1, qprefill = 16384, qdepth = 32768;
     bool spec = true, plain = true, mtp = true, prof = false;
 };
 
@@ -64,6 +67,10 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--summary-file") { if (!nx(a.summary_file)) return false; }
         else if (s == "--qprefill") { if (!ni(a.qprefill)) return false; }
         else if (s == "--qdepth") { if (!ni(a.qdepth)) return false; }
+        else if (s == "--cache-halflife") { std::string t; if (!nx(t)) return false; a.halflife = std::atof(t.c_str()); }
+        else if (s == "--ns") { if (!nx(a.ns)) return false; }
+        else if (s == "--fixk") { if (!ni(a.fixk)) return false; }
+        else if (s == "--warm") { if (!ni(a.warm)) return false; }
         else if (s == "--lens") { if (!nx(a.lens)) return false; }
         else if (s == "--out") { if (!nx(a.out)) return false; }
         else if (s == "--in1") { if (!nx(a.in1)) return false; }
@@ -135,6 +142,8 @@ void print_cache(engine::Engine& e, const char* label) {
     const double ttok = c.trunk_records / 40.0;
     std::printf("  cache [%s]: %d slots/layer, trunk hit %.3f%%, %.3f misses per token-evaluation, PCIe zero-copy %.1f KiB per pass\n", label, e.stats().cache_slots,
                 c.trunk_selections ? 100.0 * c.trunk_hits / c.trunk_selections : 0.0, ttok > 0 ? double(c.trunk_misses) / ttok : 0.0, c.passes ? c.zero_copy_bytes / 1024.0 / c.passes : 0.0);
+    std::printf("  cache [%s] policy: %llu passes, %llu refills (%llu evictions), %llu rejected, %llu dropped; distinct missing experts per pass %.2f, per token-evaluation %.3f\n", label, (unsigned long long)c.passes, (unsigned long long)c.refills,
+                (unsigned long long)c.evictions, (unsigned long long)c.rejected, (unsigned long long)c.dropped, c.passes ? double(c.union_misses) / c.passes : 0.0, ttok > 0 ? double(c.union_misses) / ttok : 0.0);
 }
 
 struct Ctx {
@@ -163,6 +172,7 @@ bool open_all(Ctx& c, int max_ctx, bool want_mtp, std::string& err) {
     eo.cache_reserve_mib = a.cache_reserve;
     eo.cache_thread = a.cache_thread != 0;
     eo.cache_profile = a.cache_profile;
+    eo.cache_halflife = a.halflife;
     eo.prefill_chunk = a.chunk;
     if (want_mtp) { eo.mtp = true; eo.mtp_vocab = 32768; eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file; }
     eo.kv_int8 = a.kv_int8;
@@ -249,8 +259,9 @@ int run_depth(Ctx& c) {
                 engine::GenHooks hk;
                 hk.on_token = [&](std::int32_t) { stamp.push_back(now_s()); return true; };
                 engine::SpecConfig sc;
-                sc.adaptive = true;
+                sc.adaptive = a.fixk == 0;
                 sc.kmax = 3;
+                if (a.fixk > 0) sc.k = a.fixk;
                 engine::SpecStats ss;
                 std::vector<std::int32_t> out;
                 const engine::GenOutcome o = engine::decode(e, prompt, am, gp, eog, mode == 1 ? &sc : nullptr, &ss, hk, &out);
@@ -263,6 +274,13 @@ int run_depth(Ctx& c) {
                 std::printf("  L=%d %s run %d: %s %.1f ms (%.1f tok/s), decode %.2f tok/s (%ld tokens in %.3f s; per 128 tokens: %s)%s", L, mode == 0 ? "plain" : "spec-adaptive", r + 1, a.load_state.empty() ? "prefill" : "state load", tp, L / (tp / 1000.0), tps,
                             o.n_generated, o.decode_s, win.c_str(), mode == 1 ? "" : "\n");
                 if (mode == 1) std::printf(", %.3f committed/round over %ld rounds, rounds by k: %ld/%ld/%ld\n", ss.rounds ? double(ss.committed) / ss.rounds : 0.0, ss.rounds, ss.rounds_k[1], ss.rounds_k[2], ss.rounds_k[3]);
+                if (mode == 1 && ss.rounds > 0) {   // M7.7: cost of a round split into the MTP draft and the verify window
+                    std::printf("    rounds: %ld, mean %.3f ms per round = draft %.3f + verify %.3f + rollback %.3f ms; verify by N:", ss.rounds, (ss.draft_ms + ss.verify_ms + ss.rollback_ms) / ss.rounds, ss.draft_ms / ss.rounds, ss.verify_ms / ss.rounds, ss.rollback_ms / ss.rounds);
+                    for (const auto& kv : ss.verify_by_n) std::printf(" N=%d %.3f ms (x%ld)", kv.first, kv.second.first / kv.second.second, kv.second.second);
+                    std::printf("; draft by (catch-up, k):");
+                    for (const auto& kv : ss.draft_by_shape) std::printf(" (%d,%d) %.3f ms (x%ld)", kv.first.first, kv.first.second, kv.second.first / kv.second.second, kv.second.second);
+                    std::printf("\n");
+                }
                 if (r + 1 == a.runs) print_cache(e, mode == 0 ? "plain decode" : "spec decode");
                 std::fflush(stdout);
             }
@@ -687,6 +705,112 @@ std::vector<std::int32_t> quick_prompt_ids(Ctx& c, const std::string& path, std:
     return c.tk->encode(text, true, false);
 }
 
+// ---- passes (M7.7) --------------------------------------------------------------------------------------------------------------------------------------
+// ms per window pass at fixed N at depth L. The continuation is generated once by plain greedy decoding (N=1) from the prefilled state; then, for every N, the state is restored and the
+// same tokens are replayed in windows of N (so every window is a fully accepted verify window with realistic routing). Timing is the host wall time of eval_window.
+int run_passes(Ctx& c) {
+    const Args& a = c.a;
+    const std::vector<int> lens = split_ints(a.lens), ns = split_ints(a.ns);
+    int maxlen = 0;
+    for (int l : lens) maxlen = std::max(maxlen, l);
+    std::string err;
+    if (!open_all(c, a.ctx > 0 ? a.ctx : maxlen + a.n + a.warm + 16, a.spec, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    engine::Engine& e = *c.eng;   // opened with the MTP draft engine: the same cache slots as the speculative runs
+    std::printf("passes: max_ctx %d, cache %d slots/layer at open, kv_int8 %d, prof %d\n", a.ctx > 0 ? a.ctx : maxlen + a.n + a.warm + 16, e.stats().cache_slots, a.kv_int8, a.prof ? 1 : 0);
+    e.reset();
+    e.prefill(c.corpus.data(), 512, nullptr);
+    for (int L : lens) {
+        std::vector<std::int32_t> prompt = build_prompt(c, L, 0, kQuestion, err);
+        if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        const std::string sf = a.save_state.empty() ? std::string() : a.save_state + "." + std::to_string(L);
+        std::int32_t am = -1;
+        bool loaded = false;
+        if (!sf.empty()) {
+            std::vector<std::int32_t> note;
+            std::string e2;
+            if (e.load_state(sf, note, e2) && !note.empty() && e.sequence() == prompt) { am = note[0]; loaded = true; }
+        }
+        if (!loaded) {
+            e.reset();
+            e.prefill(prompt.data(), L, &am);
+            if (!sf.empty()) { std::string e2; if (!e.save_state(sf, {am}, e2)) { std::fprintf(stderr, "save-state: %s\n", e2.c_str()); return 1; } }
+        }
+        const int total = a.warm + a.n;
+        std::vector<std::int32_t> seq;   // tokens fed to the model: seq[0] = the first generated token, seq[i + 1] = greedy successor of seq[i]
+        {
+            if (e.has_expert_cache()) e.cache_sync();
+            std::int32_t cur = am;
+            for (int i = 0; i < total + 8; ++i) {
+                seq.push_back(cur);
+                std::int32_t nx = -1;
+                e.eval_window(&cur, 1, e.n_past(), &nx, nullptr);
+                cur = nx;
+            }
+        }
+        std::printf("PASSES L=%d: replay of %zu tokens, slots/layer now %d\n", L, seq.size(), e.stats().cache_slots);
+        for (int N : ns) {
+            std::vector<double> run_means;
+            for (int r = 0; r < a.runs; ++r) {
+                std::vector<std::int32_t> note;
+                std::string e2;
+                if (!sf.empty()) { if (!e.load_state(sf, note, e2)) { std::fprintf(stderr, "load-state: %s\n", e2.c_str()); return 1; } }
+                else { e.reset(); e.prefill(prompt.data(), L, &am); }
+                if (e.has_expert_cache()) e.cache_sync();
+                std::vector<double> ms;
+                std::map<int, double> psum;
+                std::map<int, long> pcnt;
+                double span = 0, stamps[8] = {};
+                int measured = 0;
+                int fed = 0;
+                const int warm_passes = (a.warm + N - 1) / N;
+                for (int p = 0; fed + N <= total; ++p) {
+                    if (p == warm_passes && e.has_expert_cache()) { e.cache_sync(); e.cache_reset_stats(); }
+                    std::int32_t am4[4] = {};
+                    const double t0 = now_s();
+                    e.eval_window(seq.data() + fed, N, e.n_past(), am4, nullptr);
+                    const double dt = (now_s() - t0) * 1000.0;
+                    fed += N;
+                    if (p < warm_passes) continue;
+                    ms.push_back(dt);
+                    ++measured;
+                    if (a.prof) for (int q = 0; q < 8; ++q) stamps[q] += e.stats().stamp_us_last_eval[q];
+                    if (a.prof) for (const auto& pr : e.stats().phase_us_last_eval) { if (pr.first >= maavo_pk::W_MARK0) continue; psum[pr.first] += pr.second; pcnt[pr.first] += 1; span += pr.second; }
+                }
+                double mean = 0;
+                for (double x : ms) mean += x;
+                mean /= ms.empty() ? 1 : ms.size();
+                run_means.push_back(mean);
+                std::vector<double> sorted = ms;
+                std::sort(sorted.begin(), sorted.end());
+                std::printf("  L=%d N=%d run %d: %d passes, mean %.3f ms, median %.3f, p10 %.3f, p90 %.3f", L, N, r + 1, measured, mean, sorted.empty() ? 0.0 : sorted[sorted.size() / 2],
+                            sorted.empty() ? 0.0 : sorted[sorted.size() / 10], sorted.empty() ? 0.0 : sorted[sorted.size() * 9 / 10]);
+                if (e.has_expert_cache()) {
+                    e.cache_sync();
+                    const engine::ExpertCacheStats cs = e.cache_stats();
+                    const double ttok = cs.trunk_records / 40.0;
+                    std::printf(" | %d slots, %.3f misses per token-eval, zero-copy %.1f KiB/pass", e.stats().cache_slots, ttok > 0 ? double(cs.trunk_misses) / ttok : 0.0, cs.passes ? cs.zero_copy_bytes / 1024.0 / cs.passes : 0.0);
+                }
+                std::printf("\n");
+                if (a.prof && r + 1 == a.runs && measured > 0) {
+                    std::printf("  PROF L=%d N=%d: sum of phases %.1f us/pass (host mean %.1f us)\n", L, N, span / measured, mean * 1000.0);
+                    if (stamps[1] > 0 || stamps[7] > 0) {   // -DM37_STAMP=5 builds: WG 0 stamps in the top-k of the last QSA layer, us after the top-k entry
+                        std::printf("  STAMPS L=%d N=%d (us after the entry of the top-k phase, WG 0): top-k call %.2f | hist0 %.2f scan0 %.2f hist2 %.2f passes-done %.2f end %.2f | barrier released %.2f\n", L, N, stamps[1] / measured, stamps[2] / measured, stamps[3] / measured,
+                                    stamps[4] / measured, stamps[5] / measured, stamps[6] / measured, stamps[7] / measured);
+                    }
+                    std::vector<std::pair<double, int>> order;
+                    for (const auto& kv : psum) order.push_back({kv.second, kv.first});
+                    std::sort(order.rbegin(), order.rend());
+                    for (const auto& o : order) std::printf("    PH %-34s %9.1f us/pass  x%.2f  %.2f us each\n", maavo_pk::phase_name_w(o.second), o.first / measured, double(pcnt[o.second]) / measured, o.first / pcnt[o.second]);
+                }
+                std::fflush(stdout);
+            }
+            std::printf("PASS L=%d N=%d: median of run means %.3f ms/pass\n", L, N, med(run_means));
+            std::fflush(stdout);
+        }
+    }
+    return 0;
+}
+
 int run_quick(Ctx& c) {
     Args& a = c.a;
     const int Lp = a.qprefill, Ld = a.qdepth;
@@ -932,6 +1056,7 @@ int main(int argc, char** argv) {
     if (c.a.mode == "needle") return run_needle(c);
     if (c.a.mode == "kvstat") return run_kvstat(c);
     if (c.a.mode == "prof") return run_prof(c);
+    if (c.a.mode == "passes") return run_passes(c);
     if (c.a.mode == "dump") return run_dump(c);
     if (c.a.mode == "cmp") return run_cmp(c);
     if (c.a.mode == "prefix") return run_prefix(c);
