@@ -2424,7 +2424,7 @@ std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot, 
     if (mode < 0 || mode >= PB_COUNT) throw std::runtime_error("phase_bench: unknown mode");
     if (reps < 8 || reps > 100000) throw std::runtime_error("phase_bench: reps 8..100000");
     if (U < 8 || U > 8 * ntok || (ntok == 1 && U != 8)) throw std::runtime_error("phase_bench: union size U must be 8 for N = 1 and 8..8N otherwise");
-    if (I.mode == ExpertMode::Cache) throw std::runtime_error("phase_bench: resident experts only");
+    if (I.mode == ExpertMode::Cache && mode >= PB_GU) throw std::runtime_error("phase_bench: the MoE modes (GU, GQ, DN) need resident experts");   // M7.12: the dense modes (below PB_GU) touch no expert weights and run in cache mode
     if (!I.pbmod) {
         I.pbmod = std::make_unique<gpu::Module>("phase_bench");
         for (int k = 0; k < 4; ++k) { const std::string nm = "phase_bench_n" + std::to_string(k + 1); I.pbfn[k] = I.pbmod->function(nm.c_str()); }

@@ -1,0 +1,150 @@
+diff --git a/src/kernels/hip/decode_window.hip b/src/kernels/hip/decode_window.hip
+index da9c2fd..7974358 100644
+--- a/src/kernels/hip/decode_window.hip
++++ b/src/kernels/hip/decode_window.hip
+@@ -313,6 +313,39 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
+                 }
+             }
+ 
++            if constexpr (M712_PF != 0) {
++                // M7.12: workgroups without work in this phase warm L2 / the Infinity Cache with the weights of the phases that follow
++                if (!head) {
++                    const PHc& hcx = (kind == W_A0A || kind == W_A1A) ? Ly->hc_attn : Ly->hc_ffn;
++                    int nb = nwg;   // workgroups [0, nb) have work in this phase, the others are idle
++                    if (kind == W_A0A || kind == W_A0F) {
++                        constexpr int AP = NT <= 3 ? 4 : 2;
++                        nb = (M78_A0SPLIT && nwg >= 4 * ntok * AP) ? 4 * ntok * AP : 4 * ntok;
++                    } else if (kind == W_A1A || kind == W_A1F) {
++                        const int rp = job_rpt(hcx.down, kind_rpw<NT>(kind));
++                        nb = (hcx.down.rows + rp - 1) / rp;
++                    } else if (kind == W_G2) {
++                        nb = kNV;
++                    } else if (kind == W_R) {
++                        const int rp = job_rpt(Ly->router, kind_rpw<NT>(kind));
++                        nb = (Ly->router.rows + rp - 1) / rp;
++                    }
++                    const bool want = ((M712_PF & 1) && (kind == W_A0A || kind == W_A0F)) || ((M712_PF & 2) && (kind == W_A1A || kind == W_A1F)) || ((M712_PF & 12) && kind == W_G2) || ((M712_PF & 16) && kind == W_R);
++                    if (want && wg >= nb) {
++                        const unsigned long long tstart = wall_clock64() + (kind == W_G2 ? M712_START : 0), tend = tstart + (kind == W_G2 ? M712_BUDGET : M712_BUDGET2);
++                        if (kind == W_G2 && M712_START > 0) { while (wall_clock64() < tstart) __builtin_amdgcn_s_sleep(M712_SLEEP); }   // coarse sleep: every wall_clock64() is a scalar memory request that competes with the barrier polls of the busy workgroups
++                        const int ip = wg - nb, ni = nwg - nb;
++                        if ((M712_PF & 1) && (kind == W_A0A || kind == W_A0F)) pf712x(hcx.down, ip, ni, tend);
++                        if ((M712_PF & 2) && (kind == W_A1A || kind == W_A1F)) pf712x(hcx.up, ip, ni, tend);
++                        if (kind == W_G2) {
++                            if (M712_PF & 4) pf712x(Ly->ssm_out, ip, ni, tend);
++                            if (M712_PF & 8) { pf712x(Ly->hc_ffn.down, ip, ni, tend); pf712x(Ly->hc_ffn.up, ip, ni, tend); pf712x(Ly->router, ip, ni, tend); }
++                        }
++                        if ((M712_PF & 16) && kind == W_R) { pf712x(Ly->sh_gate, ip, ni, tend); pf712x(Ly->sh_up, ip, ni, tend); }
++                    }
++                }
++            }
++
+             if (kind == W_HEAD) {
+                 // workgroup candidate per token: max over the threads (lowest row on ties)
+ #pragma unroll
+diff --git a/src/kernels/hip/window_common.h b/src/kernels/hip/window_common.h
+index df91a13..d54a4be 100644
+--- a/src/kernels/hip/window_common.h
++++ b/src/kernels/hip/window_common.h
+@@ -846,6 +846,101 @@ __device__ __forceinline__ void prefetch_lin(const PLin& L, int part, int nparts
+     asm volatile("" : : "v"(acc));
+ }
+ 
++// ---------------------------------------------------------------------------------------------
++// M7.12: idle-workgroup prefetch of the weights of the phases that follow. Same idea as M3.6 (above) with three differences: the loads are plain (the M3.6 ones are
++// volatile, which the compiler turns into glc/dlc loads), they are issued in chunks, and every wave stops issuing when its time budget (M712_BUDGET ticks of
++// the 100 MHz wall clock, counted from the moment the workgroup found out it has no work) is used up, so that an idle workgroup never arrives at the barrier
++// late because of its touches. Immutable data only; results discarded through an asm sink; no effect on the numerics. M712_PF = 0 (default): nothing is compiled.
++#ifndef M712_PF
++#define M712_PF 0            // bit mask: 1 hc down (idle in A0), 2 hc up (idle in A1), 4 ssm_out (idle in the GDN step), 8 hc ffn down/up + router (idle in the GDN step, after ssm_out), 16 shared gate/up (idle in the router)
++#endif
++#ifndef M712_BUDGET
++#define M712_BUDGET 600      // ticks (10 ns each): per-wave time limit for issuing the touches of the GDN step phase
++#endif
++#ifndef M712_BUDGET2
++#define M712_BUDGET2 200     // ticks: the same for the short phases (A0, A1, router)
++#endif
++#ifndef M712_START
++#define M712_START 0         // ticks (GDN step phase only): the touches start this long after the workgroup found out it has no work (the GDN step loads its state first; the touches must not compete with those loads)
++#endif
++#ifndef M712_SLEEP
++#define M712_SLEEP 32        // s_sleep argument while waiting for M712_START (64 clocks per unit)
++#endif
++#ifndef M712_CHUNK
++#define M712_CHUNK 4         // touch loads per thread in flight per chunk
++#endif
++__device__ __forceinline__ void pf712(const PLin& L, int part, int nparts, unsigned long long tend) {
++    if (nparts <= 0) return;
++    const size_t lines = lin_bytes(L) / 128;
++    const char PK_AS* b = reinterpret_cast<const char PK_AS*>(L.w);
++    const size_t lo = lines * (size_t)part / (size_t)nparts, hi = lines * (size_t)(part + 1) / (size_t)nparts;
++    unsigned acc = 0;
++    for (size_t i = lo + M76_T; i < hi; i += 256 * M712_CHUNK) {
++        if (wall_clock64() >= tend) break;
++        unsigned a[M712_CHUNK];
++#pragma unroll
++        for (int c = 0; c < M712_CHUNK; ++c) {
++            const size_t j = i + (size_t)c * 256;
++            a[c] = j < hi ? *reinterpret_cast<const unsigned PK_AS*>(b + j * 128) : 0u;
++        }
++#pragma unroll
++        for (int c = 0; c < M712_CHUNK; ++c) acc += a[c];
++    }
++    asm volatile("" : : "v"(acc));
++}
++// Scalar-load variant (M712_SCALAR = 1): the touches are s_load_b32 instructions (scalar cache -> L2), so they do not use the vector memory pipeline of the
++// workgroup processor, which the busy workgroup that shares it needs (workgroup i and i + 30 are neighbours). One wave issues M712_SCH loads of consecutive
++// 128-byte lines per round; the waves of all idle workgroups walk the matrix in chunks of M712_SCH lines, round robin.
++#ifndef M712_SCALAR
++#define M712_SCALAR 0
++#endif
++#ifndef M712_HIT
++#define M712_HIT 0
++#endif
++#ifndef M712_SCH
++#define M712_SCH 8           // scalar touch loads per wave per round: 8 or 16
++#endif
++#ifndef M712_LINE
++#define M712_LINE 128        // bytes between the touches of a chunk
++#endif
++__device__ __forceinline__ void pf712s(const PLin& L, int gw, int tot, unsigned long long tend) {
++    if (tot <= 0) return;
++    const size_t lines = lin_bytes(L) / M712_LINE;
++    const char* b = reinterpret_cast<const char*>(L.w);
++    const size_t nch = lines / M712_SCH;   // full chunks only (a partial last chunk could read past the end of the tensor)
++    for (size_t k = (size_t)gw; k < nch; k += (size_t)tot) {
++        if (wall_clock64() >= tend) break;
++#if M712_HIT
++        const unsigned long long a = reinterpret_cast<unsigned long long>(b + (k & 63) * M712_SCH * M712_LINE);   // diagnostic: the same instruction traffic on 128 KB that stays in L2 (no DRAM traffic)
++#else
++        const unsigned long long a = reinterpret_cast<unsigned long long>(b + k * M712_SCH * M712_LINE);
++#endif
++        const unsigned lo = __builtin_amdgcn_readfirstlane((unsigned)a), hi = __builtin_amdgcn_readfirstlane((unsigned)(a >> 32));
++        const unsigned long long au = ((unsigned long long)hi << 32) | lo;
++        unsigned v0, v1, v2, v3, v4, v5, v6, v7;
++#if M712_SCH == 8
++        asm volatile("s_load_b32 %0, %8, 0x0\n\ts_load_b32 %1, %8, %9\n\ts_load_b32 %2, %8, %10\n\ts_load_b32 %3, %8, %11\n\t"
++                     "s_load_b32 %4, %8, %12\n\ts_load_b32 %5, %8, %13\n\ts_load_b32 %6, %8, %14\n\ts_load_b32 %7, %8, %15\n\ts_waitcnt lgkmcnt(0)"
++                     : "=&s"(v0), "=&s"(v1), "=&s"(v2), "=&s"(v3), "=&s"(v4), "=&s"(v5), "=&s"(v6), "=&s"(v7)
++                     : "s"(au), "i"(1 * M712_LINE), "i"(2 * M712_LINE), "i"(3 * M712_LINE), "i"(4 * M712_LINE), "i"(5 * M712_LINE), "i"(6 * M712_LINE), "i"(7 * M712_LINE) : "memory");
++#else
++        unsigned w0, w1, w2, w3, w4, w5, w6, w7;
++        asm volatile("s_load_b32 %0, %16, 0x0\n\ts_load_b32 %1, %16, %17\n\ts_load_b32 %2, %16, %18\n\ts_load_b32 %3, %16, %19\n\t"
++                     "s_load_b32 %4, %16, %20\n\ts_load_b32 %5, %16, %21\n\ts_load_b32 %6, %16, %22\n\ts_load_b32 %7, %16, %23\n\t"
++                     "s_load_b32 %8, %16, %24\n\ts_load_b32 %9, %16, %25\n\ts_load_b32 %10, %16, %26\n\ts_load_b32 %11, %16, %27\n\t"
++                     "s_load_b32 %12, %16, %28\n\ts_load_b32 %13, %16, %29\n\ts_load_b32 %14, %16, %30\n\ts_load_b32 %15, %16, %31\n\ts_waitcnt lgkmcnt(0)"
++                     : "=&s"(v0), "=&s"(v1), "=&s"(v2), "=&s"(v3), "=&s"(v4), "=&s"(v5), "=&s"(v6), "=&s"(v7), "=&s"(w0), "=&s"(w1), "=&s"(w2), "=&s"(w3), "=&s"(w4), "=&s"(w5), "=&s"(w6), "=&s"(w7)
++                     : "s"(au), "i"(1 * M712_LINE), "i"(2 * M712_LINE), "i"(3 * M712_LINE), "i"(4 * M712_LINE), "i"(5 * M712_LINE), "i"(6 * M712_LINE), "i"(7 * M712_LINE),
++                       "i"(8 * M712_LINE), "i"(9 * M712_LINE), "i"(10 * M712_LINE), "i"(11 * M712_LINE), "i"(12 * M712_LINE), "i"(13 * M712_LINE), "i"(14 * M712_LINE), "i"(15 * M712_LINE) : "memory");
++#endif
++    }
++}
++// one entry point for the kernel: `part` of `nparts` idle workgroups
++__device__ __forceinline__ void pf712x(const PLin& L, int part, int nparts, unsigned long long tend) {
++    if constexpr (M712_SCALAR) pf712s(L, part * 8 + __builtin_amdgcn_readfirstlane(M76_T >> 5), nparts * 8, tend);
++    else pf712(L, part, nparts, tend);
++}
++
+ // ---------------------------------------------------------------------------------------------
+ // M3.7: cross-phase first-tile touch. Before a workgroup arrives at the grid barrier it issues touch loads (one dword per 128-byte line, results unused)
+ // for the weights of its first tile of the NEXT phase, so the DRAM ramp of the next phase overlaps the barrier wait instead of starting after it. The
