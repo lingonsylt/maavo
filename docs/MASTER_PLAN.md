@@ -868,3 +868,4 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
 - **\[DECISION 2026-12-15\]** Decode per-phase micro-tuning is closed. M7.9, M7.10 and M7.12 kept nothing; M7.8 was the last gain.
   - The remaining decode levers are structural: splitting the monolith (register and LDS budget per phase class), a different WG/WGP mapping, or a new verify design.
   - First: M7.13, restore the production-vocab (32768) and n=1000 coverage of the sampled-speculation test in the `full` ctest tier (cut in M7.5), Haiku.
+- **2026-12-15:** M7.13 accepted (`docs/reports/task_m7.13_report.md`). The full ctest tier runs `specsmp` at production settings again: n=1000, vocab 32768 (360.9 s; worst z +2.15 / +1.80, negative control +17.58). Quick keeps 500 / 8192. The full chunk `gpu_(spec|cache|spec_sampling)` now takes 820.82 s.
