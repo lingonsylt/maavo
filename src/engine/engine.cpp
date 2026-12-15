@@ -2293,6 +2293,14 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
             for (int w = 0; w < pwgs; ++w)
                 for (int q = 0; q < 2; ++q)
                     st.wg_timeline_us[(static_cast<std::size_t>(b) * pwgs + w) * 2 + q] = double(tl[(static_cast<std::size_t>(b) * kProfWg + w) * 2 + q] - h_prof[0]) * 1000.0 / wall_khz;
+        const unsigned long long* s78 = h_prof + 2 * kProfPairs + std::size_t(kProfBar) * kProfWg * 2 + 8;
+        st.wg_stamp78_us.assign(static_cast<std::size_t>(nb) * pwgs * 4, -1.0);
+        for (unsigned b = 0; b < nb; ++b)
+            for (int w = 0; w < pwgs; ++w)
+                for (int q = 0; q < 4; ++q) {
+                    const unsigned long long v = s78[(static_cast<std::size_t>(b) * kProfWg + w) * 4 + q];
+                    if (v >= h_prof[0] && v - h_prof[0] < (1ull << 40)) st.wg_stamp78_us[(static_cast<std::size_t>(b) * pwgs + w) * 4 + q] = double(v - h_prof[0]) * 1000.0 / wall_khz;
+                }
     }
     st.ms_last_eval = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }

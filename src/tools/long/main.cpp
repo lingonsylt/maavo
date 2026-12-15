@@ -759,6 +759,8 @@ int run_passes(Ctx& c) {
                 std::vector<double> ms;
                 std::map<int, double> psum;
                 std::map<int, long> pcnt;
+                struct WgAgg { double work_mean = 0, work_max = 0, work_min = 0, work_med = 0, lag = 0, lat = 0, spread = 0, first_lag = 0, n = 0, cs[4] = {0, 0, 0, 0}, cn[4] = {0, 0, 0, 0}; };   // M7.8 census: per-workgroup timeline per phase kind
+                std::map<int, WgAgg> wgagg;
                 double span = 0, stamps[8] = {};
                 int measured = 0;
                 int fed = 0;
@@ -775,6 +777,46 @@ int run_passes(Ctx& c) {
                     ++measured;
                     if (a.prof) for (int q = 0; q < 8; ++q) stamps[q] += e.stats().stamp_us_last_eval[q];
                     if (a.prof) for (const auto& pr : e.stats().phase_us_last_eval) { if (pr.first >= maavo_pk::W_MARK0) continue; psum[pr.first] += pr.second; pcnt[pr.first] += 1; span += pr.second; }
+                    if (a.prof && !e.stats().wg_timeline_us.empty()) {
+                        const auto& st = e.stats();
+                        std::vector<int> kinds;
+                        for (const auto& pr : st.phase_us_last_eval) if (pr.first < maavo_pk::W_MARK0) kinds.push_back(pr.first);
+                        {   // the split-K attention has one barrier inside the phase: the timeline then has one more entry after every attention phase (shown as "mark0")
+                            const std::size_t nq5 = std::count(kinds.begin(), kinds.end(), (int)maavo_pk::W_Q5);
+                            if (st.barriers_last_eval == kinds.size() + nq5 && nq5 > 0) {
+                                std::vector<int> k2;
+                                for (int kd : kinds) { if (kd == maavo_pk::W_Q5) k2.push_back((int)maavo_pk::W_MARK0); k2.push_back(kd); }
+                                kinds.swap(k2);
+                            }
+                        }
+                        const int nw = st.wg_timeline_wgs;
+                        const std::size_t nb = std::min<std::size_t>(kinds.size(), st.wg_timeline_us.size() / (2 * nw));
+                        auto T = [&](std::size_t b, int w, int k) { return st.wg_timeline_us[(b * nw + w) * 2 + k]; };
+                        std::vector<double> prev_rel(nw, 0.0);
+                        for (std::size_t b = 0; b < nb; ++b) {
+                            double mean_end = 0, max_end = -1e30, min_end = 1e30, wmean = 0, wmax = 0, lat = 0, rmin = 1e30, rmax = -1e30;
+                            std::vector<double> wk;
+                            const std::vector<double> prev0 = prev_rel;
+                            if (T(b, 0, 1) > 1e12 || T(b, 0, 1) <= 0.0) continue;   // barrier without a stamp (the in-phase barrier of the split-K attention)
+                            for (int w = 0; w < nw; ++w) {
+                                const double en = T(b, w, 0), r = T(b, w, 1), st0 = prev_rel[w];
+                                wk.push_back(en - st0);
+                                mean_end += en / nw; max_end = std::max(max_end, en); min_end = std::min(min_end, en);
+                                wmean += (en - st0) / nw; wmax = std::max(wmax, en - st0);
+                                rmin = std::min(rmin, r); rmax = std::max(rmax, r);
+                            }
+                            for (int w = 0; w < nw; ++w) { lat += (T(b, w, 1) - max_end) / nw; prev_rel[w] = T(b, w, 1); }
+                            std::sort(wk.begin(), wk.end());
+                            WgAgg& g = wgagg[kinds[b]];
+                            if (st.wg_stamp78_us.size() >= (b + 1) * nw * 4) {   // M7.8 stamps of the critical (slowest) workgroup, relative to its phase start
+                                int cw = 0;
+                                for (int w = 0; w < nw; ++w) if (T(b, w, 0) - prev0[w] > T(b, cw, 0) - prev0[cw]) cw = w;
+                                for (int q = 0; q < 4; ++q) { const double v = st.wg_stamp78_us[(b * nw + cw) * 4 + q]; if (v >= 0) { g.cs[q] += v - prev0[cw]; g.cn[q] += 1; } }
+                            }
+                            g.work_min += wk.front(); g.work_med += wk[wk.size() / 2];
+                            g.work_mean += wmean; g.work_max += wmax; g.lag += max_end - mean_end; g.first_lag += max_end - min_end; g.lat += lat; g.spread += rmax - rmin; g.n += 1;
+                        }
+                    }
                 }
                 double mean = 0;
                 for (double x : ms) mean += x;
@@ -801,6 +843,28 @@ int run_passes(Ctx& c) {
                     for (const auto& kv : psum) order.push_back({kv.second, kv.first});
                     std::sort(order.rbegin(), order.rend());
                     for (const auto& o : order) std::printf("    PH %-34s %9.1f us/pass  x%.2f  %.2f us each\n", maavo_pk::phase_name_w(o.second), o.first / measured, double(pcnt[o.second]) / measured, o.first / pcnt[o.second]);
+                    if (!wgagg.empty()) {   // M7.8 census: per phase kind, mean per occurrence (us): work of a WG between two barriers (mean / slowest), last arrival - mean arrival, last - first arrival, release seen - last arrival, release spread
+                        std::printf("  WGC L=%d N=%d: per-workgroup timeline per occurrence (us): work mean / work max / lag (last-mean arrival) / skew (last-first arrival) / barrier (release - last arrival) / spread; count per pass; fixed = skew-free barrier+lag per pass\n", L, N);
+                        double tb = 0, tl = 0;
+                        bool st78 = false;
+                        for (const auto& kv : wgagg) for (int q = 0; q < 4; ++q) if (kv.second.cn[q] > 0) st78 = true;
+                        for (const auto& kv : wgagg) {
+                            const WgAgg& g = kv.second;
+                            std::printf("    WGC %-34s work min %6.2f med %6.2f mean %6.2f max %6.2f  lag %6.2f  skew %6.2f  barrier %5.2f  spread %5.2f  x%.2f  barrier+lag per pass %7.1f us\n", maavo_pk::phase_name_w(kv.first), g.work_min / g.n, g.work_med / g.n, g.work_mean / g.n, g.work_max / g.n, g.lag / g.n, g.first_lag / g.n,
+                                        g.lat / g.n, g.spread / g.n, g.n / measured, (g.lat + g.lag) / measured);
+                            tb += g.lat / measured; tl += g.lag / measured;
+                        }
+                        if (st78) {
+                            std::printf("  WG78 L=%d N=%d: critical (slowest) workgroup per phase kind, mean us after the phase start (previous release): slot0 end of the phase-specific code / run_jobs entry, slot1 job plan done, slot2 activations staged, slot3 MoE union built; n = occurrences stamped\n", L, N);
+                            for (const auto& kv : wgagg) {
+                                const WgAgg& g = kv.second;
+                                std::printf("    WG78 %-34s work max %7.2f |", maavo_pk::phase_name_w(kv.first), g.work_max / g.n);
+                                for (int q = 0; q < 4; ++q) { if (g.cn[q] > 0) std::printf(" slot%d %6.2f (n %.0f)", q, g.cs[q] / g.cn[q], g.cn[q]); else std::printf(" slot%d    -   ", q); }
+                                std::printf("\n");
+                            }
+                        }
+                        std::printf("    WGC total: barrier latency %.1f us/pass, arrival lag %.1f us/pass\n", tb, tl);
+                    }
                 }
                 std::fflush(stdout);
             }

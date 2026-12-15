@@ -17,6 +17,9 @@
 //    top-k path (more than 512 pooled blocks) is not implemented here (the host refuses such contexts).
 //  * Head: candidate / argmax per token, optional logits for every token.
 #include "window_common.h"
+#ifndef M78_UNION
+#define M78_UNION 3   // default 3; bit mask, 1: GQ, 2: DN: the combine-quantize (GQ) and down (DN) phases reuse the expert union of the gate/up phase kept in LDS instead of rebuilding it
+#endif
 
 // ---------------------------------------------------------------------------------------------
 // SPLITK = false (M7.6): the variant without the split-K attention code. The host launches it only when every token of the window has fewer than
@@ -36,6 +39,9 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     if (M36_HEAD_CHUNK > 0 && wg == 0 && t == 0) __hip_atomic_store(&G->ctl->head_next, 0u, __ATOMIC_RELAXED, AGENT);   // read by the head phase, hundreds of barriers later
     unsigned long long* prof = tk.prof ? G->prof : nullptr;
+#if M78_STAMP
+    if (t == 0) s_p78 = prof ? G->prof + 2 * kProfPairs + (size_t)kProfBar * kProfWg * 2 + 8 : nullptr;
+#endif
     if (t == 0) s_stp = ((M37_STAMP || M77_STAMP) && prof && wg == 0) ? G->prof + 2 * kProfPairs + (size_t)kProfBar * kProfWg * 2 : nullptr;
     int nprof = 0;
     if (prof && wg == 0 && t == 0) { prof[0] = wall_clock64(); prof[1] = 0xFFFF; nprof = 1; }
@@ -63,6 +69,9 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
 
 #if M76_TID & 8
             t = M76_T; w = t >> 5; lane = t & 31;   // M7.6: re-derived per phase (opaque), not one value live across the whole kernel
+#endif
+#if M78_STAMP
+            if (t == 0) s_b78 = S.barriers;
 #endif
             PfPlan pfp{nullptr, 0};
             if constexpr (M37_PFNEXT != 0) {
@@ -94,7 +103,15 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
             case W_A0A: case W_A0F: case W_A0H: {
                 const int hidx = kind == W_A0A ? 0 : kind == W_A0F ? 1 : 2;
                 const PHc& hc = head ? G->head_hc : (hidx == 0 ? Ly->hc_attn : Ly->hc_ffn);
-                if (wg < 4 * ntok) a0_unit(G, hc, hidx, pend, cur, wg >> 2, wg & 3);
+                constexpr int AP = NT <= 3 ? 4 : 2;   // M78_A0SPLIT: parts per unit
+                if (M78_A0SPLIT && nwg >= 4 * ntok * AP) {
+                    if (wg < 4 * ntok * AP) {
+                        const int u = wg / AP;
+                        a0_unit_split<8 / AP>(G, hc, hidx, pend, cur, u >> 2, u & 3, wg % AP);
+                    }
+                } else if (wg < 4 * ntok) {
+                    a0_unit(G, hc, hidx, pend, cur, wg >> 2, wg & 3);
+                }
                 cur ^= 1;
                 pend = 0;
                 break;
@@ -221,7 +238,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
             case W_GQ: {
                 // two-term quantization of the expert hidden vectors (U x ntok x 16 blocks) and of the shared-expert hidden vectors
                 // (ntok x 16 blocks), one 32-element block per wave
-                build_union(G, ntok);
+                if (!(M78_UNION & 1)) build_union(G, ntok);   // M78_UNION bit 0: s_U / s_umap / s_umask are still those built by this layer's gate/up phase (LDS persists, nothing writes them in between)
                 const int U = s_U;
                 const int nexp = U * ntok * 16, total = nexp + ntok * 16;
                 for (int bidx = wg * 8 + w; bidx < total; bidx += nwg * 8) {
@@ -243,7 +260,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
             }
             case W_DN: {
                 if (M37_STAMP == 2) ST(0);
-                build_union(G, ntok);
+                if (!(M78_UNION & 2)) build_union(G, ntok);   // M78_UNION bit 1
                 const int U = s_U;
                 if (M37_STAMP == 2) ST(1);
                 float* pr = reinterpret_cast<float*>(s_act);
@@ -270,6 +287,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
             default: break;
             }
 
+            ST78(0);
             run_jobs<NT>(G, Ly, kind, ntok, pos0, wg0, nw, tk.want_logits, bv, bi);
 
             if constexpr (M36_PREFETCH != 0) {

@@ -256,6 +256,20 @@ __shared__ __attribute__((aligned(16))) char s_x[kXStage];
 __shared__ float s_cv[kWMax * 8];
 __shared__ int s_ci[kWMax * 8];
 
+#ifndef M78_A0SPLIT
+#define M78_A0SPLIT 1   // 1 (default): the A0 phase of the window kernel quantizes in parts over several workgroups per (token, stream) (a0_unit_split: 4 parts for N <= 3, 2 parts for N = 4); 0: one workgroup per unit (a0_unit)
+#endif
+#ifndef M78_STAMP
+#define M78_STAMP 0   // M7.8 diagnostic: per (barrier, workgroup) in-phase stamps, 0 = after the phase-specific code (MoE: end of the phase), 1 = job plan done (before the job), 2 = activations staged (end of stage_x), 3 = MoE union built; a0 / a2 phases use 1..3 inside
+#endif
+#if M78_STAMP
+__shared__ unsigned long long* s_p78;
+__shared__ unsigned s_b78;
+#define ST78(i) do { if (s_p78 && M76_T == 0) s_p78[((size_t)s_b78 * kProfWg + blockIdx.x) * 4 + (i)] = wall_clock64(); } while (0)
+#else
+#define ST78(i) do { } while (0)
+#endif
+
 // ---------------------------------------------------------------------------------------------
 // M3.7: weight touch ("flood") prefetch. A gemv tile loop keeps one unit of weights in flight per wave (a register ring deeper than that spills in this
 // 256-VGPR kernel), so a phase streams about one unit per memory latency. The workgroup knows its whole tile list, so before the loop (or a few tiles ahead
@@ -383,6 +397,7 @@ __device__ __forceinline__ void stage_x(const int8_t* xq, const XMeta* xm, int c
     for (size_t i = (size_t)M76_T * 16; i < qb; i += 256 * 16) *reinterpret_cast<u32x4a*>(s_x + i) = ldx16(reinterpret_cast<const char*>(xq) + i);
     for (size_t i = (size_t)M76_T * 8; i < mb; i += 256 * 8) *reinterpret_cast<u32x2a*>(s_x + moff + i) = ldx8(reinterpret_cast<const char*>(xm) + i);
     __syncthreads();
+    ST78(2);
 }
 
 template <class P> constexpr int kChOf = 2;          // block iterations per prefetch chunk (registers: raw weights of 2 chunks)
@@ -781,6 +796,7 @@ __device__ __forceinline__ void run_jobs_t(const PGlobalW* G, const PLayer* Ly, 
             JobW jb = get_job(G, Ly, kind, q, pos0, want_logits);
             jb.trows = bal_rows<NT, RPW>(kind, *jb.L, nw);
             const int first = tile - cum[q], end = cum[q + 1] - cum[q];
+            ST78(1);
             job_tiles<NT, RPW>(jb, ntok, pos0, bv, bi, first, end, nw);
             const int n = (end - first + nw - 1) / nw;   // tiles done: next global tile
             tile += n * nw;
@@ -938,8 +954,10 @@ __device__ __forceinline__ void a0_unit(const PGlobalW* G, const PHc& hc, int hi
     float a = 0.f;
 #pragma unroll
     for (int m = 0; m < 8; ++m) a = __builtin_fmaf(hn[m], hn[m], a);   // explicit: the per-op rmsnorm_rows contracts s += x*x
+    if (M78_STAMP) { asm volatile("" : : "v"(a) : "memory"); ST78(1); }
     a = block_sum(a, s_red);
     const float sc = 1.0f / sqrtf(a / (float)kE + G->rms_eps);
+    if (M78_STAMP) { asm volatile("" : : "v"(sc) : "memory"); ST78(2); }
     if (t == 0) G->scl[(hidx * kWMax + n) * 4 + s] = sc;
     float* Hn = G->Hb + ((size_t)(cur ^ 1) * kWMax + n) * kHD;
     float xn[8];
@@ -950,10 +968,50 @@ __device__ __forceinline__ void a0_unit(const PGlobalW* G, const PHc& hc, int hi
         xn[m] = hn[m] * sc * hc.norm[s * kE + t + 256 * m];
     }
     quant_wave_n<8>(xn, qq);
+    if (M78_STAMP) { asm volatile("" : : "v"((int)qq[7].q0) : "memory"); ST78(3); }
     int8_t* xq = G->xq_h + (size_t)n * 2 * kHD;
     XMeta* xm = reinterpret_cast<XMeta*>(G->xm_h) + (size_t)n * 2 * (kHD / 32);
 #pragma unroll
     for (int m = 0; m < 8; ++m) put_q(xq, xm, kHD, s * kE + t + 256 * m, s * 64 + m * 8 + w, qq[m]);
+}
+
+// M7.8: A0 with the quantization split over P = 8 / NB workgroups per (token, stream). Every workgroup of a unit loads the stream and computes the same sum of squares
+// (same code, same order, so the same scale), but quantizes and stores only the NB blocks per wave m = part * NB .. part * NB + NB - 1 of the 8 that one thread holds
+// (blocks m * 8 + w of the stream). The quantizer is ~1400 dependent VALU / cross-lane instructions for 8 blocks (about 3.5 us for the workgroup, measured), so a part with
+// NB = 2 takes about a quarter of that. Every element of Hn / xq / xm is written by exactly one workgroup, the values are those of a0_unit.
+template <int NB>
+__device__ __forceinline__ void a0_unit_split(const PGlobalW* G, const PHc& hc, int hidx, int pend, int cur, int n, int s, int part) {
+    const int t = M76_T, w = (t >> 5);
+    const float* Hsrc = G->Hb + ((size_t)cur * kWMax + n) * kHD;
+    float hn[8];
+    load_stream(G, pend, n, Hsrc, s, hn);
+    float nv[NB];
+#pragma unroll
+    for (int j = 0; j < NB; ++j) nv[j] = hc.norm[s * kE + t + 256 * (part * NB + j)];
+    float a = 0.f;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) a = __builtin_fmaf(hn[m], hn[m], a);   // explicit: the per-op rmsnorm_rows contracts s += x*x
+    a = block_sum(a, s_red);
+    const float sc = 1.0f / sqrtf(a / (float)kE + G->rms_eps);
+    if (t == 0 && part == 0) G->scl[(hidx * kWMax + n) * 4 + s] = sc;
+    float* Hn = G->Hb + ((size_t)(cur ^ 1) * kWMax + n) * kHD;
+    float xn[NB];
+    QW qq[NB];
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m / NB == part) {   // part is uniform: exactly one branch per m is taken, the array indices are compile-time
+            Hn[s * kE + t + 256 * m] = hn[m];
+            xn[m % NB] = hn[m] * sc * nv[m % NB];
+        }
+    }
+    quant_wave_n<NB>(xn, qq);
+    int8_t* xq = G->xq_h + (size_t)n * 2 * kHD;
+    XMeta* xm = reinterpret_cast<XMeta*>(G->xm_h) + (size_t)n * 2 * (kHD / 32);
+#pragma unroll
+    for (int j = 0; j < NB; ++j) {
+        const int m = part * NB + j;
+        put_q(xq, xm, kHD, s * kE + t + 256 * m, s * 64 + m * 8 + w, qq[j]);
+    }
 }
 
 // A2 up projection: virtual rows r = s * 32 + i of one 32-channel tile -> matrix row s * 2048 + i0 + i
@@ -992,6 +1050,7 @@ __device__ __forceinline__ void a2_phase(const PGlobalW* G, const PHc& hc, int h
     }
     __syncthreads();
     A2STAMP(1);
+    ST78(1);
     for (int tile = wg; tile < 64; tile += nwg) {
         const int i0 = tile * 32;
         if (hc.up.type == 0) up_tile<PolQ8_0, NT, 8>(hc.up, i0, lq, lm, ntok, gl);
@@ -1000,6 +1059,7 @@ __device__ __forceinline__ void a2_phase(const PGlobalW* G, const PHc& hc, int h
         else up_tile<PolQ6_K, NT, 2>(hc.up, i0, lq, lm, ntok, gl);
         __syncthreads();
         A2STAMP(2);
+        ST78(2);
         for (int n = w; n < ntok; n += 8) {   // one wave per token
             const float* Hn = G->Hb + ((size_t)cur * kWMax + n) * kHD;
             const int i = i0 + lane;
@@ -1016,6 +1076,7 @@ __device__ __forceinline__ void a2_phase(const PGlobalW* G, const PHc& hc, int h
         }
         __syncthreads();
         A2STAMP(3);
+        ST78(3);
     }
 #undef A2STAMP
 }
@@ -2459,6 +2520,7 @@ __device__ __forceinline__ void build_union(const PGlobalW* G, int ntok, const P
         if (Ly) s_eptr[M76_TM] = ld_expert(G, Ly, s_uid[M76_TM]);
     }
     __syncthreads();
+    ST78(3);
 }
 
 struct GuTF {

@@ -85,6 +85,8 @@ struct EngineStats {
     int persistent_occupancy = 0;       // workgroups per WGP the compiler allows (queried)
     std::vector<double> wg_timeline_us;       // [barrier][wg][2]: end of the workgroup's own work / barrier released, us since kernel start (--prof)
     int wg_timeline_wgs = 0;
+    std::vector<double> wg_stamp78_us;        // M7.8 (-DM78_STAMP=1 builds, --prof): [barrier][wg][4] in-phase stamps, us since kernel start, negative = not written
+
     double stamp_us_last_eval[8] = {};   // M3.6: in-kernel stamps of WG 0 (microseconds after stamp 0), written by the last GDN layer (--prof only; 0 = unused)
     std::vector<std::pair<int, double>> phase_us_last_eval;   // (phase kind, microseconds until its barrier completed)
     // MTP draft (last mtp_draft call): host wall time (launch to result), kernel barriers, steps run, per-phase times of WG 0 (--prof)

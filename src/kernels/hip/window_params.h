@@ -21,7 +21,8 @@ constexpr int kMaxU = 8 * kWMax;          // distinct experts of a window layer
 constexpr int kProfPairs = 8192;          // WG 0 marks: [2][kProfPairs] u64
 constexpr int kProfBar = 1024;            // per-workgroup timeline capacity (barriers)
 constexpr int kProfWg = 128;
-constexpr int kProfWords = 2 * kProfPairs + kProfBar * kProfWg * 2 + 8;
+constexpr int kProf78 = kProfBar * kProfWg * 4;   // M7.8 (-DM78_STAMP=1): 4 stamps per (barrier, workgroup), after the 8 words of the single stamps
+constexpr int kProfWords = 2 * kProfPairs + kProfBar * kProfWg * 2 + 8 + kProf78;
 constexpr int kAttnMaxUnits = 256;        // M7.3: split-K attention units per pass (<= 2 x kWMax x chunks per token) and the partial buffer PGlobalW::apart
 constexpr int kAttnMlFloats = kAttnMaxUnits * 16;
 constexpr int kAttnPartFloats = kAttnMlFloats + kAttnMaxUnits * 2048;
