@@ -784,7 +784,7 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     - 4K: plain 98.49 / 95.90, spec 118.16 / 117.78;
     - 32K: plain 94.68 / 94.61, spec 113.90 / 117.15 (run1: 84.0 / 83.1 and 105.9 / 107.8).
   - **Result:** depth decode improved about 10 tok/s plain at 32K. The 120 spec target at 32K is still not met (best: F16 117.15). Short spec is −2.7%, M7.3 open item 5.
-- **2026-12-14:** M7.5 done and accepted (`docs/reports/task_m7.5_report.md`, commit 5de51cd).
+- **2026-12-14:** M7.5 done and accepted (`docs/reports/task_m7.5_report.md`, commit c5a5ebc).
   - **Engine open:** 90–108 s → 16–31 s. `hipHostMalloc` of the pinned store was the cost; fixed by pinning first and dropping competing page-cache pages.
   - **Tests:** pooled test engines. Full ctest 817 s (was 21–29 min); `ctest -L quick` 112.7 s.
   - **Quick bench:** `scripts/bench/quick.sh` takes about 2 min. Its 32K spec number is noisy (102.3 vs 115.7 in two runs).
@@ -796,7 +796,7 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     - (a) Host-selected N≥2 variants without split-K code when every token in the window is below M73_THR, which recovers the −2.7% short spec.
     - (b) Attribute and cut the 218–249 spills of n2/n3, present since before M7.3: live state across the layer loop, per-phase register peaks.
     - Measured with quick.sh, exact.
-- **2026-12-14:** M7.6 accepted, part (a) only (commit 4174efb).
+- **2026-12-14:** M7.6 accepted, part (a) only (commit f54e94a).
   - **Headless run3** (build_m76, `bench/results/headless/run3/`, swap peak 4.5 GB):
     - ctx 4096: plain 102.22, spec 134.19 (2.302 tokens/round), all 12 exact;
     - ctx 131344: plain 102.41, spec 131.60;
@@ -812,7 +812,7 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     - GDN input GEMM 652 ms.
 
     Levers: MoE grouped-GEMM efficiency, K/V block reuse in QSA prefill attention (tile by selected block, flash-style), revert or retune pf_hc_norm. Gate: the KL parity gate on the batched path.
-- **2026-12-14/15:** M6.3 accepted (`docs/reports/task_m6.3_report.md`, commit 794c1a3). The default prefill chunk is now 4096 (commit 6f7395e); its 904 MiB scratch is lent from the expert cache only during prefill(), so decode keeps every slot.
+- **2026-12-14/15:** M6.3 accepted (`docs/reports/task_m6.3_report.md`, commit 45f0437). The default prefill chunk is now 4096 (commit 773553d); its 904 MiB scratch is lent from the expert cache only during prefill(), so decode keeps every slot.
   - **Changes:** MoE grouped GEMM with 128-row tiles, SwiGLU in the epilogue and F16 down output in MALL-sized column passes; GDN scan bank-conflict fix; paired-token QSA prefill attention over the union of selected blocks; combine fused with the next RMS norm.
   - **Prefix cache:** the paired attention makes a run that starts at an odd position round differently. Odd-ending runs evaluate their last token alone and checkpoint one token earlier, and "continue" resumes only from an even position (otherwise the nearest checkpoint is replayed). Open: a cheaper odd-continue path (single-token lead-in) if chat TTFT shows the replay cost.
   - **Headless run4** (build_m63, chunk 4096, `bench/results/headless/run4/`), against run3:
@@ -822,3 +822,8 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     - depth 32K, auto / F16: plain 93.33 / 94.21 (94.34 / 94.04), spec 110.82 / 113.11 (111.84 / 116.92). The spec differences follow committed tokens per round (1.747 vs 1.962, 2.179 vs 2.297): the paired prefill changes the last bits of the context, so the depth prompt's continuation and its acceptance change. Not a kernel regression.
   - **Status vs targets:** plain ≥100 met; prefill ≥3,100 met; spec short 135 vs ≥180 not met; spec at 32K 113 vs ≥120 not met; attention 0.42 ms vs 0.3 not met (M7.3: attention per layer is about 31 µs even at 128 cells, so it is fixed cost, not cell count).
   - **\[DECISION\]** Next: M7.7, the depth cost of a spec round. At the depth prompt a round costs 18.33 ms at 4K and 19.27 ms at 32K (F16, run4: 2.143 and 2.179 committed per round). Attribute the difference across the indexer score and top-k, attention, expert-cache misses (0.031 vs 1.216 per token-evaluation, 189 vs 182 slots) and anything else, then cut the largest items. Measured in ms per pass at fixed k, not in tok/s, because acceptance varies between builds. Short-prompt spec (135 vs 180) stays open; verify flattening is still shelved for lack of a new idea.
+- **2026-12-15:** M7.7 done, target not met (`docs/reports/task_m7.7_report.md`, commit 4373edd).
+  - **Attribution, F16, 4K → 32K:** +0.23 to +0.32 ms per pass. Top-k +190 to +210 µs; indexer scores +57 µs (N=1) to +179 µs (N=4); attention 0 to +16 µs; about 3.1 distinct expert misses per pass at 32K vs 0.03 at 4K (about 0.2 ms). Losing slots (178 vs 188) costs nothing measurable.
+  - **Kernel changes:** a compact top-k (`M77_TOPK`) and a one-sweep score loop (`M77_SCORE`) cut their phases (top-k about 290 → 180 µs per pass) but the saving reappears in the MoE phases; pass time N=1 worse, N=4 0.6 ms better. Both default off and are not yet checked for bit-identity. The engine now refuses max_ctx above 135168 (the bitmap capacity; supported maximum 131344).
+  - **Final build:** depth 4K / 32K plain 97.95 / 94.21, spec 117.73 / 113.31. The depth prompt reaches only about 118 even at 4K, so the 32K spec target is the same problem as short spec: the verify pass costs too much.
+  - **\[DECISION\]** Next: M7.8, per-phase fixed costs off the critical path. M3.7 measured per-phase fixed costs inside the MoE phase of about 1.4 µs union/dispatch, 1.6 µs IQ table init and 0.5 µs `stage_x`, plus barrier skew and the DRAM ramp, across about 577 phases per pass; the N=1 pass is 9.75 ms against a 4.4 ms bytes roofline. Census them on the current IQ4_XS kernel, then hoist what can be hoisted (tables once per kernel, union once per layer, precomputed dispatch). Bit-exact; keep only changes worth ≥0.3 ms per pass at N=1 or N=3.
