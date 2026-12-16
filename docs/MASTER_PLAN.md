@@ -952,3 +952,10 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     `MAAVO_PF_M64=0` restores M6.3.
   - **Correctness:** KL 0.011790 / 97.5818% (M6.3: 0.012322 / 97.5769%). Needles 6/6 at 32K and 64K. Prefix replay identical. Full ctest 18/18. The validation run used the merged tree with M9.3 through `ctest -L quick` (7/7), gpu_prefill and gpu_backend: all pass.
   - **Ceiling:** at 16K the phases sum to 4,651 ms against a hardware floor of 1,619 ms, so prefill runs at about 35% of what the GPU allows. Remaining gaps: QSA attention tiling, chunked GDN in place of the per-token scan, hc down, and GEMM main-loop latency. **\[DECISION\]** M6.5 continues prefill on these gaps after the next usage reset.
+- **2026-12-16 10:30: M7.16 done, nothing kept** (`docs/reports/task_m7.16_report.md`, `task_m7.16_attempt.patch`). All three steps are bit-exact (identical hashes, spec exact), but every batch ran at load above 3 (3.72–7.77), so none is valid under the rule. The signs held in every round. Paired ms per pass at 4K:
+  - **D1, conv epilogue in registers:** +0.089 at N=1 (CI entirely slow), −0.107 / −0.301 / −0.226 at N=2/3/4.
+  - **D4a, router + top-8 merge:** +0.329 at N=2, +0.813 at N=3. Every WG running the top-8 serially per token costs more than the barrier it removes; this is an estimate, not measured.
+  - **D4b, GQ folded into gate/up:** slower at every N (+0.34 to +2.04).
+  - **\[DECISION\]**
+    - D1 is enabled only in the N≥2 kernel variants (the spec windows), which leaves N=1 unchanged. It goes into M7.17, whose per-class kernels are N≥2-only anyway, with a valid-load A/B.
+    - D4a and D4b are rejected in this form.

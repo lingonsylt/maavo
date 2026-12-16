@@ -1,0 +1,407 @@
+diff --git a/src/engine/engine.cpp b/src/engine/engine.cpp
+index be41626..7400e52 100644
+--- a/src/engine/engine.cpp
++++ b/src/engine/engine.cpp
+@@ -2424,7 +2424,20 @@ std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot,
+     if (mode < 0 || mode >= PB_COUNT) throw std::runtime_error("phase_bench: unknown mode");
+     if (reps < 8 || reps > 100000) throw std::runtime_error("phase_bench: reps 8..100000");
+     if (U < 8 || U > 8 * ntok || (ntok == 1 && U != 8)) throw std::runtime_error("phase_bench: union size U must be 8 for N = 1 and 8..8N otherwise");
+-    if (I.mode == ExpertMode::Cache && mode >= PB_GU) throw std::runtime_error("phase_bench: the MoE modes (GU, GQ, DN) need resident experts");   // M7.12: the dense modes (below PB_GU) touch no expert weights and run in cache mode
++    // M7.12: the dense modes (below PB_GU) touch no expert weights and run in cache mode. M7.14: the MoE modes run in cache mode too: the ring positions of the
++    // expert ids are mapped to experts resident in the slot arena of each layer (the policy view at launch; run with the cache thread off so it stays valid)
++    const bool moe_mode = mode >= PB_GU && mode <= PB_GU_GROUPED;
++    std::vector<unsigned char> rmap;
++    if (I.mode == ExpertMode::Cache && moe_mode) {
++        const int nl = static_cast<int>(I.cfg.n_layer);
++        rmap.assign(std::size_t(nl) * 256, 0);
++        for (int il = 0; il < nl; ++il) {
++            std::vector<int> res;
++            for (int e = 0; e < 256; ++e) if (I.cache->resident(il, e)) res.push_back(e);
++            if ((int)res.size() < 8 * ntok + 8) throw std::runtime_error("phase_bench: layer " + std::to_string(il) + " has only " + std::to_string(res.size()) + " resident experts");
++            for (int p = 0; p < 256; ++p) rmap[std::size_t(il) * 256 + p] = static_cast<unsigned char>(res[p % res.size()]);
++        }
++    }
+     if (!I.pbmod) {
+         I.pbmod = std::make_unique<gpu::Module>("phase_bench");
+         for (int k = 0; k < 4; ++k) { const std::string nm = "phase_bench_n" + std::to_string(k + 1); I.pbfn[k] = I.pbmod->function(nm.c_str()); }
+@@ -2441,6 +2454,7 @@ std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot,
+     for (int l = 0; l < ntok * 8; ++l) {
+         const int n = l >> 3, k = l & 7;
+         ids[l] = ((ntok > 1 ? (n * (U - 8)) / (ntok - 1) : 0) + k) & 255;
++        if (!rmap.empty()) ids[l] = rmap[ids[l]];   // layer 0 is the layer of repetition 0 for the MoE modes
+         wts[l] = 0.125f;
+     }
+     MAAVO_HIP(hipMemcpy(I.pgw.ids, ids, sizeof ids, hipMemcpyHostToDevice));
+@@ -2454,12 +2468,30 @@ std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot,
+     pb.out = out.as<unsigned long long>();
+     pb.flush = flush.data();
+     pb.ids_dev = I.pgw.ids;
++    gpu::DeviceBuffer rmap_dev;
++    if (!rmap.empty()) {
++        rmap_dev.alloc(rmap.size());
++        MAAVO_HIP(hipMemcpy(rmap_dev.data(), rmap.data(), rmap.size(), hipMemcpyHostToDevice));
++        pb.rmap = static_cast<const unsigned char*>(rmap_dev.data());
++    }
+     const PGlobalW* gp = reinterpret_cast<const PGlobalW*>(I.pgw_dev.data());
+     void* argv[3] = {&gp, &tk, &pb};
+     int occ = 0;
+     MAAVO_HIP(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&occ, I.pbfn[ntok - 1], 256, 0));
+-    if (I.opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(I.pbfn[ntok - 1], I.pwgs, 1, 1, 256, 1, 1, 0, I.stream, argv));
+-    else MAAVO_HIP(hipModuleLaunchKernel(I.pbfn[ntok - 1], I.pwgs, 1, 1, 256, 1, 1, 0, I.stream, argv, nullptr));
++    // M7.14 developer override: MAAVO_PB_WGS=<n> runs the harness grid with n workgroups (the decode window keeps --wgs); for the per-class grid-size study
++    int pb_wgs = I.pwgs;
++    if (const char* e = std::getenv("MAAVO_PB_WGS")) {
++        pb_wgs = std::atoi(e);
++        if (pb_wgs < 1 || pb_wgs > kProfWg) throw std::runtime_error("MAAVO_PB_WGS: need 1.." + std::to_string(kProfWg));
++        int dev = 0, nmp = 0;
++        MAAVO_HIP(hipGetDevice(&dev));
++        MAAVO_HIP(hipDeviceGetAttribute(&nmp, hipDeviceAttributeMultiprocessorCount, dev));
++        if (occ * nmp < pb_wgs)
++            throw std::runtime_error("unavailable: phase_bench grid of " + std::to_string(pb_wgs) + " workgroups does not fit co-resident (" + std::to_string(occ) + " per multiprocessor)");
++        std::fprintf(stderr, "phase_bench: grid %d workgroups (MAAVO_PB_WGS), occupancy %d per multiprocessor\n", pb_wgs, occ);
++    }
++    if (I.opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(I.pbfn[ntok - 1], pb_wgs, 1, 1, 256, 1, 1, 0, I.stream, argv));
++    else MAAVO_HIP(hipModuleLaunchKernel(I.pbfn[ntok - 1], pb_wgs, 1, 1, 256, 1, 1, 0, I.stream, argv, nullptr));
+     MAAVO_HIP(hipStreamSynchronize(I.stream));
+     MAAVO_HIP(hipMemcpy(I.h_ctl, I.pgw.ctl, sizeof(Ctl), hipMemcpyDeviceToHost));
+     if (I.h_ctl->abort) {
+diff --git a/src/kernels/hip/decode_window.hip b/src/kernels/hip/decode_window.hip
+index da9c2fd..25e9bda 100644
+--- a/src/kernels/hip/decode_window.hip
++++ b/src/kernels/hip/decode_window.hip
+@@ -57,14 +57,14 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
+         const bool gdn = !head && Ly->gdn;
+         const int o = has_ple ? 3 : 0;
+         const int m = gdn ? 3 : 6;
+-        const int nph = head ? (tk.want_head ? 4 : 0) : o + 3 + m + 8;
++        const int nph = head ? (tk.want_head ? 4 : 0) : o + 3 + m + 7;   // M7.16: A0F A1F A2F, router + shared gate/up, gate/up (+ top-8), GQ, DN
+         for (int k = 0; k < nph; ++k) {
+             int kind;
+             if (head) kind = W_A0H + k;
+             else if (k < o) kind = W_PLE0 + k;
+             else if (k < o + 3) kind = W_A0A + (k - o);
+             else if (k < o + 3 + m) kind = (gdn ? W_G1 : W_Q1) + (k - o - 3);
+-            else kind = W_A0F + (k - o - 3 - m);
++            else kind = moe_phase_kind(k - o - 3 - m);
+             if ((kind == W_Q3 || kind == W_Q4) && ((pos0 + ntok) >> 2) <= G->idx_top_blocks) continue;   // no token of the window needs the top-k selection
+ 
+ #if M76_TID & 8
+@@ -194,25 +194,25 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
+             }
+             case W_Q6: pend = 1; break;
+             // ----------------------------------------------------------------------------- MoE
+-            case W_R: break;
+-            case W_T: {
+-                // WG n: router softmax + top-8 of token n; WG ntok + n: shared-expert gate of token n; the others: shared gate/up GEMVs
+-                if (wg < ntok) {
+-                    moe_top8(G, wg, s_red, G->route_log ? G->route_log + ((size_t)wg * kLogLayers + il) * 8 : nullptr);
+-                } else if (wg < 2 * ntok) {
+-                    const int n = wg - ntok;
++            case W_RT: {
++                // router GEMV and shared gate/up GEMVs (all workgroups, tiles dealt in job order); the last ntok workgroups also compute the shared-expert gate of
++                // one token each. The router softmax + top-8 runs at the start of the gate/up phase (redundantly in every workgroup).
++                if (wg >= nwg - ntok) {
++                    const int n = wg - (nwg - ntok);
+                     float d = 0.f;
+                     for (int i = t; i < kE; i += 256) d += Ly->shexp_gate[i] * G->a_f32[(size_t)n * kE + i];
+                     d = block_sum(d, s_red);
+                     if (t == 0) G->sgv[n] = sigm(d);
+                 }
+-                wg0 = 2 * ntok;
+-                nw = nwg - 2 * ntok;
+                 break;
+             }
+             case W_GU: {
+                 if (M37_STAMP == 1) ST(0);
+-                build_union(G, ntok, Ly);
++                // M7.16: router softmax + top-8 of every token of the window, in every workgroup (same code and inputs as the former top-8 phase, so the same ids and
++                // weights); workgroup n publishes token n to global memory (weights are read by the down phase, the log by the host)
++                for (int n = 0; n < ntok; ++n) moe_top8(G, n, s_red, G->route_log ? G->route_log + ((size_t)n * kLogLayers + il) * 8 : nullptr, s_tids, wg == n);
++                __syncthreads();
++                build_union(G, ntok, Ly, s_tids);
+                 const int U = s_U;
+                 if (M37_STAMP == 1) ST(1);
+                 if (wg == 0 && t == 0) { atomicAdd(&G->ctl->usum, (unsigned)U); atomicAdd(&G->ctl->ucnt, 1u); }
+diff --git a/src/kernels/hip/gemv_v2.h b/src/kernels/hip/gemv_v2.h
+index be4f9d1..f828a81 100644
+--- a/src/kernels/hip/gemv_v2.h
++++ b/src/kernels/hip/gemv_v2.h
+@@ -24,6 +24,10 @@
+ // M3.8 attribution switches (phase_bench code objects only; both 0 in the shipped kernel; results are wrong when set):
+ //   M38_LOADS_ONLY 1: every tile loop only loads the weights (raw words are xor-folded into the accumulators), no unpack / dot work
+ //   M38_ALIAS      1: the weight rows of every tile alias 8 rows (row & 7): the loads hit the caches, the arithmetic is unchanged ("cache resident")
++// M7.16: an epilogue with store_all<N>(row, v[N]) gets all tokens of a row at once (gemv_wg2, NMAT == 1): the GDN qkvz conv epilogue (EpConvN) keeps the
++// three-tap conv history in registers across the tokens of the window instead of a per-token store -> load round trip through global memory
++template <class Ep, int NN>
++concept HasStoreAll = requires(const Ep& e, int r, const float (&v)[NN]) { e.template store_all<NN>(r, v); };
+ #ifndef M38_LOADS_ONLY
+ #define M38_LOADS_ONLY 0
+ #endif
+@@ -507,12 +511,19 @@ __device__ __forceinline__ void gemv_wg2(const uint8_t* const (&wbase)[NMAT], si
+ #pragma unroll
+         for (int i = 0; i < RPW; ++i) {
+             const int row = wg_row0 + (rg * RPW + i) * RS + rs;
++            if constexpr (NMAT == 1 && HasStoreAll<Ep, N>) {
++                float vv[N];
+ #pragma unroll
+-            for (int n = 0; n < N; ++n) {
+-                float v[NMAT];
++                for (int n = 0; n < N; ++n) vv[n] = acc[i * N + n];
++                ep.template store_all<N>(row, vv);
++            } else {
++#pragma unroll
++                for (int n = 0; n < N; ++n) {
++                    float v[NMAT];
+ #pragma unroll
+-                for (int m = 0; m < NMAT; ++m) v[m] = acc[(i * NMAT + m) * N + n];
+-                ep.store(row, n, v);
++                    for (int m = 0; m < NMAT; ++m) v[m] = acc[(i * NMAT + m) * N + n];
++                    ep.store(row, n, v);
++                }
+             }
+         }
+     }
+diff --git a/src/kernels/hip/phase_bench.hip b/src/kernels/hip/phase_bench.hip
+index e6d2ee6..402e57a 100644
+--- a/src/kernels/hip/phase_bench.hip
++++ b/src/kernels/hip/phase_bench.hip
+@@ -13,7 +13,7 @@ template <int NT>
+ __device__ __forceinline__ int pb_layer(const PGlobalW* G, int mode, int rep, int hot) {
+     // the rep-th layer that has the layer type the phase needs (GDN or QSA layers for the type specific phases, any layer otherwise)
+     const int nl = G->n_layer;
+-    const int want = (mode == PB_QKVZ || mode == PB_SSMOUT) ? 1 : (mode == PB_QSA_QKV || mode == PB_QSA_O) ? 0 : -1;
++    const int want = (mode == PB_QKVZ || mode == PB_SSMOUT || mode == PB_GDN) ? 1 : (mode == PB_QSA_QKV || mode == PB_QSA_O) ? 0 : -1;
+     int cnt = 0;
+     for (int i = 0; i < nl; ++i)
+         if (want < 0 || (G->layers[i].gdn != 0) == (want == 1)) ++cnt;
+@@ -142,6 +142,17 @@ __device__ __forceinline__ void pb_kernel(const PGlobalW* __restrict__ G, PToken
+             run_jobs<NT>(G, Ly, W_DN, ntok, pos0, 0, nwg, 0, bv, bi);   // shared-expert down, as in the real phase
+             break;
+         }
++        case PB_GDN: {   // M7.14: the GDN step as in the window kernel (W_G2): one V head per workgroup, the state ring slots of pos0 (read) and pos0 + n (written), so repetitions are idempotent
++            float* qs = reinterpret_cast<float*>(s_act);
++            float* ks = qs + 128;
++            if constexpr (NT >= M36_GDN_MINN) {
++                for (int j = wg; j < kNV; j += nwg) gdn_head_win<NT>(G, *Ly, j, ntok, pos0, qs, s_red, nullptr);
++            } else {
++                for (int j = wg; j < kNV; j += nwg)
++                    for (int n = 0; n < ntok; ++n) gdn_head(G, *Ly, j, n, pos0, qs, ks, s_red);
++            }
++            break;
++        }
+         default: break;
+         }
+         if (!gsync(S)) return;
+@@ -149,12 +160,16 @@ __device__ __forceinline__ void pb_kernel(const PGlobalW* __restrict__ G, PToken
+             const unsigned long long tn = wall_clock64();
+             if (wg == 0) pb.out[rep] = tn - tprev;
+         }
++        il = pb_layer<NT>(G, pmode, rep + 1, pb.hot);
+         if (pmode >= PB_GU && pmode <= PB_DN + 1) {
+-            // expert ids of the next repetition: written by WG 0 after the timed barrier, one more barrier (outside the timed interval) before anybody reads them
+-            if (wg == 0 && t < ntok * 8) pb.ids_dev[t] = pb_id(t, ntok, pb.U, pb.hot ? 0 : (rep + 1) * pb.U);
++            // expert ids of the next repetition: written by WG 0 after the timed barrier, one more barrier (outside the timed interval) before anybody reads them.
++            // M7.14: in cache mode the ring position is mapped to a resident expert of the next repetition's layer (pb.rmap), so no read goes over PCIe
++            if (wg == 0 && t < ntok * 8) {
++                const int p = pb_id(t, ntok, pb.U, pb.hot ? 0 : (rep + 1) * pb.U);
++                pb.ids_dev[t] = pb.rmap ? (int)pb.rmap[(size_t)il * 256 + p] : p;
++            }
+             if (!gsync(S)) return;
+         }
+-        il = pb_layer<NT>(G, pmode, rep + 1, pb.hot);
+         if (t == 0) tprev = wall_clock64();
+     }
+     if (M37_BAR != 0 && t == 0) gsync_exit(S);
+diff --git a/src/kernels/hip/window_common.h b/src/kernels/hip/window_common.h
+index df91a13..abea19a 100644
+--- a/src/kernels/hip/window_common.h
++++ b/src/kernels/hip/window_common.h
+@@ -246,12 +246,16 @@ __shared__ float s_pv[256];
+ __shared__ int s_ids[8];
+ __shared__ float s_wr[8], s_wts[8];
+ __shared__ int s_uid[kMaxU], s_umap[kMaxU], s_U;
++__shared__ int s_tids[kMaxU];   // M7.16: expert ids of the window's tokens, [n * 8 + rank], computed redundantly by every workgroup at the start of the gate/up phase
+ __shared__ PExpert s_eptr[kMaxU];   // expert weight pointers of the union (filled by build_union)
+ __shared__ unsigned s_umask[kMaxU]; // M3.6: bit n set when token n of the window routes to union expert u
+ // activation staging buffer (M3.5): the quantized activations of a phase, copied once into LDS (layout of the global arrays: q [nvt][cols], then XMeta [nvt][cols/32])
+ // aliased with the phase scratch s_act (A2 lo vector, GDN q/k, QSA scores, DN partial sums): no phase uses both (phases are separated by grid barriers,
+ // stage_x starts with __syncthreads)
+-constexpr int kXStage = 20480;   // total LDS per workgroup must stay below about 32 KB (two workgroups per WGP, cooperative launch)
++#ifndef M714_XSTAGE
++#define M714_XSTAGE 20480   // M7.14 probe: a larger staging area for per-class (PB_ONLY) builds, e.g. 61440 = x of an 8192-column GEMV at N=3
++#endif
++constexpr int kXStage = M714_XSTAGE;   // total LDS per workgroup must stay below about 32 KB (two workgroups per WGP, cooperative launch)
+ __shared__ __attribute__((aligned(16))) char s_x[kXStage];
+ #define s_act s_x
+ __shared__ float s_cv[kWMax * 8];
+@@ -354,25 +358,37 @@ struct EpPlainN {
+ };
+ struct EpConvN {   // gdn: rows < 8192 -> causal conv + silu into u (state ring: read the slot of position p - 1, write the slot of p), the rest plain
+     float* y; int ys, rows, ntok; const float* cw; float* cs; float* u; int pos0;
+-    __device__ __forceinline__ void store(int row, int n, const float (&v)[1]) const {
+-        if (row >= rows || n >= ntok) return;
+-        const float x = v[0];
++    // M7.14/M7.16: all tokens (the only path; no per-token store()) of the window at once. The conv state of slot pos0 - 1 is read once and shifted in registers; token n's
++    // input state is (s1, s2, x_{n-1}) of token n - 1, exactly the values a per-token store would reload from the slot token n - 1 just wrote, so the result is
++    // bit-identical. Removes the per-token store -> load round trip through global memory (a dependent chain of ntok memory latencies per row).
++    template <int NN>
++    __device__ __forceinline__ void store_all(int row, const float (&v)[NN]) const {
++        if (row >= rows) return;
+         if (row < 8192) {
+-            const float* sin_ = cs + (size_t)((pos0 + n + kRing - 1) % kRing) * kCSlot + (size_t)row * 3;
+-            float* sout = cs + (size_t)((pos0 + n) % kRing) * kCSlot + (size_t)row * 3;
++            const float* sin_ = cs + (size_t)((pos0 + kRing - 1) % kRing) * kCSlot + (size_t)row * 3;
+             const float* wc = cw + (size_t)row * 4;
+-            const float s0 = sin_[0], s1 = sin_[1], s2 = sin_[2];
+-            float sum = 0.f;
+-            sum += wc[0] * s0;
+-            sum += wc[1] * s1;
+-            sum += wc[2] * s2;
+-            sum += wc[3] * x;
+-            u[(size_t)n * 8192 + row] = silu_f(sum);
+-            sout[0] = s1;
+-            sout[1] = s2;
+-            sout[2] = x;
++            float s0 = sin_[0], s1 = sin_[1], s2 = sin_[2];
++            const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
++#pragma unroll
++            for (int n = 0; n < NN; ++n) {
++                if (n >= ntok) break;
++                const float x = v[n];
++                float sum = 0.f;
++                sum += w0 * s0;
++                sum += w1 * s1;
++                sum += w2 * s2;
++                sum += w3 * x;
++                u[(size_t)n * 8192 + row] = silu_f(sum);
++                float* sout = cs + (size_t)((pos0 + n) % kRing) * kCSlot + (size_t)row * 3;
++                sout[0] = s1;
++                sout[1] = s2;
++                sout[2] = x;
++                s0 = s1; s1 = s2; s2 = x;
++            }
+         } else {
+-            y[(size_t)n * ys + row] = x;
++#pragma unroll
++            for (int n = 0; n < NN; ++n)
++                if (n < ntok) y[(size_t)n * ys + row] = v[n];
+         }
+     }
+ };
+@@ -535,6 +551,7 @@ __device__ __forceinline__ int n_jobs(int kind) {
+         case W_Q1: return 5;
+         case W_R: return 1;
+         case W_T: return 2;
++        case W_RT: return 3;   // M7.16: router, shared gate, shared up
+         case W_DN: return 1;
+         case W_HEAD: return 1;
+         default: return 0;
+@@ -647,6 +664,9 @@ __device__ __forceinline__ JobW get_job(const PGlobalW* G, const PLayer* Ly, int
+                 default: return mkjob(&Ly->idx_q, nullptr, nullptr, G->a_f32, 2048, G->Iq, 512);
+             }
+         case W_R: return mkjob(&Ly->router, nullptr, nullptr, G->a_f32, 2048, G->rlog, 256);
++        case W_RT:   // M7.16: the router GEMV and the shared-expert gate/up GEMVs read the same activations and run in one phase
++            return q == 0 ? mkjob(&Ly->router, nullptr, nullptr, G->a_f32, 2048, G->rlog, 256)
++                 : q == 1 ? mkjob(&Ly->sh_gate, G->xq_a, xma, nullptr, 0, G->shg, 512) : mkjob(&Ly->sh_up, G->xq_a, xma, nullptr, 0, G->shu, 512);
+         case W_T: return q == 0 ? mkjob(&Ly->sh_gate, G->xq_a, xma, nullptr, 0, G->shg, 512) : mkjob(&Ly->sh_up, G->xq_a, xma, nullptr, 0, G->shu, 512);
+         case W_DN: return mkjob(&Ly->sh_down, G->xq_sh, reinterpret_cast<const XMeta*>(G->xm_sh), nullptr, 0, G->shout, 2048);
+         default: {   // W_HEAD
+@@ -853,6 +873,8 @@ __device__ __forceinline__ void prefetch_lin(const PLin& L, int part, int nparts
+ #ifndef M37_PFNEXT
+ #define M37_PFNEXT 0
+ #endif
++// M7.16: the second half of a layer: A0F A1F A2F, then W_RT (router + shared gate/up), W_GU (top-8 + gate/up), W_GQ, W_DN
++__host__ __device__ constexpr int moe_phase_kind(int j) { return j < 3 ? W_A0F + j : W_RT + (j - 3); }
+ // kind / layer of the phase that follows (il, k); false at the end of the pass
+ __device__ __forceinline__ bool next_phase(const PGlobalW* G, const PTokenW& tk, int il, int k, int& kind, const PLayer*& Ly) {
+     const int nl = G->n_layer;
+@@ -864,14 +886,14 @@ __device__ __forceinline__ bool next_phase(const PGlobalW* G, const PTokenW& tk,
+         const bool has_ple = !head && L2->has_ple;
+         const bool gdn = !head && L2->gdn;
+         const int o = has_ple ? 3 : 0, m = gdn ? 3 : 6;
+-        const int nph = head ? (tk.want_head ? 4 : 0) : o + 3 + m + 8;
++        const int nph = head ? (tk.want_head ? 4 : 0) : o + 3 + m + 7;   // M7.16: A0F A1F A2F, router + shared gate/up, gate/up (+ top-8), GQ, DN
+         if (k >= nph) { ++il; k = 0; continue; }
+         int kd;
+         if (head) kd = W_A0H + k;
+         else if (k < o) kd = W_PLE0 + k;
+         else if (k < o + 3) kd = W_A0A + (k - o);
+         else if (k < o + 3 + m) kd = (gdn ? W_G1 : W_Q1) + (k - o - 3);
+-        else kd = W_A0F + (k - o - 3 - m);
++        else kd = moe_phase_kind(k - o - 3 - m);
+         if ((kd == W_Q3 || kd == W_Q4) && ((tk.pos0 + tk.ntok) >> 2) <= G->idx_top_blocks) { ++k; continue; }
+         kind = kd;
+         Ly = L2;
+@@ -2501,11 +2523,11 @@ __device__ __forceinline__ PExpert ld_expert(const PGlobalW* G, const PLayer* Ly
+ }
+ 
+ // union of the experts selected by the window (first occurrence order over (token, rank)): s_uid[u], s_umap[n * 8 + k], s_U
+-__device__ __forceinline__ void build_union(const PGlobalW* G, int ntok, const PLayer* Ly = nullptr) {
++__device__ __forceinline__ void build_union(const PGlobalW* G, int ntok, const PLayer* Ly = nullptr, const int* lds_ids = nullptr) {
+     if (M76_TM < 32) {
+         const int l = M76_TM;
+         const bool act = l < ntok * 8;
+-        const int id = act ? G->ids[l] : -1 - l;
++        const int id = act ? (lds_ids ? lds_ids[l] : G->ids[l]) : -1 - l;
+         int f = l;
+         for (int l2 = 0; l2 < 32; ++l2) {
+             const int o = __shfl(id, l2, 32);
+@@ -2683,7 +2705,9 @@ __device__ __forceinline__ void moe_dn_run(const PGlobalW* G, const PLayer& Ly,
+ 
+ // Router softmax + top-8 selection of one token (same arithmetic as moe_route_k; the 8 sequential argmax rounds are replaced by a
+ // rank count, which selects the same experts in the same order). Publishes ids / weights of the token.
+-__device__ __forceinline__ void moe_top8(const PGlobalW* G, int n, float* sh, int PK_AS * log = nullptr) {
++// M7.16: lds_ids != nullptr also keeps the ids of token n in LDS (lds_ids[n * 8 + rank]); publish = false skips the global ids / weights / log (the gate/up phase
++// of the window runs this for every token in every workgroup, and only workgroup n publishes token n).
++__device__ __forceinline__ void moe_top8(const PGlobalW* G, int n, float* sh, int PK_AS * log = nullptr, int* lds_ids = nullptr, bool publish = true) {
+     const int t = M76_T, w = (t >> 5), lane = t & 31;
+     const float l = G->rlog[(size_t)n * 256 + t];
+     float mx = l;
+@@ -2716,6 +2740,9 @@ __device__ __forceinline__ void moe_top8(const PGlobalW* G, int n, float* sh, in
+         for (int r = 0; r < 8; ++r) s_wts[r] = s_wr[r] / sf;
+     }
+     __syncthreads();
+-    if (t < 8) { G->ids[n * 8 + t] = s_ids[t]; G->wts[n * 8 + t] = s_wts[t]; if (log) log[t] = s_ids[t]; }
++    if (t < 8) {
++        if (lds_ids) lds_ids[n * 8 + t] = s_ids[t];
++        if (publish) { G->ids[n * 8 + t] = s_ids[t]; G->wts[n * 8 + t] = s_wts[t]; if (log) log[t] = s_ids[t]; }
++    }
+ }
+ 
+diff --git a/src/kernels/hip/window_params.h b/src/kernels/hip/window_params.h
+index 5abe57a..dc84c5f 100644
+--- a/src/kernels/hip/window_params.h
++++ b/src/kernels/hip/window_params.h
+@@ -89,7 +89,7 @@ struct PTokenW {
+ // M3.8: parameters of the isolated-phase benchmark kernel (phase_bench.hip, launched by Engine::phase_bench). The kernel loops `reps` times over one phase of
+ // the window kernel (same code, same buffers and weights as the real pass) with a grid barrier after every repetition.
+ enum PhaseBenchMode {
+-    PB_QKVZ, PB_SSMOUT, PB_QSA_QKV, PB_QSA_O, PB_HCDOWN, PB_HCUP, PB_ROUTER, PB_TSH, PB_GU, PB_GQ, PB_DN, PB_GU_GROUPED, PB_A0, PB_COUNT
++    PB_QKVZ, PB_SSMOUT, PB_QSA_QKV, PB_QSA_O, PB_HCDOWN, PB_HCUP, PB_ROUTER, PB_TSH, PB_GU, PB_GQ, PB_DN, PB_GU_GROUPED, PB_A0, PB_GDN, PB_COUNT   // M7.14: PB_GDN = the GDN step (step + norm + quant) over all V heads
+ };
+ struct PBench {
+     int mode, reps, hot, U;      // hot: same layer / experts every repetition; 0 = rotate through all layers (and a new expert window per repetition)
+@@ -98,6 +98,7 @@ struct PBench {
+     unsigned long long PK_AS * out;    // [reps] ticks (100 MHz wall clock) from the end of barrier r-1 to the end of barrier r, as seen by WG 0
+     const void PK_AS * flush;           // [flush_units] x 16 bytes
+     int PK_AS * ids_dev;               // the pass' [W][8] expert ids (the kernel rewrites them for the next repetition)
++    const unsigned char PK_AS * rmap;  // M7.14, cache mode: [n_layer][256] ring position -> resident expert id of that layer (nullptr: the position is the id)
+ };
+ 
+ // Phase kinds of the window kernel. A0 = stream preparation (pending residual update, RMSNorm, two-term int8 quantization;
+@@ -106,13 +107,13 @@ struct PBench {
+ // quantization and down (+ shared down).
+ enum PhaseKindW {
+     W_PLE0, W_PLE1, W_PLE2, W_A0A, W_A1A, W_A2A, W_G1, W_G2, W_G3, W_Q1, W_Q2, W_Q3, W_Q4, W_Q5, W_Q6, W_A0F, W_A1F, W_A2F,
+-    W_R, W_T, W_GU, W_GQ, W_DN, W_A0H, W_A1H, W_A2H, W_HEAD, W_FIN, W_MARK0, W_MARK1, W_MARK2, W_MARK3, W_COUNT
++    W_R, W_T, W_RT, W_GU, W_GQ, W_DN, W_A0H, W_A1H, W_A2H, W_HEAD, W_FIN, W_MARK0, W_MARK1, W_MARK2, W_MARK3, W_COUNT
+ };
+ inline const char* phase_name_w(int k) {
+     static const char* n[] = {"ple: engram dequant", "ple: key/value gemv", "ple: inject", "hc attn: prep streams", "hc attn: down", "hc attn: up+mix+quant",
+                               "gdn: qkvz/beta gemv+conv", "gdn: step+norm+quant", "gdn: ssm_out gemv", "qsa: q/k/v/idx gemv", "qsa: prep+pool", "qsa: indexer scores", "qsa: top-k blocks",
+                               "qsa: attention", "qsa: o gemv", "hc ffn: prep streams", "hc ffn: down", "hc ffn: up+mix+quant", "moe: router",
+-                              "moe: top-8 + shared gate/up", "moe: gate/up+swiglu", "moe: quantize hidden", "moe: down+combine (+shared down)",
++                              "moe: top-8 + shared gate/up", "moe: router + shared gate/up", "moe: gate/up+swiglu", "moe: quantize hidden", "moe: down+combine (+shared down)",
+                               "head: prep streams", "head: hc down", "head: hc up+mix+quant", "head: output gemv", "head: argmax", "mark0", "mark1", "mark2", "mark3"};
+     return k >= 0 && k < W_COUNT ? n[k] : "?";
+ }
