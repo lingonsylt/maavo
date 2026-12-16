@@ -16,6 +16,12 @@ Per turn the client records TTFT (first streamed delta of any kind), the wall ti
 generated text. With --server-log the server's "[req N] ..." and "[req N] timing ..." lines are joined per turn (prefill / decode ms,
 the full time accounting, page faults per phase). Output: one JSON object per turn in --out (jsonl) and a summary table on stdout.
 
+Multi-agent mode (task M10.2): --agents N (2..4) runs N such sessions against one server. Agent 0 is the single-agent session above; agent i > 0
+gets its own first task and its own tool-result file sequence (RNG seeded with --seed + 7919 * i), and the same system prompt (several instances of
+one agent tool share it) unless --agent-salt gives each its own. Turns are interleaved round robin (agent 0 turn 0, agent 1 turn 0, agent 0 turn 1, ...),
+or with --concurrent every agent runs in its own thread and sends its next request as soon as its previous one finished (requests then queue in the
+server). A turn whose request follows another agent's request in the server is a "switch"; the summary reports TTFT per switch and per agent.
+
 Cold / warm: the page cache of the model files is a property of the machine, not of this client. scripts/bench/agent_replay.sh drops it
 (posix_fadvise DONTNEED, no root) before it starts the server for a cold run. --drop-cache FILE... does the same from here (only pages
 that no process maps are dropped, so run it before the server starts).
@@ -27,6 +33,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -55,6 +62,14 @@ FIRST_TASK = ("Task: review how the server handles prefix reuse between requests
 
 DOC_FILES = ["AGENTS.md", "docs/RUNBOOK_server.md", "docs/spec/engine_architecture.md", "docs/spec/qwen4exp_bytes_per_token.md",
              "docs/spec/prefill_design.md", "docs/spec/qwen4exp_model.md", "docs/MASTER_PLAN.md"]
+
+# first tasks of agents 1..3 (multi-agent mode): different files, so the tool results and replies diverge
+AGENT_TASKS = [
+    FIRST_TASK,
+    "Task: review the batched prefill: how chunks are scheduled, where the expert slots are lent, and what limits the speed. Start by reading src/engine/prefill.cpp.",
+    "Task: review the expert cache policy and its refill thread. Start by reading src/engine/expert_cache.h and the cache code it points to.",
+    "Task: review the tokenizer and the chat template renderer for correctness. Start by reading src/core/tokenizer/chat_template.h.",
+]
 
 CHARS_PER_TOKEN = 3.4   # only for choosing file sizes; the server reports the real token counts
 
@@ -105,11 +120,14 @@ def drop_cache(paths):
             os.close(fd)
 
 
-def stream_chat(url, body, timeout):
+def stream_chat(url, body, timeout, session=None):
     u = urllib.parse.urlparse(url)
     conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
     t0 = time.monotonic()
-    conn.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+    hdr = {"Content-Type": "application/json"}
+    if session is not None:
+        hdr["X-Maavo-Session"] = f"agent{session}"
+    conn.request("POST", "/v1/chat/completions", json.dumps(body), hdr)
     resp = conn.getresponse()
     if resp.status != 200:
         raise RuntimeError(f"HTTP {resp.status}: {resp.read()[:500]!r}")
@@ -207,72 +225,165 @@ def main():
     ap.add_argument("--drop-cache", nargs="*", default=[], help="files whose page cache is dropped before the session")
     ap.add_argument("--timeout", type=float, default=900)
     ap.add_argument("--label", default="")
+    ap.add_argument("--agents", type=int, default=1, help="M10.2: agents (1..4) interleaved against one server")
+    ap.add_argument("--concurrent", action="store_true", help="M10.2: every agent in its own thread (requests overlap and queue)")
+    ap.add_argument("--agent-salt", action="store_true", help="M10.2: agents get different system prompts (no shared prefix)")
+    ap.add_argument("--session-header", action="store_true", help="M10.2: send X-Maavo-Session: agent<i> (default: the server routes by prefix)")
     ap.add_argument("--salt", default="", help="text put at the very start of the system prompt: a session with another salt shares no prefix with this one "
                                                  "(same token sequence otherwise, so the same engram rows: a warm page cache without prefix reuse)")
     a = ap.parse_args()
 
     if a.drop_cache:
         drop_cache(a.drop_cache)
-    rng = random.Random(a.seed)
+    if not 1 <= a.agents <= 4:
+        sys.exit("--agents must be 1..4")
     files = candidate_files(a.tool_min, a.tool_max)
     if not files:
         sys.exit("no candidate tool-result files")
-    system = (f"Session {a.salt}.\n" if a.salt else "") + build_system(a.sys_tokens)
-    messages = [{"role": "system", "content": system}, {"role": "user", "content": FIRST_TASK}]
     log_start = os.path.getsize(a.server_log) if a.server_log and os.path.exists(a.server_log) else 0
-    turns = []
-    with open(a.out, "w") as out:
-        for t in range(a.turns):
-            body = {"model": "maavo", "messages": messages, "tools": TOOLS, "stream": True, "stream_options": {"include_usage": True},
-                    "max_tokens": a.max_tokens, "seed": a.seed + t}
-            if a.thinking != "server":
-                body["chat_template_kwargs"] = {"enable_thinking": a.thinking == "on"}
-            r = stream_chat(a.url, body, a.timeout)
-            rec = {"label": a.label, "turn": t, "ttft_s": r["ttft_s"], "wall_s": r["wall_s"], "finish": r["finish"], "usage": r["usage"],
-                   "n_tool_calls": len(r["tool_calls"]), "content": r["content"], "reasoning": r["reasoning"],
-                   "tool_calls": r["tool_calls"]}
-            turns.append(rec)
-            u = r["usage"] or {}
-            print(f"turn {t:2d}: prompt {u.get('prompt_tokens')} cached {(u.get('prompt_tokens_details') or {}).get('cached_tokens')} "
-                  f"gen {u.get('completion_tokens')} ttft {r['ttft_s'] if r['ttft_s'] is None else round(r['ttft_s'], 3)} s wall {r['wall_s']:.3f} s finish {r['finish']}",
-                  flush=True)
-            # the reply goes back as returned
-            am = {"role": "assistant", "content": r["content"] or ""}
-            if r["reasoning"]:
-                am["reasoning_content"] = r["reasoning"]
-            tcs = []
-            for i, c in enumerate(r["tool_calls"]):
-                tcs.append({"id": c["id"] or f"call_{t}_{i}", "type": "function", "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}})
-            if tcs:
-                am["tool_calls"] = tcs
-            messages.append(am)
-            path = rng.choice(files)
-            text = read(path)
-            result = f"$ cat {path}\n{text}"
-            if tcs:
-                for i, tc in enumerate(tcs):
-                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result if i == 0 else "ok"})
-            else:
-                messages.append({"role": "user", "content": f"Tool output:\n{result}\n\nContinue with the task."})
-            rec["next_tool_file"] = path
+    agents = [Agent(a, i, files) for i in range(a.agents)]
+    lock = threading.Lock()
+    order = []   # (agent, turn) in the order the requests finished
+
+    def one(ag, out):
+        rec = ag.step(a)
+        with lock:
+            order.append(rec)
             out.write(json.dumps(rec) + "\n")
             out.flush()
+
+    with open(a.out, "w") as out:
+        if a.concurrent and a.agents > 1:
+            def loop(ag):
+                for _ in range(a.turns):
+                    one(ag, out)
+            ths = [threading.Thread(target=loop, args=(ag,)) for ag in agents]
+            for th in ths:
+                th.start()
+            for th in ths:
+                th.join()
+        else:
+            for _ in range(a.turns):
+                for ag in agents:
+                    one(ag, out)
+    turns = order
     # join the server log
     if a.server_log:
         time.sleep(0.5)
         reqs, tim = parse_server_log(a.server_log)
         ids = sorted(reqs)
-        # the requests of this session are the last len(turns) chat requests in the log
-        ids = ids[-len(turns):]
-        for rec, rid in zip(turns, ids):
-            rec["server"] = reqs[rid]
-            rec["timing"] = tim.get(rid, {})
+        if a.agents == 1:
+            # the requests of this session are the last len(turns) chat requests in the log
+            ids = ids[-len(turns):]
+            for rec, rid in zip(turns, ids):
+                rec["server"] = reqs[rid]
+                rec["timing"] = tim.get(rid, {})
+        else:
+            # several agents: match each turn to the first unused request with the same prompt and completion token counts (in log order)
+            ids = ids[-len(turns):]
+            used = set()
+            for rec in turns:
+                u = rec["usage"] or {}
+                for rid in ids:
+                    q = reqs[rid]
+                    if rid not in used and q["prompt"] == u.get("prompt_tokens") and q["gen"] == u.get("completion_tokens"):
+                        used.add(rid)
+                        rec["req"] = rid
+                        rec["server"] = q
+                        rec["timing"] = tim.get(rid, {})
+                        break
+            # switch: the previous request the server handled was another agent's
+            by_req = sorted((r for r in turns if "req" in r), key=lambda r: r["req"])
+            prev = None
+            for r in by_req:
+                r["switch"] = prev is not None and prev != r["agent"]
+                prev = r["agent"]
         with open(a.out, "w") as out:
             for rec in turns:
                 out.write(json.dumps(rec) + "\n")
-    final_prompt = (turns[-1]["usage"] or {}).get("prompt_tokens", 0) if turns else 0
-    print(f"final prompt {final_prompt} tokens ({'>=' if final_prompt >= a.min_final_tokens else '<'} {a.min_final_tokens})")
-    summarize(turns)
+    for ag in agents:
+        own = [r for r in turns if r["agent"] == ag.idx]
+        final_prompt = (own[-1]["usage"] or {}).get("prompt_tokens", 0) if own else 0
+        print(f"agent {ag.idx}: final prompt {final_prompt} tokens ({'>=' if final_prompt >= a.min_final_tokens else '<'} {a.min_final_tokens})")
+        if a.agents > 1:
+            print(f"agent {ag.idx}:")
+        summarize(own)
+    if a.agents > 1:
+        summarize_switches(turns)
+
+
+class Agent:
+    def __init__(self, a, idx, files):
+        self.idx = idx
+        self.files = files
+        self.rng = random.Random(a.seed if idx == 0 else a.seed + 7919 * idx)
+        salt = a.salt + (f"-a{idx}" if a.agent_salt and idx > 0 else "")
+        system = (f"Session {salt}.\n" if salt else "") + build_system(a.sys_tokens)
+        self.messages = [{"role": "system", "content": system}, {"role": "user", "content": AGENT_TASKS[idx]}]
+        self.t = 0
+
+    def step(self, a):
+        t = self.t
+        body = {"model": "maavo", "messages": self.messages, "tools": TOOLS, "stream": True, "stream_options": {"include_usage": True},
+                "max_tokens": a.max_tokens, "seed": a.seed + t + 100000 * self.idx}
+        if a.thinking != "server":
+            body["chat_template_kwargs"] = {"enable_thinking": a.thinking == "on"}
+        t_send = time.monotonic()
+        r = stream_chat(a.url, body, a.timeout, self.idx if a.session_header else None)
+        rec = {"label": a.label, "agent": self.idx, "turn": t, "t_send": t_send, "ttft_s": r["ttft_s"], "wall_s": r["wall_s"], "finish": r["finish"], "usage": r["usage"],
+               "n_tool_calls": len(r["tool_calls"]), "content": r["content"], "reasoning": r["reasoning"],
+               "tool_calls": r["tool_calls"]}
+        u = r["usage"] or {}
+        tag = f"agent {self.idx} " if a.agents > 1 else ""
+        print(f"{tag}turn {t:2d}: prompt {u.get('prompt_tokens')} cached {(u.get('prompt_tokens_details') or {}).get('cached_tokens')} "
+              f"gen {u.get('completion_tokens')} ttft {r['ttft_s'] if r['ttft_s'] is None else round(r['ttft_s'], 3)} s wall {r['wall_s']:.3f} s finish {r['finish']}",
+              flush=True)
+        # the reply goes back as returned
+        am = {"role": "assistant", "content": r["content"] or ""}
+        if r["reasoning"]:
+            am["reasoning_content"] = r["reasoning"]
+        tcs = []
+        for i, c in enumerate(r["tool_calls"]):
+            tcs.append({"id": c["id"] or f"call_{t}_{i}", "type": "function", "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}})
+        if tcs:
+            am["tool_calls"] = tcs
+        self.messages.append(am)
+        path = self.rng.choice(self.files)
+        text = read(path)
+        result = f"$ cat {path}\n{text}"
+        if tcs:
+            for i, tc in enumerate(tcs):
+                self.messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result if i == 0 else "ok"})
+        else:
+            self.messages.append({"role": "user", "content": f"Tool output:\n{result}\n\nContinue with the task."})
+        rec["next_tool_file"] = path
+        self.t += 1
+        return rec
+
+
+def summarize_switches(turns):
+    """TTFT of the turns that follow another agent's request (switches) vs the others, with the server's routing fields."""
+    hdr = ("req", "agent", "turn", "switch", "prompt", "new", "ttft_s", "prefill_ms", "route", "restore", "park_ms", "unpark_ms", "queue_ms")
+    print("per request, in server order:")
+    print(" ".join(f"{h:>10}" for h in hdr))
+    rows = sorted((r for r in turns if "req" in r), key=lambda r: r["req"])
+    for r in rows:
+        s = r.get("server") or {}
+        tm = r.get("timing") or {}
+        new = s.get("prompt", 0) - s.get("reused", 0) if s else None
+        row = [r["req"], r["agent"], r["turn"], int(r.get("switch", False)), s.get("prompt"), new, None if r["ttft_s"] is None else round(r["ttft_s"], 3),
+               None if tm.get("prefill") is None else round(tm["prefill"], 1), tm.get("route"), tm.get("restore"),
+               None if tm.get("park_ms") is None else round(tm["park_ms"], 2), None if tm.get("unpark_ms") is None else round(tm["unpark_ms"], 2),
+               None if tm.get("queue") is None else round(tm["queue"], 1)]
+        print(" ".join(f"{str(x):>10}" for x in row))
+    for sw in (True, False):
+        sel = [r for r in rows if r.get("switch") == sw and r["turn"] > 0 and r["ttft_s"] is not None]
+        if not sel:
+            continue
+        tt = sorted(r["ttft_s"] for r in sel)
+        new = [(r["server"]["prompt"] - r["server"]["reused"]) for r in sel]
+        print(f"{'switch' if sw else 'no switch'} turns (turn > 0): n {len(sel)}, ttft mean {sum(tt) / len(tt):.3f} s, median {tt[len(tt) // 2]:.3f} s, max {tt[-1]:.3f} s, "
+              f"new tokens mean {sum(new) / len(new):.0f}")
 
 
 def summarize(turns):

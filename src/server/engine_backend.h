@@ -13,6 +13,8 @@
 // windows of 4 positions (eval_window) in window mode, token by token otherwise.
 // Prefix reuse: see prefix_plan.h; only without the MTP draft (the MTP cache would need the matching hidden states), and only
 // when enabled explicitly. Default: every request resets the engine and prefills the whole prompt.
+#include <cstddef>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -31,6 +33,13 @@ struct EngineBackendOptions {
     bool spec_adaptive = false;   // adaptive draft length (engine::DraftController), 1..spec_k
     bool batched_prefill = true;  // M9.2: Engine::prefill (the engine must be opened with prefill_chunk > 0); false: teacher-forced windows
     bool prefix_reuse = false;    // experimental, see prefix_plan.h
+    // M10.2 sessions (needs prefix_reuse with the engine's prefix cache, window mode): several conversation histories, one live in the engine, the others parked in a pinned
+    // host pool (Engine::park). Requests are routed by longest prefix match or the X-Maavo-Session header (docs/design/m10_concurrency.md section 5.1). max_sessions <= 1: off
+    // (one timeline, the behaviour before M10.2).
+    int max_sessions = 1;
+    std::size_t park_mib = 4096;  // pinned budget of the park pool, allocated in 256 MiB blocks on the first parks (park_prealloc: at startup)
+    bool park_prealloc = false;
+    int park_ckpts = 3;           // prefix checkpoints a parked session keeps (the highest positions; pageable host RAM, about 63 MiB each)
 };
 
 class EngineBackend final : public GenerateBackend {
@@ -58,6 +67,26 @@ private:
     const tok::Tokenizer& tk_;
     EngineBackendOptions opt_;
     std::vector<std::int32_t> fed_;   // tokens the engine has evaluated, in order (what prefix reuse compares against)
+    // ---- M10.2 sessions ----
+    struct Session {
+        std::string id;
+        engine::Engine::ParkedPtr park;   // null: the live session (its history is the engine's)
+        int anchor = 0;                   // prompt length of its last request: a prompt that keeps this whole prefix continues the session
+        std::uint64_t last_used = 0;
+        int requests = 0;
+    };
+    bool sessions_on() const { return opt_.max_sessions > 1 && park_ok_; }
+    // picks or creates the session of `prompt` and makes it live in the engine; appends the log fields to r. Throws on engine failures.
+    void route(const std::vector<std::int32_t>& prompt, const std::string& hint, GenResult& r);
+    // parks the live session (detach) to make room for another; evicts LRU parked sessions when the pool is full; drops it (logged) when it cannot be parked.
+    void park_active(GenResult& r, bool keep_live, const std::string& protect);
+    bool evict_lru(GenResult& r, const char* why, const std::string& protect);   // false: nothing parked to evict
+    std::map<std::string, Session> sessions_;
+    std::string active_;              // id of the live session, "": none
+    std::uint64_t use_clock_ = 0;
+    int next_id_ = 1;
+    bool park_ok_ = false;
+    std::string park_error_;
 };
 
 } // namespace maavo::server

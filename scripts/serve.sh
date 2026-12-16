@@ -12,4 +12,4 @@ MODEL=$(ls "$HOME"/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/sn
 exec scripts/gpu_run.sh "$B/maavo-server" --model "$MODEL" --model-id qwen4-35b-a3b \
     --exec window --coop --experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin \
     --ctx 131344 --spec 3 --spec-adaptive --mtp-vocab 32768 --mtp-list config/draft_vocab_corpus.i32 \
-    --prefix-reuse --port 8081 "$@"
+    --prefix-reuse --sessions 4 --port 8081 "$@"

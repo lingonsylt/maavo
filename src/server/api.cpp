@@ -94,6 +94,7 @@ struct Prepared {
     sampling::Params sampling;             // greedy unless the request asked for temperature > 0 or a penalty
     std::uint64_t seed = 0;                // the request's seed, or a random one (reported in the response's maavo object)
     bool has_seed = false;
+    std::string session;                   // M10.2: X-Maavo-Session header ("" = routed by prefix)
     std::string sampling_requested;        // non-empty when the request needs the sampler: what it asked for (for refusals and notes)
     std::vector<std::string> notes;        // accepted but not enforced / not honoured: reported to the client
     // chat input or raw prompt
@@ -618,6 +619,7 @@ RunSummary run_generation(GenerateBackend& be, const Prepared& p, const std::vec
     go.max_tokens = max_tokens;
     go.sampling = p.sampling;
     go.seed = p.seed;
+    go.session = p.session;
     const std::uint64_t tg0 = platform::now_ns();
     rs.gen = be.generate(prompt, go, on_token, cancel);
     const std::uint64_t tg1 = platform::now_ns();
@@ -675,6 +677,7 @@ Value maavo_info(const RunSummary& rs, const Prepared& p) {
         t.set("setup_ms", Value::number(rs.gen.setup_ms));
         t.set("end_ms", Value::number(rs.gen.end_ms));
         if (!rs.gen.restore.empty()) t.set("restore", S(rs.gen.restore));
+        for (const auto& kv : rs.gen.tags) t.set(kv.first, S(kv.second));
         for (const auto& kv : rs.gen.timing) t.set(kv.first, Value::number(kv.second));
         m.set("timing", t);
     }
@@ -1194,6 +1197,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
         else if (comp) prepare_completion(body, opt_, p);
         else prepare_anthropic(body, opt_, p, !count);   // /v1/messages and count_tokens share the translation
         if (p.model.empty()) p.model = model_id;
+        p.session = req.header("x-maavo-session");
         if (p.sampling.needs_sampler() && !be_.supports_sampling()) {
             if (!opt_.allow_greedy_fallback)
                 fail(400,
@@ -1318,6 +1322,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
                           rs.gen.prefill_ms, rs.gen.decode_ms, rs.gen.end_ms, rs.gen_wall_ms - gen_named, rs.flush_ms, after, other);
             line += b;
             if (!rs.gen.restore.empty()) line += " restore=" + rs.gen.restore;
+            for (const auto& kv : rs.gen.tags) line += " " + kv.first + "=" + kv.second;
             for (const auto& kv : rs.gen.timing) {
                 if (kv.second == std::floor(kv.second) && std::fabs(kv.second) < 1e15) std::snprintf(b, sizeof b, " %s=%.0f", kv.first.c_str(), kv.second);
                 else std::snprintf(b, sizeof b, " %s=%.3f", kv.first.c_str(), kv.second);

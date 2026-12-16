@@ -246,6 +246,37 @@ public:
     bool save_state(const std::string& path, const std::vector<std::int32_t>& note, std::string& error);
     bool load_state(const std::string& path, std::vector<std::int32_t>& note, std::string& error);
     std::vector<std::int32_t> sequence() const;
+
+    // ---- sessions: park / unpark of a sequence to pinned host memory (M10.2, docs/design/m10_concurrency.md section 4.1) -----------------------------------------------------
+    // park() copies everything the sequence needs into a park image in a pinned host pool (the same set as save_state: history, recurrent state after the last position, PLE history,
+    // MTP hidden state, the KV / indexer / pooled rows [0, n_past) of every QSA layer and the MTP block's rows [0, mtp_past)) and takes the session's prefix checkpoints along (at
+    // most keep_ckpts, the highest positions). keep_live = false: the checkpoints are moved into the image and the engine is reset afterwards; true: they are copied and the engine
+    // keeps running the sequence (a fork). unpark() does reset() and then restores the image exactly; with keep_image the image stays valid (its checkpoints are copied), otherwise
+    // they are moved back and the caller drops the image. The pool is pinned memory allocated in blocks on demand up to the budget of park_configure() and never given back.
+    // Failures (budget, nothing to park, allocation) come back as false / nullptr with a reason; nothing is skipped silently.
+    struct ParkedState;   // defined in engine.cpp; hold it through ParkedPtr (shared_ptr: destroyable where the type is incomplete). It must not outlive the engine's pool (it holds a reference).
+    using ParkedPtr = std::shared_ptr<ParkedState>;
+    struct ParkIo {
+        std::size_t bytes = 0;          // image bytes copied
+        std::size_t pinned_bytes = 0;   // pool bytes the image occupies (whole pages)
+        double ms = 0;                  // host wall time of the whole call
+        double copy_ms = 0;             // of which the device copies (enqueue + sync)
+        double alloc_ms = 0;            // of which pinned pool growth (park only)
+        double kv_ms = 0;               // of which reset + KV growth before the copies (unpark only)
+        int n_past = 0, n_ckpt = 0;
+    };
+    struct ParkPoolInfo { std::size_t budget = 0, page = 0, allocated = 0, used = 0; int images = 0; double alloc_ms_total = 0; };
+    bool park_configure(std::size_t budget_bytes, bool prealloc, std::string& error);
+    ParkPoolInfo park_pool_info() const;
+    std::size_t park_need() const;          // pool bytes (whole pages) park() needs for the live sequence now; 0 when there is none
+    ParkedPtr park(bool keep_live, int keep_ckpts, ParkIo& io, std::string& error);
+    bool unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& error);
+    // What prefix_restore(tokens, n) would keep on the live state, or on the image after unpark (read only). lcp (optional) receives the common prefix with that history.
+    int prefix_probe(const std::int32_t* tokens, int n, int* lcp = nullptr) const;
+    int park_probe(const ParkedState& s, const std::int32_t* tokens, int n, int* lcp = nullptr) const;
+    static const std::vector<std::int32_t>& parked_history(const ParkedState& s);
+    static std::size_t parked_pinned_bytes(const ParkedState& s);
+    static int parked_ckpts(const ParkedState& s);
     // Debug: called after every layer of every prefill chunk with the residual H [T][8192] (host copy; slow). Needs prefill_chunk > 0.
     void set_prefill_tap(std::function<void(int il, int T, int pos0, const float* H)> f);
     bool prefill_available() const;

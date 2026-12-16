@@ -29,6 +29,8 @@ struct GenOptions {
     // the same tokens); the API layer always fills it in (random when the client sent none) and reports it.
     sampling::Params sampling;
     std::uint64_t seed = 0;
+    // M10.2: the X-Maavo-Session header ("" = route by longest prefix match). Backends without sessions ignore it.
+    std::string session;
 };
 
 struct GenResult {
@@ -46,6 +48,8 @@ struct GenResult {
     std::vector<std::pair<std::string, double>> timing;
     std::string restore;
     std::string timing_note;   // e.g. "page faults unavailable: <reason>"
+    // M10.2: text fields of the same log line (session id, routing decision, evictions), in order
+    std::vector<std::pair<std::string, std::string>> tags;
 };
 
 // Called for every generated token (EOG excluded) in order. Returning false stops the generation (StopReason::Callback).

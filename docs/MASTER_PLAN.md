@@ -979,3 +979,12 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     | blocking | 11,982–12,267 |
 
     No setting differs beyond the spread. **\[DECISION\]** The default stays unset.
+- **2026-12-16 13:30: M10.2 accepted** (`docs/reports/task_m10.2_report.md`). maavo-server now keeps up to N sessions. The live session runs in the engine; the others are parked byte-exactly in a pinned host pool and unparked on their next request. Routing goes by the session whose whole previous prompt the request repeats, or by an `X-Maavo-Session` header. A new agent that shares the system prompt starts from the matching checkpoint.
+  - **Exactness:** state after park → other work → unpark is byte-identical. Two interleaved agents give the same tokens as each running alone (new test `backend_session_park_exact`). Under HEAD, an agent's output depended on the interleaving, because re-prefill rounds differently from decode; with sessions it no longer does.
+  - **Two-agent replay** (10 turns each, prompts 23.7K → 62K): switch TTFT 8.33 → 1.90 s sampled and 8.17 → 1.52 s greedy. New tokens per switch fall from about 24K to about 4K. Unpark of 58,761 tokens takes 37.7 ms (897 MiB at 27.5 GB/s).
+  - **C=1 paired A/B:** decode −0.23 tok/s, CI [−3.66, +3.21], no regression shown; it ran partly at load above 3. Full ctest 18/18.
+  - **\[DECISION\] Production enables sessions:** `scripts/serve.sh` adds `--sessions 4`. The engine default stays off. The park pool keeps its default of growing on demand in 256 MiB blocks up to a 4096 MiB budget. Growth costs 0.3–1.4 s at the switch that needs it and nothing while one agent works alone. Allocating the pool at startup costs 7.7 s and leaves only 5.8–6.7 GB of MemAvailable.
+  - **Open, for M10.4:**
+    - LRU evicts exactly the agent that runs next under round-robin. With a 1 GiB pool and 3 agents there were 9 evictions and one failed park.
+    - An evicted session restarts from a full prefill, because its checkpoints need its own KV. This is logged.
+    - Incremental park is not built.

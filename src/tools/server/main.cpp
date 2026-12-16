@@ -55,6 +55,9 @@ struct Args {
     bool prefix_reuse = false;
     int prefix_cache_mib = 1536;   // M7.1: host RAM for the engine's prefix-cache checkpoints (--prefix-reuse)
     int prefix_interval = 2048;
+    int sessions = 1;              // M10.2: max sessions (1 = off); park pool budget and checkpoints per parked session
+    int park_mib = 4096, park_ckpts = 3;
+    bool park_prealloc = false;
     bool coop = false;
     int wgs = 0;
     int kv_int8 = -1;   // M7.2: 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
@@ -91,6 +94,10 @@ void usage() {
         "  --no-default-sampling     requests without sampling parameters decode greedily (default: the GGUF's general.sampling.* values)\n"
         "  --prefix-reuse    keep the engine state between requests: the longest common token prefix is reused, recurrent state from host checkpoints (M7.1)\n"
         "  --prefix-cache-mib N  host RAM for the checkpoints (default 1536; one is about 66 MiB); --prefix-interval N positions between grid checkpoints (default 2048)\n"
+        "  --sessions N      M10.2: up to N conversation histories (default 1 = off; needs --prefix-reuse). The live one runs in the engine, the others are parked in pinned host RAM;\n"
+        "                    requests are routed by longest prefix match or the X-Maavo-Session header\n"
+        "  --park-mib N      pinned budget of the park pool (default 4096; allocated in 256 MiB blocks when first needed, --park-prealloc: at startup)\n"
+        "  --park-ckpts N    prefix checkpoints a parked session keeps (default 3, about 63 MiB each, pageable)\n"
         "  --engram-advice random|normal|keep   read advice for the 11.5 GB engram table mapping (default normal; random makes the kernel evict its pages first)\n"
         "  --engram-prestage     decode: gather the next window's first-token rows on a host thread during the MTP draft (M9.3; default off, no measured gain)\n"
         "  --engram-read pread|map  host reads of engram rows: copies from the model file mapping (default) or positional reads without read-ahead (M9.3: the kernel evicts pread pages first)\n"
@@ -131,6 +138,10 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--prefix-reuse") a.prefix_reuse = true;
         else if (s == "--prefix-cache-mib" && i + 1 < argc) a.prefix_cache_mib = std::atoi(argv[++i]);
         else if (s == "--prefix-interval" && i + 1 < argc) a.prefix_interval = std::atoi(argv[++i]);
+        else if (s == "--sessions") { if (!next_int(a.sessions) || a.sessions < 1) return false; }
+        else if (s == "--park-mib") { if (!next_int(a.park_mib) || a.park_mib < 256) return false; }
+        else if (s == "--park-ckpts") { if (!next_int(a.park_ckpts) || a.park_ckpts < 0) return false; }
+        else if (s == "--park-prealloc") a.park_prealloc = true;
         else if (s == "--coop") a.coop = true;
         else if (s == "--wgs") { if (!next_int(a.wgs)) return false; }
         else if (s == "--kv-int8") { if (!next_int(a.kv_int8)) return false; }
@@ -156,7 +167,7 @@ bool parse(int argc, char** argv, Args& a) {
 int main(int argc, char** argv) {
     Args a;
     if (!parse(argc, argv, a)) { usage(); return 2; }
-    if (a.fake && (a.spec > 0 || a.prefix_reuse || a.coop || a.experts != "auto" || a.exec != "window" || !a.mtp_list.empty() || !a.mtp_file.empty())) {
+    if (a.fake && (a.spec > 0 || a.prefix_reuse || a.sessions > 1 || a.coop || a.experts != "auto" || a.exec != "window" || !a.mtp_list.empty() || !a.mtp_file.empty())) {
         std::fprintf(stderr, "engine options (--spec, --prefix-reuse, --coop, --experts, --exec, --mtp-list, --mtp-file) do nothing with --fake: refusing to ignore them\n");
         return 2;
     }
@@ -248,10 +259,19 @@ int main(int argc, char** argv) {
         bo.spec_k = a.spec > 0 ? a.spec : 3;
         bo.spec_adaptive = a.spec_adaptive;
         bo.prefix_reuse = a.prefix_reuse;
+        bo.max_sessions = a.sessions;
+        bo.park_mib = static_cast<std::size_t>(a.park_mib);
+        bo.park_ckpts = a.park_ckpts;
+        bo.park_prealloc = a.park_prealloc;
         bo.batched_prefill = a.prefill == "batched";
         if (!a.model_id.empty()) bo.model_name = a.model_id;
         backend = server::EngineBackend::create(*eng, *tokenizer, bo, err);
         if (!backend) { std::fprintf(stderr, "backend: %s\n", err.c_str()); return 2; }
+        if (a.sessions > 1) {   // M10.2
+            const engine::Engine::ParkPoolInfo pi = eng->park_pool_info();
+            std::fprintf(stderr, "sessions: up to %d, park pool budget %zu MiB, %zu MiB pinned at start (%.0f ms), %d checkpoints per parked session\n", a.sessions, pi.budget >> 20, pi.allocated >> 20,
+                         pi.alloc_ms_total, a.park_ckpts);
+        }
 #else
         std::fprintf(stderr, "this maavo-server was built without the engine (MAAVO_GPU off): only --fake is available\n");
         return 2;

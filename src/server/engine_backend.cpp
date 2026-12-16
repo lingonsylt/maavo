@@ -23,7 +23,175 @@ std::unique_ptr<EngineBackend> EngineBackend::create(engine::Engine& engine, con
         if (opt.prefix_reuse && !engine.prefix_cache_enabled()) { error = "prefix reuse together with the MTP draft needs the engine's prefix cache (EngineOptions::prefix_cache_mib)"; return nullptr; }
     }
     // prefix reuse without window mode is allowed: Continue works in every mode, Rollback is only planned in window mode (window_start()).
-    return std::unique_ptr<EngineBackend>(new EngineBackend(engine, tokenizer, opt));
+    std::unique_ptr<EngineBackend> be(new EngineBackend(engine, tokenizer, opt));
+    if (opt.max_sessions > 1) {   // M10.2: refused with the reason when the engine cannot park (no silent single-session fallback)
+        if (!opt.prefix_reuse || !engine.prefix_cache_enabled()) { error = "sessions (max_sessions > 1) need prefix reuse with the engine's prefix cache (--prefix-reuse)"; return nullptr; }
+        if (opt.park_ckpts < 0) { error = "park_ckpts must be >= 0"; return nullptr; }
+        if (!engine.park_configure(opt.park_mib << 20, opt.park_prealloc, error)) { error = "sessions: " + error; return nullptr; }
+        be->park_ok_ = true;
+    }
+    return be;
+}
+
+namespace {
+int lcp_of(const std::vector<std::int32_t>& a, const std::vector<std::int32_t>& b) {
+    const std::size_t n = std::min(a.size(), b.size());
+    std::size_t i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return static_cast<int>(i);
+}
+double mib(std::size_t b) { return static_cast<double>(b) / 1048576.0; }
+}   // namespace
+
+bool EngineBackend::evict_lru(GenResult& r, const char* why, const std::string& protect) {
+    auto v = sessions_.end();
+    for (auto it = sessions_.begin(); it != sessions_.end(); ++it)
+        if (it->first != active_ && it->first != protect && (v == sessions_.end() || it->second.last_used < v->second.last_used)) v = it;
+    if (v == sessions_.end()) return false;
+    const std::size_t pinned = v->second.park ? engine::Engine::parked_pinned_bytes(*v->second.park) : 0;
+    const int np = v->second.park ? static_cast<int>(engine::Engine::parked_history(*v->second.park).size()) : 0;
+    r.tags.emplace_back("evicted", v->first + "(" + why + "," + std::to_string(np) + "tok," + std::to_string(pinned >> 20) + "MiB)");
+    sessions_.erase(v);   // its pages go back to the pool, its checkpoints are freed: the next request of that agent prefills from scratch
+    return true;
+}
+
+void EngineBackend::park_active(GenResult& r, bool keep_live, const std::string& protect) {
+    if (active_.empty()) return;
+    auto it = sessions_.find(active_);
+    if (it == sessions_.end()) { active_.clear(); return; }
+    const std::size_t need = e_.park_need();
+    if (need == 0) {   // nothing evaluated (a reset after an error, or a cancelled first prefill): nothing to keep
+        r.tags.emplace_back("dropped", active_ + "(empty)");
+        sessions_.erase(it);
+        active_.clear();
+        if (!keep_live) e_.reset();
+        return;
+    }
+    for (;;) {
+        const engine::Engine::ParkPoolInfo pi = e_.park_pool_info();
+        if (pi.budget - pi.used >= need) break;
+        if (!evict_lru(r, "pool", protect)) break;
+    }
+    engine::Engine::ParkIo io;
+    std::string err;
+    engine::Engine::ParkedPtr p = e_.park(keep_live, opt_.park_ckpts, io, err);
+    if (!p) {
+        r.tags.emplace_back("park_error", "\"" + err + "\"");
+        r.tags.emplace_back("dropped", active_ + "(park failed)");
+        sessions_.erase(it);
+        active_.clear();
+        if (!keep_live) e_.reset();
+        return;
+    }
+    it->second.park = std::move(p);
+    r.tags.emplace_back("parked", active_);
+    r.timing.emplace_back("park_ms", io.ms);
+    r.timing.emplace_back("park_copy_ms", io.copy_ms);
+    r.timing.emplace_back("park_alloc_ms", io.alloc_ms);
+    r.timing.emplace_back("park_mib", mib(io.bytes));
+    r.timing.emplace_back("park_tok", io.n_past);
+    r.timing.emplace_back("park_ckpts", io.n_ckpt);
+    active_.clear();
+}
+
+void EngineBackend::route(const std::vector<std::int32_t>& prompt, const std::string& hint, GenResult& r) {
+    const double t0 = now_ms();
+    const std::vector<std::int32_t> live = active_.empty() ? std::vector<std::int32_t>() : e_.sequence();
+    auto hist = [&](const Session& s) -> const std::vector<std::int32_t>& { return s.park ? engine::Engine::parked_history(*s.park) : live; };
+    std::string target, how;
+    int target_lcp = 0;
+    if (!hint.empty()) {
+        if (sessions_.count(hint)) { target = hint; how = "header"; target_lcp = lcp_of(prompt, hist(sessions_[hint])); }
+    } else {
+        // a prompt that keeps the whole prompt of a session's last request continues that session (the normal agent turn); the longest such match wins, ties go to the most recent
+        int best = -1;
+        std::uint64_t best_used = 0;
+        for (auto& [id, s] : sessions_) {
+            const std::vector<std::int32_t>& h = hist(s);
+            if (h.empty() || s.anchor <= 0) continue;
+            const int L = lcp_of(prompt, h);
+            if (L < s.anchor) continue;
+            if (L > best || (L == best && s.last_used > best_used)) { best = L; best_used = s.last_used; target = id; }
+        }
+        if (!target.empty()) { how = "prefix"; target_lcp = best; }
+    }
+    std::string route;
+    if (!target.empty()) {
+        Session& S = sessions_[target];
+        if (target == active_) {
+            route = "live";
+        } else {
+            park_active(r, false, target);
+            engine::Engine::ParkIo io;
+            std::string err;
+            if (!e_.unpark(*S.park, false, io, err)) {   // the engine is reset; the session continues from scratch
+                r.tags.emplace_back("unpark_error", "\"" + err + "\"");
+                route = "unpark-failed";
+            } else {
+                route = "unpark";
+                r.timing.emplace_back("unpark_ms", io.ms);
+                r.timing.emplace_back("unpark_kv_ms", io.kv_ms);
+                r.timing.emplace_back("unpark_copy_ms", io.copy_ms);
+                r.timing.emplace_back("unpark_mib", mib(io.bytes));
+                r.timing.emplace_back("unpark_tok", io.n_past);
+            }
+            S.park.reset();   // its pages go back to the pool (the checkpoints moved into the engine)
+            active_ = target;
+        }
+    } else {
+        // a new session (no session owns the prompt, or a new X-Maavo-Session name). It starts from the session that can give it the longest reusable prefix (a fork): the live one
+        // (its state is copied out and the new session goes on with it), a parked one (unparked, its image kept), or nothing.
+        std::string src;
+        int best_k = 0;
+        for (auto& [id, s] : sessions_) {
+            const int k = s.park ? e_.park_probe(*s.park, prompt.data(), static_cast<int>(prompt.size())) : e_.prefix_probe(prompt.data(), static_cast<int>(prompt.size()));
+            if (k > best_k) { best_k = k; src = id; }
+        }
+        const std::string id = hint.empty() ? "s" + std::to_string(next_id_++) : hint;
+        if (!src.empty() && src == active_) {
+            park_active(r, true, src);
+            route = "fork-live";   // a failed park is in the park_error / dropped fields; the new session goes on with the live state either way
+        } else if (!src.empty()) {
+            park_active(r, false, src);
+            engine::Engine::ParkIo io;
+            std::string err;
+            if (!e_.unpark(*sessions_[src].park, true, io, err)) {
+                r.tags.emplace_back("unpark_error", "\"" + err + "\"");
+                route = "fork-parked-failed";
+            } else {
+                route = "fork-parked";
+                r.timing.emplace_back("unpark_ms", io.ms);
+                r.timing.emplace_back("unpark_kv_ms", io.kv_ms);
+                r.timing.emplace_back("unpark_copy_ms", io.copy_ms);
+                r.timing.emplace_back("unpark_mib", mib(io.bytes));
+                r.timing.emplace_back("unpark_tok", io.n_past);
+            }
+        } else {
+            park_active(r, false, "");
+            route = "new";
+        }
+        if (!src.empty()) r.tags.emplace_back("fork_from", src);
+        while (static_cast<int>(sessions_.size()) + 1 > opt_.max_sessions)
+            if (!evict_lru(r, "count", src)) break;
+        Session s;
+        s.id = id;
+        sessions_[id] = std::move(s);
+        active_ = id;
+        target_lcp = best_k;
+        how = hint.empty() ? "none" : "header";
+    }
+    Session& S = sessions_[active_];
+    S.last_used = ++use_clock_;
+    ++S.requests;
+    const engine::Engine::ParkPoolInfo pi = e_.park_pool_info();
+    r.tags.emplace_back("session", active_);
+    r.tags.emplace_back("route", route);
+    r.tags.emplace_back("match", how);
+    r.timing.emplace_back("route_lcp", target_lcp);
+    r.timing.emplace_back("sessions", static_cast<double>(sessions_.size()));
+    r.timing.emplace_back("pool_used_mib", mib(pi.used));
+    r.timing.emplace_back("pool_alloc_mib", mib(pi.allocated));
+    r.timing.emplace_back("route_ms", now_ms() - t0);
 }
 
 std::string EngineBackend::piece(std::int32_t id) const {
@@ -37,6 +205,9 @@ std::string EngineBackend::describe() const {
     d += opt_.speculative ? ", speculative (MTP k=" + std::to_string(opt_.spec_k) + (opt_.spec_adaptive ? " adaptive)" : ")") : ", plain";
     d += supports_sampling() ? ", sampling on" : ", greedy only (sampling needs --exec window)";
     d += opt_.prefix_reuse ? (e_.prefix_cache_enabled() ? ", prefix reuse ON (engine checkpoints)" : ", prefix reuse ON (experimental, live state only)") : ", prefix reuse off";
+    if (sessions_on()) d += ", sessions " + std::to_string(opt_.max_sessions) + " (park pool " + std::to_string(opt_.park_mib) + " MiB" + (opt_.park_prealloc ? " preallocated" : " on demand") +
+                            ", " + std::to_string(opt_.park_ckpts) + " checkpoints per parked session)";
+    else d += ", sessions off";
     return d;
 }
 
@@ -109,6 +280,7 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
     try {
         if (opt_.batched_prefill && !e_.prefill_available()) throw std::runtime_error("batched prefill requested but the engine was opened without a prefill scratch");
         int start = 0;
+        if (sessions_on()) route(prompt, opt.session, r);   // M10.2: the request's session is live in the engine afterwards
         if (opt_.prefix_reuse && e_.prefix_cache_enabled()) {
             // M7.1: the engine finds the longest usable common prefix (live state or a host checkpoint of the recurrent state) and resets itself when there is none
             start = e_.prefix_restore(prompt.data(), r.n_prompt);
@@ -172,6 +344,7 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
         if (cancelled) {   // aborted between prefill chunks: the engine holds a partial sequence, the next request starts from a reset
             r.stop = StopReason::Cancelled;
             fed_.clear();
+            if (sessions_on() && sessions_.count(active_)) sessions_[active_].anchor = std::min(r.n_prompt, e_.n_past());   // M10.2: the prefix evaluated so far
             return r;
         }
         if (first < 0) throw std::runtime_error("prefill produced no token");
@@ -236,6 +409,7 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
         }
         r.end_ms = now_ms() - t2;
         faults("end");
+        if (sessions_on() && sessions_.count(active_)) sessions_[active_].anchor = std::min(r.n_prompt, e_.n_past());
     } catch (const std::exception& ex) {
         r.stop = StopReason::Error;
         r.error = ex.what();
