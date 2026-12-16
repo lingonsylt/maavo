@@ -89,7 +89,7 @@ struct PTokenW {
 // M3.8: parameters of the isolated-phase benchmark kernel (phase_bench.hip, launched by Engine::phase_bench). The kernel loops `reps` times over one phase of
 // the window kernel (same code, same buffers and weights as the real pass) with a grid barrier after every repetition.
 enum PhaseBenchMode {
-    PB_QKVZ, PB_SSMOUT, PB_QSA_QKV, PB_QSA_O, PB_HCDOWN, PB_HCUP, PB_ROUTER, PB_TSH, PB_GU, PB_GQ, PB_DN, PB_GU_GROUPED, PB_A0, PB_COUNT
+    PB_QKVZ, PB_SSMOUT, PB_QSA_QKV, PB_QSA_O, PB_HCDOWN, PB_HCUP, PB_ROUTER, PB_TSH, PB_GU, PB_GQ, PB_DN, PB_GU_GROUPED, PB_A0, PB_GDN, PB_COUNT   // M7.14: PB_GDN = the GDN step (step + norm + quant) over all V heads
 };
 struct PBench {
     int mode, reps, hot, U;      // hot: same layer / experts every repetition; 0 = rotate through all layers (and a new expert window per repetition)
@@ -98,6 +98,7 @@ struct PBench {
     unsigned long long PK_AS * out;    // [reps] ticks (100 MHz wall clock) from the end of barrier r-1 to the end of barrier r, as seen by WG 0
     const void PK_AS * flush;           // [flush_units] x 16 bytes
     int PK_AS * ids_dev;               // the pass' [W][8] expert ids (the kernel rewrites them for the next repetition)
+    const unsigned char PK_AS * rmap;  // M7.14, cache mode: [n_layer][256] ring position -> resident expert id of that layer (nullptr: the position is the id)
 };
 
 // Phase kinds of the window kernel. A0 = stream preparation (pending residual update, RMSNorm, two-term int8 quantization;

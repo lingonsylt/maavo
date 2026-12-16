@@ -375,6 +375,39 @@ struct EpConvN {   // gdn: rows < 8192 -> causal conv + silu into u (state ring:
             y[(size_t)n * ys + row] = x;
         }
     }
+    // M7.16/M7.17 (D1, N >= 2 only, gemv_v2.h M717_CONVREG): all tokens of the window at once. The conv state of slot pos0 - 1 is read once and shifted in
+    // registers; token n's input state is (s1, s2, x_{n-1}) of token n - 1, exactly the values store() would reload from the slot token n - 1 just wrote, with the
+    // same expressions in the same order, so the result is bit-identical. Removes the per-token store -> load round trip through global memory.
+    template <int NN>
+    __device__ __forceinline__ void store_all(int row, const float (&v)[NN]) const {
+        if (row >= rows) return;
+        if (row < 8192) {
+            const float* sin_ = cs + (size_t)((pos0 + kRing - 1) % kRing) * kCSlot + (size_t)row * 3;
+            const float* wc = cw + (size_t)row * 4;
+            float s0 = sin_[0], s1 = sin_[1], s2 = sin_[2];
+            const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+#pragma unroll
+            for (int n = 0; n < NN; ++n) {
+                if (n >= ntok) break;
+                const float x = v[n];
+                float sum = 0.f;
+                sum += w0 * s0;
+                sum += w1 * s1;
+                sum += w2 * s2;
+                sum += w3 * x;
+                u[(size_t)n * 8192 + row] = silu_f(sum);
+                float* sout = cs + (size_t)((pos0 + n) % kRing) * kCSlot + (size_t)row * 3;
+                sout[0] = s1;
+                sout[1] = s2;
+                sout[2] = x;
+                s0 = s1; s1 = s2; s2 = x;
+            }
+        } else {
+#pragma unroll
+            for (int n = 0; n < NN; ++n)
+                if (n < ntok) y[(size_t)n * ys + row] = v[n];
+        }
+    }
 };
 template <int NT>
 struct EpHdN {   // head: logits (optional) + running max per token (lowest row on ties, independent of the tile order); state in the caller's arrays

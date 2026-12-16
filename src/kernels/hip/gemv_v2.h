@@ -24,6 +24,17 @@
 // M3.8 attribution switches (phase_bench code objects only; both 0 in the shipped kernel; results are wrong when set):
 //   M38_LOADS_ONLY 1: every tile loop only loads the weights (raw words are xor-folded into the accumulators), no unpack / dot work
 //   M38_ALIAS      1: the weight rows of every tile alias 8 rows (row & 7): the loads hit the caches, the arithmetic is unchanged ("cache resident")
+// M7.16/M7.17 (D1): an epilogue with store_all<N>(row, v[N]) gets all tokens of a row at once (NMAT == 1): the GDN qkvz conv epilogue (EpConvN) keeps the
+// three-tap conv history in registers across the tokens of the window instead of a per-token store -> load round trip through global memory.
+// Used only for N >= 2 (M7.16: at N = 1 it cost +0.09 ms per pass through the monolith's register allocation; N = 1 keeps store()). 0 = off (A/B switch).
+#ifndef M717_CONVREG
+#define M717_CONVREG 0   // decode_window_spec.hip sets 1; decode_window.co keeps the HEAD code (its N = 1 kernels must stay ISA-identical)
+#endif
+#ifndef M717_CONVREG_MINN
+#define M717_CONVREG_MINN 2
+#endif
+template <class Ep, int NN>
+concept HasStoreAll = requires(const Ep& e, int r, const float (&v)[NN]) { e.template store_all<NN>(r, v); };
 #ifndef M38_LOADS_ONLY
 #define M38_LOADS_ONLY 0
 #endif
@@ -507,12 +518,19 @@ __device__ __forceinline__ void gemv_wg2(const uint8_t* const (&wbase)[NMAT], si
 #pragma unroll
         for (int i = 0; i < RPW; ++i) {
             const int row = wg_row0 + (rg * RPW + i) * RS + rs;
+            if constexpr (M717_CONVREG && N >= M717_CONVREG_MINN && NMAT == 1 && HasStoreAll<Ep, N>) {
+                float vv[N];
+#pragma unroll
+                for (int n = 0; n < N; ++n) vv[n] = acc[i * N + n];
+                ep.template store_all<N>(row, vv);
+            } else {
 #pragma unroll
             for (int n = 0; n < N; ++n) {
                 float v[NMAT];
 #pragma unroll
                 for (int m = 0; m < NMAT; ++m) v[m] = acc[(i * NMAT + m) * N + n];
                 ep.store(row, n, v);
+            }
             }
         }
     }
@@ -623,12 +641,19 @@ __device__ __forceinline__ void gemv_pipe(const TF& tf, int t_first, int t_end, 
 #pragma unroll
                 for (int i = 0; i < RPW; ++i) {
                     const int row = row0 + (wave * RPW + i) * RS + rs;
+                    if constexpr (M717_CONVREG && N >= M717_CONVREG_MINN && NMAT == 1 && HasStoreAll<Ep, N>) {
+                        float vv[N];
+#pragma unroll
+                        for (int n = 0; n < N; ++n) vv[n] = acc[i * N + n];
+                        ep.template store_all<N>(row, vv);
+                    } else {
 #pragma unroll
                     for (int n = 0; n < N; ++n) {
                         float v[NMAT];
 #pragma unroll
                         for (int m = 0; m < NMAT; ++m) v[m] = acc[(i * NMAT + m) * N + n];
                         ep.store(row, n, v);
+                    }
                     }
                 }
             }

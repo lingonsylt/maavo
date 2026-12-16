@@ -262,6 +262,7 @@ struct Engine::Impl {
     int wall_khz = 0;
     // ---- window kernel (M3.4) -------------------------------------------------------------------
     std::unique_ptr<gpu::Module> wmod;
+    std::unique_ptr<gpu::Module> smod;   // M7.17: decode_window_spec (the N = 2..4 window kernels, conv epilogue in registers); null = N >= 2 from wmod
     hipFunction_t wfn[4] = {nullptr, nullptr, nullptr, nullptr};   // decode_window_n1 / n2 / n3 / n4
     hipFunction_t wfn_ns[4] = {nullptr, nullptr, nullptr, nullptr};   // M7.6: decode_window_ns1 / ns2 / ns3 / ns4 (no split-K code)
     std::unique_ptr<gpu::Module> pbmod;                            // M3.8: phase_bench (loaded on first use)
@@ -1172,6 +1173,7 @@ void Engine::Impl::kvg_push() {
     if (!kvg_device) return;
     const int lim = dbg_kvg_limit >= 0 ? dbg_kvg_limit : kv_pos;
     if (wmod) gpu::kv_guard_set_limit(*wmod, lim);
+    if (smod && gpu::kv_guard_present(*smod)) gpu::kv_guard_set_limit(*smod, lim);
     if (mtp.mod) gpu::kv_guard_set_limit(*mtp.mod, lim);
     if (pf) pf->kv_guard_set_limit(lim);
 }
@@ -1179,6 +1181,7 @@ void Engine::Impl::kvg_push() {
 void Engine::Impl::kvg_poll(const char* who) {
     if (!kvg_device) return;
     gpu::KvGuardHit h = wmod ? gpu::kv_guard_take(*wmod) : gpu::KvGuardHit{};
+    if (!h.count && smod && gpu::kv_guard_present(*smod)) h = gpu::kv_guard_take(*smod);
     if (!h.count && mtp.mod) h = gpu::kv_guard_take(*mtp.mod);
     if (!h.count && pf) h = pf->kv_guard_take();
     if (h.count)
@@ -2088,16 +2091,21 @@ void Engine::Impl::setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::
         }
         if (iq3 && other) throw std::runtime_error("unsupported: the window kernel has no code object that combines the expert kinds of this file");
         wmod = std::make_unique<gpu::Module>(iq3 ? "decode_window_iq3" : "decode_window");
+        // M7.17: the speculative windows (N = 2..4) run the kernels of decode_window_spec.co (conv epilogue in registers; src/kernels/hip/decode_window_spec.hip). decode_window.co keeps the unchanged monolith: plain decode (N = 1) always runs it, and with
+        // MAAVO_NO_SPEC_KERNELS=1 the windows do too (A/B switch). The UD-IQ3_XXS code object has no spec variant: its windows run decode_window_iq3.
+        const char* nsk = std::getenv("MAAVO_NO_SPEC_KERNELS");
+        if (!iq3 && !(nsk && std::strcmp(nsk, "0") != 0)) smod = std::make_unique<gpu::Module>("decode_window_spec");
     }
+    const gpu::Module& wm2 = smod ? *smod : *wmod;   // the module of the N >= 2 kernels
     wfn[0] = wmod->function("decode_window_n1");
-    wfn[1] = wmod->function("decode_window_n2");
-    wfn[2] = wmod->function("decode_window_n3");
-    wfn[3] = wmod->function("decode_window_n4");
+    wfn[1] = wm2.function("decode_window_n2");
+    wfn[2] = wm2.function("decode_window_n3");
+    wfn[3] = wm2.function("decode_window_n4");
     if (!std::getenv("MAAVO_NO_NS_KERNELS")) {   // M7.6 A/B switch: with it set every window runs the split-K kernels, as before
         wfn_ns[0] = wmod->function("decode_window_ns1");
-        wfn_ns[1] = wmod->function("decode_window_ns2");
-        wfn_ns[2] = wmod->function("decode_window_ns3");
-        wfn_ns[3] = wmod->function("decode_window_ns4");
+        wfn_ns[1] = wm2.function("decode_window_ns2");
+        wfn_ns[2] = wm2.function("decode_window_ns3");
+        wfn_ns[3] = wm2.function("decode_window_ns4");
     }
     int dev = 0, nmp = 0, coop = 0;
     MAAVO_HIP(hipGetDevice(&dev));
@@ -2831,7 +2839,20 @@ std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot, 
     if (mode < 0 || mode >= PB_COUNT) throw std::runtime_error("phase_bench: unknown mode");
     if (reps < 8 || reps > 100000) throw std::runtime_error("phase_bench: reps 8..100000");
     if (U < 8 || U > 8 * ntok || (ntok == 1 && U != 8)) throw std::runtime_error("phase_bench: union size U must be 8 for N = 1 and 8..8N otherwise");
-    if (I.mode == ExpertMode::Cache && mode >= PB_GU) throw std::runtime_error("phase_bench: the MoE modes (GU, GQ, DN) need resident experts");   // M7.12: the dense modes (below PB_GU) touch no expert weights and run in cache mode
+    // M7.12: the dense modes (below PB_GU) touch no expert weights and run in cache mode. M7.14: the MoE modes run in cache mode too: the ring positions of the
+    // expert ids are mapped to experts resident in the slot arena of each layer (the policy view at launch; run with the cache thread off so it stays valid)
+    const bool moe_mode = mode >= PB_GU && mode <= PB_GU_GROUPED;
+    std::vector<unsigned char> rmap;
+    if (I.mode == ExpertMode::Cache && moe_mode) {
+        const int nl = static_cast<int>(I.cfg.n_layer);
+        rmap.assign(std::size_t(nl) * 256, 0);
+        for (int il = 0; il < nl; ++il) {
+            std::vector<int> res;
+            for (int e = 0; e < 256; ++e) if (I.cache->resident(il, e)) res.push_back(e);
+            if ((int)res.size() < 8 * ntok + 8) throw std::runtime_error("phase_bench: layer " + std::to_string(il) + " has only " + std::to_string(res.size()) + " resident experts");
+            for (int p = 0; p < 256; ++p) rmap[std::size_t(il) * 256 + p] = static_cast<unsigned char>(res[p % res.size()]);
+        }
+    }
     if (!I.pbmod) {
         I.pbmod = std::make_unique<gpu::Module>("phase_bench");
         for (int k = 0; k < 4; ++k) { const std::string nm = "phase_bench_n" + std::to_string(k + 1); I.pbfn[k] = I.pbmod->function(nm.c_str()); }
@@ -2848,6 +2869,7 @@ std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot, 
     for (int l = 0; l < ntok * 8; ++l) {
         const int n = l >> 3, k = l & 7;
         ids[l] = ((ntok > 1 ? (n * (U - 8)) / (ntok - 1) : 0) + k) & 255;
+        if (!rmap.empty()) ids[l] = rmap[ids[l]];   // layer 0 is the layer of repetition 0 for the MoE modes
         wts[l] = 0.125f;
     }
     MAAVO_HIP(hipMemcpy(I.pgw.ids, ids, sizeof ids, hipMemcpyHostToDevice));
@@ -2861,12 +2883,30 @@ std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot, 
     pb.out = out.as<unsigned long long>();
     pb.flush = flush.data();
     pb.ids_dev = I.pgw.ids;
+    gpu::DeviceBuffer rmap_dev;
+    if (!rmap.empty()) {
+        rmap_dev.alloc(rmap.size());
+        MAAVO_HIP(hipMemcpy(rmap_dev.data(), rmap.data(), rmap.size(), hipMemcpyHostToDevice));
+        pb.rmap = static_cast<const unsigned char*>(rmap_dev.data());
+    }
     const PGlobalW* gp = reinterpret_cast<const PGlobalW*>(I.pgw_dev.data());
     void* argv[3] = {&gp, &tk, &pb};
     int occ = 0;
     MAAVO_HIP(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&occ, I.pbfn[ntok - 1], 256, 0));
-    if (I.opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(I.pbfn[ntok - 1], I.pwgs, 1, 1, 256, 1, 1, 0, I.stream, argv));
-    else MAAVO_HIP(hipModuleLaunchKernel(I.pbfn[ntok - 1], I.pwgs, 1, 1, 256, 1, 1, 0, I.stream, argv, nullptr));
+    // M7.14 developer override: MAAVO_PB_WGS=<n> runs the harness grid with n workgroups (the decode window keeps --wgs); for the per-class grid-size study
+    int pb_wgs = I.pwgs;
+    if (const char* e = std::getenv("MAAVO_PB_WGS")) {
+        pb_wgs = std::atoi(e);
+        if (pb_wgs < 1 || pb_wgs > kProfWg) throw std::runtime_error("MAAVO_PB_WGS: need 1.." + std::to_string(kProfWg));
+        int dev = 0, nmp = 0;
+        MAAVO_HIP(hipGetDevice(&dev));
+        MAAVO_HIP(hipDeviceGetAttribute(&nmp, hipDeviceAttributeMultiprocessorCount, dev));
+        if (occ * nmp < pb_wgs)
+            throw std::runtime_error("unavailable: phase_bench grid of " + std::to_string(pb_wgs) + " workgroups does not fit co-resident (" + std::to_string(occ) + " per multiprocessor)");
+        std::fprintf(stderr, "phase_bench: grid %d workgroups (MAAVO_PB_WGS), occupancy %d per multiprocessor\n", pb_wgs, occ);
+    }
+    if (I.opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(I.pbfn[ntok - 1], pb_wgs, 1, 1, 256, 1, 1, 0, I.stream, argv));
+    else MAAVO_HIP(hipModuleLaunchKernel(I.pbfn[ntok - 1], pb_wgs, 1, 1, 256, 1, 1, 0, I.stream, argv, nullptr));
     MAAVO_HIP(hipStreamSynchronize(I.stream));
     MAAVO_HIP(hipMemcpy(I.h_ctl, I.pgw.ctl, sizeof(Ctl), hipMemcpyDeviceToHost));
     if (I.h_ctl->abort) {

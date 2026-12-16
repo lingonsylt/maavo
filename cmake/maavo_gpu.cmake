@@ -22,7 +22,7 @@ endif()
 option(MAAVO_GPU "Build the GPU runtime, HIP kernels and GPU tests/benchmarks" ${_maavo_gpu_default})
 
 # Names of the code objects (one src/kernels/hip/<name>.hip each).
-set(MAAVO_HIP_KERNELS decode_persistent decode_window decode_mtp quantize_x gemv_q8_0 gemv_q5_k gemv_q6_k gemv_iq4_xs gemv_q4_k gemv_iq3_xxs gemv_iq2_xxs gemv_iq2_xs gemv_iq2_s gemv_iq3_s moe_gemv cache_ops decode_window_iq3 ops bench_kernels phase_bench prefill_gemm prefill_ops sampler)
+set(MAAVO_HIP_KERNELS decode_persistent decode_window decode_window_spec decode_mtp quantize_x gemv_q8_0 gemv_q5_k gemv_q6_k gemv_iq4_xs gemv_q4_k gemv_iq3_xxs gemv_iq2_xxs gemv_iq2_xs gemv_iq2_s gemv_iq3_s moe_gemv cache_ops decode_window_iq3 ops bench_kernels phase_bench prefill_gemm prefill_ops sampler)
 
 if(MAAVO_GPU)
     set(MAAVO_HIPCC "${MAAVO_ROCM}/bin/hipcc")

@@ -1092,3 +1092,9 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     - Check whether the copies use SDMA or blit kernels.
 
     Estimated floor: 70–138 ms instead of 209–229 ms per short chunk.
+- **2026-12-16 20:50: M7.17b accepted** (`docs/reports/task_m7.17b_report.md`).
+  - **Kept:** D1 (the register-resident GDN conv epilogue) in `decode_window_spec.co`, which holds the N=2..4 kernels and is used for N≥2; `MAAVO_NO_SPEC_KERNELS=1` restores the old kernels for A/B.
+  - **Removed:** the no-inline check and all split machinery (switches, segments, class kernels, `PIPE` parameters).
+  - **ISA:** `decode_window.co` is identical to HEAD, 8 of 8 kernels. The spec kernels are the M7.17 final build's minus the dormant segment code (hash-identical to the full patch at `-DM717_SPLIT=0`).
+  - **Tests:** logit hashes at N=1..4 are identical across runs and against the old kernels. The exactness tests pass; the quick tier passes on the merged tree.
+  - **Speed:** evidence so far is M7.17's A/B (INVALID by load): N=3 −0.373 ms, CI [−0.581, −0.165]; N=4 −0.240 ms, CI [−0.277, −0.202]. The reruns `ab.py ... A=default+MAAVO_NO_SPEC_KERNELS=1 B=default` on the first quiet machine. If it shows no gain, the spec object is reverted.

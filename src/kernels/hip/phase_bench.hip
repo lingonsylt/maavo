@@ -13,7 +13,7 @@ template <int NT>
 __device__ __forceinline__ int pb_layer(const PGlobalW* G, int mode, int rep, int hot) {
     // the rep-th layer that has the layer type the phase needs (GDN or QSA layers for the type specific phases, any layer otherwise)
     const int nl = G->n_layer;
-    const int want = (mode == PB_QKVZ || mode == PB_SSMOUT) ? 1 : (mode == PB_QSA_QKV || mode == PB_QSA_O) ? 0 : -1;
+    const int want = (mode == PB_QKVZ || mode == PB_SSMOUT || mode == PB_GDN) ? 1 : (mode == PB_QSA_QKV || mode == PB_QSA_O) ? 0 : -1;
     int cnt = 0;
     for (int i = 0; i < nl; ++i)
         if (want < 0 || (G->layers[i].gdn != 0) == (want == 1)) ++cnt;
@@ -79,8 +79,8 @@ __device__ __forceinline__ void pb_kernel(const PGlobalW* __restrict__ G, PToken
         switch (pmode) {
         case PB_QKVZ: run_jobs<NT>(G, Ly, W_G1, ntok, pos0, 0, nwg, 0, bv, bi); break;
         case PB_SSMOUT: run_jobs<NT>(G, Ly, W_G3, ntok, pos0, 0, nwg, 0, bv, bi); break;
-        case PB_QSA_QKV: run_jobs<NT>(G, Ly, W_Q1, ntok, pos0, 0, nwg, 0, bv, bi); break;
         case PB_QSA_O: run_jobs<NT>(G, Ly, W_Q6, ntok, pos0, 0, nwg, 0, bv, bi); break;
+        case PB_QSA_QKV: run_jobs<NT>(G, Ly, W_Q1, ntok, pos0, 0, nwg, 0, bv, bi); break;
         case PB_HCDOWN: {
             // the real phase kinds W_A1A / W_A1F differ only in the layer's hc block: build the job by hand
             run_jobs<NT>(G, Ly, hidx == 0 ? W_A1A : W_A1F, ntok, pos0, 0, nwg, 0, bv, bi);
@@ -142,6 +142,17 @@ __device__ __forceinline__ void pb_kernel(const PGlobalW* __restrict__ G, PToken
             run_jobs<NT>(G, Ly, W_DN, ntok, pos0, 0, nwg, 0, bv, bi);   // shared-expert down, as in the real phase
             break;
         }
+        case PB_GDN: {   // M7.14: the GDN step as in the window kernel (W_G2): one V head per workgroup, the state ring slots of pos0 (read) and pos0 + n (written), so repetitions are idempotent
+            float* qs = reinterpret_cast<float*>(s_act);
+            float* ks = qs + 128;
+            if constexpr (NT >= M36_GDN_MINN) {
+                for (int j = wg; j < kNV; j += nwg) gdn_head_win<NT>(G, *Ly, j, ntok, pos0, qs, s_red, nullptr);
+            } else {
+                for (int j = wg; j < kNV; j += nwg)
+                    for (int n = 0; n < ntok; ++n) gdn_head(G, *Ly, j, n, pos0, qs, ks, s_red);
+            }
+            break;
+        }
         default: break;
         }
         if (!gsync(S)) return;
@@ -149,12 +160,16 @@ __device__ __forceinline__ void pb_kernel(const PGlobalW* __restrict__ G, PToken
             const unsigned long long tn = wall_clock64();
             if (wg == 0) pb.out[rep] = tn - tprev;
         }
+        il = pb_layer<NT>(G, pmode, rep + 1, pb.hot);
         if (pmode >= PB_GU && pmode <= PB_DN + 1) {
-            // expert ids of the next repetition: written by WG 0 after the timed barrier, one more barrier (outside the timed interval) before anybody reads them
-            if (wg == 0 && t < ntok * 8) pb.ids_dev[t] = pb_id(t, ntok, pb.U, pb.hot ? 0 : (rep + 1) * pb.U);
+            // expert ids of the next repetition: written by WG 0 after the timed barrier, one more barrier (outside the timed interval) before anybody reads them.
+            // M7.14: in cache mode the ring position is mapped to a resident expert of the next repetition's layer (pb.rmap), so no read goes over PCIe
+            if (wg == 0 && t < ntok * 8) {
+                const int p = pb_id(t, ntok, pb.U, pb.hot ? 0 : (rep + 1) * pb.U);
+                pb.ids_dev[t] = pb.rmap ? (int)pb.rmap[(size_t)il * 256 + p] : p;
+            }
             if (!gsync(S)) return;
         }
-        il = pb_layer<NT>(G, pmode, rep + 1, pb.hot);
         if (t == 0) tprev = wall_clock64();
     }
     if (M37_BAR != 0 && t == 0) gsync_exit(S);
