@@ -959,3 +959,23 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - **\[DECISION\]**
     - D1 is enabled only in the N≥2 kernel variants (the spec windows), which leaves N=1 unchanged. It goes into M7.17, whose per-class kernels are N≥2-only anyway, with a valid-load A/B.
     - D4a and D4b are rejected in this form.
+- **2026-12-16 11:55: quiet-machine batch** (load 2.4–3.6; build_release = b9ea4ef).
+  - **D15, clocks and power profile.** `quick.sh`, 2 interleaved rounds per setting (`bench/results/quick/d15_*_10*`):
+
+    | Setting | Plain short | Spec short | Prefill 16K / 32K | Depth 32K, plain / spec |
+    | --- | --- | --- | --- | --- |
+    | auto + BOOTUP_DEFAULT (stock) | 106.41 / 106.06 | 140.19 / 141.77 | 3,332 / 3,282 | 95.1 / 121.8 and 94.7 / 123.3 |
+    | perf level high | 98.05 / 98.52 | 131.2 / 130.3 | 3,092–3,160 / 3,075 | 88.4 / 109.1 and 82.4 / 110.7 |
+    | manual + COMPUTE profile | 98.50 / 98.44 | 130.8 / 129.8 | 3,162 / 3,074–3,080 | 89.0 / 110.0 and 83.8 / 109.0 |
+
+    **\[DECISION\]** Stock settings are fastest, by about 8% in decode, so D15 is closed with no root setting. The A/B script restored auto and BOOTUP_DEFAULT.
+  - **HIP device schedule flag** (M9.3 rerun, `bench/results/m9.3/sched2`, 3 reps × 4 settings, greedy and sampled). Decode time for 6 prompts:
+
+    | Setting | ms per rep |
+    | --- | --- |
+    | default | 12,118–12,243 |
+    | spin | 12,216–12,282 |
+    | yield | 12,201–12,299 |
+    | blocking | 11,982–12,267 |
+
+    No setting differs beyond the spread. **\[DECISION\]** The default stays unset.
