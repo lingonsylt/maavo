@@ -2623,6 +2623,12 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
             throw std::runtime_error("eval_window: token id outside the vocabulary");
         }
     const auto t0 = std::chrono::steady_clock::now();
+    static const bool m94_on = [] { const char* e = std::getenv("MAAVO_M94_TRACE"); return e && *e && *e != '0'; }();   // M9.4: host stamps of one window pass (stderr), off by default
+    static std::chrono::steady_clock::time_point m94_prev_end{};
+    std::chrono::steady_clock::time_point m94_t[10];
+    int m94_k = 0;
+    const std::uint64_t m94_min0 = st.win_gather_minor, m94_maj0 = st.win_gather_major;
+    auto m94 = [&] { if (m94_on) m94_t[m94_k++] = std::chrono::steady_clock::now(); };
     history.resize(start_pos);
     for (int i = 0; i < n; ++i) history.push_back(tokens[i]);
     {   // M9.3: gathers (slot 0 may have been prestaged on the helper thread while the MTP draft ran)
@@ -2650,9 +2656,12 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
         st.win_rows += static_cast<std::uint64_t>(n - i0) * 16;
         ++st.win_calls;
     }
+    m94();   // 0: gathers done
     MAAVO_HIP(hipMemcpyAsync(pgw.Hb, h_Hw, std::size_t(n) * HD * 4, hipMemcpyHostToDevice, stream));   // buffer 0, token-major
     MAAVO_HIP(hipMemcpyAsync(const_cast<std::uint8_t*>(pgw.eng_dev), h_engw, std::size_t(n) * 16 * engram_row_bytes, hipMemcpyHostToDevice, stream));
+    m94();   // 1: input copies queued
     if (cache) cache->check();
+    m94();   // 2: cache->check
     PTokenW tk{};
     tk.pos0 = start_pos;
     tk.ntok = n;
@@ -2668,8 +2677,10 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
         if (all_short) fn = wfn_ns[n - 1];
     }
     ExpertCache::PassGuard pg(cache.get());
+    m94();   // 3: pass_begin
     if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
     else MAAVO_HIP(hipModuleLaunchKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
+    m94();   // 4: kernel launched
     if (tk.want_head) {
         if (host_logits) MAAVO_HIP(hipMemcpyAsync(host_logits, wlogits, std::size_t(n) * cfg.n_vocab * 4, hipMemcpyDeviceToHost, stream));
         MAAVO_HIP(hipMemcpyAsync(h_tok_out, pgw.out_token, std::size_t(n) * 4, hipMemcpyDeviceToHost, stream));
@@ -2678,10 +2689,13 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     MAAVO_HIP(hipMemcpyAsync(h_ctl, pgw.ctl, sizeof(Ctl), hipMemcpyDeviceToHost, stream));
     if (tk.prof) MAAVO_HIP(hipMemcpyAsync(h_prof, pgw.prof, std::size_t(kProfWords) * 8, hipMemcpyDeviceToHost, stream));
     if (cache) MAAVO_HIP(hipMemcpyAsync(h_route, pgw.route_log, std::size_t(n) * kLogLayers * 8 * 4, hipMemcpyDeviceToHost, stream));
+    m94();   // 5: tail copies queued
     const auto tw0 = std::chrono::steady_clock::now();
     MAAVO_HIP(hipStreamSynchronize(stream));
     const auto tw1 = std::chrono::steady_clock::now();
+    m94();   // 6: sync returned
     if (cache) { report_window_route(n, pg); check_bad_ptr(h_ctl); }
+    m94();   // 7: route report (pass_end) done
     st.win_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
     st.win_post_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw1).count();
     if (h_ctl->abort) {
@@ -2730,6 +2744,14 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     }
     st.ms_last_eval = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     st.win_total_ms += st.ms_last_eval;
+    if (m94_on) {   // M9.4: us, gap since the previous window pass ended, then the cumulative stamps from the start of this pass
+        const auto te = std::chrono::steady_clock::now();
+        auto us = [&](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double, std::micro>(b - a).count(); };
+        std::fprintf(stderr, "M94 pos %d n %d gap %.0f gather %.0f copies %.0f check %.0f pbegin %.0f launch %.0f tail %.0f sync %.0f route %.0f post %.0f total %.0f minflt %llu majflt %llu\n", start_pos, n,
+                     m94_prev_end.time_since_epoch().count() ? us(m94_prev_end, t0) : -1.0, us(t0, m94_t[0]), us(m94_t[0], m94_t[1]), us(m94_t[1], m94_t[2]), us(m94_t[2], m94_t[3]), us(m94_t[3], m94_t[4]),
+                     us(m94_t[4], m94_t[5]), us(m94_t[5], m94_t[6]), us(m94_t[6], m94_t[7]), us(m94_t[7], te), us(t0, te), static_cast<unsigned long long>(st.win_gather_minor - m94_min0), static_cast<unsigned long long>(st.win_gather_major - m94_maj0));
+        m94_prev_end = te;
+    }
 }
 
 void Engine::prestage_window(std::int32_t token, int pos) {

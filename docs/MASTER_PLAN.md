@@ -1012,3 +1012,13 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - **Warm engram shard:** built as `--keep-engram-cache`. **\[DECISION\]** The default stays M7.5, which drops the shard at open. The kernel reclaimed 5–6 of the 6.4 GB anyway while pinning the store, open took 0.6–1.0 s longer, and no prefill gain was measured.
   - **Still open, for M10.4:** an evicted session re-prefills in full; segment compaction after 8 segments is covered by logic only, not by a test.
 - **2026-12-16 14:21: M6.5 32K A/B rerun** (`bench/results/m6.5/quiet_m65_32k.log`, build_release at HEAD, one lock hold). 32K prefill: 3,409.6 → 3,596.8 tok/s. B − A = −499.49 ms (−5.201%), 95% CI [−514.80, −484.18], 3 pairs. Load average was 1.89 at the start and 6.78 at the end, mostly from the batch itself (M7.14a, section 8) plus one agent's builds. The CI is tight. M6.5's gain is now confirmed at all four sizes.
+- **2026-12-16 15:05: M9.4 closed, no fix** (`docs/reports/task_m9.4_report.md`). M7.14a's figure of 1.3–1.4 ms idle per token in the first decode after a new prompt did not reproduce.
+  - **Host steps:** stamps around every step of the window pass show 0–5 µs each, except the engram gather. That covers the cache mutex, the route report and the launch.
+  - **First run after a prefill:**
+    - The gather costs about +135–150 µs per token: 11–14 minor faults on engram rows of tokens not seen before.
+    - The kernel itself is 2.5% slower in that run, because of expert-cache state after the prefill.
+    - The GPU gap is 417 µs over the first 8 tokens and 294 µs after them, against 144 µs in a repeat run.
+  - **Production replay** (1 agent, 8 turns): decode is 8.7–9.6 ms per token in every turn. The first 8 rounds cost about 5–15 ms per turn in total.
+  - **Cause of the M7.14a figure:** most likely trace overhead plus load (3.9–4.5 then). Not proven.
+  - **Kept:** `MAAVO_M94_TRACE=1` (per-pass host stamps, off by default) and the `scripts/bench/m94_*` tools.
+  - **Remaining:** the plain-decode gather, 130–220 µs per pass (1–1.5%). It goes with D5, device-side round chaining, together with hiding the gather behind the GPU. Pre-populating the 11.5 GB engram mapping is rejected, because it competes with the pinned store for RAM.
