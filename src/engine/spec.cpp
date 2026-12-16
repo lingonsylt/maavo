@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -152,6 +154,9 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         if (cancelled()) { o.stop = GenStop::Cancelled; return finish(); }
         const int P = e.n_past();
         int k = ctl.choose();
+        static const bool k_trace = [] { const char* tv = std::getenv("MAAVO_M95_HASH"); return tv && *tv == '1'; }();
+        if (k_trace && spec->adaptive)   // M9.5: draft length per round (off by default)
+            std::fprintf(stderr, "M95 k n_gen=%d k=%d\n", o.n_generated, k);
         if (gp.ctx_limit > 0 && P + k + 1 > gp.ctx_limit) { o.stop = GenStop::MaxTokens; o.context_limited = true; return finish(); }
         std::int32_t drafts[4] = {};
         const double t0 = now_ms();

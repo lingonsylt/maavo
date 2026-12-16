@@ -20,6 +20,9 @@ AGENTS=${AGENTS:-1}; MA=(--agents "$AGENTS")
 [ "${CONCURRENT:-0}" = 1 ] && MA+=(--concurrent)
 [ "${AGENT_SALT:-0}" = 1 ] && MA+=(--agent-salt)
 [ "${SESSION_HEADER:-0}" = 1 ] && MA+=(--session-header)
+# M9.5: NOSPEC=1 starts the server with --no-spec (the server default is speculation ON), NOPREFIX=1 without prefix reuse
+SPECARGS="${SPECARGS-"--spec 3 --spec-adaptive --mtp-vocab 32768 --mtp-list config/draft_vocab_corpus.i32"}"; [ "${NOSPEC:-0}" = 1 ] && SPECARGS="--no-spec"
+PREFIXARGS="--prefix-reuse"; [ "${NOPREFIX:-0}" = 1 ] && PREFIXARGS=""
 mkdir -p "$OUT"
 MODEL=$(ls "$HOME"/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf | head -1)
 SHARD2=${MODEL%00001-of-00002.gguf}00002-of-00002.gguf
@@ -40,8 +43,7 @@ for p in sys.argv[1:]:
     # shellcheck disable=SC2086
     env $envs "$BIN" --model "$MODEL" --model-id qwen4-35b-a3b \
         --exec window --coop --experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin \
-        --ctx 131344 --spec 3 --spec-adaptive --mtp-vocab 32768 --mtp-list config/draft_vocab_corpus.i32 \
-        --prefix-reuse --port "$PORT" $extra > "$OUT/$label.server.log" 2>&1 &
+        --ctx 131344 $SPECARGS $PREFIXARGS --port "$PORT" $extra > "$OUT/$label.server.log" 2>&1 &
     spid=$!
     ok=0
     for _ in $(seq 1 240); do
@@ -53,7 +55,7 @@ for p in sys.argv[1:]:
         state "$label ($mode) server ready"
         for sess in $(seq 1 "$SESSIONS"); do
             python3 -I scripts/bench/agent_replay.py --url "http://127.0.0.1:$PORT" --turns "$TURNS" --max-tokens "$MAXTOK" --seed "$SEED" --sys-tokens "$SYS_TOKENS" \
-                --tool-min "$TOOLMIN" --tool-max "$TOOLMAX" --salt "s$sess" "${MA[@]}" --server-log "$OUT/$label.server.log" --out "$OUT/${label}_s$sess.jsonl" --label "${label}_s$sess" > "$OUT/${label}_s$sess.client.txt" 2>&1
+                --tool-min "$TOOLMIN" --tool-max "$TOOLMAX" --salt "s$sess" "${MA[@]}" ${REPLAY_ARGS:-} --server-log "$OUT/$label.server.log" --out "$OUT/${label}_s$sess.jsonl" --label "${label}_s$sess" > "$OUT/${label}_s$sess.client.txt" 2>&1
             echo "[$(date +%T)] $label session $sess: client exit $?" | tee -a "$OUT/batch.log"
             state "$label ($mode) after session $sess"
         done

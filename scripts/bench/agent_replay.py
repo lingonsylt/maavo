@@ -218,6 +218,7 @@ def main():
     ap.add_argument("--tool-min", type=int, default=1000)
     ap.add_argument("--tool-max", type=int, default=8000)
     ap.add_argument("--max-tokens", type=int, default=512, help="max_tokens per assistant turn")
+    ap.add_argument("--temperature", type=float, default=None, help="M9.5: send this temperature (0 = greedy); default: send nothing (server default sampling)")
     ap.add_argument("--thinking", choices=["on", "off", "server"], default="server", help="server: send nothing (the server default)")
     ap.add_argument("--min-final-tokens", type=int, default=60000)
     ap.add_argument("--server-log", help="server stderr log to join per-turn timing from")
@@ -326,6 +327,8 @@ class Agent:
         t = self.t
         body = {"model": "maavo", "messages": self.messages, "tools": TOOLS, "stream": True, "stream_options": {"include_usage": True},
                 "max_tokens": a.max_tokens, "seed": a.seed + t + 100000 * self.idx}
+        if a.temperature is not None:
+            body["temperature"] = a.temperature
         if a.thinking != "server":
             body["chat_template_kwargs"] = {"enable_thinking": a.thinking == "on"}
         t_send = time.monotonic()

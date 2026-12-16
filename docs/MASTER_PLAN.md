@@ -1036,3 +1036,13 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
 
     No regression shown. Closed.
   - **Found: sampled outputs are not reproducible.** Two runs with the same build, flags and seeds (h1 against h2) first differ at turn 5; s1 against s2 at turn 3. Gen counts match until then. A timing-dependent path is likely, for example the expert-cache state choosing a different MoE code path with different rounding, or the draft controller. This conflicts with the keep rule's "deterministic", so it is task M9.5.
+- **2026-12-16 15:55: M9.5 accepted** (`docs/reports/task_m9.5_report.md`).
+  - **Cause:** sampled server output varies between runs because of the adaptive draft controller, not the engine. The controller reads the measured draft and verify times, so k differs between runs (the k sequences first differ at round 268). A sampled speculative output depends on k: the distribution stays exact, but the realisation changes.
+  - **Ruled out:** sampled `--no-spec` runs are bit-identical (a logits hash of every sampled row is equal in both runs, with and without the prefix cache). That rules out the expert cache, the MoE paths, batched prefill, checkpoints and reduction order.
+  - **Reproducible:** greedy runs, and fixed k=3 runs, are reproducible.
+  - **Kept:**
+    - `--spec-sampled-k N`, opt-in: sampled requests use a fixed draft length; greedy requests keep the adaptive controller;
+    - `MAAVO_M95_HASH=1` debug output;
+    - the replay options `--temperature`, `NOSPEC`, `NOPREFIX`, `SPECARGS`, `REPLAY_ARGS`.
+  - **\[DECISION\]** `scripts/serve.sh` keeps adaptive k, because speed matters more there than reproducing a sampled run. Replay A/Bs that compare sampled outputs should pass `--spec-sampled-k`. Next (M9.5b): a controller whose input is deterministic (acceptance history plus a per-N, per-depth cost table instead of the clock), kept only if tok/s does not drop.
+  - **Open, M9.5b:** greedy adaptive spec and greedy `--no-spec` agree for turns 0–4 and differ at turn 5 of one replay (". " against " in"). That conflicts with "speculation stays exact against plain decode" unless the window passes for N=1..4 give bit-identical logits per token. Next: dump the top-2 logits at that token for both paths, and check whether each N gives identical rows.

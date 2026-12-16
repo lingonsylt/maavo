@@ -20,6 +20,7 @@ std::unique_ptr<EngineBackend> EngineBackend::create(engine::Engine& engine, con
         if (engine.exec_mode() != engine::ExecMode::Window) { error = "speculative decoding needs --exec window"; return nullptr; }
         if (!engine.mtp_enabled()) { error = "speculative decoding needs the engine to be opened with the MTP draft"; return nullptr; }
         if (opt.spec_k < 1 || opt.spec_k > 3) { error = "spec_k must be 1..3"; return nullptr; }
+        if (opt.spec_sampled_k < 0 || opt.spec_sampled_k > 3) { error = "spec_sampled_k must be 0..3"; return nullptr; }
         if (opt.prefix_reuse && !engine.prefix_cache_enabled()) { error = "prefix reuse together with the MTP draft needs the engine's prefix cache (EngineOptions::prefix_cache_mib)"; return nullptr; }
     }
     // prefix reuse without window mode is allowed: Continue works in every mode, Rollback is only planned in window mode (window_start()).
@@ -259,7 +260,7 @@ std::string EngineBackend::piece(std::int32_t id) const {
 
 std::string EngineBackend::describe() const {
     std::string d = opt_.model_name + ", ctx " + std::to_string(opt_.ctx);
-    d += opt_.speculative ? ", speculative (MTP k=" + std::to_string(opt_.spec_k) + (opt_.spec_adaptive ? " adaptive)" : ")") : ", plain";
+    d += opt_.speculative ? ", speculative (MTP k=" + std::to_string(opt_.spec_k) + (opt_.spec_adaptive ? " adaptive" : "") + (opt_.spec_sampled_k > 0 ? ", sampled requests fixed k=" + std::to_string(std::min(opt_.spec_sampled_k, opt_.spec_k)) : "") + ")" : ", plain";
     d += supports_sampling() ? ", sampling on" : ", greedy only (sampling needs --exec window)";
     d += opt_.prefix_reuse ? (e_.prefix_cache_enabled() ? ", prefix reuse ON (engine checkpoints)" : ", prefix reuse ON (experimental, live state only)") : ", prefix reuse off";
     if (sessions_on()) d += ", sessions " + std::to_string(opt_.max_sessions) + " (park pool " + std::to_string(opt_.park_mib) + " MiB" + (opt_.park_prealloc ? " preallocated" : " on demand") +
@@ -414,10 +415,12 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
         engine::GenHooks hooks;
         hooks.on_token = on_token;
         hooks.cancel = cancel;
+        const bool sampled_now = opt.sampling.needs_sampler();
         engine::SpecConfig sc;
         sc.k = opt_.spec_k;
         sc.kmax = opt_.spec_k;
         sc.adaptive = opt_.spec_adaptive;
+        if (sampled_now && opt_.spec_sampled_k > 0) { sc.adaptive = false; sc.k = sc.kmax = std::min(opt_.spec_sampled_k, opt_.spec_k); }   // M9.5: reproducible sampled output
         std::vector<std::int32_t> gen;
         engine::SpecStats ss;
         const engine::EngineStats sd0 = e_.stats();

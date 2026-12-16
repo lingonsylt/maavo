@@ -44,6 +44,7 @@ struct Args {
     int ctx = 4096;
     std::string experts = "auto", exec = "window";
     int spec = 0;                     // 0 = off, 1..3 = MTP draft length (the maximum with --spec-adaptive)
+    int spec_sampled_k = 0;           // M9.5
     bool spec_adaptive = false;
     int mtp_vocab = 32768;
     std::string mtp_list, mtp_file;
@@ -86,6 +87,7 @@ void usage() {
         "  --spec K          speculative decoding with the MTP draft, K = 1..3 fixed (0: off); sampled requests use exact\n"
         "                    DEFAULT (M5.5, --exec window): adaptive k <= 3 with --mtp-list config/draft_vocab_corpus.i32 (relative to the working directory); --no-spec turns it off\n"
         "                    speculative rejection sampling (needs the reduced draft head, --mtp-vocab 32768)\n"
+        "  --spec-sampled-k N  sampled requests use a fixed draft length N (1..K) instead of the adaptive one; makes sampled output reproducible (the adaptive controller reads the clock). Greedy requests are unaffected\n"
         "  --spec-adaptive   choose the draft length per round, 1..K (engine::DraftController)\n"
         "  --mtp-vocab V (32768)  --mtp-list FILE  --mtp-file GGUF (block 40 from this file instead of the model)\n"
         "  --no-mtp-file     with --spec and no --mtp-file: do not use ~/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf (the updated MTP block, M5.4) even\n"
@@ -130,6 +132,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--spec") { if (!next_int(a.spec)) return false; a.spec_set = true; }
         else if (s == "--no-spec") a.no_spec = true;
         else if (s == "--spec-adaptive") a.spec_adaptive = true;
+        else if (s == "--spec-sampled-k") { if (!next_int(a.spec_sampled_k)) return false; }
         else if (s == "--mtp-vocab") { if (!next_int(a.mtp_vocab)) return false; }
         else if (s == "--mtp-list") { if (!next(a.mtp_list)) return false; }
         else if (s == "--mtp-file") { if (!next(a.mtp_file)) return false; }
@@ -266,6 +269,7 @@ int main(int argc, char** argv) {
         bo.speculative = a.spec > 0;
         bo.spec_k = a.spec > 0 ? a.spec : 3;
         bo.spec_adaptive = a.spec_adaptive;
+        bo.spec_sampled_k = a.spec_sampled_k;
         bo.prefix_reuse = a.prefix_reuse;
         bo.max_sessions = a.sessions;
         bo.park_mib = static_cast<std::size_t>(a.park_mib);

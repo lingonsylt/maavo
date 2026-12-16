@@ -2596,6 +2596,15 @@ void Engine::eval_window_keep(const std::int32_t* tokens, int n, int start_pos, 
 std::int32_t Engine::sample_row(int row, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index) {
     Impl& I = *impl_;
     if (!I.win_logits_valid || row < 0 || row >= I.win_n) throw std::runtime_error("sample_row: window position " + std::to_string(row) + " has no stored logits (eval_window_keep first)");
+    static const bool hash_on = [] { const char* hv = std::getenv("MAAVO_M95_HASH"); return hv && *hv == '1'; }();
+    if (hash_on) {   // M9.5: FNV-1a of the logits row, one line per sampled token (off by default)
+        std::vector<float> h(static_cast<std::size_t>(I.cfg.n_vocab));
+        MAAVO_HIP(hipDeviceSynchronize());
+        MAAVO_HIP(hipMemcpy(h.data(), I.wlogits + std::size_t(row) * I.cfg.n_vocab, h.size() * 4, hipMemcpyDeviceToHost));
+        std::uint64_t x = 1469598103934665603ull;
+        for (float f : h) { std::uint32_t u; std::memcpy(&u, &f, 4); x = (x ^ u) * 1099511628211ull; }
+        std::fprintf(stderr, "M95 hash n_hist=%d idx=%llu row=%d %016llx\n", n_hist, static_cast<unsigned long long>(index), row, static_cast<unsigned long long>(x));
+    }
     return I.sampler().sample_row(I.wlogits + std::size_t(row) * I.cfg.n_vocab, sp, hist, n_hist, seed, index);
 }
 void Engine::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
