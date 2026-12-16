@@ -1072,3 +1072,23 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - **A/B against the HEAD kernels**, 6 rounds, INVALID by load (max 4.58): N=1 −0.011 ms (same code); N=2 −1.193 ms, CI [−3.849, +1.463], one outlier (−0.160 ms without it; an earlier batch gave −0.112 ms, CI [−0.162, −0.063]); N=3 −0.373 ms, CI [−0.581, −0.165]; N=4 −0.240 ms, CI [−0.277, −0.202]. End-to-end spec decode was 140.55 → 144.62 tok/s on short prompts and 123.455 → 125.98 at 4K, with no CI.
   - **\[DECISION\]** Keep only D1 in the spec code object. The no-inline variant (`M717_NOINL`) and the split machinery (`MAAVO_SPEC_SPLIT`, segments, class kernels) are removed before the commit (task M7.17b), so M10.3 starts from a lean `window_common.h`. The keep A/B is rerun on a quiet machine after M7.17b.
   - **Open:** why a kernel boundary costs 19 µs (a rocprofv3 trace is the next step; it matters for any future multi-kernel design), and why MoE down is slower as its own kernel.
+- **2026-12-16 20:30: M9.6 study accepted** (`docs/reports/task_m9.6_report.md`). **\[DECISION\]** No CPU expert lane, for decode or for short chunks.
+  - **CPU expert GEMV**, AVX-512 VNNI, on real experts: 57.6 / 44.0 / 26.1 / 14.4 GB/s at 1 / 2 / 4 / 8 tokens per expert on 6 threads. DDR5 streaming peaks at 58.3 GB/s.
+  - **Decode:** a CPU miss saves at most 0.35–0.9% of a token, and it keeps six cores busy.
+  - **Short chunks:** a CPU lane adds 10–22 ms per chunk, it cannot be bit-exact against f16 WMMA, and it cannot overlap the previous layer.
+  - **The short-chunk floor comes from staging.** For chunks of 48 tokens or more, `prefetch()` stages every non-resident expert of a layer one layer ahead, before the router runs: 81 per layer, 3,240 per chunk, about 195 ms over PCIe. Corpus routing suggests a 64-token chunk touches only 2–10 of the 81; that is estimated, and no engine counter exists yet.
+  - **Measured at 64 / 128 / 256 tokens:**
+
+    | Setup | 64 | 128 | 256 |
+    | --- | --- | --- | --- |
+    | Staged | 209.1 ms | 209.7 ms | 218.3 ms |
+    | Zero-copy | 300.4 ms | 341.5 ms | 440.8 ms |
+    | All experts in VRAM (IQ2_XXS) | 70.3 ms | 88.0 ms | 124.9 ms |
+
+    While staging copies run, the unrelated main-stream kernels are 2.2–3.5× slower. A likely cause is that the copies run as blit kernels on the CUs (`__amd_rocclr_copyBuffer` in the M7.14a trace); not verified.
+  - **Next, M6.6a: route-aware staging.**
+    - First, an off-by-default counter of touched non-resident experts per layer.
+    - Then copy only the routed missing experts after the router, overlapped with the resident-expert GEMM.
+    - Check whether the copies use SDMA or blit kernels.
+
+    Estimated floor: 70–138 ms instead of 209–229 ms per short chunk.
