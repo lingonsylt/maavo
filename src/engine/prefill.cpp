@@ -15,6 +15,8 @@
 
 #include "engine/prefill.h"
 
+#include "platform/platform.h"
+
 #include "cpu/ref/layers.h"
 #include "engine/expert_cache.h"
 #include "gpu/device.h"
@@ -114,6 +116,8 @@ struct Prefiller::Impl {
     const std::vector<std::int32_t>* hist_ref = nullptr;
     double touch_ms = 0;
     double prep_ms = 0;                      // host time of the embedding / engram row gathers (chunk(), before the first launch)
+    double enqueue_ms = 0, sync_ms = 0, head_ms = 0;   // M9.3: per call: host time enqueueing the layers, waiting at the end of each chunk, reading logits / argmax
+    unsigned long long prep_major = 0, prep_minor = 0, touch_major = 0, touch_minor = 0;   // M9.3: process page faults during the gathers / the page-in
     std::size_t total = 0, stage_bytes = 0;
     std::uint8_t* ext_mem = nullptr;           // defer_mem: the attached memory (scratch, then staging)
     bool lending = false;
@@ -502,7 +506,7 @@ struct Prefiller::Impl {
 
     // Copies the experts of layer il that are not resident in the VRAM slots (policy view now) into staging buffer il % 2 on the copy stream. The copy waits until the
     // kernels of layer il - 2 (the previous users of that buffer) are done; the main stream waits for the copy before it resolves the layer's expert pointers.
-    bool staging_for(int T) const { return stage_on && b.cache && T >= 128; }
+    bool staging_for(int T) const { return stage_on && b.cache && T >= std::max(1, b.stage_min); }
     void prefetch(int il, int T) {
         if (!staging_for(T) || il >= n_layer) return;
         const int buf = il & 1;
@@ -669,25 +673,55 @@ struct Prefiller::Impl {
         for (auto& x : th) x.join();
         for (auto& e : ex) if (e) std::rethrow_exception(e);
     }
+    // M9.3: starts the reads of the engram rows of tokens[i0..i1) (positions pos0 + i) in one go, so that the copies that follow wait for about one read time instead of one per
+    // row (the OS queues them all). A hint: the copies read the same bytes either way.
+    template <class TokAt> void prefetch_rows(const std::int32_t* toks, int i0, int i1, int pos0_, TokAt&& tok_at) {
+        if (!b.engram_prefetch || !b.engram || i1 <= i0 || (!b.engram_rd && !b.engram_map)) return;
+        std::vector<const void*> ptrs;
+        std::vector<std::uint64_t> offs;
+        for (int i = i0; i < i1; ++i) {
+            const int pos = pos0_ + i;
+            std::int64_t rows[16];
+            cpu::ref::ple_rows(cfg, toks[i], tok_at(pos - 1), tok_at(pos - 2), rows);
+            for (int hh = 0; hh < 16; ++hh) {
+                if (rows[hh] < 0 || static_cast<std::uint64_t>(rows[hh]) >= b.engram_rows) continue;
+                if (b.engram_rd) offs.push_back(b.engram_foff + std::uint64_t(rows[hh]) * b.engram_row_bytes);
+                else ptrs.push_back(b.engram + std::size_t(rows[hh]) * b.engram_row_bytes);
+            }
+        }
+        if (b.engram_rd) platform::prefetch_at(*b.engram_rd, offs.data(), static_cast<int>(offs.size()), b.engram_row_bytes);
+        else platform::prefetch_mapped(*b.engram_map, ptrs.data(), static_cast<int>(ptrs.size()), b.engram_row_bytes);
+    }
     // Page-in of the engram rows of the next chunk (positions npos0 .. npos0 + nT - 1 of the run) while the GPU works.
     void touch_next() {
         if (!nxt_tokens || nxt_T <= 0 || !b.engram) return;
         const auto t0 = std::chrono::steady_clock::now();
+        const platform::FaultCounts f0 = platform::process_faults();
         std::atomic<std::uint64_t> sink{0};
         parallel_for(nxt_T, 64, [&](int i0, int i1) {
             std::uint64_t acc = 0;
+            prefetch_rows(nxt_tokens, i0, i1, nxt_pos0, [&](int p) -> std::int32_t { return p < 0 ? -1 : p >= nxt_pos0 ? nxt_tokens[p - nxt_pos0] : hist_ref->at(p); });
             for (int i = i0; i < i1; ++i) {
                 const int pos = nxt_pos0 + i;
                 auto tok_at = [&](int p) -> std::int32_t { return p < 0 ? -1 : p >= nxt_pos0 ? nxt_tokens[p - nxt_pos0] : hist_ref->at(p); };
                 std::int64_t rows[16];
                 cpu::ref::ple_rows(cfg, nxt_tokens[i], tok_at(pos - 1), tok_at(pos - 2), rows);
-                for (int hh = 0; hh < 16; ++hh)
-                    if (rows[hh] >= 0 && static_cast<std::uint64_t>(rows[hh]) < b.engram_rows) acc += b.engram[std::size_t(rows[hh]) * b.engram_row_bytes];
+                for (int hh = 0; hh < 16; ++hh) {
+                    if (rows[hh] < 0 || static_cast<std::uint64_t>(rows[hh]) >= b.engram_rows) continue;
+                    if (!b.engram_rd) acc += b.engram[std::size_t(rows[hh]) * b.engram_row_bytes];
+                    else if (!b.engram_prefetch) {   // read path without the prefetch hint: page the row in with a 1-byte read (the prefetch above already started the reads otherwise)
+                        std::uint8_t one = 0;
+                        std::string err;
+                        if (platform::read_at(*b.engram_rd, b.engram_foff + std::uint64_t(rows[hh]) * b.engram_row_bytes, &one, 1, err)) acc += one;
+                    }
+                }
                 acc += b.tok_embd[std::size_t(nxt_tokens[i]) * b.embd_row_bytes];
             }
             sink += acc;
         });
         touch_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const platform::FaultCounts f1 = platform::process_faults();
+        if (f0.ok && f1.ok) { touch_major += f1.major - f0.major; touch_minor += f1.minor - f0.minor; }
     }
 
     // ---- one chunk ----------------------------------------------------------------------------------------------------------------------------------------
@@ -696,9 +730,11 @@ struct Prefiller::Impl {
         history.resize(pos0);
         history.insert(history.end(), tokens, tokens + T);
         const auto tp0 = std::chrono::steady_clock::now();
+        const platform::FaultCounts pf0 = platform::process_faults();
         // The engram table is an 11.5 GB file mapping that cannot stay in the page cache next to the pinned expert store (31 GB host RAM): a cold row is a 4 KiB random read, so the
         // gather runs on several threads (deep I/O queue) and the rows of the next chunk are touched while the GPU works on this one.
         auto gather = [&](int i0, int i1) {
+            prefetch_rows(tokens, i0, i1, pos0, [&](int p) -> std::int32_t { return p < 0 ? -1 : history[p]; });
             for (int i = i0; i < i1; ++i) {
                 float* h = h_H + std::size_t(i) * HD;
                 b.embd_deq(b.tok_embd + std::size_t(tokens[i]) * b.embd_row_bytes, h, E);
@@ -709,12 +745,20 @@ struct Prefiller::Impl {
                 cpu::ref::ple_rows(cfg, tokens[i], p1, p2, rows);
                 for (int hh = 0; hh < 16; ++hh) {
                     if (rows[hh] < 0 || static_cast<std::uint64_t>(rows[hh]) >= b.engram_rows) throw std::runtime_error("engram row out of range");
-                    std::memcpy(h_eng + (std::size_t(i) * 16 + hh) * b.engram_row_bytes, b.engram + std::size_t(rows[hh]) * b.engram_row_bytes, b.engram_row_bytes);
+                    std::uint8_t* dst = h_eng + (std::size_t(i) * 16 + hh) * b.engram_row_bytes;
+                    if (b.engram_rd) {
+                        std::string err;
+                        if (!platform::read_at(*b.engram_rd, b.engram_foff + std::uint64_t(rows[hh]) * b.engram_row_bytes, dst, b.engram_row_bytes, err))
+                            throw std::runtime_error("engram row read: " + err);
+                    } else {
+                        std::memcpy(dst, b.engram + std::size_t(rows[hh]) * b.engram_row_bytes, b.engram_row_bytes);
+                    }
                 }
             }
         };
         parallel_for(T, 64, gather);
         prep_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        { const platform::FaultCounts pf1 = platform::process_faults(); if (pf0.ok && pf1.ok) { prep_major += pf1.major - pf0.major; prep_minor += pf1.minor - pf0.minor; } }
         // shader copies from the pinned staging into the scratch (which may be lent cache slots: no DMA write into memory kernels read)
         lo("pf_copy_rows", dim3(32, T), 256, reinterpret_cast<std::uint8_t*>(H), reinterpret_cast<const std::uint8_t*>(d_H), std::size_t(HD) * 4, std::size_t(HD) * 4, std::size_t(HD) * 4);
         if (b.mtp_hprev) lo("pf_copy_rows", dim3(8, T), 256, reinterpret_cast<std::uint8_t*>(emb_dev), reinterpret_cast<const std::uint8_t*>(d_H), std::size_t(E) * 4, std::size_t(E) * 4, std::size_t(HD) * 4);
@@ -724,7 +768,9 @@ struct Prefiller::Impl {
         ExpertCache::PassGuard pg(b.cache);
         tick("start");
         xn_ready = false;
+        const auto te0 = std::chrono::steady_clock::now();
         for (int il = 0; il < n_layer; ++il) layer(il, T, pos0, last);
+        enqueue_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
         touch_next();   // the GPU is busy with this chunk for most of a second: page in the next chunk's rows meanwhile
         // logits of the requested range inside this chunk, then the argmax of the last position
         const int lo_pos = want ? std::max(want->lo, pos0) : 0, hi_pos = want ? std::min(want->hi, pos0 + T) : 0;
@@ -733,6 +779,7 @@ struct Prefiller::Impl {
         std::vector<Piece> pieces;
         if (want && hi_pos > lo_pos)
             for (int r = lo_pos; r < hi_pos; r += kHeadRows) pieces.push_back({r - pos0, std::min(kHeadRows, hi_pos - r)});
+        const auto th0 = std::chrono::steady_clock::now();
         if (!pieces.empty() || need_last) {
             ensure_head(pieces.empty() ? 1 : kHeadRows);
         }
@@ -751,12 +798,15 @@ struct Prefiller::Impl {
             head(H + std::size_t(T - 1) * HD, 1);
             MAAVO_HIP(hipMemcpyAsync(h_tok, head_tok, 4, hipMemcpyDeviceToHost, st));
         }
+        head_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
         if (b.mtp_hprev) mtp_fill(T, pos0);
         MAAVO_HIP(hipMemcpyAsync(h_bad, bad, 8 * 4, hipMemcpyDeviceToHost, st));
         if (last && b.cache) MAAVO_HIP(hipMemcpyAsync(h_route, route_log, std::size_t(n_layer) * kRouteKeep * 8 * 4, hipMemcpyDeviceToHost, st));
         tick("end");
+        const auto ts0 = std::chrono::steady_clock::now();
         MAAVO_HIP(hipStreamSynchronize(st));
         if (cst) MAAVO_HIP(hipStreamSynchronize(cst));
+        sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
         collect();
         if (b.cache && h_bad[0]) {
             char msg[160];
@@ -814,6 +864,8 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
     I.n_staged = I.n_zero_copy = 0;
     I.prep_ms = 0;
     I.touch_ms = 0;
+    I.enqueue_ms = I.sync_ms = I.head_ms = 0;
+    I.prep_major = I.prep_minor = I.touch_major = I.touch_minor = 0;
     I.phase.clear();
     I.phase_order.clear();
     st = PrefillStats{};
@@ -860,7 +912,11 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
         I.chunk(tokens + c0, T, pos0 + c0, history, c0 + T >= n, argmax_last, want, n, pos0);
         ++st.chunks;
         st.tokens_done = c0 + T;
-        if (I.chunk_hook && c0 + T < n) I.chunk_hook(pos0 + c0 + T);   // the end of the run is handled by the caller
+        if (I.chunk_hook && c0 + T < n) {   // the end of the run is handled by the caller
+            const auto tk = Clock::now();
+            I.chunk_hook(pos0 + c0 + T);
+            st.hook_ms += since(tk);
+        }
     }
     if (guard.c) { guard.c = nullptr; const auto t = Clock::now(); I.b.cache->unlend(); st.unlend_ms = since(t); }
     st.launches = I.O.launches + I.G.launches;
@@ -868,6 +924,13 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
     st.zero_copy_experts = I.n_zero_copy;
     st.prep_ms = I.prep_ms;
     st.touch_ms = I.touch_ms;
+    st.enqueue_ms = I.enqueue_ms;
+    st.sync_ms = I.sync_ms;
+    st.head_ms = I.head_ms;
+    st.prep_major = I.prep_major;
+    st.prep_minor = I.prep_minor;
+    st.touch_major = I.touch_major;
+    st.touch_minor = I.touch_minor;
     for (const std::string& k : I.phase_order) st.phase_ms.emplace_back(k, I.phase[k]);
     st.ms_total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/sampling.h"
@@ -39,6 +40,12 @@ struct GenResult {
     std::string error;
     double setup_ms = 0;    // generate() entry to the start of the prefill (engine reset, prefix planning)
     double prefill_ms = 0, decode_ms = 0;
+    double end_ms = 0;      // M9.3: after the decode until generate() returns (the end-of-turn prefix checkpoint)
+    // M9.3: backend-specific accounting (name, value), in order: e.g. the prefix restore, the prefill breakdown, the decode host time, page faults per phase. Printed in the server log
+    // line "[req N] timing ..." and returned in the `maavo.timing` object of JSON bodies. `restore` names how the prefix was reused ("" if not applicable).
+    std::vector<std::pair<std::string, double>> timing;
+    std::string restore;
+    std::string timing_note;   // e.g. "page faults unavailable: <reason>"
 };
 
 // Called for every generated token (EOG excluded) in order. Returning false stops the generation (StopReason::Callback).

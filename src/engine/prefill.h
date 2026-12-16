@@ -2,6 +2,7 @@
 // Batched prefill (M6.1, docs/spec/prefill_design.md): evaluates chunks of T prompt tokens through the 40 layers with WMMA GEMMs (src/kernels/hip/prefill_gemm.hip)
 // and batched elementwise / scan / attention kernels (prefill_ops.hip). Engine::Impl is private to engine.cpp, so the engine hands this class a plain binding of
 // its device pointers (PrefillBinding); the class owns its scratch and nothing else.
+#include "platform/platform.h"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -67,6 +68,10 @@ struct PrefillBinding {
     const std::uint8_t* engram = nullptr;
     std::uint64_t engram_rows = 0;
     std::size_t engram_row_bytes = 0;
+    const platform::MappedFile* engram_map = nullptr;   // M9.3: the mapping that holds the engram table: the gathers start the reads of a range's rows together (prefetch hint); null: no hint
+    const platform::RandomReader* engram_rd = nullptr;  // M9.3: non-null: rows are read with platform::read_at at engram_foff + row * engram_row_bytes instead of copied from the mapping
+    std::uint64_t engram_foff = 0;
+    bool engram_prefetch = false;                       // M9.3: start the reads of a gather's rows together (prefetch_at / prefetch_mapped)
     ExpertCache* cache = nullptr;            // non-null in cache mode: the chunk is one cache pass
     const void* cache_rng = nullptr;         // device PCacheRng records [n_layer] (cache mode)
     // Cache mode: experts missing from the VRAM slots are copied (DMA, one layer ahead, on a second stream) into a double-buffered VRAM staging area instead of being read
@@ -77,6 +82,7 @@ struct PrefillBinding {
     const float *mtp_enorm = nullptr, *mtp_hnorm = nullptr;
     float* mtp_hprev = nullptr;              // device [8192]: hidden state of the last position of the previous call (the prefill leaves h_{n-1} here)
     int stage_cap = 0;
+    int stage_min = 48;   // M9.3: chunks of fewer tokens read their non-resident experts zero-copy instead of staging them
     // M6.2: true (cache mode): the scratch and the staging area are not allocated by the Prefiller; Engine::open gives it memory with attach() (the lendable top slots of the expert
     // cache). run() then brackets the whole call with ExpertCache::lend() / unlend().
     bool defer_mem = false;
@@ -104,6 +110,10 @@ struct PrefillStats {
     double prep_ms = 0;                      // host time of the embedding / engram gathers
     int tokens_done = 0;                     // tokens evaluated (less than n when cancelled between chunks)
     bool cancelled = false;
+    // M9.3: where the host time of a call goes (sums over the chunks): enqueueing the layer launches (includes the host side of expert staging), the final wait of each chunk for
+    // the GPU, the head / logits readback, the chunk hook (the engine's prefix checkpoints); process page faults during the gathers (prep) and the page-in of the next chunk (touch)
+    double enqueue_ms = 0, sync_ms = 0, head_ms = 0, hook_ms = 0;
+    unsigned long long prep_major = 0, prep_minor = 0, touch_major = 0, touch_minor = 0;
 };
 
 class Prefiller {

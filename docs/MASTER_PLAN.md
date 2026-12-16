@@ -920,3 +920,15 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     - **M7.17:** per-class kernels for the speculative windows (N≥2). These are the pipelined dense loop at 90 WGs and solo MoE kernels; plain N=1 keeps the monolith. First comes the cheap check of the design's D6 section: are the per-class register budgets reachable inside the monolith with non-inlined device functions? Estimated −1.3 to −2.0 ms at N=3.
     - **Then:** the GDN row split (KL gate), GDN records instead of snapshots, the prep / hc-down epilogue fusion (KL gate), device-side round chaining, and the host idle after a new prompt.
   - **Ceiling:** summed, the upper bound is about −1.2 ms at N=1 and −3.5 to −4.4 ms at N=3 (16.69 → about 12.3–13.2 ms). The items overlap, so each step is accepted only on its own real-pass A/B.
+- **2026-12-16 09:20: M9.3 accepted** (`docs/reports/task_m9.3_report.md`). Full ctest 19/19.
+  - **Per-request time accounting.** A `[req N] timing` line now accounts for the whole request, with page faults per phase. The 2–5 s outside time seen in production did not reproduce in about 15 replayed sessions; the new line will show its source if it happens again.
+  - **Engram prefetch.** Engine open evicts the model page cache, so every server start began with a cold engram table, and decode fetched rows one fault at a time. `MADV_WILLNEED` row prefetch is now the default. Cold session: gather 3.3 s → 0.48 s, major faults 578K → 15K, decode +8.4% (session 1) and +3.1% (session 2).
+  - **`MADV_RANDOM` is worse under MGLRU** (random-advised pages are reclaimed first), so the advice stays normal. The pread path and the prestage helper also lost.
+  - **Short turns are about 2× faster.** Chunks under 128 tokens used to read every non-resident expert over PCIe. The new `prefill_stage_min` defaults to 48: a 98-token turn went 769 → 296 ms, 56-token turns about 570 → 290 ms. Staged output is identical to the unstaged path (new test).
+  - **`--hip-sched` option added;** its A/B is inconclusive under load, so the default is unset.
+  - **Agent-replay benchmark** added: `scripts/bench/agent_replay*`, 16 turns growing from 23.7K to 86.1K tokens.
+  - **Windows:** stubs in `windows_platform.cpp` (forced by `platform.h`) report "unavailable". They were not compiled here; Windows validation is pending.
+  - **Open:**
+    - the quiet-machine reruns listed in report section 9 (HIP schedule flag, staging threshold below 55 tokens);
+    - the odd-position lone-last chunk, about 66–70 ms per odd turn;
+    - engine open evicting the engram shard's page cache (keeping it warm across server restarts would remove most cold faults).

@@ -84,6 +84,7 @@ struct GenOutcome {
     bool context_limited = false;
     long n_generated = 0;              // tokens delivered
     double decode_s = 0;               // from the end of the prefill (the first token comes from it) to the last token
+    double callback_ms = 0;            // M9.3: part of decode_s spent inside GenHooks::on_token (the caller's per-token work, e.g. the server's parsing and stream writes)
 };
 struct GenHooks {
     std::function<bool(std::int32_t)> on_token;   // every generated token in order (EOG excluded); false stops the generation (GenStop::Callback)

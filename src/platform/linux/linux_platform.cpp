@@ -766,6 +766,120 @@ void evict_file_range(const std::string& path, std::uint64_t offset, std::uint64
     close(fd);
 }
 
+bool advise_mapped_range(const MappedFile& f, const void* p, std::uint64_t bytes, MapAdvice advice, std::string& error) {
+    if (!f.handle || !f.size || !p || !bytes) { error = "unavailable: empty range or no mapping"; return false; }
+    const std::uintptr_t page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(f.handle), end_map = base + static_cast<std::uintptr_t>(f.size);
+    std::uintptr_t a = reinterpret_cast<std::uintptr_t>(p), b = a + static_cast<std::uintptr_t>(bytes);
+    if (a < base || b > end_map) { error = "unavailable: the range is not inside the mapping"; return false; }
+    a = a / page * page;   // every page that overlaps the range (advice does not change data)
+    b = (b + page - 1) / page * page;
+    if (b > end_map) b = end_map;
+    const int adv = advice == MapAdvice::Random ? MADV_RANDOM : advice == MapAdvice::Sequential ? MADV_SEQUENTIAL : MADV_NORMAL;
+    if (madvise(reinterpret_cast<void*>(a), static_cast<std::size_t>(b - a), adv) != 0) { error = std::string("unavailable: madvise failed: ") + strerror(errno); return false; }
+    return true;
+}
+
+void prefetch_mapped(const MappedFile& f, const void* const* ptrs, int n, std::uint64_t len) {
+    if (!f.handle || !f.size || !ptrs || n <= 0 || !len) return;
+    const std::uintptr_t page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(f.handle), end_map = base + static_cast<std::uintptr_t>(f.size);
+    for (int i = 0; i < n; ++i) {
+        std::uintptr_t a = reinterpret_cast<std::uintptr_t>(ptrs[i]);
+        std::uintptr_t b = a + static_cast<std::uintptr_t>(len);
+        if (a < base || b > end_map) continue;
+        a = a / page * page;
+        b = (b + page - 1) / page * page;
+        if (b > end_map) b = end_map;
+        (void)madvise(reinterpret_cast<void*>(a), static_cast<std::size_t>(b - a), MADV_WILLNEED);   // file mapping: starts the read of exactly these pages, returns without waiting
+    }
+}
+
+bool mapped_resident(const void* p, std::uint64_t len, bool& known) {
+    known = false;
+    if (!p || !len) return false;
+    const std::uintptr_t page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+    const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(p) / page * page;
+    const std::uintptr_t b = (reinterpret_cast<std::uintptr_t>(p) + static_cast<std::uintptr_t>(len) + page - 1) / page * page;
+    unsigned char vec[8];
+    const std::size_t np = static_cast<std::size_t>((b - a) / page);
+    if (np > sizeof(vec)) return false;
+    if (mincore(reinterpret_cast<void*>(a), static_cast<std::size_t>(b - a), vec) != 0) return false;
+    known = true;
+    for (std::size_t i = 0; i < np; ++i) if (!(vec[i] & 1)) return false;
+    return true;
+}
+
+bool open_random_reader(const std::string& path, RandomReader& r, std::string& error) {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { error = "unavailable: open(" + path + ") failed: " + strerror(errno); return false; }
+    const int e = posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);   // this descriptor only: no read-ahead
+    if (e != 0) { error = std::string("unavailable: posix_fadvise(RANDOM) failed: ") + strerror(e); close(fd); return false; }
+    r.handle = reinterpret_cast<void*>(static_cast<std::intptr_t>(fd) + 1);
+    return true;
+}
+
+void close_random_reader(RandomReader& r) {
+    if (r.handle) close(static_cast<int>(reinterpret_cast<std::intptr_t>(r.handle) - 1));
+    r.handle = nullptr;
+}
+
+bool read_at(const RandomReader& r, std::uint64_t offset, void* buf, std::size_t len, std::string& error) {
+    if (!r.handle) { error = "read_at: file not open"; return false; }
+    const int fd = static_cast<int>(reinterpret_cast<std::intptr_t>(r.handle) - 1);
+    auto* p = static_cast<char*>(buf);
+    while (len > 0) {
+        const ssize_t n = pread(fd, p, len, static_cast<off_t>(offset));
+        if (n < 0) { if (errno == EINTR) continue; error = std::string("pread failed: ") + strerror(errno); return false; }
+        if (n == 0) { error = "pread: short read (end of file)"; return false; }
+        p += n; offset += static_cast<std::uint64_t>(n); len -= static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+void prefetch_at(const RandomReader& r, const std::uint64_t* offs, int n, std::uint64_t len) {
+    if (!r.handle || !offs || n <= 0 || !len) return;
+    const int fd = static_cast<int>(reinterpret_cast<std::intptr_t>(r.handle) - 1);
+    const std::uint64_t page = static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE));
+    for (int i = 0; i < n; ++i) {
+        const std::uint64_t a = offs[i] / page * page, b = (offs[i] + len + page - 1) / page * page;
+        (void)posix_fadvise(fd, static_cast<off_t>(a), static_cast<off_t>(b - a), POSIX_FADV_WILLNEED);   // starts the read of exactly these pages
+    }
+}
+
+FaultCounts process_faults() {
+    FaultCounts out;
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) != 0) { out.error = std::string("unavailable: getrusage failed: ") + strerror(errno); return out; }
+    out.ok = true;
+    out.minor = static_cast<unsigned long long>(ru.ru_minflt);
+    out.major = static_cast<unsigned long long>(ru.ru_majflt);
+    return out;
+}
+
+FaultCounts thread_faults() {
+    FaultCounts out;
+    struct rusage ru;
+    if (getrusage(RUSAGE_THREAD, &ru) != 0) { out.error = std::string("unavailable: getrusage(RUSAGE_THREAD) failed: ") + strerror(errno); return out; }
+    out.ok = true;
+    out.minor = static_cast<unsigned long long>(ru.ru_minflt);
+    out.major = static_cast<unsigned long long>(ru.ru_majflt);
+    return out;
+}
+
+CpuTime cpu_time() {
+    CpuTime out;
+    struct timespec a, b;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &a) != 0 || clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b) != 0) {
+        out.error = std::string("unavailable: clock_gettime failed: ") + strerror(errno);
+        return out;
+    }
+    out.ok = true;
+    out.process_ns = static_cast<unsigned long long>(a.tv_sec) * 1000000000ull + static_cast<unsigned long long>(a.tv_nsec);
+    out.thread_ns = static_cast<unsigned long long>(b.tv_sec) * 1000000000ull + static_cast<unsigned long long>(b.tv_nsec);
+    return out;
+}
+
 void unmap_file(MappedFile& f) {
     if (f.handle && f.size) munmap(f.handle, static_cast<std::size_t>(f.size));
     f = MappedFile{};

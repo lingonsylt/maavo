@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Agent-replay benchmark (task M9.3): drives a running maavo-server through a synthetic multi-turn coding-agent session.
+
+The session is built from this repository's own files, so it is the same on every run:
+  * a system prompt of about --sys-tokens tokens (agent instructions, tool definitions, project documents);
+  * a first user task;
+  * then per turn: the assistant reply is sampled by the server (no sampling parameters are sent, so the server's defaults apply:
+    the GGUF's T=1.0, top_k 20, top_p 0.95), with a fixed seed per turn (--seed + turn), streamed;
+    the reply goes back into the conversation as the server returned it (content, reasoning_content, tool_calls);
+    the next message is a tool result: the content of a repository file of 1..8K tokens, chosen by the seeded RNG (not by what the
+    model asked for, so that prompt sizes do not depend on the sampled text). A reply with tool calls gets one tool message per call
+    (the file goes to the first, "ok" to the rest); a reply without tool calls gets the file as a user message.
+The session runs until --turns turns are done (and reports whether the prompt passed --min-final-tokens).
+
+Per turn the client records TTFT (first streamed delta of any kind), the wall time, usage (prompt, cached, completion tokens) and the
+generated text. With --server-log the server's "[req N] ..." and "[req N] timing ..." lines are joined per turn (prefill / decode ms,
+the full time accounting, page faults per phase). Output: one JSON object per turn in --out (jsonl) and a summary table on stdout.
+
+Cold / warm: the page cache of the model files is a property of the machine, not of this client. scripts/bench/agent_replay.sh drops it
+(posix_fadvise DONTNEED, no root) before it starts the server for a cold run. --drop-cache FILE... does the same from here (only pages
+that no process maps are dropped, so run it before the server starts).
+"""
+import argparse
+import http.client
+import json
+import os
+import random
+import re
+import sys
+import time
+import urllib.parse
+
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+TOOLS = [
+    {"type": "function", "function": {"name": "read_file", "description": "Read a file of the repository and return its content.",
+                                      "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "path relative to the repository root"}},
+                                                     "required": ["path"]}}},
+    {"type": "function", "function": {"name": "grep", "description": "Search the repository for a regular expression; returns matching lines with file and line number.",
+                                      "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}}, "required": ["pattern"]}}},
+    {"type": "function", "function": {"name": "bash", "description": "Run a shell command in the repository and return its output (stdout and stderr).",
+                                      "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "timeout_s": {"type": "integer"}}, "required": ["command"]}}},
+    {"type": "function", "function": {"name": "edit_file", "description": "Replace an exact string in a file.",
+                                      "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}},
+                                                     "required": ["path", "old", "new"]}}},
+]
+
+SYSTEM_HEAD = """You are a coding agent working in the repository described below. You have tools to read files, search and run commands.
+Work step by step: read the code you need, explain what you found briefly, and call a tool whenever you need more information.
+Keep answers short; do not repeat file contents back. The project documents follow.
+"""
+
+FIRST_TASK = ("Task: review how the server handles prefix reuse between requests and where time goes in a request. "
+              "Start by reading src/server/engine_backend.cpp, then follow the calls into the engine. Report findings as you go.")
+
+DOC_FILES = ["AGENTS.md", "docs/RUNBOOK_server.md", "docs/spec/engine_architecture.md", "docs/spec/qwen4exp_bytes_per_token.md",
+             "docs/spec/prefill_design.md", "docs/spec/qwen4exp_model.md", "docs/MASTER_PLAN.md"]
+
+CHARS_PER_TOKEN = 3.4   # only for choosing file sizes; the server reports the real token counts
+
+
+def read(path):
+    with open(os.path.join(REPO, path), encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def build_system(sys_tokens):
+    budget = int(sys_tokens * CHARS_PER_TOKEN)
+    out = SYSTEM_HEAD
+    for p in DOC_FILES:
+        if len(out) >= budget:
+            break
+        try:
+            t = read(p)
+        except OSError:
+            continue
+        t = t[: budget - len(out)]
+        out += f"\n\n===== {p} =====\n{t}"
+    return out
+
+
+def candidate_files(lo_tok, hi_tok):
+    files = []
+    for root in ("src", "tests", "scripts", "docs/reports"):
+        for d, _, names in os.walk(os.path.join(REPO, root)):
+            for n in sorted(names):
+                if not n.endswith((".cpp", ".h", ".hip", ".py", ".sh", ".md")):
+                    continue
+                p = os.path.relpath(os.path.join(d, n), REPO)
+                try:
+                    sz = os.path.getsize(os.path.join(REPO, p))
+                except OSError:
+                    continue
+                if lo_tok * CHARS_PER_TOKEN <= sz <= hi_tok * CHARS_PER_TOKEN:
+                    files.append(p)
+    return sorted(files)
+
+
+def drop_cache(paths):
+    for p in paths:
+        fd = os.open(p, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+
+
+def stream_chat(url, body, timeout):
+    u = urllib.parse.urlparse(url)
+    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+    t0 = time.monotonic()
+    conn.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+    resp = conn.getresponse()
+    if resp.status != 200:
+        raise RuntimeError(f"HTTP {resp.status}: {resp.read()[:500]!r}")
+    ttft = None
+    content, reasoning = [], []
+    calls = {}
+    usage = None
+    finish = None
+    buf = b""
+    while True:
+        chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(4096)
+        if not chunk:
+            break
+        buf += chunk
+        while b"\n\n" in buf:
+            ev, buf = buf.split(b"\n\n", 1)
+            for line in ev.split(b"\n"):
+                if not line.startswith(b"data: "):
+                    continue
+                data = line[6:]
+                if data == b"[DONE]":
+                    continue
+                j = json.loads(data)
+                if j.get("usage"):
+                    usage = j["usage"]
+                for ch in j.get("choices", []):
+                    d = ch.get("delta", {})
+                    if ttft is None and (d.get("content") or d.get("reasoning_content") or d.get("tool_calls")):
+                        ttft = time.monotonic() - t0
+                    if d.get("content"):
+                        content.append(d["content"])
+                    if d.get("reasoning_content"):
+                        reasoning.append(d["reasoning_content"])
+                    for tc in d.get("tool_calls") or []:
+                        c = calls.setdefault(tc.get("index", 0), {"id": None, "name": "", "arguments": ""})
+                        if tc.get("id"):
+                            c["id"] = tc["id"]
+                        f = tc.get("function") or {}
+                        if f.get("name"):
+                            c["name"] += f["name"]
+                        if f.get("arguments"):
+                            c["arguments"] += f["arguments"]
+                    if ch.get("finish_reason"):
+                        finish = ch["finish_reason"]
+    wall = time.monotonic() - t0
+    conn.close()
+    return {"ttft_s": ttft, "wall_s": wall, "content": "".join(content), "reasoning": "".join(reasoning),
+            "tool_calls": [calls[k] for k in sorted(calls)], "usage": usage, "finish": finish}
+
+
+REQ_RE = re.compile(r"^\[req (\d+)\] POST /v1/chat/completions .*prompt=(\d+) \(reused (\d+)\) gen=(\d+).* setup=(\d+)ms prefill=(\d+)ms decode=(\d+)ms .* total=(\d+)ms")
+TIM_RE = re.compile(r"^\[req (\d+)\] timing (.*)$")
+
+
+def parse_server_log(path):
+    reqs, tim = {}, {}
+    if not path or not os.path.exists(path):
+        return reqs, tim
+    with open(path, errors="replace") as f:
+        for line in f:
+            m = REQ_RE.match(line)
+            if m:
+                reqs[int(m.group(1))] = {"prompt": int(m.group(2)), "reused": int(m.group(3)), "gen": int(m.group(4)), "setup_ms": int(m.group(5)),
+                                         "prefill_ms": int(m.group(6)), "decode_ms": int(m.group(7)), "total_ms": int(m.group(8))}
+                continue
+            m = TIM_RE.match(line)
+            if m:
+                d = {}
+                s = m.group(2)
+                s = re.sub(r"\(|\)", " ", s)
+                for kv in s.split():
+                    if "=" in kv:
+                        k, v = kv.split("=", 1)
+                        try:
+                            d[k] = float(v)
+                        except ValueError:
+                            d[k] = v.strip('"')
+                tim[int(m.group(1))] = d
+    return reqs, tim
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--url", default="http://127.0.0.1:8091")
+    ap.add_argument("--turns", type=int, default=16)
+    ap.add_argument("--seed", type=int, default=9300)
+    ap.add_argument("--sys-tokens", type=int, default=20000)
+    ap.add_argument("--tool-min", type=int, default=1000)
+    ap.add_argument("--tool-max", type=int, default=8000)
+    ap.add_argument("--max-tokens", type=int, default=512, help="max_tokens per assistant turn")
+    ap.add_argument("--thinking", choices=["on", "off", "server"], default="server", help="server: send nothing (the server default)")
+    ap.add_argument("--min-final-tokens", type=int, default=60000)
+    ap.add_argument("--server-log", help="server stderr log to join per-turn timing from")
+    ap.add_argument("--out", required=True, help="jsonl output")
+    ap.add_argument("--drop-cache", nargs="*", default=[], help="files whose page cache is dropped before the session")
+    ap.add_argument("--timeout", type=float, default=900)
+    ap.add_argument("--label", default="")
+    ap.add_argument("--salt", default="", help="text put at the very start of the system prompt: a session with another salt shares no prefix with this one "
+                                                 "(same token sequence otherwise, so the same engram rows: a warm page cache without prefix reuse)")
+    a = ap.parse_args()
+
+    if a.drop_cache:
+        drop_cache(a.drop_cache)
+    rng = random.Random(a.seed)
+    files = candidate_files(a.tool_min, a.tool_max)
+    if not files:
+        sys.exit("no candidate tool-result files")
+    system = (f"Session {a.salt}.\n" if a.salt else "") + build_system(a.sys_tokens)
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": FIRST_TASK}]
+    log_start = os.path.getsize(a.server_log) if a.server_log and os.path.exists(a.server_log) else 0
+    turns = []
+    with open(a.out, "w") as out:
+        for t in range(a.turns):
+            body = {"model": "maavo", "messages": messages, "tools": TOOLS, "stream": True, "stream_options": {"include_usage": True},
+                    "max_tokens": a.max_tokens, "seed": a.seed + t}
+            if a.thinking != "server":
+                body["chat_template_kwargs"] = {"enable_thinking": a.thinking == "on"}
+            r = stream_chat(a.url, body, a.timeout)
+            rec = {"label": a.label, "turn": t, "ttft_s": r["ttft_s"], "wall_s": r["wall_s"], "finish": r["finish"], "usage": r["usage"],
+                   "n_tool_calls": len(r["tool_calls"]), "content": r["content"], "reasoning": r["reasoning"],
+                   "tool_calls": r["tool_calls"]}
+            turns.append(rec)
+            u = r["usage"] or {}
+            print(f"turn {t:2d}: prompt {u.get('prompt_tokens')} cached {(u.get('prompt_tokens_details') or {}).get('cached_tokens')} "
+                  f"gen {u.get('completion_tokens')} ttft {r['ttft_s'] if r['ttft_s'] is None else round(r['ttft_s'], 3)} s wall {r['wall_s']:.3f} s finish {r['finish']}",
+                  flush=True)
+            # the reply goes back as returned
+            am = {"role": "assistant", "content": r["content"] or ""}
+            if r["reasoning"]:
+                am["reasoning_content"] = r["reasoning"]
+            tcs = []
+            for i, c in enumerate(r["tool_calls"]):
+                tcs.append({"id": c["id"] or f"call_{t}_{i}", "type": "function", "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}})
+            if tcs:
+                am["tool_calls"] = tcs
+            messages.append(am)
+            path = rng.choice(files)
+            text = read(path)
+            result = f"$ cat {path}\n{text}"
+            if tcs:
+                for i, tc in enumerate(tcs):
+                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result if i == 0 else "ok"})
+            else:
+                messages.append({"role": "user", "content": f"Tool output:\n{result}\n\nContinue with the task."})
+            rec["next_tool_file"] = path
+            out.write(json.dumps(rec) + "\n")
+            out.flush()
+    # join the server log
+    if a.server_log:
+        time.sleep(0.5)
+        reqs, tim = parse_server_log(a.server_log)
+        ids = sorted(reqs)
+        # the requests of this session are the last len(turns) chat requests in the log
+        ids = ids[-len(turns):]
+        for rec, rid in zip(turns, ids):
+            rec["server"] = reqs[rid]
+            rec["timing"] = tim.get(rid, {})
+        with open(a.out, "w") as out:
+            for rec in turns:
+                out.write(json.dumps(rec) + "\n")
+    final_prompt = (turns[-1]["usage"] or {}).get("prompt_tokens", 0) if turns else 0
+    print(f"final prompt {final_prompt} tokens ({'>=' if final_prompt >= a.min_final_tokens else '<'} {a.min_final_tokens})")
+    summarize(turns)
+
+
+def summarize(turns):
+    hdr = ("turn", "prompt", "new", "gen", "ttft_s", "prefill_ms", "pf_tok/s", "decode_ms", "dec_tok/s", "outside_ms", "restore", "majflt")
+    print(" ".join(f"{h:>10}" for h in hdr))
+    for r in turns:
+        s = r.get("server") or {}
+        tm = r.get("timing") or {}
+        new = s.get("prompt", 0) - s.get("reused", 0) if s else None
+        pf = tm.get("prefill", s.get("prefill_ms"))   # the timing line has the unrounded values
+        dec = tm.get("decode", s.get("decode_ms"))
+        outside = tm.get("req_total", 0) - tm.get("prefill", 0) - tm.get("decode", 0) if tm else None
+        maj = sum(v for k, v in tm.items() if k.endswith("_majflt") and k in ("setup_majflt", "prefill_majflt", "decode_majflt", "end_majflt")) if tm else None
+        row = [r["turn"], s.get("prompt"), new, s.get("gen"), None if r["ttft_s"] is None else round(r["ttft_s"], 3), None if pf is None else round(pf, 1),
+               round(new * 1000.0 / pf, 1) if pf and new else None, None if dec is None else round(dec, 1),
+               round((s.get("gen", 0) - 1) * 1000.0 / dec, 2) if dec and s.get("gen", 0) > 1 else None,
+               None if outside is None else round(outside, 1), tm.get("restore"), None if maj is None else int(maj)]
+        print(" ".join(f"{str(x):>10}" for x in row))
+
+
+if __name__ == "__main__":
+    main()

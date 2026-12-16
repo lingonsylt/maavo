@@ -179,3 +179,60 @@ MAAVO_TEST(cache_spec_exact) {
     CHECK(rounds > 50);
     CHECK(bad == 0);
 }
+
+// M9.3: batched prefill stages the non-resident experts of a chunk into VRAM when the chunk has at least prefill_stage_min tokens (default lowered from 128 to 48);
+// smaller chunks read them zero-copy. Both read the same expert bytes with the same kernels, so the logits must not depend on the threshold: a 100-token prompt and a
+// 60-token continuation, all staged (threshold 1) vs none staged (threshold 100000). UD-IQ4_XS, cache mode with 64 slots per layer so that most experts are misses.
+MAAVO_TEST(cache_prefill_stage_threshold_exact) {
+    gputest::pool_close();
+    const std::string path = gputest::find_iq4xs_model();   // staging needs one expert record size per layer (UD-IQ2_XXS mixes types)
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing\n"); return; }
+    std::string err;
+    auto file = gguf::GgufFile::open(path, err);
+    CHECK(file != nullptr);
+    std::vector<std::int32_t> ids(160);
+    std::uint32_t r = 7;
+    for (auto& v : ids) { r = r * 1664525u + 1013904223u; v = std::int32_t(1000 + (r >> 8) % 20000); }
+    struct Out { std::vector<float> a, b; std::uint64_t staged = 0, zc = 0; };
+    auto run = [&](int stage_min) {
+        engine::EngineOptions eo;
+        eo.max_ctx = 1024;
+        eo.verbose = false;
+        eo.exec = engine::ExecMode::Window;
+        eo.persistent_coop = true;
+        eo.experts = engine::ExpertMode::Cache;
+        eo.cache_slots = 64;
+        eo.prefill_chunk = 2048;
+        eo.prefill_stage_min = stage_min;
+        Out o;
+        auto e = gputest::open_engine(*file, eo, err);
+        if (!e) { std::printf("failed: %s\n", err.c_str()); CHECK(err.empty()); return o; }
+        const std::size_t V = e->config().n_vocab;
+        engine::Engine::PrefillLogits w;
+        w.lo = 99;
+        w.hi = 100;
+        w.fn = [&](int, const float* l) { o.a.assign(l, l + V); };
+        CHECK(e->prefill(ids.data(), 100, nullptr, &w) == 100);
+        o.staged += e->prefill_info().staged_experts;
+        o.zc += e->prefill_info().zero_copy_experts;
+        engine::Engine::PrefillLogits w2;
+        w2.lo = 159;
+        w2.hi = 160;
+        w2.fn = [&](int, const float* l) { o.b.assign(l, l + V); };
+        CHECK(e->prefill(ids.data() + 100, 60, nullptr, &w2) == 60);
+        o.staged += e->prefill_info().staged_experts;
+        o.zc += e->prefill_info().zero_copy_experts;
+        return o;
+    };
+    const Out s = run(1), z = run(100000);
+    CHECK(!s.a.empty() && s.a.size() == z.a.size() && !s.b.empty() && s.b.size() == z.b.size());
+    std::size_t da = 0, db = 0;
+    for (std::size_t i = 0; i < s.a.size() && i < z.a.size(); ++i) da += std::memcmp(&s.a[i], &z.a[i], 4) != 0;
+    for (std::size_t i = 0; i < s.b.size() && i < z.b.size(); ++i) db += std::memcmp(&s.b[i], &z.b[i], 4) != 0;
+    std::printf("  staged run: %llu staged, %llu zero-copy expert records; zero-copy run: %llu staged, %llu zero-copy; logits differing: prompt %zu, continuation %zu (of %zu)\n",
+                (unsigned long long)s.staged, (unsigned long long)s.zc, (unsigned long long)z.staged, (unsigned long long)z.zc, da, db, s.a.size());
+    CHECK(s.staged > 0);
+    CHECK(z.staged == 0);   // (the zero-copy counter is only kept by the staging path, so it reads 0 when nothing is staged)
+    CHECK(da == 0);
+    CHECK(db == 0);
+}

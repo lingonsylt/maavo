@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "engine/spec.h"
+#include "platform/platform.h"
 #include "server/prefix_plan.h"
 
 namespace maavo::server {
@@ -86,6 +87,17 @@ std::int32_t EngineBackend::prefill(const std::vector<std::int32_t>& prompt, int
 GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const GenOptions& opt, const TokenCallback& on_token, const CancelFn& cancel) {
     const double tg = now_ms();
     GenResult r;
+    // M9.3: per-phase accounting. Faults are the whole process's (every thread: the gathers run on helper threads).
+    auto T = [&r](const char* k, double v) { r.timing.emplace_back(k, v); };
+    platform::FaultCounts fprev = platform::process_faults();
+    auto faults = [&](const char* phase) {
+        const platform::FaultCounts f = platform::process_faults();
+        if (!f.ok || !fprev.ok) { if (r.timing_note.empty()) r.timing_note = "page faults " + (f.ok ? fprev.error : f.error); fprev = f; return; }
+        r.timing.emplace_back(std::string(phase) + "_majflt", static_cast<double>(f.major - fprev.major));
+        r.timing.emplace_back(std::string(phase) + "_minflt", static_cast<double>(f.minor - fprev.minor));
+        fprev = f;
+    };
+    const engine::EngineStats st0 = e_.stats();
     r.n_prompt = static_cast<int>(prompt.size());
     if (opt.sampling.needs_sampler() && !supports_sampling()) { r.stop = StopReason::Error; r.error = "sampling needs the engine in window mode (--exec window)"; return r; }
     if (prompt.empty()) { r.stop = StopReason::Error; r.error = "empty prompt"; return r; }
@@ -101,6 +113,12 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
             // M7.1: the engine finds the longest usable common prefix (live state or a host checkpoint of the recurrent state) and resets itself when there is none
             start = e_.prefix_restore(prompt.data(), r.n_prompt);
             fed_.assign(prompt.begin(), prompt.begin() + start);
+            const engine::Engine::PrefixInfo pi = e_.prefix_info();
+            r.restore = pi.how;
+            T("restore_ms", pi.restore_ms);
+            T("restore_lcp", pi.lcp);
+            T("restore_kept", pi.kept);
+            T("ckpts", pi.n_ckpt);
         } else if (opt_.prefix_reuse && !opt_.speculative && static_cast<int>(fed_.size()) == e_.n_past()) {
             const bool window = e_.exec_mode() == engine::ExecMode::Window;
             const PrefixPlan plan = plan_prefix(fed_, window ? e_.window_start() : -1, prompt);
@@ -112,14 +130,45 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
                 start = plan.keep;
             }
         }
-        if (start == 0) { if (!(opt_.prefix_reuse && e_.prefix_cache_enabled())) e_.reset(); fed_.clear(); }
+        if (start == 0) {
+            const double tr = now_ms();
+            if (!(opt_.prefix_reuse && e_.prefix_cache_enabled())) e_.reset();
+            fed_.clear();
+            T("reset_ms", now_ms() - tr);
+        }
         r.n_prompt_reused = start;
         const double t0 = now_ms();
         r.setup_ms = t0 - tg;
+        faults("setup");
+        const engine::Engine::PrefixInfo px0 = e_.prefix_info();
         bool cancelled = false;
         const std::int32_t first = prefill(prompt, start, opt, cancel, cancelled);
         const double t1 = now_ms();
         r.prefill_ms = t1 - t0;
+        if (opt_.batched_prefill) {
+            const engine::Engine::PrefillInfo& pf = e_.prefill_info();
+            const engine::Engine::PrefixInfo px1 = e_.prefix_info();
+            T("pf_engine_ms", pf.ms);
+            T("pf_chunks", pf.chunks);
+            T("pf_lend_ms", pf.lend_ms);
+            T("pf_lend_sync_ms", pf.lend_sync_ms);
+            T("pf_zero_ms", pf.zero_ms);
+            T("pf_prep_ms", pf.prep_ms);
+            T("pf_enqueue_ms", pf.enqueue_ms);
+            T("pf_touch_ms", pf.touch_ms);
+            T("pf_head_ms", pf.head_ms);
+            T("pf_sync_ms", pf.sync_ms);
+            T("pf_hook_ms", pf.hook_ms);
+            T("pf_unlend_ms", pf.unlend_ms);
+            T("pf_end_ckpt_ms", pf.end_ckpt_ms);
+            T("pf_ckpt_taken", static_cast<double>(px1.taken - px0.taken));
+            T("pf_ckpt_take_ms", px1.take_ms_total - px0.take_ms_total);
+            T("pf_ckpt_alloc_ms", px1.alloc_ms_total - px0.alloc_ms_total);
+            T("pf_prep_majflt", static_cast<double>(pf.prep_major));
+            T("pf_touch_majflt", static_cast<double>(pf.touch_major));
+            T("pf_outside_engine_ms", r.prefill_ms - pf.ms);   // host sampling of the first token, the call overhead
+        }
+        faults("prefill");
         if (cancelled) {   // aborted between prefill chunks: the engine holds a partial sequence, the next request starts from a reset
             r.stop = StopReason::Cancelled;
             fed_.clear();
@@ -140,7 +189,30 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
         sc.kmax = opt_.spec_k;
         sc.adaptive = opt_.spec_adaptive;
         std::vector<std::int32_t> gen;
-        const engine::GenOutcome o = engine::decode(e_, prompt, first, gp, [this](std::int32_t id) { return tk_.is_eog(id); }, opt_.speculative ? &sc : nullptr, nullptr, hooks, &gen);
+        engine::SpecStats ss;
+        const engine::EngineStats sd0 = e_.stats();
+        const engine::GenOutcome o = engine::decode(e_, prompt, first, gp, [this](std::int32_t id) { return tk_.is_eog(id); }, opt_.speculative ? &sc : nullptr, &ss, hooks, &gen);
+        {
+            const engine::EngineStats& sd1 = e_.stats();
+            T("dec_callback_ms", o.callback_ms);
+            T("dec_rounds", static_cast<double>(ss.rounds));
+            T("dec_draft_ms", ss.draft_ms);
+            T("dec_verify_ms", ss.verify_ms);
+            T("dec_rollback_ms", ss.rollback_ms);
+            T("dec_windows", static_cast<double>(sd1.win_calls - sd0.win_calls));
+            T("dec_win_ms", sd1.win_total_ms - sd0.win_total_ms);
+            T("dec_win_wait_ms", sd1.win_wait_ms - sd0.win_wait_ms);
+            T("dec_win_post_ms", sd1.win_post_ms - sd0.win_post_ms);
+            T("dec_gather_ms", sd1.win_gather_ms - sd0.win_gather_ms);
+            T("dec_gather_rows", static_cast<double>(sd1.win_rows - sd0.win_rows));
+            T("dec_gather_majflt", static_cast<double>(sd1.win_gather_major - sd0.win_gather_major));
+            T("dec_gather_minflt", static_cast<double>(sd1.win_gather_minor - sd0.win_gather_minor));
+            T("dec_prestage_jobs", static_cast<double>(sd1.prestage_jobs - sd0.prestage_jobs));
+            T("dec_prestage_hits", static_cast<double>(sd1.prestage_hits - sd0.prestage_hits));
+            T("dec_prestage_ms", sd1.prestage_ms - sd0.prestage_ms);
+            T("dec_prestage_wait_ms", sd1.prestage_wait_ms - sd0.prestage_wait_ms);
+            T("dec_prestage_majflt", static_cast<double>(sd1.prestage_major - sd0.prestage_major));
+        }
         r.n_generated = static_cast<int>(o.n_generated);
         r.context_limited = o.context_limited;
         switch (o.stop) {
@@ -156,7 +228,14 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
             fed_.insert(fed_.end(), gen.begin(), gen.begin() + static_cast<std::ptrdiff_t>(std::min(extra, gen.size())));
         }
         r.decode_ms = now_ms() - t1;
-        if (opt_.prefix_reuse && e_.prefix_cache_enabled()) e_.prefix_checkpoint();   // end of the turn (declined when the MTP cache lags behind: the prompt-end checkpoint stays)
+        faults("decode");
+        const double t2 = now_ms();
+        if (opt_.prefix_reuse && e_.prefix_cache_enabled()) {
+            const bool took = e_.prefix_checkpoint();   // end of the turn (declined when the MTP cache lags behind: the prompt-end checkpoint stays)
+            T("end_ckpt", took ? 1 : 0);
+        }
+        r.end_ms = now_ms() - t2;
+        faults("end");
     } catch (const std::exception& ex) {
         r.stop = StopReason::Error;
         r.error = ex.what();

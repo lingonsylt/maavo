@@ -251,6 +251,16 @@ void evict_file_cache(const std::string& path);
 void release_mapped_range(const MappedFile& f, const void* p, std::uint64_t bytes);
 void evict_file_range(const std::string& path, std::uint64_t offset, std::uint64_t bytes);
 
+// M9.3: advice for a byte range of a mapping made by map_file_readonly (whole pages that overlap [p, p + bytes)). Random: a page fault reads only the page it needs (no
+// read-around), used for the 11.5 GB engram table whose rows are hashed n-grams spread over the whole file. Returns false with `error` ("unavailable: <reason>") when the
+// platform cannot apply it.
+bool advise_mapped_range(const MappedFile& f, const void* p, std::uint64_t bytes, MapAdvice advice, std::string& error);
+// M9.3: asks the OS to start reading the pages that hold [ptrs[i], ptrs[i] + len) of a mapping in the background, without waiting (a hint: nothing is read on a platform without
+// such a call). Lets a later access to several cold pages wait for one read time instead of one per page.
+void prefetch_mapped(const MappedFile& f, const void* const* ptrs, int n, std::uint64_t len);
+// M9.3: true when every page that holds [p, p + len) of a mapping is in memory (the OS page cache); false when one is not or the platform cannot tell (`known` = false then).
+bool mapped_resident(const void* p, std::uint64_t len, bool& known);
+
 // ---------- direct (unbuffered) I/O ----------
 // Files opened through this interface bypass the page cache; buffers and
 // offsets must respect kDirectIoAlignment.
@@ -270,6 +280,38 @@ bool direct_write(DirectIoFile& f, const void* buf, std::size_t bytes,
                   std::string& error);
 bool direct_flush(DirectIoFile& f, std::string& error);
 void direct_close(DirectIoFile& f);
+
+// ---------- positional reads with the OS read-ahead off (M9.3) ----------
+// A file opened for small random reads: read_at() reads through the OS page cache (pages stay cached and age like any other read) but never reads
+// around or ahead of what was asked (Linux: pread on a descriptor with POSIX_FADV_RANDOM). prefetch_at() starts the reads of the pages that hold
+// [offs[i], offs[i] + len) without waiting (a hint). Used for the engram table, whose 72-byte rows are spread over 11.5 GB.
+struct RandomReader {
+    void* handle = nullptr;   // opaque; nullptr when closed
+};
+bool open_random_reader(const std::string& path, RandomReader& r, std::string& error);   // error: "unavailable: <reason>"
+void close_random_reader(RandomReader& r);
+bool read_at(const RandomReader& r, std::uint64_t offset, void* buf, std::size_t len, std::string& error);
+void prefetch_at(const RandomReader& r, const std::uint64_t* offs, int n, std::uint64_t len);
+
+// ---------- page faults (M9.3) ----------
+// Page faults since the start of the process (whole process) or of the calling thread. major: the page had to be read from storage (or swap); minor: it was already in memory.
+// ok = false with `error` = "unavailable: <reason>" where the platform cannot count them.
+struct FaultCounts {
+    bool ok = false;
+    std::string error;
+    unsigned long long minor = 0, major = 0;
+};
+FaultCounts process_faults();
+FaultCounts thread_faults();
+
+// ---------- GPU runtime host threads (M9.3) ----------
+// The CPU time of this process and of the calling thread, in nanoseconds (user + system). ok = false where unavailable.
+struct CpuTime {
+    bool ok = false;
+    std::string error;
+    unsigned long long process_ns = 0, thread_ns = 0;
+};
+CpuTime cpu_time();
 
 // ---------- misc ----------
 // Compiler identity of the translation unit that provides this (for doctor's

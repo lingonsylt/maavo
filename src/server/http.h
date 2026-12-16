@@ -5,6 +5,7 @@
 // platform layer (platform/platform_net.h); this file has no OS code.
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -25,6 +26,8 @@ struct HttpRequest {
     std::map<std::string, std::string> headers;   // keys lower case
     std::string body;
     std::string peer;
+    // M9.3: platform::now_ns() when the request head was complete and when the body was complete (request timing in the log line)
+    std::uint64_t t_head_ns = 0, t_body_ns = 0;
     std::string header(const std::string& lower_name) const {
         auto it = headers.find(lower_name);
         return it == headers.end() ? std::string() : it->second;

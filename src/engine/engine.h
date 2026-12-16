@@ -55,6 +55,7 @@ struct EngineOptions {
     // call and returned afterwards (ExpertCache::lend / unlend), so decode keeps every slot; otherwise they are allocated in open() before the cache arena is sized.
     int prefill_chunk = 4096;
     bool prefill_lend = true;           // cache mode: lend cache slots for the scratch (false: allocate it separately, costing slots for good: A/B)
+    int prefill_stage_min = 48;         // M9.3: smallest batched-prefill chunk (tokens) that stages its non-resident experts; smaller chunks read them zero-copy (was fixed at 128; 55..131-token chunks measured about 2x faster staged, below 55 not measured)
     int prefill_stage_experts = 96;     // cache mode: experts per buffer of the 2-buffer VRAM staging area that batched prefill copies the non-resident experts of a layer into (one layer ahead); 0: read misses zero-copy over PCIe
     bool prefill_prof = false;          // GPU time per phase (hipEvents between the phases; adds a few hundred events per chunk)
     // M7.1
@@ -70,6 +71,23 @@ struct EngineOptions {
     // prefix_interval positions, and at the end of every prefill() call. prefix_cache_mib is the host RAM budget (0: off). See Engine::prefix_restore().
     int prefix_cache_mib = 0;
     int prefix_interval = 2048;
+    // M9.3 production path
+    // Read advice for the engram table (per_layer_token_embd, 11.5 GB, rows of 72 bytes at hashed n-gram positions): 2 random (a page fault reads only its page), 1 normal (the OS
+    // reads around every fault: up to read_ahead_kb per 72-byte row), 0 leave the mapping as it is. Logged at open; a failure to apply it is an open error.
+    // Default normal (M9.3): with MADV_RANDOM the kernel's multi-gen LRU ignores the accessed bits of the mapping, so the engram pages are evicted first and a second agent session
+    // re-read most of its rows (agent replay, bench/results/m9.3/ab1).
+    int engram_advice = 1;
+    // Decode: gather the embedding and engram rows of the first token of the next window on a host thread while the GPU runs the MTP draft (Engine::prestage_window). Same bytes either way.
+    // Default off: with engram_prefetch on it gave no measurable gain in the agent replay (M9.3 report, ab5).
+    bool engram_prestage = false;
+    // Window passes and batched prefill: start the reads of all engram rows of a gather together (platform::prefetch_mapped) before copying them, so cold rows cost about one read
+    // time per gather instead of one per row. Same bytes either way.
+    bool engram_prefetch = true;
+    // How the host reads engram rows: 0 copies them out of the model file's mapping, 1 reads them with positional reads on a descriptor with the OS read-ahead off
+    // (platform::read_at). Same bytes either way. Logged at open; a failure to open the reader is an open error.
+    int engram_read = 0;
+    // HIP device schedule flag set at open (hipSetDeviceFlags): 0 leave the runtime default, 1 spin, 2 yield, 3 blocking sync, 4 auto (explicit). Logged at open; a failure is an open error.
+    int hip_sched = 0;
 };
 
 struct EngineStats {
@@ -112,6 +130,17 @@ struct EngineStats {
     std::vector<std::pair<std::string, double>> open_phases_ms;
     double open_total_ms = 0;
     bool shared_store_reused = false;   // M7.5: the pinned expert store (cache mode) came from another engine of this process (Engine::expert_store_handle)
+    // M9.3: window passes (eval_window), cumulative since open. gather: host gathers of the embedding / engram rows on the calling thread (critical path); its page faults are the
+    // calling thread's (getrusage per thread). prestage: slot-0 rows gathered ahead on the helper thread (hits: used by the next window, wait_ms: time the window waited for the helper).
+    // wait_ms: launch to the end of the final stream synchronize (the GPU time as the host sees it); post_ms: route report after the sync.
+    std::uint64_t win_calls = 0, win_rows = 0;
+    double win_gather_ms = 0, win_wait_ms = 0, win_post_ms = 0, win_total_ms = 0;
+    unsigned long long win_gather_major = 0, win_gather_minor = 0;
+    std::uint64_t prestage_jobs = 0, prestage_hits = 0;
+    double prestage_ms = 0, prestage_wait_ms = 0;
+    unsigned long long prestage_major = 0, prestage_minor = 0;
+    std::string engram_advice_applied;   // what open did with the engram mapping (logged)
+    std::string hip_sched_applied;       // what open did with the HIP schedule flag (logged)
 };
 
 class Engine {
@@ -172,6 +201,10 @@ public:
         double prep_ms = 0;                                        // host time of the embedding / engram row gathers (all chunks)
         int tokens_done = 0;
         bool cancelled = false;
+        // M9.3: see PrefillStats (prefill.h)
+        double enqueue_ms = 0, sync_ms = 0, head_ms = 0, hook_ms = 0;
+        unsigned long long prep_major = 0, prep_minor = 0, touch_major = 0, touch_minor = 0;
+        double end_ckpt_ms = 0;   // the end-of-prompt checkpoint taken after the last chunk (inside prefill())
     };
     const PrefillInfo& prefill_info() const;
 
@@ -265,6 +298,10 @@ public:
     // The window logits of the last eval_window_keep pass stay on the device (row i = the distribution of the token after position start_pos + i).
     // hist[0..n_hist) is what the penalties look at (prompt + generated tokens including the token just fed); index / seed select the RNG draw (core/sampling.h: role 0).
     void eval_window_keep(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax);
+    // M9.3: the next window pass will start at position `pos` with `token` (pos must be n_past(): positions pos - 1 and pos - 2 are evaluated). Gathers that token's embedding and
+    // engram rows on a host thread now, while the caller runs other GPU work (the MTP draft); the next eval_window / eval_window_keep uses them when its first token and position match
+    // and gathers them itself otherwise. A no-op unless EngineOptions::engram_prestage. Output is identical either way.
+    void prestage_window(std::int32_t token, int pos);
     std::int32_t sample_row(int row, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index);
     // Like mtp_draft, but the drafts are drawn from the draft distribution q (temperature, filters and penalties of `sp` applied to the reduced head's logits) by the
     // GPU sampler. nd = 1..3, reduced draft head only. hist includes the pending token; draft j sees hist + the drafts before it. The draw of draft j uses RNG index

@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 #include "core/json.h"
+#include "platform/platform.h"
 #include "server/output_parser.h"
 
 namespace maavo::server {
@@ -573,6 +574,7 @@ struct RunSummary {
     std::string error;
     bool client_gone = false;
     GenResult gen;
+    double gen_wall_ms = 0, flush_ms = 0;   // M9.3: backend generate() call, then the flush of the streaming stages
 };
 
 RunSummary run_generation(GenerateBackend& be, const Prepared& p, const std::vector<std::int32_t>& prompt, int max_tokens, Sink& sink,
@@ -616,7 +618,10 @@ RunSummary run_generation(GenerateBackend& be, const Prepared& p, const std::vec
     go.max_tokens = max_tokens;
     go.sampling = p.sampling;
     go.seed = p.seed;
+    const std::uint64_t tg0 = platform::now_ns();
     rs.gen = be.generate(prompt, go, on_token, cancel);
+    const std::uint64_t tg1 = platform::now_ns();
+    rs.gen_wall_ms = (tg1 - tg0) * 1e-6;
     // flush what the streaming stages still hold
     if (rs.gen.stop != StopReason::Error) {
         std::string tail;
@@ -628,6 +633,7 @@ RunSummary run_generation(GenerateBackend& be, const Prepared& p, const std::vec
         stopper.finish(out);
         if (!out.empty() && sink_ok && !sink.content(out)) sink_ok = false;
     }
+    rs.flush_ms = (platform::now_ns() - tg1) * 1e-6;
     rs.n_prompt = rs.gen.n_prompt;
     rs.n_completion = rs.gen.n_generated;
     rs.n_reused = rs.gen.n_prompt_reused;
@@ -664,6 +670,14 @@ Value maavo_info(const RunSummary& rs, const Prepared& p) {
     m.set("prefill_ms", Value::number(rs.gen.prefill_ms));
     m.set("decode_ms", Value::number(rs.gen.decode_ms));
     m.set("prompt_tokens_reused", I(rs.n_reused));
+    if (!rs.gen.timing.empty()) {   // M9.3
+        Value t = O();
+        t.set("setup_ms", Value::number(rs.gen.setup_ms));
+        t.set("end_ms", Value::number(rs.gen.end_ms));
+        if (!rs.gen.restore.empty()) t.set("restore", S(rs.gen.restore));
+        for (const auto& kv : rs.gen.timing) t.set(kv.first, Value::number(kv.second));
+        m.set("timing", t);
+    }
     if (rs.malformed_tool_calls) m.set("malformed_tool_calls", I(rs.malformed_tool_calls));
     if (!p.notes.empty()) {
         Value n = A();
@@ -1168,9 +1182,11 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
         const bool count = path == "/v1/messages/count_tokens";
         if (!chat && !comp && !anth && !count) fail(404, "unknown endpoint " + path, "not_found", "not_found_error");
         if (req.method != "POST") fail(405, "use POST", "method_not_allowed");
+        const std::uint64_t t_entry = platform::now_ns();   // M9.3: request accounting (see the "[req N] timing" log line)
         Value body;
         std::string perr;
         if (!mj::parse(req.body, body, perr)) fail(400, "invalid JSON body: " + perr, "invalid_json");
+        const std::uint64_t t_parse = platform::now_ns();
         if (!body.is_object()) fail(400, "the request body must be a JSON object", "invalid_json");
 
         Prepared p;
@@ -1190,14 +1206,18 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
         }
 
         // prompt tokens
+        const std::uint64_t t_prep = platform::now_ns();
+        std::uint64_t t_tmpl = t_prep;
         std::vector<std::int32_t> prompt;
         if (p.api == Api::OpenAICompletion) {
             prompt = p.prompt_is_tokens ? p.prompt_tokens : be_.tokenize(p.prompt_text, true);
         } else {
             std::string text, terr;
             if (!be_.apply_template(p.chat, text, terr)) fail(400, "chat template: " + terr, "template_error");
+            t_tmpl = platform::now_ns();
             prompt = be_.tokenize(text, true);
         }
+        const std::uint64_t t_tok = platform::now_ns();
         if (prompt.empty()) fail(400, "the prompt is empty", "invalid_request");
         const int ctx = be_.context_length();
         if (ctx > 0 && static_cast<int>(prompt.size()) >= ctx)
@@ -1222,6 +1242,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
 
         acquire_slot();
         struct Release { ApiServer* s; ~Release() { s->release_slot(); } } release{this};
+        const std::uint64_t t_slot = platform::now_ns();
         RunSummary rs;
         const double t0 = static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
         if (!p.stream) {
@@ -1278,6 +1299,32 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
                          rs.client_gone ? " (client gone)" : "", rs.gen.setup_ms, rs.gen.prefill_ms, rs.gen.decode_ms, rs.gen.decode_ms > 0 && rs.n_completion > 1 ? (rs.n_completion - 1) * 1000.0 / rs.gen.decode_ms : 0.0, t1 - t0,
                          rs.malformed_tool_calls ? " MALFORMED-TOOL-CALL" : "");
             for (const auto& n : p.notes) std::fprintf(stderr, "[req %s] note: %s\n", log_id.c_str(), n.c_str());
+            // M9.3: the whole request, from the complete request head to the last byte written: recv (body), parse (JSON), prep (API translation), template, tokenize, queue (waiting
+            // for the engine), then the generation (backend: setup, prefill, decode, end) and the work after it (flush of the streaming stages, the final response / stream events).
+            // other = whatever the named parts do not cover; it should stay near 0.
+            const std::uint64_t t_end = platform::now_ns();
+            auto ms = [](std::uint64_t a, std::uint64_t b) { return b >= a ? (b - a) * 1e-6 : 0.0; };
+            const double req_total = ms(req.t_head_ns, t_end);
+            const double recv = ms(req.t_head_ns, req.t_body_ns), wait_handler = ms(req.t_body_ns, t_entry), parse = ms(t_entry, t_parse), prep = ms(t_parse, t_prep),
+                         tmpl = ms(t_prep, t_tmpl), tokz = ms(t_tmpl, t_tok), queue = ms(t_tok, t_slot);
+            const double gen_named = rs.gen.setup_ms + rs.gen.prefill_ms + rs.gen.decode_ms + rs.gen.end_ms;
+            const double after = ms(t_slot, t_end) - rs.gen_wall_ms - rs.flush_ms;   // response building and writes after the generation
+            const double other = req_total - (recv + wait_handler + parse + prep + tmpl + tokz + queue + rs.gen_wall_ms + rs.flush_ms + after);
+            std::string line;
+            char b[160];
+            std::snprintf(b, sizeof b, "req_total=%.1f recv=%.1f handoff=%.1f parse=%.1f prep=%.1f template=%.1f tokenize=%.1f queue=%.1f", req_total, recv, wait_handler, parse, prep, tmpl, tokz, queue);
+            line += b;
+            std::snprintf(b, sizeof b, " gen=%.1f (setup=%.1f prefill=%.1f decode=%.1f end=%.1f gen_other=%.1f) flush=%.1f respond=%.1f other=%.1f", rs.gen_wall_ms, rs.gen.setup_ms,
+                          rs.gen.prefill_ms, rs.gen.decode_ms, rs.gen.end_ms, rs.gen_wall_ms - gen_named, rs.flush_ms, after, other);
+            line += b;
+            if (!rs.gen.restore.empty()) line += " restore=" + rs.gen.restore;
+            for (const auto& kv : rs.gen.timing) {
+                if (kv.second == std::floor(kv.second) && std::fabs(kv.second) < 1e15) std::snprintf(b, sizeof b, " %s=%.0f", kv.first.c_str(), kv.second);
+                else std::snprintf(b, sizeof b, " %s=%.3f", kv.first.c_str(), kv.second);
+                line += b;
+            }
+            if (!rs.gen.timing_note.empty()) line += " note=\"" + rs.gen.timing_note + "\"";
+            std::fprintf(stderr, "[req %s] timing %s\n", log_id.c_str(), line.c_str());
         }
     } catch (const ApiError& e) {
         if (opt_.log_requests) std::fprintf(stderr, "[req %s] %s %s -> %d %s\n", log_id.c_str(), req.method.c_str(), req.path.c_str(), e.status, e.message.c_str());

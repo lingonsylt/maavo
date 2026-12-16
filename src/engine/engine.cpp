@@ -8,7 +8,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <map>
+#include <condition_variable>
+#include <exception>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -222,6 +225,109 @@ struct Engine::Impl {
     maavo_pk::PGlobalW pgw{};
     float* h_Hw = nullptr;                         // pinned: embeddings of the window [kWMax][8192]
     std::uint8_t* h_engw = nullptr;                // pinned: engram rows of the window [kWMax][16]
+    // ---- M9.3: host gathers of a window token ------------------------------------------------------------------------------------------
+    const platform::MappedFile* engram_map = nullptr;   // the shard mapping that holds the engram table (prefetch hints)
+    platform::RandomReader engram_rd;                    // engram_read = 1: positional reads of the shard that holds the table
+    std::uint64_t engram_foff = 0;                       // file offset of the table in that shard
+    void engram_row(std::int64_t row, std::uint8_t* dst) const {
+        if (engram_rd.handle) {
+            std::string err;
+            if (!platform::read_at(engram_rd, engram_foff + std::uint64_t(row) * engram_row_bytes, dst, engram_row_bytes, err)) throw std::runtime_error("engram row read: " + err);
+        } else {
+            std::memcpy(dst, engram->data + std::size_t(row) * engram_row_bytes, engram_row_bytes);
+        }
+    }
+    // starts the reads of the given rows together (a hint): read path or mapping
+    void engram_prefetch_rows(const std::int64_t* rows, int n) const {
+        if (n <= 0) return;
+        if (engram_rd.handle) {
+            std::uint64_t offs[16 * maavo_pk::kWMax];
+            const int m = std::min(n, 16 * maavo_pk::kWMax);
+            for (int i = 0; i < m; ++i) offs[i] = engram_foff + std::uint64_t(rows[i]) * engram_row_bytes;
+            platform::prefetch_at(engram_rd, offs, m, engram_row_bytes);
+        } else if (engram_map) {
+            const void* ptrs[16 * maavo_pk::kWMax];
+            const int m = std::min(n, 16 * maavo_pk::kWMax);
+            for (int i = 0; i < m; ++i) ptrs[i] = engram->data + std::size_t(rows[i]) * engram_row_bytes;
+            platform::prefetch_mapped(*engram_map, ptrs, m, engram_row_bytes);
+        }
+    }
+    // embedding row (dequantized, copied to the HC streams) and the 16 engram rows of `tok` at a position whose two predecessors are p1, p2 (-1: none)
+    void gather_token(std::int32_t tok, std::int32_t p1, std::int32_t p2, float* h, std::uint8_t* eng, bool prefetch = false) const {
+        std::int64_t rows[16];
+        cpu::ref::ple_rows(cfg, tok, p1, p2, rows);
+        if (prefetch) {   // start the 16 reads together; the embedding work below overlaps them
+            std::int64_t ok[16];
+            int m = 0;
+            for (int hh = 0; hh < 16; ++hh) if (rows[hh] >= 0 && static_cast<std::uint64_t>(rows[hh]) < engram->ne[1]) ok[m++] = rows[hh];
+            engram_prefetch_rows(ok, m);
+        }
+        embd_deq(tok_embd->data + std::size_t(tok) * embd_row_bytes, h, E);
+        for (int s = 1; s < HC; ++s) std::memcpy(h + s * E, h, sizeof(float) * E);
+        for (int hh = 0; hh < 16; ++hh) {
+            if (rows[hh] < 0 || static_cast<std::uint64_t>(rows[hh]) >= engram->ne[1]) throw std::runtime_error("engram row out of range");
+            engram_row(rows[hh], eng + std::size_t(hh) * engram_row_bytes);
+        }
+    }
+    // Slot 0 of the next window gathered on a helper thread (Engine::prestage_window) while the GPU runs the MTP draft. The helper writes h_Hw / h_engw slot 0 directly: the window
+    // pass that last read them has synchronized, and eval_window waits for the helper before it touches them.
+    struct Prestage {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool job = false, busy = false, quit = false, ready = false;
+        std::int32_t tok = -1, p1 = -1, p2 = -1;
+        int pos = -1;
+        std::exception_ptr err;
+        double ms = 0;
+        unsigned long long major = 0, minor = 0;
+    } pre;
+    void prestage_loop() {
+        std::unique_lock<std::mutex> lk(pre.mu);
+        for (;;) {
+            pre.cv.wait(lk, [&] { return pre.job || pre.quit; });
+            if (pre.quit) return;
+            pre.busy = true;
+            const std::int32_t tok = pre.tok, p1 = pre.p1, p2 = pre.p2;
+            lk.unlock();
+            const auto t0 = std::chrono::steady_clock::now();
+            const platform::FaultCounts f0 = platform::thread_faults();
+            std::exception_ptr err;
+            try { gather_token(tok, p1, p2, h_Hw, h_engw, opt.engram_prefetch); } catch (...) { err = std::current_exception(); }
+            const platform::FaultCounts f1 = platform::thread_faults();
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            lk.lock();
+            pre.ms += ms;
+            if (f0.ok && f1.ok) { pre.major += f1.major - f0.major; pre.minor += f1.minor - f0.minor; }
+            pre.err = err;
+            pre.ready = !err;
+            pre.busy = false;
+            pre.job = false;
+            pre.cv.notify_all();
+        }
+    }
+    void prestage_stop() {
+        if (!pre.th.joinable()) return;
+        { std::lock_guard<std::mutex> lk(pre.mu); pre.quit = true; }
+        pre.cv.notify_all();
+        pre.th.join();
+    }
+    // Waits for a running prestage job; returns true when slot 0 holds the rows of (tok, pos, p1, p2). Always clears the prestaged state (one use).
+    bool prestage_take(std::int32_t tok, int pos, std::int32_t p1, std::int32_t p2) {
+        if (!pre.th.joinable()) return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> lk(pre.mu);
+        pre.cv.wait(lk, [&] { return !pre.job && !pre.busy; });
+        st.prestage_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        st.prestage_ms = pre.ms;
+        st.prestage_major = pre.major;
+        st.prestage_minor = pre.minor;
+        const bool hit = pre.ready && pre.tok == tok && pre.pos == pos && pre.p1 == p1 && pre.p2 == p2;
+        pre.ready = false;
+        pre.err = nullptr;   // a failed prestage is redone (and its error raised) by the caller's own gather
+        if (hit) ++st.prestage_hits;
+        return hit;
+    }
     std::int32_t* h_tok_out = nullptr;
     float* wlogits = nullptr;
     int win_start = 0, win_n = 0;
@@ -282,6 +388,9 @@ struct Engine::Impl {
     void eval_persistent(std::int32_t token, int pos, float* host_logits, std::int32_t* argmax, int dbg_layer, float* dbg_h, int dbg_stop = -1);
 
     ~Impl() {
+        prestage_stop();   // M9.3: the helper writes h_Hw / h_engw
+        platform::close_random_reader(engram_rd);
+        if (blob_spare.valid()) delete[] blob_spare.get();
         cache.reset();   // stops the policy thread before the memory it edits goes away
         if (stream) {
             (void)hipStreamSynchronize(stream);
@@ -651,7 +760,20 @@ struct Engine::Impl {
         for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) n_g += layers[il].gdn;
         return n_g * (std::size_t(NV) * 128 * 128 * 4 + std::size_t(CD) * 3 * 4) + std::size_t(9) * HD * 4 + (mtp.on ? std::size_t(HD) * 4 : 0);
     }
-    std::vector<std::unique_ptr<std::uint8_t[]>> blob_pool;   // recycled snapshot buffers: first touch of fresh pages is slow on a loaded host (measured 450 ms per 63 MiB), reuse is not
+    std::vector<std::unique_ptr<std::uint8_t[]>> blob_pool;
+    // M9.3: one spare snapshot buffer, allocated and touched on a background thread after a take that found the pool empty, so that the first touch of fresh pages (7 ms to 288 ms
+    // per 66 MiB measured in the agent replay, more under memory pressure) is not paid inside a request
+    std::future<std::uint8_t*> blob_spare;
+    std::unique_ptr<std::uint8_t[]> blob_take_fresh() {
+        if (blob_spare.valid()) return std::unique_ptr<std::uint8_t[]>(blob_spare.get());
+        return std::unique_ptr<std::uint8_t[]>(new std::uint8_t[ckpt_bytes_one]);
+    }
+    void blob_refill() {
+        if (!blob_pool.empty() || blob_spare.valid()) return;
+        if ((ckpts.size() + 1) * ckpt_bytes_one > (std::size_t(opt.prefix_cache_mib) << 20)) return;   // the next take evicts and recycles a buffer
+        const std::size_t n = ckpt_bytes_one;
+        blob_spare = std::async(std::launch::async, [n] { auto* p = new std::uint8_t[n]; std::memset(p, 0, n); return p; });
+    }   // recycled snapshot buffers: first touch of fresh pages is slow on a loaded host (measured 450 ms per 63 MiB), reuse is not
     void ckpt_drop_after(int pos) {   // drops the checkpoints at positions > pos (pos < 0: all)
         std::size_t k = 0;
         while (k < ckpts.size() && ckpts[k].pos <= pos) ++k;
@@ -689,7 +811,7 @@ struct Engine::Impl {
         c.hash = fnv(history.data(), pos);
         const auto ta = std::chrono::steady_clock::now();
         if (!blob_pool.empty()) { c.blob = std::move(blob_pool.back()); blob_pool.pop_back(); }
-        else c.blob.reset(new std::uint8_t[ckpt_bytes_one]);
+        else c.blob = blob_take_fresh();
         pfx.alloc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count();
         std::uint8_t* d = c.blob.get();
         const std::size_t sl = slot_of(pos - 1);
@@ -706,6 +828,7 @@ struct Engine::Impl {
         ckpts.insert(it, std::move(c));
         ++pfx.taken;
         pfx.take_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        blob_refill();
     }
     void ckpt_load(const Ckpt& c) {
         const std::uint8_t* d = c.blob.get();
@@ -1304,10 +1427,50 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
             I.cfg.n_ff_exp != FF || I.cfg.ssm_d_state != 128 || I.cfg.head_dim != 256 || I.cfg.idx_head_dim != 128)
             throw std::runtime_error("unsupported: the engine kernels are fixed to the Qwen4-35B-A3B shapes");
         gpu::select_gfx1101();
+        {   // M9.3: HIP device schedule flag (before the first stream of this engine)
+            static const unsigned kFlag[5] = {0, hipDeviceScheduleSpin, hipDeviceScheduleYield, hipDeviceScheduleBlockingSync, hipDeviceScheduleAuto};
+            static const char* kName[5] = {"default", "spin", "yield", "blocking-sync", "auto"};
+            if (opt.hip_sched < 0 || opt.hip_sched > 4) throw std::runtime_error("hip_sched must be 0..4");
+            if (opt.hip_sched == 0) I.st.hip_sched_applied = "runtime default (hipSetDeviceFlags not called)";
+            else {
+                const hipError_t e = hipSetDeviceFlags(kFlag[opt.hip_sched]);
+                if (e != hipSuccess) throw std::runtime_error(std::string("hipSetDeviceFlags(") + kName[opt.hip_sched] + ") failed: " + hipGetErrorString(e));
+                unsigned got = 0;
+                const hipError_t e2 = hipGetDeviceFlags(&got);
+                I.st.hip_sched_applied = std::string(kName[opt.hip_sched]) + " (hipGetDeviceFlags " + (e2 == hipSuccess ? std::to_string(got) : std::string("unavailable: ") + hipGetErrorString(e2)) + ")";
+            }
+            if (opt.verbose) std::fprintf(stderr, "engine: HIP device schedule: %s\n", I.st.hip_sched_applied.c_str());
+        }
         MAAVO_HIP(hipStreamCreate(&I.stream));
         phase("config + device init");
         I.bind_all();
         phase("bind tensors");
+        {   // M9.3: read advice for the engram mapping
+            for (const gguf::ShardInfo& sh : f.shards()) {
+                const auto* m = static_cast<const std::uint8_t*>(sh.map.data);
+                if (m && I.engram->data >= m && I.engram->data + I.engram->n_bytes <= m + sh.map.size) I.engram_map = &sh.map;
+            }
+            if (opt.engram_advice < 0 || opt.engram_advice > 2) throw std::runtime_error("engram_advice must be 0..2");
+            if (opt.engram_read == 1) {
+                const gguf::ShardInfo* sh = nullptr;
+                for (const gguf::ShardInfo& s : f.shards()) if (&s.map == I.engram_map) sh = &s;
+                if (!sh || I.engram->file_offset == 0) throw std::runtime_error("engram read path: cannot locate the engram table in a shard file");
+                std::string err;
+                if (!platform::open_random_reader(sh->path, I.engram_rd, err)) throw std::runtime_error("engram read path: " + err);
+                I.engram_foff = I.engram->file_offset;
+            } else if (opt.engram_read != 0) throw std::runtime_error("engram_read must be 0 or 1");
+            if (opt.engram_advice == 0) I.st.engram_advice_applied = "unchanged (the mapping's own advice)";
+            else {
+                if (!I.engram_map) throw std::runtime_error("engram advice: the engram table is not inside a mapping of the model file");
+                std::string err;
+                if (!platform::advise_mapped_range(*I.engram_map, I.engram->data, I.engram->n_bytes, opt.engram_advice == 2 ? platform::MapAdvice::Random : platform::MapAdvice::Normal, err))
+                    throw std::runtime_error("engram advice: " + err);
+                I.st.engram_advice_applied = opt.engram_advice == 2 ? "random" : "normal";
+            }
+            if (opt.verbose) std::fprintf(stderr, "engine: engram table %.0f MiB, rows read by %s, mapping advice %s, decode prestage %s, row prefetch %s\n", I.engram->n_bytes / 1048576.0,
+                                          opt.engram_read == 1 ? "positional reads (no read-ahead)" : "copies from the mapping", I.st.engram_advice_applied.c_str(),
+                                          opt.engram_prestage ? "on" : "off", opt.engram_prefetch ? "on" : "off");
+        }
         I.gemv = std::make_unique<gpu::GemvKernels>();
         I.moe = std::make_unique<gpu::MoeKernels>();
         I.ops = std::make_unique<gpu::OpsLauncher>();
@@ -2327,18 +2490,30 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     const auto t0 = std::chrono::steady_clock::now();
     history.resize(start_pos);
     for (int i = 0; i < n; ++i) history.push_back(tokens[i]);
-    for (int i = 0; i < n; ++i) {
-        float* h = h_Hw + std::size_t(i) * HD;
-        embd_deq(tok_embd->data + std::size_t(tokens[i]) * embd_row_bytes, h, E);
-        for (int s = 1; s < HC; ++s) std::memcpy(h + s * E, h, sizeof(float) * E);
-        const int pos = start_pos + i;
-        std::int64_t rows[16];
-        const std::int32_t p1 = pos >= 1 ? history[pos - 1] : -1, p2 = pos >= 2 ? history[pos - 2] : -1;
-        cpu::ref::ple_rows(cfg, tokens[i], p1, p2, rows);
-        for (int hh = 0; hh < 16; ++hh) {
-            if (rows[hh] < 0 || static_cast<std::uint64_t>(rows[hh]) >= engram->ne[1]) throw std::runtime_error("engram row out of range");
-            std::memcpy(h_engw + (std::size_t(i) * 16 + hh) * engram_row_bytes, engram->data + std::size_t(rows[hh]) * engram_row_bytes, engram_row_bytes);
+    {   // M9.3: gathers (slot 0 may have been prestaged on the helper thread while the MTP draft ran)
+        auto pp = [&](int pos, int back) -> std::int32_t { return pos >= back ? history[pos - back] : -1; };
+        const bool pre_hit = prestage_take(tokens[0], start_pos, pp(start_pos, 1), pp(start_pos, 2));
+        const int i0 = pre_hit ? 1 : 0;
+        const auto tg0 = std::chrono::steady_clock::now();
+        const platform::FaultCounts f0 = platform::thread_faults();
+        if (opt.engram_prefetch && n - i0 > 0) {   // start the reads of every row of the remaining slots together; the copies below then wait for one read time, not one per row
+            std::int64_t all[16 * maavo_pk::kWMax];
+            int np = 0;
+            for (int i = i0; i < n; ++i) {
+                std::int64_t rows[16];
+                cpu::ref::ple_rows(cfg, tokens[i], pp(start_pos + i, 1), pp(start_pos + i, 2), rows);
+                for (int hh = 0; hh < 16; ++hh)
+                    if (rows[hh] >= 0 && static_cast<std::uint64_t>(rows[hh]) < engram->ne[1]) all[np++] = rows[hh];
+            }
+            engram_prefetch_rows(all, np);
         }
+        for (int i = i0; i < n; ++i)
+            gather_token(tokens[i], pp(start_pos + i, 1), pp(start_pos + i, 2), h_Hw + std::size_t(i) * HD, h_engw + std::size_t(i) * 16 * engram_row_bytes);
+        const platform::FaultCounts f1 = platform::thread_faults();
+        st.win_gather_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+        if (f0.ok && f1.ok) { st.win_gather_major += f1.major - f0.major; st.win_gather_minor += f1.minor - f0.minor; }
+        st.win_rows += static_cast<std::uint64_t>(n - i0) * 16;
+        ++st.win_calls;
     }
     MAAVO_HIP(hipMemcpyAsync(pgw.Hb, h_Hw, std::size_t(n) * HD * 4, hipMemcpyHostToDevice, stream));   // buffer 0, token-major
     MAAVO_HIP(hipMemcpyAsync(const_cast<std::uint8_t*>(pgw.eng_dev), h_engw, std::size_t(n) * 16 * engram_row_bytes, hipMemcpyHostToDevice, stream));
@@ -2368,8 +2543,12 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     MAAVO_HIP(hipMemcpyAsync(h_ctl, pgw.ctl, sizeof(Ctl), hipMemcpyDeviceToHost, stream));
     if (tk.prof) MAAVO_HIP(hipMemcpyAsync(h_prof, pgw.prof, std::size_t(kProfWords) * 8, hipMemcpyDeviceToHost, stream));
     if (cache) MAAVO_HIP(hipMemcpyAsync(h_route, pgw.route_log, std::size_t(n) * kLogLayers * 8 * 4, hipMemcpyDeviceToHost, stream));
+    const auto tw0 = std::chrono::steady_clock::now();
     MAAVO_HIP(hipStreamSynchronize(stream));
+    const auto tw1 = std::chrono::steady_clock::now();
     if (cache) { report_window_route(n, pg); check_bad_ptr(h_ctl); }
+    st.win_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+    st.win_post_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw1).count();
     if (h_ctl->abort) {
         MAAVO_HIP(hipMemset(pgw.ctl, 0, sizeof(Ctl)));
         throw std::runtime_error("window kernel: grid barrier timed out (abort flag set); the grid was not co-resident or a workgroup hung");
@@ -2414,6 +2593,25 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
                 }
     }
     st.ms_last_eval = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    st.win_total_ms += st.ms_last_eval;
+}
+
+void Engine::prestage_window(std::int32_t token, int pos) {
+    Impl& I = *impl_;
+    if (!I.opt.engram_prestage || I.opt.exec != ExecMode::Window || !I.h_Hw) return;
+    if (pos != I.n_past || static_cast<int>(I.history.size()) != I.n_past) return;   // the predecessors must be evaluated
+    if (token < 0 || static_cast<std::uint32_t>(token) >= I.cfg.n_vocab) return;     // eval_window reports it
+    if (!I.pre.th.joinable()) I.pre.th = std::thread([&I] { I.prestage_loop(); });
+    std::unique_lock<std::mutex> lk(I.pre.mu);
+    I.pre.cv.wait(lk, [&] { return !I.pre.job && !I.pre.busy; });
+    I.pre.tok = token;
+    I.pre.pos = pos;
+    I.pre.p1 = pos >= 1 ? I.history[pos - 1] : -1;
+    I.pre.p2 = pos >= 2 ? I.history[pos - 2] : -1;
+    I.pre.ready = false;
+    I.pre.job = true;
+    ++I.st.prestage_jobs;
+    I.pre.cv.notify_all();
 }
 
 std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot, int U, int flush_mb) {
@@ -2551,6 +2749,10 @@ void Engine::Impl::setup_prefill() {
     pb.engram = engram->data;
     pb.engram_rows = engram->ne[1];
     pb.engram_row_bytes = engram_row_bytes;
+    pb.engram_map = opt.engram_prefetch ? engram_map : nullptr;   // M9.3
+    pb.engram_rd = engram_rd.handle ? &engram_rd : nullptr;
+    pb.engram_foff = engram_foff;
+    pb.engram_prefetch = opt.engram_prefetch;
     if (mtp.on) {
         const LayerW& L = layers[cfg.n_layer];
         PfLayer p;
@@ -2570,6 +2772,7 @@ void Engine::Impl::setup_prefill() {
     pb.cache_rng = mode == ExpertMode::Cache ? cache_rng.data() : nullptr;
     if (mode == ExpertMode::Cache && opt.prefill_stage_experts > 0) {
         pb.stage_cap = opt.prefill_stage_experts;
+        pb.stage_min = opt.prefill_stage_min;
         for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
             pb.geom.push_back(cgeom[il].g);
             pb.host_store.push_back(static_cast<const std::uint8_t*>(cgeom[il].host_cpu));
@@ -2634,9 +2837,22 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     I.pf_info.lend_sync_ms = ps.lend_sync_ms;
     I.pf_info.tokens_done = done;
     I.pf_info.cancelled = ps.cancelled;
+    I.pf_info.enqueue_ms = ps.enqueue_ms;
+    I.pf_info.sync_ms = ps.sync_ms;
+    I.pf_info.head_ms = ps.head_ms;
+    I.pf_info.hook_ms = ps.hook_ms;
+    I.pf_info.prep_major = ps.prep_major;
+    I.pf_info.prep_minor = ps.prep_minor;
+    I.pf_info.touch_major = ps.touch_major;
+    I.pf_info.touch_minor = ps.touch_minor;
+    I.pf_info.end_ckpt_ms = 0;
     // end of the prompt: the checkpoint the next turn of a conversation resumes from. Not at an odd position (M6.3): the paired attention kernels make a run that starts there round
     // differently from one uninterrupted run; the chunk hook took the checkpoint one token earlier.
-    if (I.opt.prefix_cache_mib > 0 && done > 0 && (I.n_past & 1) == 0) I.ckpt_take(I.n_past);
+    if (I.opt.prefix_cache_mib > 0 && done > 0 && (I.n_past & 1) == 0) {
+        const auto tc = std::chrono::steady_clock::now();
+        I.ckpt_take(I.n_past);
+        I.pf_info.end_ckpt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
+    }
     return done;
 }
 

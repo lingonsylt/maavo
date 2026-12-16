@@ -1,5 +1,7 @@
 #include "server/http.h"
 
+#include "platform/platform.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -141,6 +143,7 @@ ReadStatus read_request(const platform::NetSocket& s, std::string& buf, const Ht
         const ReadStatus st = fill(s, buf, opt.read_timeout_ms);
         if (st != ReadStatus::Ok) return st;
     }
+    const std::uint64_t t_head = platform::now_ns();
     const std::string head = buf.substr(0, head_end);
     buf.erase(0, head_end + 4);
     std::size_t line_end = head.find("\r\n");
@@ -148,6 +151,7 @@ ReadStatus read_request(const platform::NetSocket& s, std::string& buf, const Ht
     const std::size_t sp1 = request_line.find(' '), sp2 = request_line.rfind(' ');
     if (sp1 == std::string::npos || sp2 == sp1) return ReadStatus::BadRequest;
     req = HttpRequest();
+    req.t_head_ns = t_head;
     req.method = request_line.substr(0, sp1);
     for (char& c : req.method) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     req.target = request_line.substr(sp1 + 1, sp2 - sp1 - 1);
@@ -221,6 +225,7 @@ ReadStatus read_request(const platform::NetSocket& s, std::string& buf, const Ht
         req.body.assign(buf, 0, static_cast<std::size_t>(n));
         buf.erase(0, static_cast<std::size_t>(n));
     }
+    req.t_body_ns = platform::now_ns();
     return ReadStatus::Ok;
 }
 

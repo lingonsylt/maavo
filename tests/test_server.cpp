@@ -893,3 +893,52 @@ MAAVO_TEST(srv_requests_are_serialised_in_a_queue) {
     CHECK_EQ(s.backend.generate_calls(), 4);
     CHECK_EQ(s.backend.max_concurrent(), 1);   // never two generations at once
 }
+
+// ---- M9.3: platform calls used by the request accounting and the engram mapping -----------------------------------------------------------------
+MAAVO_TEST(srv_m93_platform_faults_and_mapping) {
+    const maavo::platform::FaultCounts a = maavo::platform::process_faults();
+    const maavo::platform::FaultCounts ta = maavo::platform::thread_faults();
+    CHECK(a.ok);
+    CHECK(ta.ok);
+    // fresh anonymous pages fault on first touch (minor faults of this thread and of the process)
+    std::vector<char> v(64u << 20);
+    for (std::size_t i = 0; i < v.size(); i += 4096) v[i] = static_cast<char>(i);
+    const maavo::platform::FaultCounts b = maavo::platform::process_faults();
+    const maavo::platform::FaultCounts tb = maavo::platform::thread_faults();
+    CHECK(b.ok && tb.ok);
+    CHECK(b.minor + b.major > a.minor + a.major);
+    CHECK(tb.minor + tb.major > ta.minor + ta.major);
+    CHECK(b.minor + b.major >= tb.minor + tb.major - (ta.minor + ta.major));
+    const maavo::platform::CpuTime ct = maavo::platform::cpu_time();
+    CHECK(ct.ok && ct.process_ns >= ct.thread_ns);
+
+    // a file mapping: range advice, prefetch hint and residency
+    const std::string path = maavo::platform::temp_dir() + "/maavo_m93_map_" + std::to_string(maavo::platform::now_ns()) + ".bin";
+    {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        CHECK(f != nullptr);
+        std::vector<unsigned char> d(1u << 20);
+        for (std::size_t i = 0; i < d.size(); ++i) d[i] = static_cast<unsigned char>(i * 7);
+        CHECK(std::fwrite(d.data(), 1, d.size(), f) == d.size());
+        std::fclose(f);
+    }
+    maavo::platform::MapResult mr = maavo::platform::map_file_readonly(path);
+    CHECK(mr.ok);
+    const auto* base = static_cast<const unsigned char*>(mr.file.data);
+    std::string err;
+    CHECK(maavo::platform::advise_mapped_range(mr.file, base + 100, 5000, maavo::platform::MapAdvice::Random, err));
+    CHECK(!maavo::platform::advise_mapped_range(mr.file, base + mr.file.size - 10, 5000, maavo::platform::MapAdvice::Random, err));   // outside the mapping: refused
+    CHECK(err.rfind("unavailable:", 0) == 0);
+    const void* ptrs[3] = {base + 4096 * 3 + 5, base + 4096 * 100, base + 999999};
+    maavo::platform::prefetch_mapped(mr.file, ptrs, 3, 72);
+    unsigned acc = 0;
+    for (const void* p : ptrs) acc += *static_cast<const unsigned char*>(p);   // the data is unchanged by the hints
+    CHECK_EQ(acc, static_cast<unsigned>(static_cast<unsigned char>((4096 * 3 + 5) * 7)) + static_cast<unsigned char>(4096 * 100 * 7) + static_cast<unsigned char>(999999u * 7));
+    bool known = false;
+    const bool res = maavo::platform::mapped_resident(base + 4096 * 100, 72, known);
+    CHECK(known);
+    CHECK(res);   // just read
+    maavo::platform::unmap_file(mr.file);
+    std::string derr;
+    maavo::platform::delete_file(path, derr);
+}

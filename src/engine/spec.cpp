@@ -104,7 +104,12 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         ++o.n_generated;
         if (out) out->push_back(x);
         if (sampled) hist.push_back(x);
-        if (hooks.on_token && !hooks.on_token(x)) { o.stop = GenStop::Callback; return true; }
+        if (hooks.on_token) {
+            const double tc = now_ms();
+            const bool go = hooks.on_token(x);
+            o.callback_ms += now_ms() - tc;
+            if (!go) { o.stop = GenStop::Callback; return true; }
+        }
         if (o.n_generated >= gp.max_new) { o.stop = GenStop::MaxTokens; return true; }
         return false;
     };
@@ -150,6 +155,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         if (gp.ctx_limit > 0 && P + k + 1 > gp.ctx_limit) { o.stop = GenStop::MaxTokens; o.context_limited = true; return finish(); }
         std::int32_t drafts[4] = {};
         const double t0 = now_ms();
+        e.prestage_window(pend, P);   // M9.3: the verify window starts with pend at P: its rows are gathered on a host thread while the MTP draft runs
         if (sampled) e.mtp_draft_sampled(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), drafts);
         else e.mtp_draft(cpos0, ctoks, hsel, nc, k, drafts);
         const double t1 = now_ms();

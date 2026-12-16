@@ -50,7 +50,7 @@ struct Args {
     bool spec_set = false, no_spec = false;   // M5.5: speculative decoding is on by default (adaptive k <= 3, --exec window); --spec K sets it explicitly, --no-spec / --spec 0 turn it off
     bool no_mtp_file = false;          // M5.5: do not look for the default updated MTP file
     std::string prefill = "batched";   // M9.2: batched (Engine::prefill) | teacher
-    int prefill_chunk = 4096, prefill_stage = 96;
+    int prefill_chunk = 4096, prefill_stage = 96, prefill_stage_min = 48;
     bool no_default_sampling = false;
     bool prefix_reuse = false;
     int prefix_cache_mib = 1536;   // M7.1: host RAM for the engine's prefix-cache checkpoints (--prefix-reuse)
@@ -61,6 +61,11 @@ struct Args {
     int cache_slots = 0, cache_reserve = 512;
     std::string cache_profile;
     double cache_halflife = 125.0;
+    // M9.3
+    std::string engram_advice = "normal";   // random | normal | keep
+    bool engram_prestage = false, engram_prefetch = true;
+    std::string engram_read = "map";        // map | pread
+    std::string hip_sched = "default";      // default | spin | yield | blocking | auto
 };
 
 void usage() {
@@ -82,10 +87,15 @@ void usage() {
         "  --no-mtp-file     with --spec and no --mtp-file: do not use ~/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf (the updated MTP block, M5.4) even\n"
         "                    when it exists; by default it is used when it exists and the model's own block 40 is not already Q4_K (logged at start)\n"
         "  --cache-slots N  --cache-reserve MiB  --cache-profile FILE  --cache-halflife X     (expert cache, --experts cache)\n"
-        "  --prefill batched|teacher (batched)  --prefill-chunk N (4096)  --prefill-stage N (96)   batched prefill (Engine::prefill) or teacher-forced windows\n"
+        "  --prefill batched|teacher (batched)  --prefill-chunk N (4096)  --prefill-stage N (96)  --prefill-stage-min N (48)   batched prefill (Engine::prefill) or teacher-forced windows\n"
         "  --no-default-sampling     requests without sampling parameters decode greedily (default: the GGUF's general.sampling.* values)\n"
         "  --prefix-reuse    keep the engine state between requests: the longest common token prefix is reused, recurrent state from host checkpoints (M7.1)\n"
-        "  --prefix-cache-mib N  host RAM for the checkpoints (default 1536; one is about 66 MiB); --prefix-interval N positions between grid checkpoints (default 2048)\n");
+        "  --prefix-cache-mib N  host RAM for the checkpoints (default 1536; one is about 66 MiB); --prefix-interval N positions between grid checkpoints (default 2048)\n"
+        "  --engram-advice random|normal|keep   read advice for the 11.5 GB engram table mapping (default normal; random makes the kernel evict its pages first)\n"
+        "  --engram-prestage     decode: gather the next window's first-token rows on a host thread during the MTP draft (M9.3; default off, no measured gain)\n"
+        "  --engram-read pread|map  host reads of engram rows: copies from the model file mapping (default) or positional reads without read-ahead (M9.3: the kernel evicts pread pages first)\n"
+        "  --no-engram-prefetch  decode and prefill: do not start the reads of a gather's engram rows together before copying them (M9.3)\n"
+        "  --hip-sched default|spin|yield|blocking|auto   HIP device schedule flag (hipSetDeviceFlags) at open; default: not set\n");
 }
 
 bool parse(int argc, char** argv, Args& a) {
@@ -117,6 +127,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--prefill") { if (!next(a.prefill)) return false; }
         else if (s == "--prefill-chunk") { if (!next_int(a.prefill_chunk)) return false; }
         else if (s == "--prefill-stage") { if (!next_int(a.prefill_stage)) return false; }
+        else if (s == "--prefill-stage-min") { if (!next_int(a.prefill_stage_min) || a.prefill_stage_min < 1) return false; }
         else if (s == "--prefix-reuse") a.prefix_reuse = true;
         else if (s == "--prefix-cache-mib" && i + 1 < argc) a.prefix_cache_mib = std::atoi(argv[++i]);
         else if (s == "--prefix-interval" && i + 1 < argc) a.prefix_interval = std::atoi(argv[++i]);
@@ -127,6 +138,14 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--cache-reserve") { if (!next_int(a.cache_reserve)) return false; }
         else if (s == "--cache-profile") { if (!next(a.cache_profile)) return false; }
         else if (s == "--cache-halflife") { std::string t; if (!next(t)) return false; a.cache_halflife = std::atof(t.c_str()); }
+        else if (s == "--engram-advice") { if (!next(a.engram_advice) || (a.engram_advice != "random" && a.engram_advice != "normal" && a.engram_advice != "keep")) return false; }
+        else if (s == "--no-engram-prestage") a.engram_prestage = false;
+        else if (s == "--engram-prestage") a.engram_prestage = true;
+        else if (s == "--no-engram-prefetch") a.engram_prefetch = false;
+        else if (s == "--engram-read") { if (!next(a.engram_read) || (a.engram_read != "pread" && a.engram_read != "map")) return false; }
+        else if (s == "--hip-sched") {
+            if (!next(a.hip_sched) || (a.hip_sched != "default" && a.hip_sched != "spin" && a.hip_sched != "yield" && a.hip_sched != "blocking" && a.hip_sched != "auto")) return false;
+        }
         else return false;
     }
     return a.fake != !a.model.empty();   // exactly one of --fake / --model
@@ -205,7 +224,7 @@ int main(int argc, char** argv) {
             eo.mtp_vocab = a.mtp_vocab;
             eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file;
         }
-        if (a.prefill == "batched") { eo.prefill_chunk = a.prefill_chunk; eo.prefill_stage_experts = a.prefill_stage; }
+        if (a.prefill == "batched") { eo.prefill_chunk = a.prefill_chunk; eo.prefill_stage_experts = a.prefill_stage; eo.prefill_stage_min = a.prefill_stage_min; }
         else if (a.prefill == "teacher") eo.prefill_chunk = 0;   // M6.2: the engine default is now batched (chunk 4096 since M6.3)
         else if (a.prefill != "teacher") { std::fprintf(stderr, "unknown --prefill %s (batched or teacher)\n", a.prefill.c_str()); return 2; }
         eo.persistent_coop = a.coop;
@@ -216,6 +235,11 @@ int main(int argc, char** argv) {
         eo.cache_profile = a.cache_profile;
         eo.cache_halflife = a.cache_halflife;
         if (a.prefix_reuse) { eo.prefix_cache_mib = a.prefix_cache_mib; eo.prefix_interval = a.prefix_interval; }
+        eo.engram_advice = a.engram_advice == "random" ? 2 : a.engram_advice == "normal" ? 1 : 0;
+        eo.engram_prestage = a.engram_prestage;
+        eo.engram_prefetch = a.engram_prefetch;
+        eo.engram_read = a.engram_read == "pread" ? 1 : 0;
+        eo.hip_sched = a.hip_sched == "spin" ? 1 : a.hip_sched == "yield" ? 2 : a.hip_sched == "blocking" ? 3 : a.hip_sched == "auto" ? 4 : 0;
         eng = engine::Engine::open(*file, eo, err);
         if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
         server::EngineBackendOptions bo;

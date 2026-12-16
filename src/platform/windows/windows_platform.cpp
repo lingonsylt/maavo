@@ -287,7 +287,6 @@ std::string exe_dir() {
     return slash == std::string::npos ? std::string() : s.substr(0, slash);
 }
 
-
 ProcessMemory process_memory() {   // M7.11: not implemented on this platform
     ProcessMemory out;
     out.error = "unavailable: process_memory is not implemented on this platform";
@@ -713,7 +712,19 @@ void unmap_file(MappedFile& f) { f = MappedFile{}; }
 void evict_file_cache(const std::string&) {}   // M7.5: a hint, no equivalent used here
 void release_mapped_range(const MappedFile&, const void*, std::uint64_t) {}   // M7.11: a hint; no mapping on this platform
 void evict_file_range(const std::string&, std::uint64_t, std::uint64_t) {}    // M7.11: a hint
-void release_mapped_pages(const MappedFile&) {}   // M7.5: a hint; this platform's reads go through a plain read into memory (no mapping to release)
+void release_mapped_pages(const MappedFile&) {}
+// M9.3: not implemented on this platform (no file mapping yet); reported as unavailable, never faked.
+bool advise_mapped_range(const MappedFile&, const void*, std::uint64_t, MapAdvice, std::string& error) { error = "unavailable: file mapping is not implemented on Windows yet"; return false; }
+void prefetch_mapped(const MappedFile&, const void* const*, int, std::uint64_t) {}   // a hint
+bool mapped_resident(const void*, std::uint64_t, bool& known) { known = false; return false; }
+bool open_random_reader(const std::string&, RandomReader&, std::string& error) { error = "unavailable: open_random_reader is not implemented on this platform"; return false; }
+void close_random_reader(RandomReader& r) { r.handle = nullptr; }
+bool read_at(const RandomReader&, std::uint64_t, void*, std::size_t, std::string& error) { error = "unavailable: read_at is not implemented on this platform"; return false; }
+void prefetch_at(const RandomReader&, const std::uint64_t*, int, std::uint64_t) {}   // a hint
+FaultCounts process_faults() { FaultCounts out; out.error = "unavailable: process_faults is not implemented on this platform"; return out; }
+FaultCounts thread_faults() { FaultCounts out; out.error = "unavailable: thread_faults is not implemented on this platform"; return out; }
+CpuTime cpu_time() { CpuTime out; out.error = "unavailable: cpu_time is not implemented on this platform"; return out; }
+   // M7.5: a hint; this platform's reads go through a plain read into memory (no mapping to release)
 
 LockResult lock_memory(void* ptr, std::size_t bytes) {
     LockResult out;
