@@ -1,0 +1,226 @@
+diff --git a/src/engine/engine.cpp b/src/engine/engine.cpp
+index be41626..7400e52 100644
+--- a/src/engine/engine.cpp
++++ b/src/engine/engine.cpp
+@@ -2424,7 +2424,20 @@ std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot,
+     if (mode < 0 || mode >= PB_COUNT) throw std::runtime_error("phase_bench: unknown mode");
+     if (reps < 8 || reps > 100000) throw std::runtime_error("phase_bench: reps 8..100000");
+     if (U < 8 || U > 8 * ntok || (ntok == 1 && U != 8)) throw std::runtime_error("phase_bench: union size U must be 8 for N = 1 and 8..8N otherwise");
+-    if (I.mode == ExpertMode::Cache && mode >= PB_GU) throw std::runtime_error("phase_bench: the MoE modes (GU, GQ, DN) need resident experts");   // M7.12: the dense modes (below PB_GU) touch no expert weights and run in cache mode
++    // M7.12: the dense modes (below PB_GU) touch no expert weights and run in cache mode. M7.14: the MoE modes run in cache mode too: the ring positions of the
++    // expert ids are mapped to experts resident in the slot arena of each layer (the policy view at launch; run with the cache thread off so it stays valid)
++    const bool moe_mode = mode >= PB_GU && mode <= PB_GU_GROUPED;
++    std::vector<unsigned char> rmap;
++    if (I.mode == ExpertMode::Cache && moe_mode) {
++        const int nl = static_cast<int>(I.cfg.n_layer);
++        rmap.assign(std::size_t(nl) * 256, 0);
++        for (int il = 0; il < nl; ++il) {
++            std::vector<int> res;
++            for (int e = 0; e < 256; ++e) if (I.cache->resident(il, e)) res.push_back(e);
++            if ((int)res.size() < 8 * ntok + 8) throw std::runtime_error("phase_bench: layer " + std::to_string(il) + " has only " + std::to_string(res.size()) + " resident experts");
++            for (int p = 0; p < 256; ++p) rmap[std::size_t(il) * 256 + p] = static_cast<unsigned char>(res[p % res.size()]);
++        }
++    }
+     if (!I.pbmod) {
+         I.pbmod = std::make_unique<gpu::Module>("phase_bench");
+         for (int k = 0; k < 4; ++k) { const std::string nm = "phase_bench_n" + std::to_string(k + 1); I.pbfn[k] = I.pbmod->function(nm.c_str()); }
+@@ -2441,6 +2454,7 @@ std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot,
+     for (int l = 0; l < ntok * 8; ++l) {
+         const int n = l >> 3, k = l & 7;
+         ids[l] = ((ntok > 1 ? (n * (U - 8)) / (ntok - 1) : 0) + k) & 255;
++        if (!rmap.empty()) ids[l] = rmap[ids[l]];   // layer 0 is the layer of repetition 0 for the MoE modes
+         wts[l] = 0.125f;
+     }
+     MAAVO_HIP(hipMemcpy(I.pgw.ids, ids, sizeof ids, hipMemcpyHostToDevice));
+@@ -2454,12 +2468,30 @@ std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot,
+     pb.out = out.as<unsigned long long>();
+     pb.flush = flush.data();
+     pb.ids_dev = I.pgw.ids;
++    gpu::DeviceBuffer rmap_dev;
++    if (!rmap.empty()) {
++        rmap_dev.alloc(rmap.size());
++        MAAVO_HIP(hipMemcpy(rmap_dev.data(), rmap.data(), rmap.size(), hipMemcpyHostToDevice));
++        pb.rmap = static_cast<const unsigned char*>(rmap_dev.data());
++    }
+     const PGlobalW* gp = reinterpret_cast<const PGlobalW*>(I.pgw_dev.data());
+     void* argv[3] = {&gp, &tk, &pb};
+     int occ = 0;
+     MAAVO_HIP(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&occ, I.pbfn[ntok - 1], 256, 0));
+-    if (I.opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(I.pbfn[ntok - 1], I.pwgs, 1, 1, 256, 1, 1, 0, I.stream, argv));
+-    else MAAVO_HIP(hipModuleLaunchKernel(I.pbfn[ntok - 1], I.pwgs, 1, 1, 256, 1, 1, 0, I.stream, argv, nullptr));
++    // M7.14 developer override: MAAVO_PB_WGS=<n> runs the harness grid with n workgroups (the decode window keeps --wgs); for the per-class grid-size study
++    int pb_wgs = I.pwgs;
++    if (const char* e = std::getenv("MAAVO_PB_WGS")) {
++        pb_wgs = std::atoi(e);
++        if (pb_wgs < 1 || pb_wgs > kProfWg) throw std::runtime_error("MAAVO_PB_WGS: need 1.." + std::to_string(kProfWg));
++        int dev = 0, nmp = 0;
++        MAAVO_HIP(hipGetDevice(&dev));
++        MAAVO_HIP(hipDeviceGetAttribute(&nmp, hipDeviceAttributeMultiprocessorCount, dev));
++        if (occ * nmp < pb_wgs)
++            throw std::runtime_error("unavailable: phase_bench grid of " + std::to_string(pb_wgs) + " workgroups does not fit co-resident (" + std::to_string(occ) + " per multiprocessor)");
++        std::fprintf(stderr, "phase_bench: grid %d workgroups (MAAVO_PB_WGS), occupancy %d per multiprocessor\n", pb_wgs, occ);
++    }
++    if (I.opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(I.pbfn[ntok - 1], pb_wgs, 1, 1, 256, 1, 1, 0, I.stream, argv));
++    else MAAVO_HIP(hipModuleLaunchKernel(I.pbfn[ntok - 1], pb_wgs, 1, 1, 256, 1, 1, 0, I.stream, argv, nullptr));
+     MAAVO_HIP(hipStreamSynchronize(I.stream));
+     MAAVO_HIP(hipMemcpy(I.h_ctl, I.pgw.ctl, sizeof(Ctl), hipMemcpyDeviceToHost));
+     if (I.h_ctl->abort) {
+diff --git a/src/kernels/hip/gemv_v2.h b/src/kernels/hip/gemv_v2.h
+index be4f9d1..9f863a1 100644
+--- a/src/kernels/hip/gemv_v2.h
++++ b/src/kernels/hip/gemv_v2.h
+@@ -24,6 +24,12 @@
+ // M3.8 attribution switches (phase_bench code objects only; both 0 in the shipped kernel; results are wrong when set):
+ //   M38_LOADS_ONLY 1: every tile loop only loads the weights (raw words are xor-folded into the accumulators), no unpack / dot work
+ //   M38_ALIAS      1: the weight rows of every tile alias 8 rows (row & 7): the loads hit the caches, the arithmetic is unchanged ("cache resident")
++#ifndef M714_CONVREG
++#define M714_CONVREG 0   // M7.14 prototype: 1 = the GDN qkvz conv epilogue keeps the conv state in registers across the tokens of the window (EpConvN::store_all)
++#endif
++// an epilogue with store_all<N>(row, v[N]) gets all tokens of a row at once (gemv_wg2, NMAT == 1)
++template <class Ep, int NN>
++concept HasStoreAll = requires(const Ep& e, int r, const float (&v)[NN]) { e.template store_all<NN>(r, v); };
+ #ifndef M38_LOADS_ONLY
+ #define M38_LOADS_ONLY 0
+ #endif
+@@ -507,6 +513,13 @@ __device__ __forceinline__ void gemv_wg2(const uint8_t* const (&wbase)[NMAT], si
+ #pragma unroll
+         for (int i = 0; i < RPW; ++i) {
+             const int row = wg_row0 + (rg * RPW + i) * RS + rs;
++            if constexpr (M714_CONVREG && NMAT == 1 && HasStoreAll<Ep, N>) {
++                float vv[N];
++#pragma unroll
++                for (int n = 0; n < N; ++n) vv[n] = acc[i * N + n];
++                ep.template store_all<N>(row, vv);
++                continue;
++            }
+ #pragma unroll
+             for (int n = 0; n < N; ++n) {
+                 float v[NMAT];
+diff --git a/src/kernels/hip/phase_bench.hip b/src/kernels/hip/phase_bench.hip
+index e6d2ee6..402e57a 100644
+--- a/src/kernels/hip/phase_bench.hip
++++ b/src/kernels/hip/phase_bench.hip
+@@ -13,7 +13,7 @@ template <int NT>
+ __device__ __forceinline__ int pb_layer(const PGlobalW* G, int mode, int rep, int hot) {
+     // the rep-th layer that has the layer type the phase needs (GDN or QSA layers for the type specific phases, any layer otherwise)
+     const int nl = G->n_layer;
+-    const int want = (mode == PB_QKVZ || mode == PB_SSMOUT) ? 1 : (mode == PB_QSA_QKV || mode == PB_QSA_O) ? 0 : -1;
++    const int want = (mode == PB_QKVZ || mode == PB_SSMOUT || mode == PB_GDN) ? 1 : (mode == PB_QSA_QKV || mode == PB_QSA_O) ? 0 : -1;
+     int cnt = 0;
+     for (int i = 0; i < nl; ++i)
+         if (want < 0 || (G->layers[i].gdn != 0) == (want == 1)) ++cnt;
+@@ -142,6 +142,17 @@ __device__ __forceinline__ void pb_kernel(const PGlobalW* __restrict__ G, PToken
+             run_jobs<NT>(G, Ly, W_DN, ntok, pos0, 0, nwg, 0, bv, bi);   // shared-expert down, as in the real phase
+             break;
+         }
++        case PB_GDN: {   // M7.14: the GDN step as in the window kernel (W_G2): one V head per workgroup, the state ring slots of pos0 (read) and pos0 + n (written), so repetitions are idempotent
++            float* qs = reinterpret_cast<float*>(s_act);
++            float* ks = qs + 128;
++            if constexpr (NT >= M36_GDN_MINN) {
++                for (int j = wg; j < kNV; j += nwg) gdn_head_win<NT>(G, *Ly, j, ntok, pos0, qs, s_red, nullptr);
++            } else {
++                for (int j = wg; j < kNV; j += nwg)
++                    for (int n = 0; n < ntok; ++n) gdn_head(G, *Ly, j, n, pos0, qs, ks, s_red);
++            }
++            break;
++        }
+         default: break;
+         }
+         if (!gsync(S)) return;
+@@ -149,12 +160,16 @@ __device__ __forceinline__ void pb_kernel(const PGlobalW* __restrict__ G, PToken
+             const unsigned long long tn = wall_clock64();
+             if (wg == 0) pb.out[rep] = tn - tprev;
+         }
++        il = pb_layer<NT>(G, pmode, rep + 1, pb.hot);
+         if (pmode >= PB_GU && pmode <= PB_DN + 1) {
+-            // expert ids of the next repetition: written by WG 0 after the timed barrier, one more barrier (outside the timed interval) before anybody reads them
+-            if (wg == 0 && t < ntok * 8) pb.ids_dev[t] = pb_id(t, ntok, pb.U, pb.hot ? 0 : (rep + 1) * pb.U);
++            // expert ids of the next repetition: written by WG 0 after the timed barrier, one more barrier (outside the timed interval) before anybody reads them.
++            // M7.14: in cache mode the ring position is mapped to a resident expert of the next repetition's layer (pb.rmap), so no read goes over PCIe
++            if (wg == 0 && t < ntok * 8) {
++                const int p = pb_id(t, ntok, pb.U, pb.hot ? 0 : (rep + 1) * pb.U);
++                pb.ids_dev[t] = pb.rmap ? (int)pb.rmap[(size_t)il * 256 + p] : p;
++            }
+             if (!gsync(S)) return;
+         }
+-        il = pb_layer<NT>(G, pmode, rep + 1, pb.hot);
+         if (t == 0) tprev = wall_clock64();
+     }
+     if (M37_BAR != 0 && t == 0) gsync_exit(S);
+diff --git a/src/kernels/hip/window_common.h b/src/kernels/hip/window_common.h
+index df91a13..0ac04a9 100644
+--- a/src/kernels/hip/window_common.h
++++ b/src/kernels/hip/window_common.h
+@@ -251,7 +251,10 @@ __shared__ unsigned s_umask[kMaxU]; // M3.6: bit n set when token n of the windo
+ // activation staging buffer (M3.5): the quantized activations of a phase, copied once into LDS (layout of the global arrays: q [nvt][cols], then XMeta [nvt][cols/32])
+ // aliased with the phase scratch s_act (A2 lo vector, GDN q/k, QSA scores, DN partial sums): no phase uses both (phases are separated by grid barriers,
+ // stage_x starts with __syncthreads)
+-constexpr int kXStage = 20480;   // total LDS per workgroup must stay below about 32 KB (two workgroups per WGP, cooperative launch)
++#ifndef M714_XSTAGE
++#define M714_XSTAGE 20480   // M7.14 probe: a larger staging area for per-class (PB_ONLY) builds, e.g. 61440 = x of an 8192-column GEMV at N=3
++#endif
++constexpr int kXStage = M714_XSTAGE;   // total LDS per workgroup must stay below about 32 KB (two workgroups per WGP, cooperative launch)
+ __shared__ __attribute__((aligned(16))) char s_x[kXStage];
+ #define s_act s_x
+ __shared__ float s_cv[kWMax * 8];
+@@ -375,6 +378,39 @@ struct EpConvN {   // gdn: rows < 8192 -> causal conv + silu into u (state ring:
+             y[(size_t)n * ys + row] = x;
+         }
+     }
++    // M7.14 (M714_CONVREG, default off): all tokens of the window at once. The conv state of slot pos0 - 1 is read once and shifted in registers; token n's
++    // input state is (s1, s2, x_{n-1}) of token n - 1, exactly the values store() would reload from the slot token n - 1 just wrote, so the result is
++    // bit-identical. Removes the per-token store -> load round trip through global memory (a dependent chain of ntok memory latencies per row).
++    template <int NN>
++    __device__ __forceinline__ void store_all(int row, const float (&v)[NN]) const {
++        if (row >= rows) return;
++        if (row < 8192) {
++            const float* sin_ = cs + (size_t)((pos0 + kRing - 1) % kRing) * kCSlot + (size_t)row * 3;
++            const float* wc = cw + (size_t)row * 4;
++            float s0 = sin_[0], s1 = sin_[1], s2 = sin_[2];
++            const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
++#pragma unroll
++            for (int n = 0; n < NN; ++n) {
++                if (n >= ntok) break;
++                const float x = v[n];
++                float sum = 0.f;
++                sum += w0 * s0;
++                sum += w1 * s1;
++                sum += w2 * s2;
++                sum += w3 * x;
++                u[(size_t)n * 8192 + row] = silu_f(sum);
++                float* sout = cs + (size_t)((pos0 + n) % kRing) * kCSlot + (size_t)row * 3;
++                sout[0] = s1;
++                sout[1] = s2;
++                sout[2] = x;
++                s0 = s1; s1 = s2; s2 = x;
++            }
++        } else {
++#pragma unroll
++            for (int n = 0; n < NN; ++n)
++                if (n < ntok) y[(size_t)n * ys + row] = v[n];
++        }
++    }
+ };
+ template <int NT>
+ struct EpHdN {   // head: logits (optional) + running max per token (lowest row on ties, independent of the tile order); state in the caller's arrays
+diff --git a/src/kernels/hip/window_params.h b/src/kernels/hip/window_params.h
+index 5abe57a..92bbd8e 100644
+--- a/src/kernels/hip/window_params.h
++++ b/src/kernels/hip/window_params.h
+@@ -89,7 +89,7 @@ struct PTokenW {
+ // M3.8: parameters of the isolated-phase benchmark kernel (phase_bench.hip, launched by Engine::phase_bench). The kernel loops `reps` times over one phase of
+ // the window kernel (same code, same buffers and weights as the real pass) with a grid barrier after every repetition.
+ enum PhaseBenchMode {
+-    PB_QKVZ, PB_SSMOUT, PB_QSA_QKV, PB_QSA_O, PB_HCDOWN, PB_HCUP, PB_ROUTER, PB_TSH, PB_GU, PB_GQ, PB_DN, PB_GU_GROUPED, PB_A0, PB_COUNT
++    PB_QKVZ, PB_SSMOUT, PB_QSA_QKV, PB_QSA_O, PB_HCDOWN, PB_HCUP, PB_ROUTER, PB_TSH, PB_GU, PB_GQ, PB_DN, PB_GU_GROUPED, PB_A0, PB_GDN, PB_COUNT   // M7.14: PB_GDN = the GDN step (step + norm + quant) over all V heads
+ };
+ struct PBench {
+     int mode, reps, hot, U;      // hot: same layer / experts every repetition; 0 = rotate through all layers (and a new expert window per repetition)
+@@ -98,6 +98,7 @@ struct PBench {
+     unsigned long long PK_AS * out;    // [reps] ticks (100 MHz wall clock) from the end of barrier r-1 to the end of barrier r, as seen by WG 0
+     const void PK_AS * flush;           // [flush_units] x 16 bytes
+     int PK_AS * ids_dev;               // the pass' [W][8] expert ids (the kernel rewrites them for the next repetition)
++    const unsigned char PK_AS * rmap;  // M7.14, cache mode: [n_layer][256] ring position -> resident expert id of that layer (nullptr: the position is the id)
+ };
+ 
+ // Phase kinds of the window kernel. A0 = stream preparation (pending residual update, RMSNorm, two-term int8 quantization;

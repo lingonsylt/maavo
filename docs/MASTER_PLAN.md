@@ -905,3 +905,18 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     - Top-20 sampling (production): about 111 µs at N=1 and 67 µs at N=3, assuming head time scales with bytes read.
   - **Router:** a bf16 screen of the F32 routers leaves about 10.9 of 256 candidates for an exact top-8. That is about 38 MB less per token, an estimated 66 µs.
   - **\[DECISION\]** Both are low priority, queued after audit items A, B and E. They are built only as part of a head/router redesign, if it comes cheaply there.
+- **2026-12-16 09:10: M7.14 accepted.** Profile: `docs/reports/task_m7.14a_profile.md`. Design: `docs/design/m7.14_decode_redesign.md`. Prototype diff, flags default off: `docs/reports/task_m7.14_proto.patch`. Tools: `scripts/bench/ab.py`, the standard paired A/B; `scripts/bench/m714_*`.
+  - **Findings:**
+    - **Instruction issue is not the bottleneck:** issue stalls are 0.4–7.6% in every phase.
+    - **The monolith costs each phase class its register allocation and schedule.** The same phase compiled solo is faster: MoE down −17.70 µs per layer at N=3, qkvz −7.90 / −5.95 µs at N=1 / N=3. Spill traffic is not the cause (scratch is ≤ 0.1% of cycles).
+    - **The dense GEMV loop does not overlap latency with compute at N≥2.** At N=3, qkvz moves the same bytes 1.53× slower than at N=1. A pipelined loop in a solo kernel fixes most of it (ssm_out at N=3: 46.32 → 26.88 µs).
+    - **The GDN conv epilogue** is a store→load chain through global memory. Keeping it in registers is bit-identical and gives −0.29 ms at N=3 (that batch was invalid by load).
+    - **Barrier time:** phases with fewer work units than WGs sit 53–63% of their cycles in the grid barrier (GDN step: 32 heads on 60 WGs; hc down: 33 WGs; router: 32).
+    - **GDN snapshots:** the GDN step writes a full 2 MB state snapshot per window token, 120 MB per N=3 pass.
+    - **Host gaps:** the GPU idles only 2.1–2.8% of a spec round between kernels. The exception is the first decode after a new prompt: 1.3–1.4 ms idle per token, in host code.
+    - **A/B noise floor** (A vs A): about ±0.03–0.06 ms.
+  - **\[DECISION\] Order:**
+    - **M7.16** (exact): the conv epilogue in registers, the router + top-8 merge, and the GQ fold into the gate/up epilogue.
+    - **M7.17:** per-class kernels for the speculative windows (N≥2). These are the pipelined dense loop at 90 WGs and solo MoE kernels; plain N=1 keeps the monolith. First comes the cheap check of the design's D6 section: are the per-class register budgets reachable inside the monolith with non-inlined device functions? Estimated −1.3 to −2.0 ms at N=3.
+    - **Then:** the GDN row split (KL gate), GDN records instead of snapshots, the prep / hc-down epilogue fusion (KL gate), device-side round chaining, and the host idle after a new prompt.
+  - **Ceiling:** summed, the upper bound is about −1.2 ms at N=1 and −3.5 to −4.4 ms at N=3 (16.69 → about 12.3–13.2 ms). The items overlap, so each step is accepted only on its own real-pass A/B.
