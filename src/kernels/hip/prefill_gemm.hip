@@ -12,6 +12,8 @@
 namespace pf {
 
 constexpr int BK = 64, LDK = 72;   // k per iteration, LDS row pitch in halves (144 B: 16-byte aligned rows)
+template <class DQ, bool DEF> struct raw_of { using type = int; };
+template <class DQ> struct raw_of<DQ, true> { using type = typename DQ::Raw; };
 
 template <int BM, int BN, int WGM, int WGN>
 struct Cfg {
@@ -37,16 +39,19 @@ __device__ __forceinline__ float8 wmma(const f16* a, const f16* b, float8 c) {
 
 // One output tile. ap[i]: source pointer of the i-th 16-byte vector of this thread's A rows (nullptr = zeros), bp: weight row of this thread (nullptr = zeros).
 // brow = tile row loaded by this thread (tid >> 1), sbi = tid & 1.
-template <class DQ, bool BF, int BM, int BN, int WGM, int WGN>
+template <class DQ, bool BF, int BM, int BN, int WGM, int WGN, bool NS = false>
 __device__ __forceinline__ void mainloop(const f16* const (&ap)[Cfg<BM, BN, WGM, WGN>::AV], const uint8_t* bp, int K, f16* As, f16* Bs,
-                                         float8 (&acc)[Cfg<BM, BN, WGM, WGN>::TM][Cfg<BM, BN, WGM, WGN>::TN], int mrows = BM) {
+                                         float8 (&acc)[Cfg<BM, BN, WGM, WGN>::TM][Cfg<BM, BN, WGM, WGN>::TN], int mrows = BM, int ncols = BN) {
     using C = Cfg<BM, BN, WGM, WGN>;
     const int tid = threadIdx.x, w = tid >> 5, l = tid & 31;
     const int wm = w / WGN, wn = w % WGN;
     const int brow = tid >> 1, sbi = tid & 1;
     // Software pipeline: the global loads and the weight dequantisation of tile k0 + BK are issued before the WMMAs of tile k0 (registers hold the next tile; LDS is single buffered).
+    // M6.4: types with a Raw (DQ_*_D) defer the arithmetic: the raw bytes of tile k0 + BK are loaded before the WMMAs of tile k0 and converted after them.
+    constexpr bool DEF = requires { typename DQ::Raw; };
     uint4 ax[C::AV];
     uint32_t o[16];
+    typename raw_of<DQ, DEF>::type raw;
     auto fetch = [&](int k0) {
 #pragma unroll
         for (int i = 0; i < C::AV; ++i) {
@@ -54,14 +59,25 @@ __device__ __forceinline__ void mainloop(const f16* const (&ap)[Cfg<BM, BN, WGM,
             ax[i] = make_uint4(0, 0, 0, 0);
             if (ap[i]) ax[i] = *reinterpret_cast<const uint4*>(ap[i] + k0 + c * 8);
         }
-        if (bp) DQ::deq32(bp, (k0 >> 5) + sbi, o);
-        else {
+        if constexpr (DEF) {
+            if (bp) DQ::load(bp, (k0 >> 5) + sbi, raw);
+        } else {
+            if (bp) DQ::deq32(bp, (k0 >> 5) + sbi, o);
+            else {
 #pragma unroll
-            for (int i = 0; i < 16; ++i) o[i] = 0;
+                for (int i = 0; i < 16; ++i) o[i] = 0;
+            }
         }
     };
     fetch(0);
     for (int k0 = 0; k0 < K; k0 += BK) {
+        if constexpr (DEF) {
+            if (bp) DQ::conv(raw, (k0 >> 5) + sbi, o);
+            else {
+#pragma unroll
+                for (int i = 0; i < 16; ++i) o[i] = 0;
+            }
+        }
 #pragma unroll
         for (int i = 0; i < C::AV; ++i) {
             const int v = tid + i * 256, row = v >> 3, c = v & 7;
@@ -80,7 +96,7 @@ __device__ __forceinline__ void mainloop(const f16* const (&ap)[Cfg<BM, BN, WGM,
             for (int tm = 0; tm < C::TM; ++tm)
 #pragma unroll
                 for (int tn = 0; tn < C::TN; ++tn)
-                    if (wm * (BM / WGM) + tm * 16 < mrows)   // M6.3: sub-tiles entirely beyond the valid rows are skipped (wave-uniform)
+                    if (wm * (BM / WGM) + tm * 16 < mrows && (!NS || wn * (BN / WGN) + tn * 16 < ncols))   // M6.3: sub-tiles entirely beyond the valid rows are skipped (wave-uniform); M6.4 (NS): also columns
                     acc[tm][tn] = wmma<BF>(As + (wm * (BM / WGM) + tm * 16 + (l & 15)) * LDK + ks * 16, Bs + (wn * (BN / WGN) + tn * 16 + (l & 15)) * LDK + ks * 16, acc[tm][tn]);
         __syncthreads();
     }
@@ -123,7 +139,7 @@ __device__ __forceinline__ void store_tile_f16(const float8 (&acc)[TM][TN], floa
 
 // ---- dense -----------------------------------------------------------------------------------------------------------------------------------------------
 // A: [M][lda] (F16, or BF16 bits for the BF16 kernel), W: raw rows of K / BE blocks, C: [M][ldc] F32. grid = (ceil(M / 128), ceil(N / 128)).
-template <class DQ, bool BF, int BM = 128, int BN = 128, int WGM = 2, int WGN = 4>
+template <class DQ, bool BF, int BM = 128, int BN = 128, int WGM = 2, int WGN = 4, bool NS = false>
 __device__ __forceinline__ void gemm_dense(const f16* A, int lda, const uint8_t* W, int M, int N, int K, float* Cg, int ldc, int kofs = 0, int kcnt = -1) {
     using C = Cfg<BM, BN, WGM, WGN>;
     __shared__ __attribute__((aligned(16))) f16 smem[(BM + BN) * LDK];
@@ -146,7 +162,12 @@ __device__ __forceinline__ void gemm_dense(const f16* A, int lda, const uint8_t*
     for (int i = 0; i < C::TM; ++i)
 #pragma unroll
         for (int j = 0; j < C::TN; ++j) acc[i][j] = float8{0, 0, 0, 0, 0, 0, 0, 0};
-    mainloop<DQ, BF, BM, BN, WGM, WGN>(ap, bp, kcnt < 0 ? K : kcnt, As, Bs, acc);
+    if constexpr (NS) {   // M6.4: the column checks only in the tiles that reach past N
+        if (N - n0 < BN) mainloop<DQ, BF, BM, BN, WGM, WGN, true>(ap, bp, kcnt < 0 ? K : kcnt, As, Bs, acc, BM, N - n0);
+        else mainloop<DQ, BF, BM, BN, WGM, WGN, false>(ap, bp, kcnt < 0 ? K : kcnt, As, Bs, acc);
+    } else {
+        mainloop<DQ, BF, BM, BN, WGM, WGN>(ap, bp, kcnt < 0 ? K : kcnt, As, Bs, acc);
+    }
 #pragma unroll
     for (int tm = 0; tm < C::TM; ++tm)
 #pragma unroll
@@ -175,6 +196,14 @@ __device__ __forceinline__ void gemm_dense(const f16* A, int lda, const uint8_t*
                                                                            unsigned long long pstride) {                                                 \
         gemm_dense<DQT, BFF, 64, 128, 2, 4>(A, lda, W, M, N, K, C + (size_t)blockIdx.z * pstride, ldc, (int)blockIdx.z * kslice, kslice);              \
     }
+// M6.4: split-K with the WMMA sub-tiles beyond N skipped (the hyper-connection down GEMM: N = 260 in tiles of 128 columns), bit-identical to _sk
+#define PF_DENSE_SKN(NAME, DQT, BFF)                                                                                                               \
+    extern "C" __global__ __launch_bounds__(256) void pf_gemm_##NAME##n_sk(const f16* A, int lda, const uint8_t* W, int M, int N, int K, float* C, int ldc, int kslice, \
+                                                                            unsigned long long pstride) {                                                \
+        gemm_dense<DQT, BFF, 64, 128, 2, 4, true>(A, lda, W, M, N, K, C + (size_t)blockIdx.z * pstride, ldc, (int)blockIdx.z * kslice, kslice);      \
+    }
+PF_DENSE_SKN(q8_0, DQ_Q8_0, false)
+PF_DENSE_SKN(q5_k, DQ_Q5_K, false)
 PF_DENSE(q8_0, DQ_Q8_0, false)
 PF_DENSE(q5_k, DQ_Q5_K, false)
 PF_DENSE(q6_k, DQ_Q6_K, false)
@@ -197,6 +226,18 @@ PF_DENSE_S(iq2_xxs, DQ_IQ2_XXS, false)
 PF_DENSE_S(iq2_xs, DQ_IQ2_XS, false)
 PF_DENSE_S(iq2_s, DQ_IQ2_S, false)
 PF_DENSE_S(bf16, DQ_BF16, true)
+PF_DENSE(q8_0d, DQ_Q8_0_D, false)   // M6.4: deferred dequantisation variants (bit-identical to the plain ones)
+PF_DENSE(q5_kd, DQ_Q5_K_D, false)
+PF_DENSE(q6_kd, DQ_Q6_K_D, false)
+PF_DENSE(q4_kd, DQ_Q4_K_D, false)
+PF_DENSE(iq4_xsd, DQ_IQ4_XS_D, false)
+PF_DENSE_S(q8_0d, DQ_Q8_0_D, false)
+PF_DENSE_S(q5_kd, DQ_Q5_K_D, false)
+PF_DENSE_S(q6_kd, DQ_Q6_K_D, false)
+PF_DENSE_S(q4_kd, DQ_Q4_K_D, false)
+PF_DENSE_S(iq4_xsd, DQ_IQ4_XS_D, false)
+PF_DENSE_SK(q8_0d, DQ_Q8_0_D, false)
+PF_DENSE_SK(q5_kd, DQ_Q5_K_D, false)
 PF_DENSE_SK(q8_0, DQ_Q8_0, false)
 PF_DENSE_SK(q5_k, DQ_Q5_K, false)
 PF_DENSE_SK(q6_k, DQ_Q6_K, false)
@@ -243,6 +284,59 @@ extern "C" __global__ __launch_bounds__(256) void pf_sgemm_f32(const float* A, c
             const int m = m0 + ty + 16 * i, n = n0 + tx + 16 * j;
             if (m < M && n < N) C[(size_t)m * ldc + n] = acc[i][j];
         }
+}
+
+// M6.4: the same product with the operands stored k-major in LDS, so a thread reads its 4 A values and 4 W values with two 16-byte loads per k
+// (pf_sgemm_f32: eight scalar loads per 16 FMAs). Thread (tx, ty) owns rows m0 + 4 ty + i and columns n0 + 4 tx + j. Every output is still one fmaf chain over
+// k = 0 .. K - 1 in order, so the result is bit-identical to pf_sgemm_f32. K must be a multiple of 32, A and W rows 16-byte aligned. grid = (ceil(M / 64), ceil(N / 64)).
+extern "C" __global__ __launch_bounds__(256) void pf_sgemm_f32v(const float* A, const float* W, int M, int N, int K, float* C, int ldc) {
+    constexpr int P = 68;   // row pitch (floats): 16-byte aligned rows
+    __shared__ __attribute__((aligned(16))) float As[32 * P];
+    __shared__ __attribute__((aligned(16))) float Ws[32 * P];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int m0 = blockIdx.x * 64, n0 = blockIdx.y * 64;
+    float acc[4][4] = {};
+    float4 ra[2], rw[2];   // the next K tile, loaded before the FMAs of the current one
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int v = tid + 256 * r, row = v >> 3, kc = (v & 7) * 4;
+            ra[r] = (m0 + row < M) ? *reinterpret_cast<const float4*>(A + (size_t)(m0 + row) * K + k0 + kc) : make_float4(0.f, 0.f, 0.f, 0.f);
+            rw[r] = (n0 + row < N) ? *reinterpret_cast<const float4*>(W + (size_t)(n0 + row) * K + k0 + kc) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    fetch(0);
+    for (int k0 = 0; k0 < K; k0 += 32) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int v = tid + 256 * r, row = v >> 3, kc = (v & 7) * 4;
+            const float4 a = ra[r], w = rw[r];
+            As[(kc + 0) * P + row] = a.x; As[(kc + 1) * P + row] = a.y; As[(kc + 2) * P + row] = a.z; As[(kc + 3) * P + row] = a.w;
+            Ws[(kc + 0) * P + row] = w.x; Ws[(kc + 1) * P + row] = w.y; Ws[(kc + 2) * P + row] = w.z; Ws[(kc + 3) * P + row] = w.w;
+        }
+        __syncthreads();
+        if (k0 + 32 < K) fetch(k0 + 32);
+#pragma unroll 8
+        for (int k = 0; k < 32; ++k) {
+            const float4 a = *reinterpret_cast<const float4*>(As + k * P + ty * 4), b = *reinterpret_cast<const float4*>(Ws + k * P + tx * 4);
+            const float av[4] = {a.x, a.y, a.z, a.w}, bv[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int m = m0 + ty * 4 + i;
+        if (m >= M) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int n = n0 + tx * 4 + j;
+            if (n < N) C[(size_t)m * ldc + n] = acc[i][j];
+        }
+    }
 }
 
 // ---- grouped experts ------------------------------------------------------------------------------------------------------------------------------------
@@ -338,5 +432,90 @@ PF_MOE(iq3_s, DQ_IQ3_S)
 PF_MOE(iq2_xxs, DQ_IQ2_XXS)
 PF_MOE(iq2_xs, DQ_IQ2_XS)
 PF_MOE(iq2_s, DQ_IQ2_S)
+
+// ---- M6.4: hyper-connection up GEMM with the mix as its epilogue (replaces pf_gemm_<up> + pf_hc_mix: no F32 gate round trip through memory) ----------
+// Tile: 128 tokens x 128 gate rows = 32 hidden columns i (cb * 32 ..) of each of the 4 streams; tile column c -> weight row (c >> 5) * 2048 + cb * 32 + (c & 31).
+// The main loop is the one of pf_gemm_<type> (same k order, so the gate values are those of the up GEMM). Wave layout 4 x 2: waves wn = 0 hold streams 0, 1,
+// waves wn = 1 streams 2, 3; the stream terms H * rs * gamma * sigmoid(gate) of streams 2, 3 go through LDS and are added in the order of pf_hc_mix
+// (sum = 0, += s0, += s1, += s2, += s3; a = 0.25 sum). rs[t][s]: RMS scale of the stream rows (pf_hc_norm / pf_combine_norm). grid = (2048 / 32, ceil(T / 128)).
+template <class DQ>
+__device__ __forceinline__ void hc_upmix(const f16* lo16, const uint8_t* Wu, int T, const float* H, const float* gamma, const float* rs, float* a32, f16* a16, unsigned short* abf) {
+    constexpr int BM = 128, BN = 128, WGM = 4, WGN = 2, K = 256, NI = 2048;
+    using C = Cfg<BM, BN, WGM, WGN>;
+    static_assert(C::TM == 2 && C::TN == 4, "wave tile 32 x 64");
+    __shared__ __attribute__((aligned(16))) f16 smem[(BM + BN) * LDK];
+    f16* As = smem;
+    f16* Bs = smem + BM * LDK;
+    const int m0 = blockIdx.y * BM, cb = blockIdx.x;   // column blocks fastest: concurrent workgroups read whole H rows of the same tokens (M6.4: the other order cost 2.9 ms per call)
+    const int tid = threadIdx.x, w = tid >> 5, l = tid & 31;
+    const int wm = w / WGN, wn = w % WGN;
+    const f16* ap[C::AV];
+#pragma unroll
+    for (int i = 0; i < C::AV; ++i) {
+        const int v = tid + i * 256, row = v >> 3;
+        ap[i] = (m0 + row < T) ? lo16 + (size_t)(m0 + row) * K : nullptr;
+    }
+    const size_t rb = (size_t)(K / DQ::BE) * DQ::BB;
+    const int c = tid >> 1;
+    const uint8_t* bp = Wu + (size_t)((c >> 5) * NI + cb * 32 + (c & 31)) * rb;
+    float8 acc[C::TM][C::TN];
+#pragma unroll
+    for (int i = 0; i < C::TM; ++i)
+#pragma unroll
+        for (int j = 0; j < C::TN; ++j) acc[i][j] = float8{0, 0, 0, 0, 0, 0, 0, 0};
+    mainloop<DQ, false, BM, BN, WGM, WGN>(ap, bp, K, As, Bs, acc, T - m0);
+    // epilogue, per half of 64 tokens (the main loop ends with a barrier: smem is free): the gate tile goes to LDS (X[row][c], c = stream * 32 + column), then
+    // every thread forms outputs (row, column) with coalesced reads of H: a = 0.25 * (((0 + s0) + s1) + s2) + s3, the order of pf_hc_mix.
+    constexpr int XP = BN + 1;
+    float* X = reinterpret_cast<float*>(smem);
+    static_assert(64 * XP * 4 <= (BM + BN) * LDK * 2, "gate half tile fits the pipeline buffers");
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+        if ((wm >> 1) == hh) {
+#pragma unroll
+            for (int tm = 0; tm < 2; ++tm)
+#pragma unroll
+                for (int tn = 0; tn < 4; ++tn)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) X[((wm & 1) * 32 + tm * 16 + 2 * e + (l >> 4)) * XP + wn * 64 + tn * 16 + (l & 15)] = acc[tm][tn][e];
+        }
+        __syncthreads();
+        const int c = tid & 31, i = cb * 32 + c;
+        float gm[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) gm[s] = gamma[s * NI + i];
+#pragma unroll 2
+        for (int r = tid >> 5; r < 64; r += 8) {
+            const int t = m0 + hh * 64 + r;
+            if (t < T) {
+                const float* hp = H + (size_t)t * (4 * NI) + i;
+                float sum = 0.f;
+#pragma unroll
+                for (int s = 0; s < 4; ++s) sum += hp[s * NI] * rs[t * 4 + s] * gm[s] * sigm(X[r * XP + s * 32 + c]);
+                const float v = 0.25f * sum;
+                const size_t o = (size_t)t * NI + i;
+                a32[o] = v;
+                if (a16) a16[o] = (f16)v;
+                if (abf) abf[o] = f2bf_bits(v);
+            }
+        }
+        __syncthreads();
+    }
+}
+#define PF_HCUM(NAME, DQT)                                                                                                                             \
+    extern "C" __global__ __launch_bounds__(256) void pf_hc_upmix_##NAME(const f16* lo16, const uint8_t* Wu, int T, const float* H, const float* gamma, const float* rs, \
+                                                                          float* a32, f16* a16, unsigned short* abf) {                                     \
+        hc_upmix<DQT>(lo16, Wu, T, H, gamma, rs, a32, a16, abf);                                                                                         \
+    }
+PF_HCUM(q6_k, DQ_Q6_K)
+PF_HCUM(q8_0, DQ_Q8_0)
+PF_HCUM(q5_k, DQ_Q5_K)
+
+PF_MOE(iq4_xsd, DQ_IQ4_XS_D)   // M6.4: deferred dequantisation (register table lookup for IQ4_XS), bit-identical
+PF_MOE(q4_kd, DQ_Q4_K_D)
+PF_MOE(q5_kd, DQ_Q5_K_D)
+PF_HCUM(q6_kd, DQ_Q6_K_D)
+PF_HCUM(q8_0d, DQ_Q8_0_D)
+PF_HCUM(q5_kd, DQ_Q5_K_D)
 
 } // namespace pf

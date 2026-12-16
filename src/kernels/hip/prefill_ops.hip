@@ -380,6 +380,101 @@ extern "C" __global__ __launch_bounds__(128) void pf_gdn_scan(const float* u, co
     for (int i = 0; i < H2; i += 4) *reinterpret_cast<float4*>(orow + i) = make_float4(r[i], r[i + 1], r[i + 2], r[i + 3]);
 }
 
+// M6.4: pf_gdn_scan with the global loads of a batch software-pipelined. pf_gdn_scan issues the loads of a batch one at a time, each followed by a wait
+// (about 25 serialised memory round trips per 16 tokens), which dominated its time. Here every thread loads its share of batch b + 1 into registers
+// (8 float4 of q / k, 8 floats of v, decay and beta) before the 16 tokens of batch b are computed, and stores them to LDS after the batch. The arithmetic,
+// its order and the LDS layout are those of pf_gdn_scan (bit-identical output and state). grid = 64, block 128.
+extern "C" __global__ __launch_bounds__(128) void pf_gdn_scan2(const float* u, const float* beta, const float* gdec, const float* S_in, float* S_out, float* o, int T) {
+    constexpr int D = 128, H2 = 64, TT = 16;
+    __shared__ __attribute__((aligned(16))) float kq[TT][2][D + 4];
+    __shared__ float sdec[TT], sbet[TT], sv[TT][64];
+    const int j = blockIdx.x >> 1, cl = threadIdx.x >> 1, hf = threadIdx.x & 1, c = (blockIdx.x & 1) * 64 + cl, kh = j & 15, ho = hf * H2;
+    const int tid = threadIdx.x;
+    float r[H2];
+    const float* row = S_in + ((size_t)j * D + c) * D + ho;
+#pragma unroll
+    for (int i = 0; i < H2; i += 4) {
+        const float4 v4 = *reinterpret_cast<const float4*>(row + i);
+        r[i] = v4.x; r[i + 1] = v4.y; r[i + 2] = v4.z; r[i + 3] = v4.w;
+    }
+    const float isq = 1.0f / sqrtf((float)D);
+    // prefetch registers of one batch: q / k float4 number idx = tid + 128 m (m = 0..7): token idx >> 6, q|k (idx >> 5) & 1, vector idx & 31;
+    // v of token (tid >> 6) + 2 m, column tid & 63 of this block; decay exponent and beta of token tid (tid < 16)
+    float4 pqk[8];
+    float pv[8], pg = 0.f, pb = 0.f;
+    const int vcol = (blockIdx.x & 1) * 64 + (tid & 63);
+    auto fetch = [&](int t0) {
+        const int nt = min(TT, T - t0);
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int idx = tid + 128 * m, tt = idx >> 6, qk = (idx >> 5) & 1, v = idx & 31;
+            pqk[m] = tt < nt ? *reinterpret_cast<const float4*>(u + (size_t)(t0 + tt) * 8192 + (qk ? 2048 : 0) + kh * D + v * 4) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int tt = (tid >> 6) + 2 * m;
+            pv[m] = tt < nt ? u[(size_t)(t0 + tt) * 8192 + 4096 + j * D + vcol] : 0.f;
+        }
+        if (tid < nt) {
+            pg = gdec[(t0 + tid) * 32 + j];
+            pb = beta[(t0 + tid) * 32 + j];
+        }
+    };
+    if (T > 0) fetch(0);
+    for (int t0 = 0; t0 < T; t0 += TT) {
+        const int nt = min(TT, T - t0);
+        __syncthreads();
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int idx = tid + 128 * m, tt = idx >> 6, qk = (idx >> 5) & 1, v = idx & 31;
+            if (tt < nt) *reinterpret_cast<float4*>(&kq[tt][qk ? 1 : 0][v * 4 + (v >= 16 ? 4 : 0)]) = pqk[m];
+        }
+#pragma unroll
+        for (int m = 0; m < 8; ++m) sv[(tid >> 6) + 2 * m][tid & 63] = pv[m];
+        if (tid < nt) {
+            sdec[tid] = expf(pg);
+            sbet[tid] = pb;
+        }
+        __syncthreads();
+        if (t0 + TT < T) fetch(t0 + TT);
+#pragma unroll 1
+        for (int tt = 0; tt < nt; ++tt) {
+            const float decay = sdec[tt], bt = sbet[tt];
+            const float* kk = &kq[tt][1][hf ? H2 + 4 : 0];
+            const float* qq = &kq[tt][0][hf ? H2 + 4 : 0];
+            float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+#pragma unroll
+            for (int i = 0; i < H2; i += 4) {
+                const float4 k4 = *reinterpret_cast<const float4*>(kk + i);
+                r[i] *= decay; r[i + 1] *= decay; r[i + 2] *= decay; r[i + 3] *= decay;
+                s0 += r[i] * k4.x;
+                s1 += r[i + 1] * k4.y;
+                s2 += r[i + 2] * k4.z;
+                s3 += r[i + 3] * k4.w;
+            }
+            float sk = (s0 + s1) + (s2 + s3);
+            sk += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(sk), 0xB1, 0xF, 0xF, false));
+            const float delta = (sv[tt][cl] - sk) * bt;
+            float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
+#pragma unroll
+            for (int i = 0; i < H2; i += 4) {
+                const float4 k4 = *reinterpret_cast<const float4*>(kk + i), q4 = *reinterpret_cast<const float4*>(qq + i);
+                r[i] += k4.x * delta; r[i + 1] += k4.y * delta; r[i + 2] += k4.z * delta; r[i + 3] += k4.w * delta;
+                o0 += r[i] * q4.x;
+                o1 += r[i + 1] * q4.y;
+                o2 += r[i + 2] * q4.z;
+                o3 += r[i + 3] * q4.w;
+            }
+            float so = (o0 + o1) + (o2 + o3);
+            so += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(so), 0xB1, 0xF, 0xF, false));
+            if (hf == 0) o[(size_t)(t0 + tt) * 4096 + j * D + c] = so * isq;
+        }
+    }
+    float* orow = S_out + ((size_t)j * D + c) * D + ho;
+#pragma unroll
+    for (int i = 0; i < H2; i += 4) *reinterpret_cast<float4*>(orow + i) = make_float4(r[i], r[i + 1], r[i + 2], r[i + 3]);
+}
+
 // og16[t][j*128 + c] = f16(rmsnorm(o_j) * ssm_norm[c] * sigmoid(z)); z = qkvz[t][8192 + j*128 + c]. grid = T * 32, block 128.
 extern "C" __global__ __launch_bounds__(128) void pf_gdn_out(const float* o, const float* qkvz, const float* ssm_norm, float eps, f16* og16) {
     __shared__ float sh[32];

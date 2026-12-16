@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,10 @@ struct Args {
     int cmp_prefill = 0;               // M6.1 debug: compare the residual after every layer of N corpus tokens, teacher-forced vs batched (ops exec)
     bool prefill_prof = false;
     std::string prefill_bench;         // M6.1: comma list of prompt lengths: batched prefill tok/s on that many corpus tokens (--tokens FILE, int32), no generation
+    int prefill_incr = 0;              // M6.4: prefix length P: every timed run restores a prefilled P-token state (--incr-state FILE) and prefills the next N tokens (N from --prefill-bench)
+    std::string incr_state;            // M6.4: state file of the P-token prefix (written if absent or for a different prefix)
+    std::string prefill_ab;            // M6.4: VAR:A:B: paired in-process A/B, the environment variable VAR is set to A / B for alternating runs (order ABBA...), paired differences with a 95% CI
+    std::string bench_text;            // M6.4: corpus text of --prefill-bench (default bench/corpus/parity_all.txt)
     int study_from = 0;
     int mtp_vocab = 32768, runs = 3;
     int bench_window = 0, bench_pre = 3;
@@ -120,6 +125,10 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--cmp-state") a.cmp_state = true;
         else if (s == "--cmp-prefill") { if (!next_int(a.cmp_prefill)) return false; }
         else if (s == "--prefill-bench") { if (!next(a.prefill_bench)) return false; }
+        else if (s == "--prefill-incr") { if (!next_int(a.prefill_incr)) return false; }
+        else if (s == "--incr-state") { if (!next(a.incr_state)) return false; }
+        else if (s == "--prefill-ab") { if (!next(a.prefill_ab)) return false; }
+        else if (s == "--bench-text") { if (!next(a.bench_text)) return false; }
         else if (s == "--wgs") { if (!next_int(a.wgs)) return false; }
         else if (s == "--cache-slots") { if (!next_int(a.cache_slots)) return false; }       // M4.1: expert cache slots per layer (0: from the free VRAM)
         else if (s == "--cache-reserve") { if (!next_int(a.cache_reserve)) return false; }   // MiB of VRAM left free
@@ -366,23 +375,36 @@ int main(int argc, char** argv) {
         if (!a.tokens.empty()) {
             if (!read_tokens(a.tokens, corpus, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         } else {
-            std::ifstream f("bench/corpus/parity_all.txt");
-            if (!f) { std::fprintf(stderr, "bench/corpus/parity_all.txt not found (run from the repository root or pass --tokens)\n"); return 1; }
+            const std::string tp = a.bench_text.empty() ? std::string("bench/corpus/parity_all.txt") : a.bench_text;
+            std::ifstream f(tp);
+            if (!f) { std::fprintf(stderr, "%s not found (run from the repository root or pass --tokens)\n", tp.c_str()); return 1; }
             std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
             corpus = tk->encode(text, true, false);
         }
         int maxlen = 0;
         for (int l : lens) maxlen = std::max(maxlen, l);
-        if (static_cast<int>(corpus.size()) < maxlen) {   // M6.2: longer prompts than the corpus (64K, 128K): the corpus is repeated (speed only; the text is not natural)
+        const int P = std::max(0, a.prefill_incr);
+        if (static_cast<int>(corpus.size()) < P + maxlen) {   // M6.2: longer prompts than the corpus (64K, 128K): the corpus is repeated (speed only; the text is not natural)
             const std::size_t n0 = corpus.size();
-            std::printf("note: the corpus has %zu tokens, repeated cyclically up to %d\n", n0, maxlen);
-            for (std::size_t i = n0; static_cast<int>(corpus.size()) < maxlen; ++i) corpus.push_back(corpus[i % n0]);
+            std::printf("note: the corpus has %zu tokens, repeated cyclically up to %d\n", n0, P + maxlen);
+            for (std::size_t i = n0; static_cast<int>(corpus.size()) < P + maxlen; ++i) corpus.push_back(corpus[i % n0]);
         }
-        eo.max_ctx = std::max(eo.max_ctx, maxlen + 8);
+        eo.max_ctx = std::max(eo.max_ctx, P + maxlen + 8);
+        // M6.4 paired A/B: VAR:A:B
+        std::string ab_var, ab_val[2];
+        if (!a.prefill_ab.empty()) {
+            const std::size_t c1 = a.prefill_ab.find(':'), c2 = c1 == std::string::npos ? std::string::npos : a.prefill_ab.find(':', c1 + 1);
+            if (c2 == std::string::npos) { std::fprintf(stderr, "--prefill-ab needs VAR:A:B\n"); return 2; }
+            ab_var = a.prefill_ab.substr(0, c1);
+            ab_val[0] = a.prefill_ab.substr(c1 + 1, c2 - c1 - 1);
+            ab_val[1] = a.prefill_ab.substr(c2 + 1);
+        }
         auto eng = engine::Engine::open(*file, eo, err);
         if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
-        std::printf("prefill bench: chunk %d, experts %s, %zu corpus tokens\n", a.prefill_chunk,
-                    eng->expert_mode() == engine::ExpertMode::Vram ? "VRAM" : eng->expert_mode() == engine::ExpertMode::Cache ? "cache" : "host-pinned", corpus.size());
+        std::printf("prefill bench: chunk %d, experts %s, %zu corpus tokens%s\n", a.prefill_chunk,
+                    eng->expert_mode() == engine::ExpertMode::Vram ? "VRAM" : eng->expert_mode() == engine::ExpertMode::Cache ? "cache" : "host-pinned", corpus.size(),
+                    P > 0 ? (", incremental on a prefix of " + std::to_string(P) + " tokens").c_str() : "");
+        if (!ab_var.empty()) std::printf("paired A/B: %s = '%s' (A) vs '%s' (B), order ABBA..., diff = B - A\n", ab_var.c_str(), ab_val[0].c_str(), ab_val[1].c_str());
         if (const char* dp = std::getenv("MAAVO_BENCH_DUMP")) {   // M6.2 debug: the corpus as whitespace separated token ids (for --tokens)
             std::ofstream df(dp);
             for (int i = 0; i < maxlen && i < static_cast<int>(corpus.size()); ++i) df << corpus[i] << (i + 1 < maxlen ? ' ' : '\n');
@@ -402,25 +424,99 @@ int main(int argc, char** argv) {
             std::printf("cancel test: asked %d tokens, cancel after %d chunk(s): prefill returned %d tokens in %.1f ms, n_past %d, cancelled %d, chunks %d\n", lens.front(), k, done, (now_s() - t0) * 1000.0, eng->n_past(), pi.cancelled ? 1 : 0, pi.chunks);
             eng->set_prefill_cancel(nullptr);
         }
-        for (int len : lens) {
-            std::vector<double> ms;
-            for (int r = 0; r < std::max(1, a.runs); ++r) {
+        if (P > 0) {   // M6.4: the prefix state, prefilled once (untimed for the table) and restored before every timed run
+            const std::string sp = a.incr_state.empty() ? std::string("incr_prefix.state") : a.incr_state;
+            bool have = false;
+            {
+                std::vector<std::int32_t> note;
+                std::string e2;
+                if (std::ifstream(sp).good() && eng->load_state(sp, note, e2)) {
+                    const std::vector<std::int32_t> sq = eng->sequence();
+                    have = static_cast<int>(sq.size()) == P && std::equal(sq.begin(), sq.end(), corpus.begin());
+                }
+            }
+            if (!have) {
                 eng->reset();
-                std::int32_t am = -1;
                 const double t0 = now_s();
-                eng->prefill(corpus.data(), len, &am);
-                ms.push_back((now_s() - t0) * 1000.0);
-                {
+                eng->prefill(corpus.data(), P, nullptr);
+                std::printf("prefix: %d tokens prefilled in %.1f ms (cold run, not part of the table)\n", P, (now_s() - t0) * 1000.0);
+                std::string e2;
+                if (!eng->save_state(sp, {0}, e2)) { std::fprintf(stderr, "save-state: %s\n", e2.c_str()); return 1; }
+                std::printf("prefix state saved to %s\n", sp.c_str());
+            } else {
+                std::printf("prefix state loaded from %s (%d tokens)\n", sp.c_str(), P);
+            }
+            a.incr_state = sp;
+        }
+        auto prepare = [&](void) {
+            if (P > 0) {
+                std::vector<std::int32_t> note;
+                std::string e2;
+                if (!eng->load_state(a.incr_state, note, e2)) throw std::runtime_error("load-state: " + e2);
+            } else {
+                eng->reset();
+            }
+        };
+        auto t95 = [](int df) {   // two-sided 95% quantile of Student's t
+            static const double tq[] = {0, 12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+                                        2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042};
+            return df < 1 ? 0.0 : df <= 30 ? tq[df] : 1.96;
+        };
+        for (int len : lens) {
+            const int nvar = ab_var.empty() ? 1 : 2;
+            std::vector<double> ms[2];
+            std::vector<std::pair<std::string, double>> last_phase[2];
+            double last_prep[2] = {0, 0};
+            const int runs = std::max(1, a.runs);
+            if (nvar == 2) {   // one untimed warm-up run per variant: the first run of a process is slower (page-in, first launches) and would sit in pair 1
+                for (int v = 0; v < 2; ++v) {
+                    setenv(ab_var.c_str(), ab_val[v].c_str(), 1);
+                    prepare();
+                    std::int32_t am = -1;
+                    const double t0 = now_s();
+                    eng->prefill(corpus.data() + P, len, &am);
+                    std::printf("  warm-up %s: %d tokens at %d, %.1f ms (not counted), next token %d\n", v == 0 ? "A" : "B", len, P, (now_s() - t0) * 1000.0, am);
+                }
+            }
+            for (int r = 0; r < runs; ++r) {
+                for (int k = 0; k < nvar; ++k) {
+                    const int v = nvar == 1 ? 0 : ((r & 1) ? 1 - k : k);   // ABBA ordering
+                    if (nvar == 2) setenv(ab_var.c_str(), ab_val[v].c_str(), 1);
+                    prepare();
+                    std::int32_t am = -1;
+                    const double t0 = now_s();
+                    eng->prefill(corpus.data() + P, len, &am);
+                    ms[v].push_back((now_s() - t0) * 1000.0);
                     const auto& pi = eng->prefill_info();
-                    std::printf("  run %d: %d tokens %.1f ms, next token %d (lend %.2f of which policy sync %.2f, scratch zero %.2f, unlend %.2f, host embed/engram gathers %.1f ms, next-chunk page-in %.1f ms)\n", r + 1, len, ms.back(), am, pi.lend_ms, pi.lend_sync_ms, pi.zero_ms, pi.unlend_ms, pi.prep_ms, pi.touch_ms);
+                    std::printf("  run %d%s: %d tokens at %d, %.1f ms, next token %d (lend %.2f of which policy sync %.2f, scratch zero %.2f, unlend %.2f, host embed/engram gathers %.1f ms, next-chunk page-in %.1f ms)\n", r + 1,
+                                nvar == 2 ? (v == 0 ? " A" : " B") : "", len, P, ms[v].back(), am, pi.lend_ms, pi.lend_sync_ms, pi.zero_ms, pi.unlend_ms, pi.prep_ms, pi.touch_ms);
+                    last_phase[v] = pi.phase_ms;
+                    last_prep[v] = pi.prep_ms;
+                    if (r + 1 == runs && a.prefill_prof) {
+                        if (nvar == 2) std::printf("phases of the last %s run:\n", v == 0 ? "A" : "B");
+                        print_prefill_info(*eng);
+                    }
                 }
-                if (r + 1 == std::max(1, a.runs)) {
-                    std::vector<double> v = ms;
-                    std::sort(v.begin(), v.end());
-                    std::printf("%6d tokens: median %.1f ms = %.1f tok/s (min %.1f ms = %.1f tok/s, max %.1f ms, %d runs), next token %d\n", len, v[v.size() / 2], len / (v[v.size() / 2] / 1000.0), v.front(),
-                                len / (v.front() / 1000.0), v.back(), static_cast<int>(v.size()), am);
-                    if (a.prefill_prof) print_prefill_info(*eng);
-                }
+            }
+            for (int v = 0; v < nvar; ++v) {
+                std::vector<double> s = ms[v];
+                std::sort(s.begin(), s.end());
+                std::printf("%6d tokens%s%s: median %.1f ms = %.1f tok/s (min %.1f ms = %.1f tok/s, max %.1f ms, %d runs)\n", len, P > 0 ? (" at " + std::to_string(P)).c_str() : "",
+                            nvar == 2 ? (v == 0 ? " [A]" : " [B]") : "", s[s.size() / 2], len / (s[s.size() / 2] / 1000.0), s.front(), len / (s.front() / 1000.0), s.back(), static_cast<int>(s.size()));
+            }
+            (void)last_prep;
+            if (nvar == 2) {
+                const int n = static_cast<int>(ms[0].size());
+                double mean = 0, m2 = 0;
+                for (int i = 0; i < n; ++i) mean += ms[1][i] - ms[0][i];
+                mean /= n;
+                for (int i = 0; i < n; ++i) { const double d = ms[1][i] - ms[0][i] - mean; m2 += d * d; }
+                const double sd = n > 1 ? std::sqrt(m2 / (n - 1)) : 0.0, hw = n > 1 ? t95(n - 1) * sd / std::sqrt(double(n)) : 0.0;
+                double ma = 0;
+                for (double x : ms[0]) ma += x;
+                ma /= n;
+                std::printf("AB %6d tokens%s: mean B - A = %.2f ms (%.3f%% of mean A %.1f ms), 95%% CI [%.2f, %.2f] ms, sd %.2f, n %d pairs%s\n", len, P > 0 ? (" at " + std::to_string(P)).c_str() : "", mean,
+                            100.0 * mean / ma, ma, mean - hw, mean + hw, sd, n, (mean + hw < 0 || mean - hw > 0) ? " (CI excludes 0)" : " (CI includes 0)");
             }
         }
         print_cache_stats(*eng, "prefill-bench");

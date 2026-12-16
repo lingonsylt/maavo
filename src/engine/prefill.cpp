@@ -105,6 +105,13 @@ struct Prefiller::Impl {
     bool attn_w = true;                       // WMMA attention (MAAVO_PF_ATTN=fma selects the FMA kernel for A/B tests)
     bool hcfuse = true;                       // M6.3: split-K down GEMM and combine fused with the next norm (MAAVO_PF_HCFUSE=0: the M6.2 kernels)
     bool xn_ready = false;                    // xn16 / rs hold the norm of the current H for the next hc_mix (written by pf_combine_norm)
+    // M6.4 switches, re-read at the start of every run() (in-process A/B, maavo-run --prefill-ab): logged once per value change
+    bool scan2 = true;                        // pf_gdn_scan2: batch loads software-pipelined, bit-identical (MAAVO_PF_SCAN2=0: pf_gdn_scan)
+    bool upmix = true;                        // pf_hc_upmix_<up>: hyper-connection up GEMM with the mix as epilogue (MAAVO_PF_UPMIX=0: pf_gemm_<up> + pf_hc_mix)
+    bool defer = true;                        // GEMM kernels with deferred dequantisation (<type>d), bit-identical (MAAVO_PF_DEFER=0: the M6.3 main loop)
+    bool nskip = true;                        // pf_gemm_<type>n_sk: hyper-connection down GEMM without the WMMAs of the padding columns, bit-identical (MAAVO_PF_NSKIP=0)
+    bool sgemmv = true;                       // pf_sgemm_f32v: router F32 GEMM with 16-byte LDS reads, bit-identical (MAAVO_PF_SGEMMV=0: pf_sgemm_f32)
+    std::string env_note;
     float* rs = nullptr;                      // RMS scale of every (token, stream) row of H [T][4]
     int attn_qt = 2;                          // M6.3: tokens per attention block (union of selections): 4, 2, or 1 = per-token pf_qsa_attn_w (MAAVO_PF_ATTN=q4|q2|w|fma)
     unsigned* ub = nullptr;                   // union lists [ceil(C / qt)][qt * 513] and their sizes
@@ -259,6 +266,21 @@ struct Prefiller::Impl {
         if (h_logits) (void)hipHostFree(h_logits);
     }
 
+    // M6.4: switches that may change between runs (paired A/B in one process). Printed to stderr when their combination changes.
+    void read_env() {
+        auto flag = [](const char* n, bool def) { const char* e = std::getenv(n); return e ? std::string(e) != "0" : def; };
+        const bool m64 = flag("MAAVO_PF_M64", true);   // MAAVO_PF_M64=0: every M6.4 mode off by default (the M6.3 kernels; for the paired before / after A/B)
+        scan2 = flag("MAAVO_PF_SCAN2", m64);
+        upmix = flag("MAAVO_PF_UPMIX", m64);
+        sgemmv = flag("MAAVO_PF_SGEMMV", m64);
+        defer = flag("MAAVO_PF_DEFER", m64);
+        nskip = flag("MAAVO_PF_NSKIP", m64);
+        char note[200];
+        std::snprintf(note, sizeof note, "prefill M6.4 modes: scan2 %d upmix %d sgemmv %d defer %d nskip %d", int(scan2), int(upmix), int(sgemmv), int(defer),
+                      int(nskip));
+        if (env_note != note) { std::fprintf(stderr, "%s\n", note); env_note = note; }
+    }
+
     // ---- memory layout (spec section 5) --------------------------------------------------------------------------------------------------------------
     void layout(Arena& m) {
         const std::size_t T = C;
@@ -369,12 +391,15 @@ struct Prefiller::Impl {
     template <class... A>
     void lo(const char* k, dim3 grid, unsigned block, A... a) { O.launch(k, grid, block, st, a...); }
 
+    // M6.4: kernel name suffix of the deferred dequantisation variant of a dense GEMM: none, the Q5_K / Q8_0 / Q6_K variants were slower in prefill_perf_dense
+    const char* dsuf(WType) const { return ""; }
+
     // C[T][l.rows] = A[T][l.cols] x W^T
     void gemm(const PfLin& l, const void* A, int lda, int M, float* Cm, int ldc) {
         switch (l.kind) {
             case PfLin::Quant: {
                 const bool small = small_tiles && ((M + 127) / 128) * ((l.rows + 127) / 128) < 200;
-                const std::string k = std::string("pf_gemm_") + gpu::wtype_info(l.wt).name + (small ? "_s" : "");
+                const std::string k = std::string("pf_gemm_") + gpu::wtype_info(l.wt).name + dsuf(l.wt) + (small ? "_s" : "");
                 G.launch(k.c_str(), dim3((M + (small ? 63 : 127)) / (small ? 64 : 128), (l.rows + 127) / 128), 256, st, A, lda, l.w, M, l.rows, l.cols, Cm, ldc);
                 break;
             }
@@ -385,7 +410,7 @@ struct Prefiller::Impl {
             }
             case PfLin::F32:
                 if (lda != l.cols) throw std::logic_error("prefill: F32 GEMM needs a dense A");
-                G.launch("pf_sgemm_f32", dim3((M + 63) / 64, (l.rows + 63) / 64), 256, st, A, l.w, M, l.rows, l.cols, Cm, ldc);
+                G.launch(sgemmv && l.cols % 32 == 0 ? "pf_sgemm_f32v" : "pf_sgemm_f32", dim3((M + 63) / 64, (l.rows + 63) / 64), 256, st, A, l.w, M, l.rows, l.cols, Cm, ldc);
                 break;
         }
     }
@@ -400,13 +425,19 @@ struct Prefiller::Impl {
         const bool sk = hcfuse && w.down.kind == PfLin::Quant && w.down.cols % 1024 == 0;
         const unsigned long long pstride = static_cast<unsigned long long>(T) * 272;
         if (sk) {   // split-K: 4 slices of K / 4 (the 260-column GEMM alone fills fewer than 100 tiles)
-            const std::string k = std::string("pf_gemm_") + gpu::wtype_info(w.down.wt).name + "_sk";
+            const std::string k = std::string("pf_gemm_") + gpu::wtype_info(w.down.wt).name + (nskip && (w.down.wt == WType::Q8_0 || w.down.wt == WType::Q5_K) ? "n" : "") + "_sk";
             G.launch(k.c_str(), dim3((T + 63) / 64, (w.down.rows + 127) / 128, 4), 256, st, static_cast<const void*>(xn16), HD, w.down.w, T, w.down.rows, w.down.cols, z, 272, w.down.cols / 4, pstride);
         } else {
             gemm(w.down, xn16, HD, T, z, 272);
         }
         tick("hc down gemm");
         lo("pf_hc_lo", dim3(T), 256, static_cast<const float*>(z), 272, w.down.rows, lo16, inj, sk ? 4 : 1, pstride);
+        if (upmix && w.up.kind == PfLin::Quant && w.up.cols == 256 && w.up.rows == HD && (w.up.wt == WType::Q6_K || w.up.wt == WType::Q8_0 || w.up.wt == WType::Q5_K)) {
+            const std::string k = std::string("pf_hc_upmix_") + gpu::wtype_info(w.up.wt).name;
+            G.launch(k.c_str(), dim3(E / 32, (T + 127) / 128), 256, st, static_cast<const void*>(lo16), w.up.w, T, Hs, w.norm, static_cast<const float*>(rs), a32, a16_, abf_);
+            tick("hc up+mix");
+            return;
+        }
         gemm(w.up, lo16, 256, T, gate32, HD);
         tick("hc up gemm");
         lo("pf_hc_mix", dim3(T), 256, Hs, w.norm, static_cast<const float*>(gate32), eps, a32, a16_, abf_);
@@ -443,7 +474,7 @@ struct Prefiller::Impl {
            beta, gdec, T);
         lo("pf_gdn_norm", dim3(T * 32), 128, u, eps);
         tick("gdn conv+norm");
-        lo("pf_gdn_scan", dim3(64), 128, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), static_cast<const float*>(S_in), S_out, os, T);
+        lo(scan2 ? "pf_gdn_scan2" : "pf_gdn_scan", dim3(64), 128, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), static_cast<const float*>(S_in), S_out, os, T);
         tick("gdn scan");
         lo("pf_gdn_out", dim3(T * 32), 128, static_cast<const float*>(os), static_cast<const float*>(qkvz), L.ssm_norm, eps, og16);
         gemm(L.ssm_out, og16, 4096, T, y, E);
@@ -572,7 +603,13 @@ struct Prefiller::Impl {
             for (int e = 0; e < 256; ++e) { sp += hc[e]; st64 += (hc[e] + 63) / 64; st32 += (hc[e] + 31) / 32; st16 += (hc[e] + 15) / 16; if (hc[e] > 64) ++big; if (hc[e] > mx) mx = hc[e]; }
             if (++n % 40 == 0) std::fprintf(stderr, "tilestat T=%d: pairs/layer %.0f, tiles64 %.1f (fill %.3f), tiles32-eq fill %.3f, tiles16 fill %.3f, experts >64 rows %.1f, max rows %lld\n", T, double(sp) / n, double(st64) / n, double(sp) / (st64 * 64.0), double(sp) / (st32 * 32.0), double(sp) / (st16 * 16.0), double(big) / n, mx);
         }
-        const std::string kgu = std::string("pf_moe_gu_") + gu_name(L.moe_kind), kdn = std::string("pf_moe_dn_") + dn_name(L.moe_kind);
+        std::string kgu = std::string("pf_moe_gu_") + gu_name(L.moe_kind), kdn = std::string("pf_moe_dn_") + dn_name(L.moe_kind);
+        {   // M6.4: deferred dequantisation (iq4_xsd, q4_kd, q5_kd), bit-identical
+            auto ends = [](const std::string& a, const char* b) { const std::size_t n = std::strlen(b); return a.size() > n && a.compare(a.size() - n, n, b) == 0; };
+            for (std::string* k : {&kgu, &kdn}) {
+                if (defer && (ends(*k, "iq4_xs") || ends(*k, "q4_k") || ends(*k, "q5_k"))) *k += "d";
+            }
+        }
         G.launch(kgu.c_str(), dim3(max_tiles, FF / 64), 256, st, static_cast<const void*>(a16), static_cast<const int*>(pair_tok), static_cast<const int*>(tile_e),
                  static_cast<const int*>(tile_r0), static_cast<const int*>(tile_cnt), static_cast<const int*>(ntiles), static_cast<const unsigned long long*>(eptr), h16);
         tick("moe gate/up");
@@ -609,11 +646,11 @@ struct Prefiller::Impl {
         if (il == 0) prefetch(0, T);
         prefetch(il + 1, T);
         if (L.has_ple) { ple_layer(L, T, pos0); xn_ready = false; }
-        hc_mix(L.hc_attn, H, T, a16, abf);
+        hc_mix(L.hc_attn, H, T, a16, L.gdn ? nullptr : abf);   // the BF16 copy feeds only the QSA indexer projections
         if (L.gdn) gdn_layer(L, T, pos0);
         else qsa_layer(L, T, pos0);
         combine(L.hc_ffn.norm, T);
-        hc_mix(L.hc_ffn, H, T, a16, abf);
+        hc_mix(L.hc_ffn, H, T, a16, nullptr);
         moe_layer(L, il, T, pos0, last_chunk);
         combine(il + 1 < n_layer && !b.layers[il + 1].has_ple ? b.layers[il + 1].hc_attn.norm : nullptr, T);
         tick("combine");
@@ -861,6 +898,7 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
     for (int i = 0; i < n; ++i)
         if (tokens[i] < 0 || static_cast<std::uint32_t>(tokens[i]) >= I.cfg.n_vocab) throw std::runtime_error("prefill: token id outside the vocabulary");
     const auto t0 = std::chrono::steady_clock::now();
+    I.read_env();
     I.n_staged = I.n_zero_copy = 0;
     I.prep_ms = 0;
     I.touch_ms = 0;

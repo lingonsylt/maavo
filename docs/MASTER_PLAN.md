@@ -932,3 +932,23 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     - the quiet-machine reruns listed in report section 9 (HIP schedule flag, staging threshold below 55 tokens);
     - the odd-position lone-last chunk, about 66–70 ms per odd turn;
     - engine open evicting the engram shard's page cache (keeping it warm across server restarts would remove most cold faults).
+- **2026-12-16 10:15: M6.4 accepted** (`docs/reports/task_m6.4_report.md`). Prefill is 8–9% faster.
+  - **Paired ABBA A/B, CIs exclude zero:**
+
+    | Case | Before | After |
+    | --- | --- | --- |
+    | 4K | 3,348.7 | 3,670.2 tok/s |
+    | 16K | 3,189.9 | 3,485.3 |
+    | 32K | 3,145.8 | 3,432.1 |
+    | Incremental 8K on a 49K prefix (the agent case) | 2,974.2 | 3,234.4 |
+
+  - **Changes:**
+    - fused hc up-projection + mix (−193 ms at 16K; the only non-bit-identical change);
+    - pipelined GDN scan (−138 ms);
+    - deferred dequant in the MoE GEMMs (−53 ms);
+    - vectorised F32 sgemm (−32 ms);
+    - empty-column skip in split-K down (−11.5 ms).
+
+    `MAAVO_PF_M64=0` restores M6.3.
+  - **Correctness:** KL 0.011790 / 97.5818% (M6.3: 0.012322 / 97.5769%). Needles 6/6 at 32K and 64K. Prefix replay identical. Full ctest 18/18. The validation run used the merged tree with M9.3 through `ctest -L quick` (7/7), gpu_prefill and gpu_backend: all pass.
+  - **Ceiling:** at 16K the phases sum to 4,651 ms against a hardware floor of 1,619 ms, so prefill runs at about 35% of what the GPU allows. Remaining gaps: QSA attention tiling, chunked GDN in place of the per-token scan, hc down, and GEMM main-loop latency. **\[DECISION\]** M6.5 continues prefill on these gaps after the next usage reset.

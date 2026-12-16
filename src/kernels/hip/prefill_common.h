@@ -140,6 +140,144 @@ struct DQ_IQ4_XS {
     }
 };
 
+// M6.4: the 16-entry IQ4_NL table held in four registers, looked up four nibbles at a time with v_perm_b32 (used by DQ_IQ4_XS_D; DQ_IQ4_XS indexes the
+// __constant__ table per element). Identical values: same table entries.
+__device__ __forceinline__ uint32_t iq4nl_lut4(uint32_t idx) {   // idx: four nibble indices in the low nibbles of its bytes -> four int8 table entries
+    constexpr uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;   // {-127,-104,-83,-65}, {-49,-35,-22,-10}, {1,13,25,38}, {53,69,89,113}
+    const uint32_t sel = idx & 0x07070707u;
+    const uint32_t lo = __builtin_amdgcn_perm(t1, t0, sel), hi = __builtin_amdgcn_perm(t3, t2, sel);
+    const uint32_t m = ((idx >> 3) & 0x01010101u) * 0xFFu;
+    return (hi & m) | (lo & ~m);
+}
+
+// ---- M6.4: deferred dequantisation. Raw = the bytes deq32 reads for one 32-element sub-block, held in registers; load() issues only the global loads,
+// conv() does the arithmetic of deq32 (identical operations and values). The GEMM main loop issues load() for tile k + 1 before the WMMAs of tile k and
+// calls conv() after them, so the load latency is covered by the WMMAs of the same wave (deq32 waits for its loads before the WMMAs can start).
+__device__ __forceinline__ uint32_t ldu32(const uint8_t* p) { uint32_t v; __builtin_memcpy(&v, p, 4); return v; }   // unaligned-safe 32-bit load
+__device__ __forceinline__ uint32_t byte_of(const uint32_t* w, int j) { return (w[j >> 2] >> (8 * (j & 3))) & 0xffu; }
+__device__ __forceinline__ uint32_t half_of(const uint32_t* w, int l) { return (w[l >> 2] >> (8 * (l & 3))) & 0xffffu; }   // l even
+
+struct DQ_Q8_0_D {
+    static constexpr int BE = 32, BB = 34;
+    struct Raw { uint32_t h, q[8]; };
+    __device__ static void load(const uint8_t* rowp, int sb, Raw& r) {
+        const uint8_t* bp = rowp + (size_t)sb * 34;
+        r.h = ld2(bp);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) r.q[i] = ldu32(bp + 2 + 4 * i);
+    }
+    __device__ static void conv(const Raw& r, int, uint32_t* o) {
+        const float d = h2f(r.h);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t w = half_of(r.q, 2 * i);
+            o[i] = pack2(d * (float)(int8_t)(w & 0xff), d * (float)(int8_t)(w >> 8));
+        }
+    }
+    __device__ static void deq32(const uint8_t* rowp, int sb, uint32_t* o) { Raw r; load(rowp, sb, r); conv(r, sb, o); }
+};
+
+template <bool Q5>
+struct DQ_K45_D {
+    static constexpr int BE = 256, BB = Q5 ? 176 : 144;
+    struct Raw { uint32_t dd, sc[3], qs[8], qh[Q5 ? 8 : 1]; };
+    __device__ static void load(const uint8_t* rowp, int sb, Raw& r) {
+        const uint8_t* bp = rowp + (size_t)(sb >> 3) * BB;
+        const int c = (sb & 7) >> 1;
+        r.dd = ldu32(bp);
+#pragma unroll
+        for (int i = 0; i < 3; ++i) r.sc[i] = ldu32(bp + 4 + 4 * i);
+        const uint8_t* qs = bp + (Q5 ? 48 : 16) + 32 * c;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) r.qs[i] = ldu32(qs + 4 * i);
+        if constexpr (Q5) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) r.qh[i] = ldu32(bp + 16 + 4 * i);
+        }
+    }
+    __device__ static void conv(const Raw& r, int sb, uint32_t* o) {
+        const int sbi = sb & 7;
+        const float d = h2f(r.dd & 0xffffu), dmin = h2f(r.dd >> 16);
+        int sc, mn;   // get_scale_min_k4 on the 12 scale bytes
+        if (sbi < 4) { sc = byte_of(r.sc, sbi) & 63; mn = byte_of(r.sc, sbi + 4) & 63; }
+        else { sc = (byte_of(r.sc, sbi + 4) & 0xF) | ((byte_of(r.sc, sbi - 4) >> 6) << 4); mn = (byte_of(r.sc, sbi + 4) >> 4) | ((byte_of(r.sc, sbi) >> 6) << 4); }
+        const float d1 = d * (float)sc, m1 = dmin * (float)mn;
+        const int hi = sbi & 1;
+#pragma unroll
+        for (int l = 0; l < 32; l += 2) {
+            const uint32_t w = half_of(r.qs, l);
+            int q0 = hi ? ((w >> 4) & 15) : (w & 15), q1 = hi ? ((w >> 12) & 15) : ((w >> 8) & 15);
+            if constexpr (Q5) {
+                const uint32_t h = half_of(r.qh, l);
+                q0 += ((h >> sbi) & 1) << 4;
+                q1 += ((h >> (8 + sbi)) & 1) << 4;
+            }
+            o[l >> 1] = pack2(d1 * (float)q0 - m1, d1 * (float)q1 - m1);
+        }
+    }
+    __device__ static void deq32(const uint8_t* rowp, int sb, uint32_t* o) { Raw r; load(rowp, sb, r); conv(r, sb, o); }
+};
+using DQ_Q4_K_D = DQ_K45_D<false>;
+using DQ_Q5_K_D = DQ_K45_D<true>;
+
+struct DQ_Q6_K_D {
+    static constexpr int BE = 256, BB = 210;
+    struct Raw { uint32_t ql[8], qh[8], sc, d; };
+    __device__ static void load(const uint8_t* rowp, int sb, Raw& r) {
+        const uint8_t* bp = rowp + (size_t)(sb >> 3) * 210;
+        const int s8 = sb & 7, n = s8 >> 2, m = s8 & 3;
+        r.d = ld2(bp + 208);
+        const uint8_t* ql = bp + 64 * n + ((m & 1) ? 32 : 0);
+        const uint8_t* qh = bp + 128 + 32 * n;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { r.ql[i] = ldu32(ql + 4 * i); r.qh[i] = ldu32(qh + 4 * i); }
+        r.sc = ld2(bp + 192 + 8 * n + 2 * m);   // the two int8 scales scl[2m], scl[2m + 1]
+    }
+    __device__ static void conv(const Raw& r, int sb, uint32_t* o) {
+        const int m = sb & 3;
+        const float d = h2f(r.d);
+        const int shl = (m >= 2) ? 4 : 0, shh = 2 * m;
+#pragma unroll
+        for (int l = 0; l < 32; l += 2) {
+            const uint32_t wl = half_of(r.ql, l), wh = half_of(r.qh, l);
+            const int q0 = (int)(((wl >> shl) & 15) | (((wh >> shh) & 3) << 4)) - 32;
+            const int q1 = (int)(((wl >> (8 + shl)) & 15) | (((wh >> (8 + shh)) & 3) << 4)) - 32;
+            const float s0 = d * (float)(int8_t)((r.sc >> (8 * (l >> 4))) & 0xff), s1 = d * (float)(int8_t)((r.sc >> (8 * ((l + 1) >> 4))) & 0xff);
+            o[l >> 1] = pack2(s0 * (float)q0, s1 * (float)q1);
+        }
+    }
+    __device__ static void deq32(const uint8_t* rowp, int sb, uint32_t* o) { Raw r; load(rowp, sb, r); conv(r, sb, o); }
+};
+
+struct DQ_IQ4_XS_D {
+    static constexpr int BE = 256, BB = 136;
+    struct Raw { uint32_t hdr, sbyte; uint32_t q[4]; };
+    __device__ static void load(const uint8_t* rowp, int sb, Raw& r) {
+        const uint8_t* bp = rowp + (size_t)(sb >> 3) * 136;
+        const int ib = sb & 7;
+        r.hdr = ldu32(bp);
+        r.sbyte = bp[4 + (ib >> 1)];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) r.q[i] = ldu32(bp + 8 + 16 * ib + 4 * i);
+    }
+    __device__ static void conv(const Raw& r, int sb, uint32_t* o) {
+        const int ib = sb & 7;
+        const float d = h2f(r.hdr & 0xffffu);
+        const uint32_t sh = r.hdr >> 16;
+        const int ls = ((r.sbyte >> (4 * (ib & 1))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4);
+        const float dl = d * (float)(ls - 32);
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t l4 = iq4nl_lut4(r.q[w] & 0x0F0F0F0Fu), h4 = iq4nl_lut4((r.q[w] >> 4) & 0x0F0F0F0Fu);
+            o[2 * w] = pack2(dl * (float)(int8_t)(l4 & 0xff), dl * (float)(int8_t)((l4 >> 8) & 0xff));
+            o[2 * w + 1] = pack2(dl * (float)(int8_t)((l4 >> 16) & 0xff), dl * (float)(int8_t)(l4 >> 24));
+            o[8 + 2 * w] = pack2(dl * (float)(int8_t)(h4 & 0xff), dl * (float)(int8_t)((h4 >> 8) & 0xff));
+            o[8 + 2 * w + 1] = pack2(dl * (float)(int8_t)((h4 >> 16) & 0xff), dl * (float)(int8_t)(h4 >> 24));
+        }
+    }
+    __device__ static void deq32(const uint8_t* rowp, int sb, uint32_t* o) { Raw r; load(rowp, sb, r); conv(r, sb, o); }
+};
+
 __device__ __forceinline__ float sgn_pm(uint32_t signs, int j) { return (signs >> j) & 1u ? -1.0f : 1.0f; }
 
 struct DQ_IQ2_XXS {
