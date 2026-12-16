@@ -1,0 +1,961 @@
+diff --git a/cmake/maavo_gpu.cmake b/cmake/maavo_gpu.cmake
+index 9475e3d..2a7fadc 100644
+--- a/cmake/maavo_gpu.cmake
++++ b/cmake/maavo_gpu.cmake
+@@ -23,7 +23,7 @@ endif()
+ option(MAAVO_GPU "Build the GPU runtime, HIP kernels and GPU tests/benchmarks" ${_maavo_gpu_default})
+ 
+ # Names of the code objects (one src/kernels/hip/<name>.hip each).
+-set(MAAVO_HIP_KERNELS decode_persistent decode_window decode_mtp quantize_x gemv_q8_0 gemv_q5_k gemv_q6_k gemv_iq4_xs gemv_q4_k gemv_iq3_xxs gemv_iq2_xxs gemv_iq2_xs gemv_iq2_s gemv_iq3_s moe_gemv cache_ops decode_window_iq3 ops bench_kernels phase_bench prefill_gemm prefill_ops sampler)
++set(MAAVO_HIP_KERNELS decode_persistent decode_window decode_window_spec decode_mtp quantize_x gemv_q8_0 gemv_q5_k gemv_q6_k gemv_iq4_xs gemv_q4_k gemv_iq3_xxs gemv_iq2_xxs gemv_iq2_xs gemv_iq2_s gemv_iq3_s moe_gemv cache_ops decode_window_iq3 ops bench_kernels phase_bench prefill_gemm prefill_ops sampler)
+ 
+ if(MAAVO_GPU)
+     set(MAAVO_HIPCC "${MAAVO_ROCM}/bin/hipcc")
+diff --git a/scripts/bench/m717_co.sh b/scripts/bench/m717_co.sh
+new file mode 100755
+index 0000000..206bf9a
+--- /dev/null
++++ b/scripts/bench/m717_co.sh
+@@ -0,0 +1,11 @@
++#!/usr/bin/env bash
++# M7.17: build one code object from a source tree with extra flags and print its kernel resources (CPU only).
++#   scripts/bench/m717_co.sh <src root (contains src/)> <kernel name, e.g. decode_window> <out.co> [extra hipcc flags...]
++set -u
++S=$1; K=$2; O=$3; shift 3
++R=${MAAVO_ROCM:-$HOME/.local/opt/rocm-sdk-7.13}
++nice -n 19 ionice -c 3 "$R/bin/hipcc" --offload-arch=gfx1101 --genco -O3 -std=c++20 --rocm-path="$R" --rocm-device-lib-path="$R/lib/llvm/amdgcn/bitcode" \
++  -I"$S/src" "$@" -Rpass-analysis=kernel-resource-usage -o "$O" "$S/src/kernels/hip/$K.hip" 2>&1 | sed 's/ \[-Rpass-analysis=kernel-resource-usage\]//' |
++  awk '/Function Name:/{fn=$NF} /remark: +VGPRs:/{v=$NF} /VGPRs Spill:/{vs=$NF} /ScratchSize/{sc=$NF} /Occupancy/{oc=$NF}
++       /LDS Size/{printf "%-28s vgpr %s vspill %s scratch %s lds %s occ %s\n",fn,v,vs,sc,$NF,oc} /error/{print}' > "${O%.co}.res"
++cat "${O%.co}.res"
+diff --git a/scripts/bench/m717_pb_screen.sh b/scripts/bench/m717_pb_screen.sh
+new file mode 100755
+index 0000000..fe9e6d2
+--- /dev/null
++++ b/scripts/bench/m717_pb_screen.sh
+@@ -0,0 +1,18 @@
++#!/usr/bin/env bash
++# M7.17: one-round screen of several phase_bench code objects (unpaired; for ranking only). Hold the GPU lock:
++#   scripts/gpu_run.sh scripts/bench/m717_pb_screen.sh <build dir> <out file> "<Ns>" "<modes>" <a.co> [b.co ...]
++set -u
++cd "$(dirname "$0")/../.."
++B=$1; OUT=$2; NS=$3; MODES=$4; shift 4
++IQ4=$(ls $HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf | head -1)
++echo "# screen start $(date +%T) load $(cut -d' ' -f1-3 /proc/loadavg)" >> "$OUT"
++for N in $NS; do
++  U=8; [ $N = 2 ] && U=13; [ $N = 3 ] && U=17; [ $N = 4 ] && U=20; SPEC=""
++  for m in $MODES; do SPEC="$SPEC${SPEC:+;}$m,100,0,$U,0"; done
++  for CO in "$@"; do
++    echo "@ co $(basename $CO) N=$N $(date +%T) load $(cut -d' ' -f1 /proc/loadavg)" >> "$OUT"
++    MAAVO_CODE_phase_bench=$CO timeout -k 5 300 $B/maavo-run --model "$IQ4" --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin --no-cache-thread \
++      --prompt "$(cat bench/prompts/chat_1.txt)" --n 40 --quiet --exec window --coop --bench-window $N --phase-bench "$SPEC" 2>&1 | grep -E "^phase_bench|rror|unavailable" >> "$OUT"
++  done
++done
++echo "# screen end $(date +%T) load $(cut -d' ' -f1-3 /proc/loadavg)" >> "$OUT"
+diff --git a/scripts/bench/m717_quick_ab.sh b/scripts/bench/m717_quick_ab.sh
+new file mode 100755
+index 0000000..f41f41d
+--- /dev/null
++++ b/scripts/bench/m717_quick_ab.sh
+@@ -0,0 +1,13 @@
++#!/usr/bin/env bash
++# M7.17 end-to-end: maavo-long --mode quick (chat_1 / code_1 / math_1 plain + adaptive spec decode, exact column, 4K prefill and depth) for the HEAD window
++# kernels (A: MAAVO_NO_SPEC_KERNELS=1) and the decode_window_spec kernels (B), in the given order inside one lock hold:
++#   scripts/gpu_run.sh scripts/bench/m717_quick_ab.sh <build dir> <tag prefix> "A B"      (RUNS=1, N=128 unless set)
++set -u
++cd "$(dirname "$0")/../.."
++B=$1; P=$2; ORDER=$3
++for v in $ORDER; do
++  echo "# $v start $(date +%T) load $(cut -d' ' -f1-3 /proc/loadavg)"
++  if [ $v = A ]; then export MAAVO_NO_SPEC_KERNELS=1; else unset MAAVO_NO_SPEC_KERNELS; fi
++  MAAVO_GPU_LOCKED=1 RUNS=${RUNS:-1} N=${N:-128} QPREFILL=${QPREFILL:-4096} QDEPTH=${QDEPTH:-4096} scripts/bench/quick.sh "$B" "${P}_${v}_$(date +%H%M%S)" | tail -25
++done
++echo "# end $(date +%T) load $(cut -d' ' -f1-3 /proc/loadavg)"
+diff --git a/scripts/bench/m717_split_screen.sh b/scripts/bench/m717_split_screen.sh
+new file mode 100755
+index 0000000..7f21b6f
+--- /dev/null
++++ b/scripts/bench/m717_split_screen.sh
+@@ -0,0 +1,13 @@
++#!/usr/bin/env bash
++# M7.17: one-process-per-mask screen of MAAVO_SPEC_SPLIT on the real pass (maavo-long --mode passes, 4K), unpaired, for ranking only. Hold the GPU lock:
++#   scripts/gpu_run.sh scripts/bench/m717_split_screen.sh <build dir> <out file> "<masks>" [ns=2,3,4] [extra VAR=value ...]
++set -u
++cd "$(dirname "$0")/../.."
++B=$1; OUT=$2; MASKS=$3; NS=${4:-2,3,4}; shift 4 2>/dev/null || shift $#
++IQ4=$(ls $HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf | head -1)
++MTP=$HOME/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf
++for m in $MASKS; do
++  echo "@ mask $m $(date +%T) load $(cut -d' ' -f1 /proc/loadavg) $*" >> "$OUT"
++  env MAAVO_SPEC_SPLIT=$m "$@" scripts/bench/m73_wait_vram.sh $B/maavo-long --model "$IQ4" --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin --mtp-file "$MTP" \
++    --vram-file /sys/class/drm/card1/device/mem_info_vram_used --mode passes --lens 4096 --ns $NS --runs 2 --n 96 --warm 32 --ctx 40000 2>&1 | grep -E "PASS L=|rror|unsupported" >> "$OUT"
++done
+diff --git a/src/engine/engine.cpp b/src/engine/engine.cpp
+index 81e1892..f7955fc 100644
+--- a/src/engine/engine.cpp
++++ b/src/engine/engine.cpp
+@@ -262,8 +262,14 @@ struct Engine::Impl {
+     int wall_khz = 0;
+     // ---- window kernel (M3.4) -------------------------------------------------------------------
+     std::unique_ptr<gpu::Module> wmod;
++    std::unique_ptr<gpu::Module> smod;   // M7.17: decode_window_spec (the N = 2..4 window kernels with the speculative-window class functions); null = N >= 2 from wmod
+     hipFunction_t wfn[4] = {nullptr, nullptr, nullptr, nullptr};   // decode_window_n1 / n2 / n3 / n4
+     hipFunction_t wfn_ns[4] = {nullptr, nullptr, nullptr, nullptr};   // M7.6: decode_window_ns1 / ns2 / ns3 / ns4 (no split-K code)
++    // M7.17: class kernels of decode_window_spec (N = 2..4: index n - 2) and the classes the windows split out of the monolith
++    // (MAAVO_SPEC_SPLIT bit mask: 1 ssm_out, 2 qsa o, 4 MoE down, 8 qkvz; 0 = one launch per window as before; + 16 = only the kernel boundaries: the class
++    // phase stays in the next segment, a probe of the boundary cost), the dense class grid (MAAVO_SPEC_WGS)
++    hipFunction_t sfn_qkvz[3] = {}, sfn_dense[3] = {}, sfn_dn[3] = {};
++    int spec_split = 0, spec_wgs = 90;   // default 0: no split. Only qsa o (2) beat its boundary cost at 4K, and not at short context (M7.17 report)
+     std::unique_ptr<gpu::Module> pbmod;                            // M3.8: phase_bench (loaded on first use)
+     hipFunction_t pbfn[4] = {nullptr, nullptr, nullptr, nullptr};
+     DeviceBuffer pgw_dev;
+@@ -1172,6 +1178,7 @@ void Engine::Impl::kvg_push() {
+     if (!kvg_device) return;
+     const int lim = dbg_kvg_limit >= 0 ? dbg_kvg_limit : kv_pos;
+     if (wmod) gpu::kv_guard_set_limit(*wmod, lim);
++    if (smod && gpu::kv_guard_present(*smod)) gpu::kv_guard_set_limit(*smod, lim);
+     if (mtp.mod) gpu::kv_guard_set_limit(*mtp.mod, lim);
+     if (pf) pf->kv_guard_set_limit(lim);
+ }
+@@ -1179,6 +1186,7 @@ void Engine::Impl::kvg_push() {
+ void Engine::Impl::kvg_poll(const char* who) {
+     if (!kvg_device) return;
+     gpu::KvGuardHit h = wmod ? gpu::kv_guard_take(*wmod) : gpu::KvGuardHit{};
++    if (!h.count && smod && gpu::kv_guard_present(*smod)) h = gpu::kv_guard_take(*smod);
+     if (!h.count && mtp.mod) h = gpu::kv_guard_take(*mtp.mod);
+     if (!h.count && pf) h = pf->kv_guard_take();
+     if (h.count)
+@@ -2088,16 +2096,37 @@ void Engine::Impl::setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::
+         }
+         if (iq3 && other) throw std::runtime_error("unsupported: the window kernel has no code object that combines the expert kinds of this file");
+         wmod = std::make_unique<gpu::Module>(iq3 ? "decode_window_iq3" : "decode_window");
++        // M7.17: the speculative windows (N = 2..4) run the kernels of decode_window_spec.co (non-inlined phase classes, conv epilogue in registers;
++        // src/kernels/hip/decode_window_spec.hip). decode_window.co keeps the unchanged monolith: plain decode (N = 1) always runs it, and with
++        // MAAVO_NO_SPEC_KERNELS=1 the windows do too (A/B switch). The UD-IQ3_XXS code object has no spec variant: its windows run decode_window_iq3.
++        const char* nsk = std::getenv("MAAVO_NO_SPEC_KERNELS");
++        if (!iq3 && !(nsk && std::strcmp(nsk, "0") != 0)) smod = std::make_unique<gpu::Module>("decode_window_spec");
+     }
++    const gpu::Module& wm2 = smod ? *smod : *wmod;   // the module of the N >= 2 kernels
+     wfn[0] = wmod->function("decode_window_n1");
+-    wfn[1] = wmod->function("decode_window_n2");
+-    wfn[2] = wmod->function("decode_window_n3");
+-    wfn[3] = wmod->function("decode_window_n4");
++    wfn[1] = wm2.function("decode_window_n2");
++    wfn[2] = wm2.function("decode_window_n3");
++    wfn[3] = wm2.function("decode_window_n4");
++    if (!smod) spec_split = 0;   // the class kernels exist only in decode_window_spec
++    if (smod) {
++        if (const char* e = std::getenv("MAAVO_SPEC_SPLIT")) spec_split = std::atoi(e);
++        if (const char* e = std::getenv("MAAVO_SPEC_WGS")) spec_wgs = std::atoi(e);
++        if (spec_split < 0 || spec_split > 31) throw std::runtime_error("MAAVO_SPEC_SPLIT: bit mask 0..31 (1 ssm_out, 2 qsa o, 4 MoE down, 8 qkvz; 16 = boundaries only, see eval_window)");
++        if (spec_wgs < 1 || spec_wgs > 1024) throw std::runtime_error("MAAVO_SPEC_WGS: 1..1024");
++        if (spec_split) {
++            for (int k = 0; k < 3; ++k) {
++                const std::string nn = std::to_string(k + 2);
++                sfn_qkvz[k] = smod->function(("spec_qkvz_n" + nn).c_str());
++                sfn_dense[k] = smod->function(("spec_dense_n" + nn).c_str());
++                sfn_dn[k] = smod->function(("spec_dn_n" + nn).c_str());
++            }
++        }
++    }
+     if (!std::getenv("MAAVO_NO_NS_KERNELS")) {   // M7.6 A/B switch: with it set every window runs the split-K kernels, as before
+         wfn_ns[0] = wmod->function("decode_window_ns1");
+-        wfn_ns[1] = wmod->function("decode_window_ns2");
+-        wfn_ns[2] = wmod->function("decode_window_ns3");
+-        wfn_ns[3] = wmod->function("decode_window_ns4");
++        wfn_ns[1] = wm2.function("decode_window_ns2");
++        wfn_ns[2] = wm2.function("decode_window_ns3");
++        wfn_ns[3] = wm2.function("decode_window_ns4");
+     }
+     int dev = 0, nmp = 0, coop = 0;
+     MAAVO_HIP(hipGetDevice(&dev));
+@@ -2687,8 +2716,60 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
+     }
+     ExpertCache::PassGuard pg(cache.get());
+     m94();   // 3: pass_begin
+-    if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
+-    else MAAVO_HIP(hipModuleLaunchKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
++    // M7.17: MAAVO_SPEC_SEG_COOP=0 launches the segments of a split window as ordinary kernels (probe of the cooperative launch cost; the grid is still
++    // checked co-resident by setup_window's occupancy query, and a grid that is not would end in the barrier timeout, reported as an error)
++    static const bool seg_coop = [] { const char* e = std::getenv("MAAVO_SPEC_SEG_COOP"); return !(e && std::strcmp(e, "0") == 0); }();
++    auto launch_win = [&](void** av) {
++        if (opt.persistent_coop && (seg_coop || !(n >= 2 && spec_split))) MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, av));
++        else MAAVO_HIP(hipModuleLaunchKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, av, nullptr));
++    };
++    if (n >= 2 && spec_split) {
++        // M7.17 (D6): the window as segments of the window kernel with the split classes as kernels of their own in between. The phase sequence is the
++        // kernel's (decode_window.hip): per layer [PLE0..2] A0A A1A A2A, G1..G3 or Q1..Q6, A0F A1F A2F R T GU GQ DN; the head is never split.
++        if (tk.prof) throw std::runtime_error("unsupported: per-phase profiling (--prof) with MAAVO_SPEC_SPLIT (the segments overwrite each other's timeline)");
++        // the segment start is passed to the kernel (PTokenW::pad = layer | phase << 8 | cur << 16 | pend << 20 | 1 << 24) with the stream state the
++        // kernel would have there: cur flips in every stream preparation (A0) and PLE inject phase, pend = 1 after ssm_out / qsa o, 2 after the MoE down
++        int b = 0, g = -1, hcur = 0, hpend = 0;
++        PTokenW ts = tk;
++        ts.pad = 1 << 24;   // layer 0, phase 0, cur 0, pend 0
++        bool need_start = false;
++        void* sav[2] = {&gp, &ts};
++        for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
++            const int o = layers[il].has_ple ? 3 : 0, m = layers[il].gdn ? 3 : 6;
++            for (int k = 0; k < o + 3 + m + 8; ++k) {
++                int kind;
++                if (k < o) kind = W_PLE0 + k;
++                else if (k < o + 3) kind = W_A0A + (k - o);
++                else if (k < o + 3 + m) kind = (layers[il].gdn ? W_G1 : W_Q1) + (k - o - 3);
++                else kind = W_A0F + (k - o - 3 - m);
++                ++g;
++                if (need_start) { ts.pad = il | (k << 8) | (hcur << 16) | (hpend << 20) | (1 << 24); need_start = false; }
++                const bool cut = (kind == W_G3 && (spec_split & 1)) || (kind == W_Q6 && (spec_split & 2)) || (kind == W_DN && (spec_split & 4)) || (kind == W_G1 && (spec_split & 8));
++                if (cut && g > b) { ts.ph_begin = b; ts.ph_end = g; launch_win(sav); }
++                if (cut && (spec_split & 16)) {   // boundary-cost probe: the segment ends before the class phase, the next one runs it (no class kernel)
++                    b = g;
++                    ts.pad = il | (k << 8) | (hcur << 16) | (hpend << 20) | (1 << 24);
++                }
++                if (kind == W_PLE2 || kind == W_A0A || kind == W_A0F) { hcur ^= 1; hpend = 0; }
++                else if (kind == W_G3 || kind == W_Q6) hpend = 1;
++                else if (kind == W_DN) hpend = 2;
++                if (!cut || (spec_split & 16)) continue;
++                PTokenW tc = tk;
++                int lay = il, kd = kind;
++                void* cav[4] = {&gp, &tc, &lay, &kd};
++                hipFunction_t cf = kind == W_DN ? sfn_dn[n - 2] : kind == W_G1 ? sfn_qkvz[n - 2] : sfn_dense[n - 2];
++                MAAVO_HIP(hipModuleLaunchKernel(cf, kind == W_DN ? pwgs : spec_wgs, 1, 1, 256, 1, 1, 0, stream, cav, nullptr));
++                b = g + 1;
++                need_start = true;
++            }
++        }
++        if (need_start) ts.pad = static_cast<int>(cfg.n_layer) | (hcur << 16) | (hpend << 20) | (1 << 24);   // the head (phase 0 of "layer" n_layer)
++        ts.ph_begin = b;
++        ts.ph_end = 0;   // to the end (head included)
++        launch_win(sav);
++    } else {
++        launch_win(argv);
++    }
+     m94();   // 4: kernel launched
+     if (tk.want_head) {
+         if (host_logits) MAAVO_HIP(hipMemcpyAsync(host_logits, wlogits, std::size_t(n) * cfg.n_vocab * 4, hipMemcpyDeviceToHost, stream));
+@@ -2789,7 +2870,20 @@ std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot,
+     if (mode < 0 || mode >= PB_COUNT) throw std::runtime_error("phase_bench: unknown mode");
+     if (reps < 8 || reps > 100000) throw std::runtime_error("phase_bench: reps 8..100000");
+     if (U < 8 || U > 8 * ntok || (ntok == 1 && U != 8)) throw std::runtime_error("phase_bench: union size U must be 8 for N = 1 and 8..8N otherwise");
+-    if (I.mode == ExpertMode::Cache && mode >= PB_GU) throw std::runtime_error("phase_bench: the MoE modes (GU, GQ, DN) need resident experts");   // M7.12: the dense modes (below PB_GU) touch no expert weights and run in cache mode
++    // M7.12: the dense modes (below PB_GU) touch no expert weights and run in cache mode. M7.14: the MoE modes run in cache mode too: the ring positions of the
++    // expert ids are mapped to experts resident in the slot arena of each layer (the policy view at launch; run with the cache thread off so it stays valid)
++    const bool moe_mode = mode >= PB_GU && mode <= PB_GU_GROUPED;
++    std::vector<unsigned char> rmap;
++    if (I.mode == ExpertMode::Cache && moe_mode) {
++        const int nl = static_cast<int>(I.cfg.n_layer);
++        rmap.assign(std::size_t(nl) * 256, 0);
++        for (int il = 0; il < nl; ++il) {
++            std::vector<int> res;
++            for (int e = 0; e < 256; ++e) if (I.cache->resident(il, e)) res.push_back(e);
++            if ((int)res.size() < 8 * ntok + 8) throw std::runtime_error("phase_bench: layer " + std::to_string(il) + " has only " + std::to_string(res.size()) + " resident experts");
++            for (int p = 0; p < 256; ++p) rmap[std::size_t(il) * 256 + p] = static_cast<unsigned char>(res[p % res.size()]);
++        }
++    }
+     if (!I.pbmod) {
+         I.pbmod = std::make_unique<gpu::Module>("phase_bench");
+         for (int k = 0; k < 4; ++k) { const std::string nm = "phase_bench_n" + std::to_string(k + 1); I.pbfn[k] = I.pbmod->function(nm.c_str()); }
+@@ -2806,6 +2900,7 @@ std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot,
+     for (int l = 0; l < ntok * 8; ++l) {
+         const int n = l >> 3, k = l & 7;
+         ids[l] = ((ntok > 1 ? (n * (U - 8)) / (ntok - 1) : 0) + k) & 255;
++        if (!rmap.empty()) ids[l] = rmap[ids[l]];   // layer 0 is the layer of repetition 0 for the MoE modes
+         wts[l] = 0.125f;
+     }
+     MAAVO_HIP(hipMemcpy(I.pgw.ids, ids, sizeof ids, hipMemcpyHostToDevice));
+@@ -2819,12 +2914,30 @@ std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot,
+     pb.out = out.as<unsigned long long>();
+     pb.flush = flush.data();
+     pb.ids_dev = I.pgw.ids;
++    gpu::DeviceBuffer rmap_dev;
++    if (!rmap.empty()) {
++        rmap_dev.alloc(rmap.size());
++        MAAVO_HIP(hipMemcpy(rmap_dev.data(), rmap.data(), rmap.size(), hipMemcpyHostToDevice));
++        pb.rmap = static_cast<const unsigned char*>(rmap_dev.data());
++    }
+     const PGlobalW* gp = reinterpret_cast<const PGlobalW*>(I.pgw_dev.data());
+     void* argv[3] = {&gp, &tk, &pb};
+     int occ = 0;
+     MAAVO_HIP(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&occ, I.pbfn[ntok - 1], 256, 0));
+-    if (I.opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(I.pbfn[ntok - 1], I.pwgs, 1, 1, 256, 1, 1, 0, I.stream, argv));
+-    else MAAVO_HIP(hipModuleLaunchKernel(I.pbfn[ntok - 1], I.pwgs, 1, 1, 256, 1, 1, 0, I.stream, argv, nullptr));
++    // M7.14 developer override: MAAVO_PB_WGS=<n> runs the harness grid with n workgroups (the decode window keeps --wgs); for the per-class grid-size study
++    int pb_wgs = I.pwgs;
++    if (const char* e = std::getenv("MAAVO_PB_WGS")) {
++        pb_wgs = std::atoi(e);
++        if (pb_wgs < 1 || pb_wgs > kProfWg) throw std::runtime_error("MAAVO_PB_WGS: need 1.." + std::to_string(kProfWg));
++        int dev = 0, nmp = 0;
++        MAAVO_HIP(hipGetDevice(&dev));
++        MAAVO_HIP(hipDeviceGetAttribute(&nmp, hipDeviceAttributeMultiprocessorCount, dev));
++        if (occ * nmp < pb_wgs)
++            throw std::runtime_error("unavailable: phase_bench grid of " + std::to_string(pb_wgs) + " workgroups does not fit co-resident (" + std::to_string(occ) + " per multiprocessor)");
++        std::fprintf(stderr, "phase_bench: grid %d workgroups (MAAVO_PB_WGS), occupancy %d per multiprocessor\n", pb_wgs, occ);
++    }
++    if (I.opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(I.pbfn[ntok - 1], pb_wgs, 1, 1, 256, 1, 1, 0, I.stream, argv));
++    else MAAVO_HIP(hipModuleLaunchKernel(I.pbfn[ntok - 1], pb_wgs, 1, 1, 256, 1, 1, 0, I.stream, argv, nullptr));
+     MAAVO_HIP(hipStreamSynchronize(I.stream));
+     MAAVO_HIP(hipMemcpy(I.h_ctl, I.pgw.ctl, sizeof(Ctl), hipMemcpyDeviceToHost));
+     if (I.h_ctl->abort) {
+diff --git a/src/kernels/hip/decode_window.hip b/src/kernels/hip/decode_window.hip
+index da9c2fd..492167c 100644
+--- a/src/kernels/hip/decode_window.hip
++++ b/src/kernels/hip/decode_window.hip
+@@ -49,8 +49,30 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
+     int cur = 0, pend = 0;
+     int tab0 = -1;
+     const float kq_scale = 1.0f / sqrtf(256.0f);
++#if M717_SPLIT
++    // M7.17: a segment of the pass; the phases outside [ph_begin, ph_end) run in other launches (class kernels or other segments). Their effect on the
++    // stream state (cur, pend) is replayed so the segment starts with the state the monolith would have
++    int gph = -1;
++    const int ph_b = tk.ph_begin, ph_e = tk.ph_end > 0 ? tk.ph_end : 0x7fffffff;
++    // the host gives the segment's start (pad: layer | phase << 8 | cur << 16 | pend << 20 | 1 << 24): no walk over the layers before it, and the
++    // kernel leaves right after ph_end (a full walk of the phase list per segment cost about 0.12 ms, M7.17 report)
++    int il_start = 0, k_start = 0;
++    bool seg_done = false;
++    if (tk.pad & (1 << 24)) {
++        il_start = tk.pad & 0xff;
++        k_start = (tk.pad >> 8) & 0xff;
++        cur = (tk.pad >> 16) & 1;
++        pend = (tk.pad >> 20) & 3;
++        gph = ph_b - 1;
++    }
++#define W_IL0 il_start
++#define W_K0(il) ((il) == il_start ? k_start : 0)
++#else
++#define W_IL0 0
++#define W_K0(il) 0
++#endif
+ 
+-    for (int il = 0; il <= nl; ++il) {
++    for (int il = W_IL0; il <= nl; ++il) {
+         const bool head = il == nl;
+         const PLayer* Ly = &G->layers[head ? nl - 1 : il];
+         const bool has_ple = !head && Ly->has_ple;
+@@ -58,13 +80,26 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
+         const int o = has_ple ? 3 : 0;
+         const int m = gdn ? 3 : 6;
+         const int nph = head ? (tk.want_head ? 4 : 0) : o + 3 + m + 8;
+-        for (int k = 0; k < nph; ++k) {
++        for (int k = W_K0(il); k < nph; ++k) {
+             int kind;
+             if (head) kind = W_A0H + k;
+             else if (k < o) kind = W_PLE0 + k;
+             else if (k < o + 3) kind = W_A0A + (k - o);
+             else if (k < o + 3 + m) kind = (gdn ? W_G1 : W_Q1) + (k - o - 3);
+             else kind = W_A0F + (k - o - 3 - m);
++#if M717_SPLIT
++            ++gph;   // counted for every phase, also the skipped top-k phases below (the host enumerates the same sequence)
++            if (gph >= ph_e) { seg_done = true; break; }
++            if (gph < ph_b) {
++                switch (kind) {
++                    case W_PLE2: case W_A0A: case W_A0F: case W_A0H: cur ^= 1; pend = 0; break;
++                    case W_G3: case W_Q6: pend = 1; break;
++                    case W_DN: pend = 2; break;
++                    default: break;
++                }
++                continue;
++            }
++#endif
+             if ((kind == W_Q3 || kind == W_Q4) && ((pos0 + ntok) >> 2) <= G->idx_top_blocks) continue;   // no token of the window needs the top-k selection
+ 
+ #if M76_TID & 8
+@@ -84,6 +119,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
+ #pragma unroll
+             for (int n = 0; n < NT; ++n) { bv[n] = -INFINITY; bi[n] = 0x7fffffff; }
+             int wg0 = 0, nw = nwg;
++            bool jobs_done = false;   // M7.17: the phase ran its jobs inside a non-inlined class function
+ 
+             switch (kind) {
+             // ----------------------------------------------------------------------------- PLE
+@@ -211,6 +247,11 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
+                 break;
+             }
+             case W_GU: {
++                if constexpr ((m717_noinl<NT>() & 2) != 0) {   // M7.17 cheap check: the class as a non-inlined function
++                    tab0 = ph_gu_ni<NT>(G, Ly, ntok, tab0);
++                    if (wg == 0 && t == 0) { atomicAdd(&G->ctl->usum, (unsigned)s_U); atomicAdd(&G->ctl->ucnt, 1u); }
++                    break;
++                }
+                 if (M37_STAMP == 1) ST(0);
+                 build_union(G, ntok, Ly);
+                 const int U = s_U;
+@@ -259,6 +300,13 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
+                 break;
+             }
+             case W_DN: {
++                if constexpr ((m717_noinl<NT>() & 4) != 0) {
++                    if (!(M78_UNION & 2)) build_union(G, ntok, Ly);
++                    tab0 = ph_dn_ni<NT>(G, Ly, ntok, pos0, tab0);   // routed + shared down
++                    jobs_done = true;
++                    pend = 2;
++                    break;
++                }
+                 if (M37_STAMP == 2) ST(0);
+                 if (!(M78_UNION & 2)) build_union(G, ntok);   // M78_UNION bit 1
+                 const int U = s_U;
+@@ -288,7 +336,8 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
+             }
+ 
+             ST78(0);
+-            run_jobs<NT>(G, Ly, kind, ntok, pos0, wg0, nw, tk.want_logits, bv, bi);
++            if constexpr ((m717_noinl<NT>() & 9) != 0) jobs_done = jobs_done || ph_dense_dispatch<NT>(G, Ly, kind, ntok, pos0, nwg);
++            if (!jobs_done) run_jobs<NT>(G, Ly, kind, ntok, pos0, wg0, nw, tk.want_logits, bv, bi);
+ 
+             if constexpr (M36_PREFETCH != 0) {
+                 // workgroups without work in this phase warm the weights of the next one
+@@ -367,20 +416,72 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
+                 if (lane == 0) G->out_token[w] = ix;
+             }
+         }
++#if M717_SPLIT
++        if (seg_done) break;
++#endif
+     }
++#undef W_IL0
++#undef W_K0
+     if (M37_BAR != 0 && t == 0) gsync_exit(S);
+     if (wg == 0 && t == 0) {
++#if M717_SPLIT
++        if (ph_b > 0) G->ctl->barriers += S.barriers;   // the segments of one pass add up
++        else
++#endif
+         G->ctl->barriers = S.barriers;
+         if (prof) { prof[2 * nprof] = wall_clock64(); prof[2 * nprof + 1] = 0xFFFE; }
+     }
+ }
+ 
++#ifndef M717_SPLIT
++#define M717_SPLIT 0
++#endif
++#if M717_SPLIT && M717_KSET != 1
++// M7.17 (D6): class kernels of the speculative windows, launched (not cooperative, no grid barrier) between segments of the window kernel. Each is a
++// kernel of its own, so it gets its own register allocation and scheduling. Same tile code and per-row arithmetic as the monolith's phase (the tile
++// assignment depends on the grid size, the row results do not).
++//   spec_qkvz_n<N>: qkvz + beta/alpha (W_G1, conv epilogue); spec_dense_n<N>: ssm_out (W_G3) or qsa o (W_Q6); spec_dn_n<N>: MoE down + combine + shared down.
++template <int NT, int KIND, int PIPE>
++__device__ __forceinline__ void cls_dense(const PGlobalW* __restrict__ G, const PTokenW& tk, int il) {
++    float bv[NT];
++    int bi[NT];
++#pragma unroll
++    for (int n = 0; n < NT; ++n) { bv[n] = -INFINITY; bi[n] = 0x7fffffff; }
++    run_jobs<NT, PIPE>(G, &G->layers[il], KIND, tk.ntok, tk.pos0, 0, (int)gridDim.x, 0, bv, bi);
++}
++template <int NT>
++__device__ __forceinline__ void cls_dn(const PGlobalW* __restrict__ G, const PTokenW& tk, int il) {
++    const PLayer* Ly = &G->layers[il];
++    build_union(G, tk.ntok, Ly);   // s_U / s_eptr: the monolith kept them in LDS from the gate/up phase; rebuilt here from the same ids (same result)
++    ph_dn_body<NT>(G, Ly, tk.ntok, -1);
++    cls_dense<NT, W_DN, 0>(G, tk, il);   // shared-expert down, as in the monolith's phase
++}
++#define M717_CLS(N) \
++extern "C" __global__ __launch_bounds__(256) void spec_qkvz_n##N(const PGlobalW* __restrict__ G, PTokenW tk, int il) { cls_dense<N, W_G1, (M717_PIPE & 8) ? 1 : 0>(G, tk, il); } \
++extern "C" __global__ __launch_bounds__(256) void spec_dense_n##N(const PGlobalW* __restrict__ G, PTokenW tk, int il, int kind) { \
++    if (kind == W_G3) cls_dense<N, W_G3, (M717_PIPE & 1)>(G, tk, il); else cls_dense<N, W_Q6, (M717_PIPE & 1)>(G, tk, il); } \
++extern "C" __global__ __launch_bounds__(256) void spec_dn_n##N(const PGlobalW* __restrict__ G, PTokenW tk, int il) { cls_dn<N>(G, tk, il); }
++M717_CLS(2)
++M717_CLS(3)
++M717_CLS(4)
++#endif
++
++// M7.17: the kernel set of this translation unit. LLVM compiles the kernels of one module with module-wide state (LDS layout of the non-inlined
++// functions, inlining order), so a change to the N >= 2 code also moved instructions of the N = 1 kernels. Plain decode (N = 1) therefore lives in its own
++// code object: 1 = only the N = 1 kernels (decode_window.co), 2 = only N = 2..4 (decode_window_spec.co), 0 = all eight (decode_window_iq3.co, phase studies).
++#ifndef M717_KSET
++#define M717_KSET 0
++#endif
++#if M717_KSET != 2
+ extern "C" __global__ __launch_bounds__(256) void decode_window_n1(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<1, true>(G, tk); }
++extern "C" __global__ __launch_bounds__(256) void decode_window_ns1(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<1, false>(G, tk); }
++#endif
++#if M717_KSET != 1
+ extern "C" __global__ __launch_bounds__(256) void decode_window_n2(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<2, true>(G, tk); }
+ extern "C" __global__ __launch_bounds__(256) void decode_window_n3(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<3, true>(G, tk); }
+ extern "C" __global__ __launch_bounds__(256) void decode_window_n4(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<4, true>(G, tk); }
+ // M7.6: variants without the split-K code (selected by the host when every token has fewer than M73_THR cells)
+-extern "C" __global__ __launch_bounds__(256) void decode_window_ns1(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<1, false>(G, tk); }
+ extern "C" __global__ __launch_bounds__(256) void decode_window_ns2(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<2, false>(G, tk); }
+ extern "C" __global__ __launch_bounds__(256) void decode_window_ns3(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<3, false>(G, tk); }
+ extern "C" __global__ __launch_bounds__(256) void decode_window_ns4(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<4, false>(G, tk); }
++#endif
+diff --git a/src/kernels/hip/decode_window_spec.hip b/src/kernels/hip/decode_window_spec.hip
+new file mode 100644
+index 0000000..8460c52
+--- /dev/null
++++ b/src/kernels/hip/decode_window_spec.hip
+@@ -0,0 +1,22 @@
++// M7.17 (M7.14 design D6 "cheaper variant" + D1): the window kernels of the speculative verify windows (N = 2..4), in a code object of their own.
++// Same source as decode_window.hip; only compile-time switches differ:
++//  * M717_CONVREG = 1: the GDN qkvz conv epilogue keeps the three-tap history in registers across the window's tokens (EpConvN::store_all; bit-identical);
++//  * M717_SPLIT = 1: the kernel can run a segment of the pass (PTokenW::ph_begin / ph_end), and the class kernels spec_qkvz / spec_dense / spec_dn
++//    exist; the host launches segments and class kernels for the classes in MAAVO_SPEC_SPLIT (engine.cpp);
++//  * M717_NOINL_N<n>: phase classes as non-inlined device functions (cheap check of the M7.14 design; off, see the M7.17 report).
++// Plain decode (N = 1) keeps the kernels of decode_window.co, whose code is unchanged (decode_window.hip, M717_KSET). The engine loads the N >= 2 kernels
++// from here unless MAAVO_NO_SPEC_KERNELS=1 (A/B switch).
++#ifndef M717_CONVREG
++#define M717_CONVREG 1
++#endif
++#ifndef M717_NOINL
++#define M717_NOINL 0   // the non-inlined class functions (cheap check) cost +1.7 / +2.3 ms per pass at N = 3 / 4 in the real pass: off
++#endif
++#ifndef M717_SPLIT
++#define M717_SPLIT 1   // segments + class kernels (spec_qkvz / spec_dense / spec_dn); the host picks the split classes (MAAVO_SPEC_SPLIT)
++#endif
++#ifndef M717_PIPE
++#define M717_PIPE 9    // pipelined tile loop in the dense class kernels (1: ssm_out / qsa o, 8: qkvz)
++#endif
++#define M717_KSET 2
++#include "decode_window.hip"
+diff --git a/src/kernels/hip/gemv_v2.h b/src/kernels/hip/gemv_v2.h
+index be4f9d1..9967253 100644
+--- a/src/kernels/hip/gemv_v2.h
++++ b/src/kernels/hip/gemv_v2.h
+@@ -24,6 +24,17 @@
+ // M3.8 attribution switches (phase_bench code objects only; both 0 in the shipped kernel; results are wrong when set):
+ //   M38_LOADS_ONLY 1: every tile loop only loads the weights (raw words are xor-folded into the accumulators), no unpack / dot work
+ //   M38_ALIAS      1: the weight rows of every tile alias 8 rows (row & 7): the loads hit the caches, the arithmetic is unchanged ("cache resident")
++// M7.16/M7.17 (D1): an epilogue with store_all<N>(row, v[N]) gets all tokens of a row at once (NMAT == 1): the GDN qkvz conv epilogue (EpConvN) keeps the
++// three-tap conv history in registers across the tokens of the window instead of a per-token store -> load round trip through global memory.
++// Used only for N >= 2 (M7.16: at N = 1 it cost +0.09 ms per pass through the monolith's register allocation; N = 1 keeps store()). 0 = off (A/B switch).
++#ifndef M717_CONVREG
++#define M717_CONVREG 0   // decode_window_spec.hip sets 1; decode_window.co keeps the HEAD code (its N = 1 kernels must stay ISA-identical)
++#endif
++#ifndef M717_CONVREG_MINN
++#define M717_CONVREG_MINN 2
++#endif
++template <class Ep, int NN>
++concept HasStoreAll = requires(const Ep& e, int r, const float (&v)[NN]) { e.template store_all<NN>(r, v); };
+ #ifndef M38_LOADS_ONLY
+ #define M38_LOADS_ONLY 0
+ #endif
+@@ -507,6 +518,12 @@ __device__ __forceinline__ void gemv_wg2(const uint8_t* const (&wbase)[NMAT], si
+ #pragma unroll
+         for (int i = 0; i < RPW; ++i) {
+             const int row = wg_row0 + (rg * RPW + i) * RS + rs;
++            if constexpr (M717_CONVREG && N >= M717_CONVREG_MINN && NMAT == 1 && HasStoreAll<Ep, N>) {
++                float vv[N];
++#pragma unroll
++                for (int n = 0; n < N; ++n) vv[n] = acc[i * N + n];
++                ep.template store_all<N>(row, vv);
++            } else {
+ #pragma unroll
+             for (int n = 0; n < N; ++n) {
+                 float v[NMAT];
+@@ -514,6 +531,7 @@ __device__ __forceinline__ void gemv_wg2(const uint8_t* const (&wbase)[NMAT], si
+                 for (int m = 0; m < NMAT; ++m) v[m] = acc[(i * NMAT + m) * N + n];
+                 ep.store(row, n, v);
+             }
++            }
+         }
+     }
+ }
+@@ -623,6 +641,12 @@ __device__ __forceinline__ void gemv_pipe(const TF& tf, int t_first, int t_end,
+ #pragma unroll
+                 for (int i = 0; i < RPW; ++i) {
+                     const int row = row0 + (wave * RPW + i) * RS + rs;
++                    if constexpr (M717_CONVREG && N >= M717_CONVREG_MINN && NMAT == 1 && HasStoreAll<Ep, N>) {
++                        float vv[N];
++#pragma unroll
++                        for (int n = 0; n < N; ++n) vv[n] = acc[i * N + n];
++                        ep.template store_all<N>(row, vv);
++                    } else {
+ #pragma unroll
+                     for (int n = 0; n < N; ++n) {
+                         float v[NMAT];
+@@ -630,6 +654,7 @@ __device__ __forceinline__ void gemv_pipe(const TF& tf, int t_first, int t_end,
+                         for (int m = 0; m < NMAT; ++m) v[m] = acc[(i * NMAT + m) * N + n];
+                         ep.store(row, n, v);
+                     }
++                    }
+                 }
+             }
+ #pragma unroll
+diff --git a/src/kernels/hip/phase_bench.hip b/src/kernels/hip/phase_bench.hip
+index e6d2ee6..d35f65d 100644
+--- a/src/kernels/hip/phase_bench.hip
++++ b/src/kernels/hip/phase_bench.hip
+@@ -13,7 +13,7 @@ template <int NT>
+ __device__ __forceinline__ int pb_layer(const PGlobalW* G, int mode, int rep, int hot) {
+     // the rep-th layer that has the layer type the phase needs (GDN or QSA layers for the type specific phases, any layer otherwise)
+     const int nl = G->n_layer;
+-    const int want = (mode == PB_QKVZ || mode == PB_SSMOUT) ? 1 : (mode == PB_QSA_QKV || mode == PB_QSA_O) ? 0 : -1;
++    const int want = (mode == PB_QKVZ || mode == PB_SSMOUT || mode == PB_GDN) ? 1 : (mode == PB_QSA_QKV || mode == PB_QSA_O) ? 0 : -1;
+     int cnt = 0;
+     for (int i = 0; i < nl; ++i)
+         if (want < 0 || (G->layers[i].gdn != 0) == (want == 1)) ++cnt;
+@@ -77,10 +77,10 @@ __device__ __forceinline__ void pb_kernel(const PGlobalW* __restrict__ G, PToken
+         const PHc& hc = hidx == 0 ? Ly->hc_attn : Ly->hc_ffn;
+         int wg0 = 0, nw = nwg;
+         switch (pmode) {
+-        case PB_QKVZ: run_jobs<NT>(G, Ly, W_G1, ntok, pos0, 0, nwg, 0, bv, bi); break;
+-        case PB_SSMOUT: run_jobs<NT>(G, Ly, W_G3, ntok, pos0, 0, nwg, 0, bv, bi); break;
++        case PB_QKVZ: if (!ph_dense_dispatch<NT>(G, Ly, W_G1, ntok, pos0, nwg)) run_jobs<NT>(G, Ly, W_G1, ntok, pos0, 0, nwg, 0, bv, bi); break;   // M7.17: class functions as in the window kernel
++        case PB_SSMOUT: if (!ph_dense_dispatch<NT>(G, Ly, W_G3, ntok, pos0, nwg)) run_jobs<NT>(G, Ly, W_G3, ntok, pos0, 0, nwg, 0, bv, bi); break;
++        case PB_QSA_O: if (!ph_dense_dispatch<NT>(G, Ly, W_Q6, ntok, pos0, nwg)) run_jobs<NT>(G, Ly, W_Q6, ntok, pos0, 0, nwg, 0, bv, bi); break;
+         case PB_QSA_QKV: run_jobs<NT>(G, Ly, W_Q1, ntok, pos0, 0, nwg, 0, bv, bi); break;
+-        case PB_QSA_O: run_jobs<NT>(G, Ly, W_Q6, ntok, pos0, 0, nwg, 0, bv, bi); break;
+         case PB_HCDOWN: {
+             // the real phase kinds W_A1A / W_A1F differ only in the layer's hc block: build the job by hand
+             run_jobs<NT>(G, Ly, hidx == 0 ? W_A1A : W_A1F, ntok, pos0, 0, nwg, 0, bv, bi);
+@@ -91,6 +91,7 @@ __device__ __forceinline__ void pb_kernel(const PGlobalW* __restrict__ G, PToken
+         case PB_TSH: run_jobs<NT>(G, Ly, W_T, ntok, pos0, 2 * ntok, nwg - 2 * ntok, 0, bv, bi); break;
+         case PB_A0: if (wg < 4 * ntok) a0_unit(G, hc, hidx, pend, cur, wg >> 2, wg & 3); break;
+         case PB_GU: case PB_GU_GROUPED: {
++            if constexpr ((m717_noinl<NT>() & 2) != 0) if (pmode == PB_GU) { tab0 = ph_gu_ni<NT>(G, Ly, ntok, tab0); break; }
+             build_union(G, ntok, Ly);
+             const int U = s_U;
+             if (pmode == PB_GU_GROUPED) {   // probe of the fused-GQ tile order (IQ2_XXS gate/up only; M3.8 uses the UD-IQ2_XXS file)
+@@ -129,6 +130,11 @@ __device__ __forceinline__ void pb_kernel(const PGlobalW* __restrict__ G, PToken
+             break;
+         }
+         case PB_DN: {
++            if constexpr ((m717_noinl<NT>() & 4) != 0) {
++                build_union(G, ntok, Ly);
++                tab0 = ph_dn_ni<NT>(G, Ly, ntok, pos0, tab0);
++                break;
++            }
+             build_union(G, ntok, Ly);   // fills s_eptr (in the real kernel the gate/up phase of the same layer did that; a missing Ly here made the first solo DN run read stale LDS as expert pointers and hang the GPU)
+             const int U = s_U;
+             float* pr = reinterpret_cast<float*>(s_act);
+@@ -142,6 +148,17 @@ __device__ __forceinline__ void pb_kernel(const PGlobalW* __restrict__ G, PToken
+             run_jobs<NT>(G, Ly, W_DN, ntok, pos0, 0, nwg, 0, bv, bi);   // shared-expert down, as in the real phase
+             break;
+         }
++        case PB_GDN: {   // M7.14: the GDN step as in the window kernel (W_G2): one V head per workgroup, the state ring slots of pos0 (read) and pos0 + n (written), so repetitions are idempotent
++            float* qs = reinterpret_cast<float*>(s_act);
++            float* ks = qs + 128;
++            if constexpr (NT >= M36_GDN_MINN) {
++                for (int j = wg; j < kNV; j += nwg) gdn_head_win<NT>(G, *Ly, j, ntok, pos0, qs, s_red, nullptr);
++            } else {
++                for (int j = wg; j < kNV; j += nwg)
++                    for (int n = 0; n < ntok; ++n) gdn_head(G, *Ly, j, n, pos0, qs, ks, s_red);
++            }
++            break;
++        }
+         default: break;
+         }
+         if (!gsync(S)) return;
+@@ -149,12 +166,16 @@ __device__ __forceinline__ void pb_kernel(const PGlobalW* __restrict__ G, PToken
+             const unsigned long long tn = wall_clock64();
+             if (wg == 0) pb.out[rep] = tn - tprev;
+         }
++        il = pb_layer<NT>(G, pmode, rep + 1, pb.hot);
+         if (pmode >= PB_GU && pmode <= PB_DN + 1) {
+-            // expert ids of the next repetition: written by WG 0 after the timed barrier, one more barrier (outside the timed interval) before anybody reads them
+-            if (wg == 0 && t < ntok * 8) pb.ids_dev[t] = pb_id(t, ntok, pb.U, pb.hot ? 0 : (rep + 1) * pb.U);
++            // expert ids of the next repetition: written by WG 0 after the timed barrier, one more barrier (outside the timed interval) before anybody reads them.
++            // M7.14: in cache mode the ring position is mapped to a resident expert of the next repetition's layer (pb.rmap), so no read goes over PCIe
++            if (wg == 0 && t < ntok * 8) {
++                const int p = pb_id(t, ntok, pb.U, pb.hot ? 0 : (rep + 1) * pb.U);
++                pb.ids_dev[t] = pb.rmap ? (int)pb.rmap[(size_t)il * 256 + p] : p;
++            }
+             if (!gsync(S)) return;
+         }
+-        il = pb_layer<NT>(G, pmode, rep + 1, pb.hot);
+         if (t == 0) tprev = wall_clock64();
+     }
+     if (M37_BAR != 0 && t == 0) gsync_exit(S);
+diff --git a/src/kernels/hip/window_common.h b/src/kernels/hip/window_common.h
+index df91a13..739f379 100644
+--- a/src/kernels/hip/window_common.h
++++ b/src/kernels/hip/window_common.h
+@@ -375,6 +375,39 @@ struct EpConvN {   // gdn: rows < 8192 -> causal conv + silu into u (state ring:
+             y[(size_t)n * ys + row] = x;
+         }
+     }
++    // M7.16/M7.17 (D1, N >= 2 only, gemv_v2.h M717_CONVREG): all tokens of the window at once. The conv state of slot pos0 - 1 is read once and shifted in
++    // registers; token n's input state is (s1, s2, x_{n-1}) of token n - 1, exactly the values store() would reload from the slot token n - 1 just wrote, with the
++    // same expressions in the same order, so the result is bit-identical. Removes the per-token store -> load round trip through global memory.
++    template <int NN>
++    __device__ __forceinline__ void store_all(int row, const float (&v)[NN]) const {
++        if (row >= rows) return;
++        if (row < 8192) {
++            const float* sin_ = cs + (size_t)((pos0 + kRing - 1) % kRing) * kCSlot + (size_t)row * 3;
++            const float* wc = cw + (size_t)row * 4;
++            float s0 = sin_[0], s1 = sin_[1], s2 = sin_[2];
++            const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
++#pragma unroll
++            for (int n = 0; n < NN; ++n) {
++                if (n >= ntok) break;
++                const float x = v[n];
++                float sum = 0.f;
++                sum += w0 * s0;
++                sum += w1 * s1;
++                sum += w2 * s2;
++                sum += w3 * x;
++                u[(size_t)n * 8192 + row] = silu_f(sum);
++                float* sout = cs + (size_t)((pos0 + n) % kRing) * kCSlot + (size_t)row * 3;
++                sout[0] = s1;
++                sout[1] = s2;
++                sout[2] = x;
++                s0 = s1; s1 = s2; s2 = x;
++            }
++        } else {
++#pragma unroll
++            for (int n = 0; n < NN; ++n)
++                if (n < ntok) y[(size_t)n * ys + row] = v[n];
++        }
++    }
+ };
+ template <int NT>
+ struct EpHdN {   // head: logits (optional) + running max per token (lowest row on ties, independent of the tile order); state in the caller's arrays
+@@ -414,7 +447,7 @@ struct DenseTF {
+ };
+ 
+ // XL: the activations are in s_x (staged by the caller for nvt = 2 * ntok virtual tokens), else read from xq / xm
+-template <class P, int NT, int RPW, bool XL, class Ep>
++template <class P, int NT, int RPW, bool XL, class Ep, int PIPE = 0>
+ __device__ __forceinline__ void tiles_ep(const PLin L, const int8_t* xq, const XMeta* xm, int ntok, const Ep& ep, int first_local, int end_local, int step, int trows = 0) {
+     const int ll = lrow_of<P>(L.cols);
+     const uint8_t* wb[1] = {(const uint8_t*)L.w};
+@@ -424,7 +457,7 @@ __device__ __forceinline__ void tiles_ep(const PLin L, const int8_t* xq, const X
+         xq = reinterpret_cast<const int8_t*>(s_x);
+         xm = reinterpret_cast<const XMeta*>(s_x + xq_bytes(L.cols, 2 * ntok));
+     }
+-    if constexpr (MAAVO_V2 >= 2 && (NT <= MAAVO_PIPE_DENSE_MAXN || (std::is_same_v<P, PolQ8_0> && NT <= M36_PIPE_Q8_MAXN))) {
++    if constexpr (MAAVO_V2 >= 2 && (PIPE != 0 || NT <= MAAVO_PIPE_DENSE_MAXN || (std::is_same_v<P, PolQ8_0> && NT <= M36_PIPE_Q8_MAXN))) {   // M7.17: PIPE = per call site (class functions)
+         if (trows == 0) {   // balanced jobs (idle waves in the tile) use the plain loop
+             DenseTF<Ep> tf{wb[0], rpt, ep};
+             gemv_pipe<P, NT, RPW, 1, (std::is_same_v<P, PolQ8_0> ? M36_Q8_CH : kChOf<P>)>(tf, first_local, end_local, step, rb, xq, xm, L.cols, ntok, L.rows, ll, nullptr);
+@@ -439,21 +472,21 @@ __device__ __forceinline__ void tiles_ep(const PLin L, const int8_t* xq, const X
+                 WGEMV(P, NT, RPW, 1, (wb, rb, xq, xm, L.cols, ntok, L.rows, ll, 2, t * rpt, nullptr, ep));
+     }
+ }
+-template <int NT, int RPW, bool XL, class Ep>
++template <int NT, int RPW, bool XL, class Ep, int PIPE = 0>
+ __device__ __forceinline__ void tiles_type(const PLin L, const int8_t* xq, const XMeta* xm, int ntok, const Ep& ep, int first_local, int end_local, int step, int trows = 0) {
+     if constexpr (XL) {
+         switch (L.type) {
+-            case 0: tiles_ep<PolQ8_0, NT, RPW, true>(L, xq, xm, ntok, ep, first_local, end_local, step, trows); break;
+-            case 1: tiles_ep<PolQ5_K, NT, RPW, true>(L, xq, xm, ntok, ep, first_local, end_local, step, trows); break;
+-            case 2: tiles_ep<PolQ6_K, NT, RPW, true>(L, xq, xm, ntok, ep, first_local, end_local, step, trows); break;
+-            case 3: tiles_ep<PolIQ4_XS, NT, RPW, true>(L, xq, xm, ntok, ep, first_local, end_local, step, trows); break;
+-            default: tiles_ep<PolQ4_K, NT, RPW, true>(L, xq, xm, ntok, ep, first_local, end_local, step, trows); break;
++            case 0: tiles_ep<PolQ8_0, NT, RPW, true, Ep, PIPE>(L, xq, xm, ntok, ep, first_local, end_local, step, trows); break;
++            case 1: tiles_ep<PolQ5_K, NT, RPW, true, Ep, PIPE>(L, xq, xm, ntok, ep, first_local, end_local, step, trows); break;
++            case 2: tiles_ep<PolQ6_K, NT, RPW, true, Ep, PIPE>(L, xq, xm, ntok, ep, first_local, end_local, step, trows); break;
++            case 3: tiles_ep<PolIQ4_XS, NT, RPW, true, Ep, PIPE>(L, xq, xm, ntok, ep, first_local, end_local, step, trows); break;
++            default: tiles_ep<PolQ4_K, NT, RPW, true, Ep, PIPE>(L, xq, xm, ntok, ep, first_local, end_local, step, trows); break;
+         }
+     } else {
+         // activations too large for s_x: the hc down projection (Q8_0, 8192 columns) at 2..4 tokens, ssm_out / attention output (Q6_K, 4096 columns) at 3..4
+         // (the host checks that no other job gets here)
+-        if (L.type == 0) tiles_ep<PolQ8_0, NT, RPW, false>(L, xq, xm, ntok, ep, first_local, end_local, step, trows);
+-        else tiles_ep<PolQ6_K, NT, RPW, false>(L, xq, xm, ntok, ep, first_local, end_local, step, trows);
++        if (L.type == 0) tiles_ep<PolQ8_0, NT, RPW, false, Ep, PIPE>(L, xq, xm, ntok, ep, first_local, end_local, step, trows);
++        else tiles_ep<PolQ6_K, NT, RPW, false, Ep, PIPE>(L, xq, xm, ntok, ep, first_local, end_local, step, trows);
+     }
+ }
+ 
+@@ -660,15 +693,15 @@ __device__ __forceinline__ JobW get_job(const PGlobalW* G, const PLayer* Ly, int
+     }
+ }
+ 
+-template <int NT, int RPW, class Ep>
++template <int NT, int RPW, class Ep, int PIPE = 0>
+ __device__ __forceinline__ void job_tiles_ep(const PLin& L, const JobW& jb, int ntok, const Ep& ep, int first_local, int end_local, int step) {
+     const int nvt = 2 * ntok;
+     const bool stage = MAAVO_XLDS && first_local < end_local && x_fits(L.cols, nvt);
+     if (stage) {
+         stage_x(jb.xq, jb.xm, L.cols, nvt);
+-        tiles_type<NT, RPW, true>(L, jb.xq, jb.xm, ntok, ep, first_local, end_local, step, jb.trows);
++        tiles_type<NT, RPW, true, Ep, PIPE>(L, jb.xq, jb.xm, ntok, ep, first_local, end_local, step, jb.trows);
+     } else {
+-        tiles_type<NT, RPW, false>(L, jb.xq, jb.xm, ntok, ep, first_local, end_local, step, jb.trows);
++        tiles_type<NT, RPW, false, Ep, PIPE>(L, jb.xq, jb.xm, ntok, ep, first_local, end_local, step, jb.trows);
+     }
+ }
+ 
+@@ -702,17 +735,17 @@ __device__ __forceinline__ void job_tiles_dyn(const PLin& L, const JobW& jb, int
+     }
+ }
+ 
+-template <int NT, int RPW>
++template <int NT, int RPW, int PIPE = 0>
+ __device__ __forceinline__ void job_tiles(const JobW& jb, int ntok, int pos0, float (&bv)[NT], int (&bi)[NT], int first_local, int end_local, int step) {
+     const PLin L = *jb.L;
+     if (L.type == kF32) { for (int t = first_local; t < end_local; t += step) tile_f32<NT>(jb, ntok, t); return; }
+     if (L.type == kBF16) { for (int t = first_local; t < end_local; t += step) tile_bf16<NT>(jb, ntok, t); return; }
+     if (jb.mode == 0) {
+         EpPlainN ep{jb.y, jb.ys, L.rows, ntok};
+-        job_tiles_ep<NT, RPW>(L, jb, ntok, ep, first_local, end_local, step);
++        job_tiles_ep<NT, RPW, EpPlainN, PIPE>(L, jb, ntok, ep, first_local, end_local, step);
+     } else if (jb.mode == 1) {
+         EpConvN ep{jb.y, jb.ys, L.rows, ntok, jb.cw, jb.cs, jb.u, pos0};
+-        job_tiles_ep<NT, RPW>(L, jb, ntok, ep, first_local, end_local, step);
++        job_tiles_ep<NT, RPW, EpConvN, PIPE>(L, jb, ntok, ep, first_local, end_local, step);
+     } else {
+         EpHdN<NT> ep{jb.logits, jb.vocab, L.rows, ntok, bv, bi};
+         if (jb.dyn) job_tiles_dyn<NT, RPW>(L, jb, ntok, ep, end_local);   // end_local = number of tiles of the job (the job starts at tile 0)
+@@ -759,7 +792,7 @@ __device__ __forceinline__ void wm_job(const JobW& jb, int ntok, int pos0, float
+ 
+ constexpr int kMaxJobs = 5;
+ // Runs all tiles of the jobs of a phase kind, round-robin over the workgroups [wg0, wg0 + nw).
+-template <int NT, int RPW>
++template <int NT, int RPW, int PIPE = 0>
+ __device__ __forceinline__ void run_jobs_t(const PGlobalW* G, const PLayer* Ly, int kind, int ntok, int pos0, int wg0, int nw, int want_logits,
+                                            float (&bv)[NT], int (&bi)[NT]) {
+     const int nj = n_jobs(kind);
+@@ -798,21 +831,21 @@ __device__ __forceinline__ void run_jobs_t(const PGlobalW* G, const PLayer* Ly,
+             jb.trows = bal_rows<NT, RPW>(kind, *jb.L, nw);
+             const int first = tile - cum[q], end = cum[q + 1] - cum[q];
+             ST78(1);
+-            job_tiles<NT, RPW>(jb, ntok, pos0, bv, bi, first, end, nw);
++            job_tiles<NT, RPW, PIPE>(jb, ntok, pos0, bv, bi, first, end, nw);
+             const int n = (end - first + nw - 1) / nw;   // tiles done: next global tile
+             tile += n * nw;
+         }
+     }
+ }
+-template <int NT>
++template <int NT, int PIPE = 0>
+ __device__ __forceinline__ void run_jobs(const PGlobalW* G, const PLayer* Ly, int kind, int ntok, int pos0, int wg0, int nw, int want_logits, float (&bv)[NT], int (&bi)[NT]) {
+     if (n_jobs(kind) == 0) return;
+     const int rpw = kind_rpw<NT>(kind);
+-    if constexpr (rpw_used<NT, 5>()) if (rpw == 5) { run_jobs_t<NT, 5>(G, Ly, kind, ntok, pos0, wg0, nw, want_logits, bv, bi); return; }
+-    if constexpr (rpw_used<NT, 4>()) if (rpw == 4) { run_jobs_t<NT, 4>(G, Ly, kind, ntok, pos0, wg0, nw, want_logits, bv, bi); return; }
+-    if constexpr (rpw_used<NT, 3>()) if (rpw == 3) { run_jobs_t<NT, 3>(G, Ly, kind, ntok, pos0, wg0, nw, want_logits, bv, bi); return; }
+-    if (rpw == 2) run_jobs_t<NT, 2>(G, Ly, kind, ntok, pos0, wg0, nw, want_logits, bv, bi);
+-    else run_jobs_t<NT, 1>(G, Ly, kind, ntok, pos0, wg0, nw, want_logits, bv, bi);
++    if constexpr (rpw_used<NT, 5>()) if (rpw == 5) { run_jobs_t<NT, 5, PIPE>(G, Ly, kind, ntok, pos0, wg0, nw, want_logits, bv, bi); return; }
++    if constexpr (rpw_used<NT, 4>()) if (rpw == 4) { run_jobs_t<NT, 4, PIPE>(G, Ly, kind, ntok, pos0, wg0, nw, want_logits, bv, bi); return; }
++    if constexpr (rpw_used<NT, 3>()) if (rpw == 3) { run_jobs_t<NT, 3, PIPE>(G, Ly, kind, ntok, pos0, wg0, nw, want_logits, bv, bi); return; }
++    if (rpw == 2) run_jobs_t<NT, 2, PIPE>(G, Ly, kind, ntok, pos0, wg0, nw, want_logits, bv, bi);
++    else run_jobs_t<NT, 1, PIPE>(G, Ly, kind, ntok, pos0, wg0, nw, want_logits, bv, bi);
+ }
+ 
+ 
+@@ -2719,3 +2752,105 @@ __device__ __forceinline__ void moe_top8(const PGlobalW* G, int n, float* sh, in
+     if (t < 8) { G->ids[n * 8 + t] = s_ids[t]; G->wts[n * 8 + t] = s_wts[t]; if (log) log[t] = s_ids[t]; }
+ }
+ 
++
++// ---------------------------------------------------------------------------------------------
++// M7.17 (M7.14 design D6, "cheaper variant"): phase classes compiled as non-inlined device functions inside the monolith, so each class gets
++// its own instruction scheduling (the kernel's register count is still the maximum over the callees). Same code, same arithmetic.
++// M717_NOINL bit mask: 1 = ssm_out and qsa o, 2 = MoE gate/up (incl. build_union), 4 = MoE down (incl. shared down), 8 = qkvz (+ beta/alpha).
++// The N = 1 kernel never uses them (it stays the unchanged monolith).
++// M717_PIPE bit mask (same bits 1 / 8): the non-inlined dense class uses the pipelined tile loop (gemv_pipe; same per-accumulator arithmetic as gemv_wg2).
++#ifndef M717_NOINL
++#define M717_NOINL 0
++#endif
++#ifndef M717_PIPE
++#define M717_PIPE 0
++#endif
++// per window size (the masks that pay off differ: phase_bench screen in docs/reports/task_m7.17_report.md); M717_NOINL sets all three
++#ifndef M717_NOINL_N2
++#define M717_NOINL_N2 M717_NOINL
++#endif
++#ifndef M717_NOINL_N3
++#define M717_NOINL_N3 M717_NOINL
++#endif
++#ifndef M717_NOINL_N4
++#define M717_NOINL_N4 M717_NOINL
++#endif
++template <int NT> constexpr int m717_noinl() { return NT == 2 ? M717_NOINL_N2 : NT == 3 ? M717_NOINL_N3 : NT == 4 ? M717_NOINL_N4 : 0; }   // N = 1: never
++template <int NT, int KIND, int PIPE>
++__device__ __noinline__ void ph_dense_ni(const PGlobalW* G, const PLayer* Ly, int ntok, int pos0, int nw) {
++    float bv[NT];
++    int bi[NT];
++#pragma unroll
++    for (int n = 0; n < NT; ++n) { bv[n] = -INFINITY; bi[n] = 0x7fffffff; }
++    run_jobs<NT, PIPE>(G, Ly, KIND, ntok, pos0, 0, nw, 0, bv, bi);
++}
++// the dense classes of a phase kind through their non-inlined function; false = not a class of the mask (the caller runs run_jobs inline)
++template <int NT>
++__device__ __forceinline__ bool ph_dense_dispatch(const PGlobalW* G, const PLayer* Ly, int kind, int ntok, int pos0, int nw) {
++    constexpr int M = m717_noinl<NT>();
++    if constexpr ((M & 1) != 0) {
++        if (kind == W_G3) { ph_dense_ni<NT, W_G3, (M717_PIPE & 1)>(G, Ly, ntok, pos0, nw); return true; }
++        if (kind == W_Q6) { ph_dense_ni<NT, W_Q6, (M717_PIPE & 1)>(G, Ly, ntok, pos0, nw); return true; }
++    }
++    if constexpr ((M & 8) != 0) {
++        if (kind == W_G1) { ph_dense_ni<NT, W_G1, (M717_PIPE & 8) ? 1 : 0>(G, Ly, ntok, pos0, nw); return true; }
++    }
++    return false;
++}
++// returns the table id now in s_tab (the caller's tab0)
++template <int NT>
++__device__ __forceinline__ int ph_gu_body(const PGlobalW* G, const PLayer* Ly, int ntok, int tab0) {
++    build_union(G, ntok, Ly);
++    const int U = s_U;
++#ifdef M41_IQ3
++    switch (Ly->moe_kind) {
++        case 0: tab_init_if<PolIQ4_XS>(tab0, 100, s_tab); moe_gu_run<PolIQ4_XS, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
++        case 5: tab_init_if<PolIQ3_XXS>(tab0, 106, s_tab); moe_gu_run<PolIQ3_XXS, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
++        default: tab_init_if<PolIQ3_S>(tab0, 107, s_tab); moe_gu_run<PolIQ3_S, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
++    }
++#else
++    switch (Ly->moe_kind) {
++        case 0: tab_init_if<PolIQ4_XS>(tab0, 100, s_tab); moe_gu_run<PolIQ4_XS, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
++        case 1: tab_init_if<PolQ5_K>(tab0, 101, s_tab); moe_gu_run<PolQ5_K, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
++        case 2: tab_init_if<PolIQ2_XXS>(tab0, 102, s_tab); moe_gu_run<PolIQ2_XXS, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
++        case 3: tab_init_if<PolIQ2_XS>(tab0, 103, s_tab); moe_gu_run<PolIQ2_XS, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
++        default: tab_init_if<PolIQ2_S>(tab0, 104, s_tab); moe_gu_run<PolIQ2_S, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
++    }
++#endif
++    return tab0;
++}
++// the routed down (+ combine) of the union in s_U / s_eptr (built by the gate/up phase or by the caller)
++template <int NT>
++__device__ __forceinline__ int ph_dn_body(const PGlobalW* G, const PLayer* Ly, int ntok, int tab0) {
++    const int U = s_U;
++    float* pr = reinterpret_cast<float*>(s_act);
++#ifdef M41_IQ3
++    switch (Ly->moe_kind) {
++        case 0: tab_init_if<PolQ4_K>(tab0, 200, s_tab); moe_dn_run<PolQ4_K, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
++        case 5: tab_init_if<PolIQ3_S>(tab0, 206, s_tab); moe_dn_run<PolIQ3_S, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
++        default: tab_init_if<PolIQ4_XS>(tab0, 207, s_tab); moe_dn_run<PolIQ4_XS, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
++    }
++#else
++    switch (Ly->moe_kind) {
++        case 0: tab_init_if<PolQ4_K>(tab0, 200, s_tab); moe_dn_run<PolQ4_K, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
++        case 1: tab_init_if<PolQ5_K>(tab0, 201, s_tab); moe_dn_run<PolQ5_K, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
++        case 2: tab_init_if<PolIQ2_XS>(tab0, 202, s_tab); moe_dn_run<PolIQ2_XS, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
++        case 3: tab_init_if<PolIQ2_S>(tab0, 203, s_tab); moe_dn_run<PolIQ2_S, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
++        default: tab_init_if<PolIQ3_XXS>(tab0, 204, s_tab); moe_dn_run<PolIQ3_XXS, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
++    }
++#endif
++    return tab0;
++}
++template <int NT>
++__device__ __noinline__ int ph_gu_ni(const PGlobalW* G, const PLayer* Ly, int ntok, int tab0) { return ph_gu_body<NT>(G, Ly, ntok, tab0); }
++// routed down + the shared-expert down job of the phase (run_jobs W_DN over the whole grid, as in the monolith)
++template <int NT>
++__device__ __noinline__ int ph_dn_ni(const PGlobalW* G, const PLayer* Ly, int ntok, int pos0, int tab0) {
++    tab0 = ph_dn_body<NT>(G, Ly, ntok, tab0);
++    float bv[NT];
++    int bi[NT];
++#pragma unroll
++    for (int n = 0; n < NT; ++n) { bv[n] = -INFINITY; bi[n] = 0x7fffffff; }
++    run_jobs<NT>(G, Ly, W_DN, ntok, pos0, 0, (int)gridDim.x, 0, bv, bi);
++    return tab0;
++}
+diff --git a/src/kernels/hip/window_params.h b/src/kernels/hip/window_params.h
+index 5abe57a..a9989e7 100644
+--- a/src/kernels/hip/window_params.h
++++ b/src/kernels/hip/window_params.h
+@@ -83,13 +83,14 @@ struct PTokenW {
+     int want_head;      // run the output head (argmax for every token)
+     int want_logits;    // also store the logits of every token
+     int prof;
+-    int pad[3];
++    int ph_begin, ph_end;   // M7.17 (decode_window_spec only): run the phases [ph_begin, ph_end) of the pass (global phase index; ph_end 0 = to the end)
++    int pad;
+ };
+ 
+ // M3.8: parameters of the isolated-phase benchmark kernel (phase_bench.hip, launched by Engine::phase_bench). The kernel loops `reps` times over one phase of
+ // the window kernel (same code, same buffers and weights as the real pass) with a grid barrier after every repetition.
+ enum PhaseBenchMode {
+-    PB_QKVZ, PB_SSMOUT, PB_QSA_QKV, PB_QSA_O, PB_HCDOWN, PB_HCUP, PB_ROUTER, PB_TSH, PB_GU, PB_GQ, PB_DN, PB_GU_GROUPED, PB_A0, PB_COUNT
++    PB_QKVZ, PB_SSMOUT, PB_QSA_QKV, PB_QSA_O, PB_HCDOWN, PB_HCUP, PB_ROUTER, PB_TSH, PB_GU, PB_GQ, PB_DN, PB_GU_GROUPED, PB_A0, PB_GDN, PB_COUNT   // M7.14: PB_GDN = the GDN step (step + norm + quant) over all V heads
+ };
+ struct PBench {
+     int mode, reps, hot, U;      // hot: same layer / experts every repetition; 0 = rotate through all layers (and a new expert window per repetition)
+@@ -98,6 +99,7 @@ struct PBench {
+     unsigned long long PK_AS * out;    // [reps] ticks (100 MHz wall clock) from the end of barrier r-1 to the end of barrier r, as seen by WG 0
+     const void PK_AS * flush;           // [flush_units] x 16 bytes
+     int PK_AS * ids_dev;               // the pass' [W][8] expert ids (the kernel rewrites them for the next repetition)
++    const unsigned char PK_AS * rmap;  // M7.14, cache mode: [n_layer][256] ring position -> resident expert id of that layer (nullptr: the position is the id)
+ };
+ 
+ // Phase kinds of the window kernel. A0 = stream preparation (pending residual update, RMSNorm, two-term int8 quantization;
