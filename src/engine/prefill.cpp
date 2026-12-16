@@ -111,6 +111,10 @@ struct Prefiller::Impl {
     bool defer = true;                        // GEMM kernels with deferred dequantisation (<type>d), bit-identical (MAAVO_PF_DEFER=0: the M6.3 main loop)
     bool nskip = true;                        // pf_gemm_<type>n_sk: hyper-connection down GEMM without the WMMAs of the padding columns, bit-identical (MAAVO_PF_NSKIP=0)
     bool sgemmv = true;                       // pf_sgemm_f32v: router F32 GEMM with 16-byte LDS reads, bit-identical (MAAVO_PF_SGEMMV=0: pf_sgemm_f32)
+    // M6.5 switches (same rules as the M6.4 ones; MAAVO_PF_M65=0 turns all of them off)
+    bool hcx = true;                          // pf_gemm_<type>n_skx: hc down split-K GEMM with the column tiles fastest in the grid, bit-identical (MAAVO_PF_HCX=0: n_sk)
+    bool scan3 = true;                        // pf_gdn_scan3_k4: GDN scan with the keys of a state row split over 4 lanes, other summation order (MAAVO_PF_SCAN3=0: pf_gdn_scan2)
+    bool attns = true;                        // pf_qsa_attn_q2s: wave-split pair attention, no workgroup barrier in the main loop (MAAVO_PF_ATTNS=0: pf_qsa_attn_q2)
     std::string env_note;
     float* rs = nullptr;                      // RMS scale of every (token, stream) row of H [T][4]
     int attn_qt = 2;                          // M6.3: tokens per attention block (union of selections): 4, 2, or 1 = per-token pf_qsa_attn_w (MAAVO_PF_ATTN=q4|q2|w|fma)
@@ -275,9 +279,13 @@ struct Prefiller::Impl {
         sgemmv = flag("MAAVO_PF_SGEMMV", m64);
         defer = flag("MAAVO_PF_DEFER", m64);
         nskip = flag("MAAVO_PF_NSKIP", m64);
-        char note[200];
-        std::snprintf(note, sizeof note, "prefill M6.4 modes: scan2 %d upmix %d sgemmv %d defer %d nskip %d", int(scan2), int(upmix), int(sgemmv), int(defer),
-                      int(nskip));
+        const bool m65 = flag("MAAVO_PF_M65", true);   // MAAVO_PF_M65=0: every M6.5 mode off by default (the M6.4 kernels)
+        attns = flag("MAAVO_PF_ATTNS", m65);
+        hcx = flag("MAAVO_PF_HCX", m65);
+        scan3 = flag("MAAVO_PF_SCAN3", m65);
+        char note[300];
+        std::snprintf(note, sizeof note, "prefill M6.4 modes: scan2 %d upmix %d sgemmv %d defer %d nskip %d; M6.5 modes: attns %d hcx %d scan3 %d", int(scan2), int(upmix), int(sgemmv), int(defer),
+                      int(nskip), int(attns), int(hcx), int(scan3));
         if (env_note != note) { std::fprintf(stderr, "%s\n", note); env_note = note; }
     }
 
@@ -425,8 +433,10 @@ struct Prefiller::Impl {
         const bool sk = hcfuse && w.down.kind == PfLin::Quant && w.down.cols % 1024 == 0;
         const unsigned long long pstride = static_cast<unsigned long long>(T) * 272;
         if (sk) {   // split-K: 4 slices of K / 4 (the 260-column GEMM alone fills fewer than 100 tiles)
-            const std::string k = std::string("pf_gemm_") + gpu::wtype_info(w.down.wt).name + (nskip && (w.down.wt == WType::Q8_0 || w.down.wt == WType::Q5_K) ? "n" : "") + "_sk";
-            G.launch(k.c_str(), dim3((T + 63) / 64, (w.down.rows + 127) / 128, 4), 256, st, static_cast<const void*>(xn16), HD, w.down.w, T, w.down.rows, w.down.cols, z, 272, w.down.cols / 4, pstride);
+            const bool nq = nskip && (w.down.wt == WType::Q8_0 || w.down.wt == WType::Q5_K), x = nq && hcx;
+            const std::string k = std::string("pf_gemm_") + gpu::wtype_info(w.down.wt).name + (nq ? "n" : "") + (x ? "_skx" : "_sk");
+            const dim3 grid = x ? dim3((w.down.rows + 127) / 128, (T + 63) / 64, 4) : dim3((T + 63) / 64, (w.down.rows + 127) / 128, 4);
+            G.launch(k.c_str(), grid, 256, st, static_cast<const void*>(xn16), HD, w.down.w, T, w.down.rows, w.down.cols, z, 272, w.down.cols / 4, pstride);
         } else {
             gemm(w.down, xn16, HD, T, z, 272);
         }
@@ -474,7 +484,10 @@ struct Prefiller::Impl {
            beta, gdec, T);
         lo("pf_gdn_norm", dim3(T * 32), 128, u, eps);
         tick("gdn conv+norm");
-        lo(scan2 ? "pf_gdn_scan2" : "pf_gdn_scan", dim3(64), 128, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), static_cast<const float*>(S_in), S_out, os, T);
+        if (scan3)
+            lo("pf_gdn_scan3_k4", dim3(64), 256, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), static_cast<const float*>(S_in), S_out, os, T);
+        else
+            lo(scan2 ? "pf_gdn_scan2" : "pf_gdn_scan", dim3(64), 128, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), static_cast<const float*>(S_in), S_out, os, T);
         tick("gdn scan");
         lo("pf_gdn_out", dim3(T * 32), 128, static_cast<const float*>(os), static_cast<const float*>(qkvz), L.ssm_norm, eps, og16);
         gemm(L.ssm_out, og16, 4096, T, y, E);
@@ -522,7 +535,7 @@ struct Prefiller::Impl {
         if (attn_qt > 1) {
             const int ntile = (T + attn_qt - 1) / attn_qt, ubs = attn_qt * 513;
             const char* ku = attn_qt == 2 ? "pf_qsa_union_q2" : "pf_qsa_union_q4";
-            const char* ka = attn_qt == 2 ? "pf_qsa_attn_q2" : "pf_qsa_attn_q4";
+            const char* ka = attn_qt == 2 ? (attns ? "pf_qsa_attn_q2s" : "pf_qsa_attn_q2") : "pf_qsa_attn_q4";
             lo(ku, dim3(ntile), 256, static_cast<const int*>(sel), kSelStride, static_cast<const int*>(nsel), T, pos0, ub, ubs, nub);
             lo(ka, dim3(ntile, 2), 256, static_cast<const float*>(Qn), static_cast<const float*>(Qf), static_cast<const void*>(L.Kc), static_cast<const void*>(L.Vc), static_cast<const unsigned*>(ub), ubs,
                static_cast<const int*>(nub), O16, T, pos0, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), static_cast<const void*>(L.Ks), static_cast<const void*>(L.Vs), static_cast<int>(b.kv_i8));

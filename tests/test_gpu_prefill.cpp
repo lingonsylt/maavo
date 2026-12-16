@@ -168,16 +168,17 @@ MAAVO_TEST(prefill_gemm_dense_types) {
             CHECK(same);
             if (t == WType::Q8_0 || t == WType::Q5_K) {   // split-K: the partial sums of 4 slices must match
                 const unsigned long long ps = (unsigned long long)M * N;
-                DeviceBuffer dP1(ps * 4 * 4), dP2(ps * 4 * 4), dP3(ps * 4 * 4);
+                DeviceBuffer dP1(ps * 4 * 4), dP2(ps * 4 * 4), dP3(ps * 4 * 4), dP4(ps * 4 * 4);
                 L.launch((std::string(kname(t)) + "_sk").c_str(), dim3((M + 63) / 64, (N + 127) / 128, 4), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dP1.as<float>(), N, K / 4, ps);
                 L.launch((kd + "_sk").c_str(), dim3((M + 63) / 64, (N + 127) / 128, 4), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dP2.as<float>(), N, K / 4, ps);
                 sync();
                 L.launch((std::string(kname(t)) + "n_sk").c_str(), dim3((M + 63) / 64, (N + 127) / 128, 4), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dP3.as<float>(), N, K / 4, ps);
+                L.launch((std::string(kname(t)) + "n_skx").c_str(), dim3((N + 127) / 128, (M + 63) / 64, 4), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dP4.as<float>(), N, K / 4, ps);
                 sync();
-                auto P1 = down<float>(dP1, ps * 4), P2 = down<float>(dP2, ps * 4), P3 = down<float>(dP3, ps * 4);
+                auto P1 = down<float>(dP1, ps * 4), P2 = down<float>(dP2, ps * 4), P3 = down<float>(dP3, ps * 4), P4 = down<float>(dP4, ps * 4);
                 bool same = true;   // only the N valid columns of each slice are written
-                for (std::size_t i = 0; i < P1.size(); ++i) same = same && std::memcmp(&P1[i], &P2[i], 4) == 0 && std::memcmp(&P1[i], &P3[i], 4) == 0;
-                std::printf("  %-8s split-K _sk / d_sk / n_sk bit-identical: %s\n", ti.name, same ? "yes" : "NO");
+                for (std::size_t i = 0; i < P1.size(); ++i) same = same && std::memcmp(&P1[i], &P2[i], 4) == 0 && std::memcmp(&P1[i], &P3[i], 4) == 0 && std::memcmp(&P1[i], &P4[i], 4) == 0;
+                std::printf("  %-8s split-K _sk / d_sk / n_sk / n_skx (M6.5) bit-identical: %s\n", ti.name, same ? "yes" : "NO");
                 CHECK(same);
             }
         }
@@ -472,6 +473,49 @@ MAAVO_TEST(prefill_qsa_attn_wmma_vs_fma) {
             const double e3 = rms_rel(af.data(), cd.data(), af.size());
             std::printf("  pos0 %d T %d: QT=%d union kernel vs fma rms relative %.3e\n", pos0, T, qt, e3);
             CHECK(e3 < 5e-3);
+            if (qt == 2) {   // M6.5: wave-split pair kernel on the same union lists
+                DeviceBuffer o4(std::size_t(T) * 4096 * 2), o5(std::size_t(T) * 4096 * 2);
+                for (int rep = 0; rep < 2; ++rep)
+                    O.launch("pf_qsa_attn_q2s", dim3(ntile, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), dK.as<std::uint16_t>(), dV.as<std::uint16_t>(), dub.as<unsigned>(), ubs,
+                             dnub.as<int>(), (rep ? o5 : o4).as<std::uint16_t>(), T, pos0, 1.0f / 16.0f, static_cast<const void*>(nullptr), static_cast<const void*>(nullptr), 0);
+                sync();
+                auto d4 = down<std::uint16_t>(o4, std::size_t(T) * 4096), d5 = down<std::uint16_t>(o5, std::size_t(T) * 4096);
+                std::vector<double> dd(d4.size());
+                for (std::size_t i = 0; i < d4.size(); ++i) dd[i] = h2f(d4[i]);
+                const double e4 = rms_rel(af.data(), dd.data(), af.size());
+                std::printf("  pos0 %d T %d: q2s wave-split kernel vs fma rms relative %.3e, repeat identical %d\n", pos0, T, e4, int(d4 == d5));
+                CHECK(e4 < 5e-3);
+                CHECK(d4 == d5);
+                // int8 KV cache (M7.1 layout: int8 rows, one F16 scale per row and KV head): q2s against q2 on the same int8 cache
+                std::vector<std::int8_t> K8(Kc.size()), V8(Vc.size());
+                std::vector<std::uint16_t> Ksc(std::size_t(ctx) * 2), Vsc(Ksc.size());
+                for (int rr = 0; rr < ctx; ++rr)
+                    for (int gg = 0; gg < 2; ++gg)
+                        for (int kvv = 0; kvv < 2; ++kvv) {
+                            const auto& src = kvv ? Vc : Kc;
+                            float mx = 0.f;
+                            for (int d = 0; d < 256; ++d) mx = std::max(mx, std::fabs(h2f(src[std::size_t(rr) * 512 + gg * 256 + d])));
+                            const std::uint16_t sc16 = f2h(mx > 0.f ? mx / 127.f : 1.f);
+                            const float sc = h2f(sc16);
+                            (kvv ? Vsc : Ksc)[std::size_t(rr) * 2 + gg] = sc16;
+                            for (int d = 0; d < 256; ++d)
+                                (kvv ? V8 : K8)[std::size_t(rr) * 512 + gg * 256 + d] = static_cast<std::int8_t>(std::lround(std::clamp(h2f(src[std::size_t(rr) * 512 + gg * 256 + d]) / sc, -127.f, 127.f)));
+                        }
+                auto dK8 = up(K8), dV8 = up(V8), dKs = up(Ksc), dVs = up(Vsc);
+                DeviceBuffer o6(std::size_t(T) * 4096 * 2), o7(std::size_t(T) * 4096 * 2);
+                for (int kq = 0; kq < 2; ++kq)
+                    O.launch(kq ? "pf_qsa_attn_q2s" : "pf_qsa_attn_q2", dim3(ntile, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), static_cast<const void*>(dK8.as<std::int8_t>()),
+                             static_cast<const void*>(dV8.as<std::int8_t>()), dub.as<unsigned>(), ubs, dnub.as<int>(), (kq ? o7 : o6).as<std::uint16_t>(), T, pos0, 1.0f / 16.0f,
+                             static_cast<const void*>(dKs.as<std::uint16_t>()), static_cast<const void*>(dVs.as<std::uint16_t>()), 1);
+                sync();
+                auto d6 = down<std::uint16_t>(o6, std::size_t(T) * 4096), d7 = down<std::uint16_t>(o7, std::size_t(T) * 4096);
+                std::vector<float> f6(d6.size());
+                std::vector<double> f7(d7.size());
+                for (std::size_t i = 0; i < d6.size(); ++i) { f6[i] = h2f(d6[i]); f7[i] = h2f(d7[i]); }
+                const double e7 = rms_rel(f6.data(), f7.data(), f6.size());
+                std::printf("  pos0 %d T %d: int8 KV q2s vs q2 rms relative %.3e\n", pos0, T, e7);
+                CHECK(e7 < 5e-3);
+            }
         }
     }
 }
@@ -516,6 +560,25 @@ MAAVO_TEST(prefill_gdn_scan) {
         }
         std::printf("  pf_gdn_scan2 vs pf_gdn_scan: %ld of 12 buffers differ (bitwise)\n", diff);
         CHECK(diff == 0);
+        // M6.5: pf_gdn_scan3_k<KS>: k2 bit-identical to pf_gdn_scan, k4 (other summation order) within rounding
+        for (int ks : {2, 4}) {
+            const std::string kn = "pf_gdn_scan3_k" + std::to_string(ks);
+            long d3 = 0;
+            double worst = 0;
+            for (int Tn : {1, 15, 16, 17, 33, 37}) {
+                O.launch("pf_gdn_scan", dim3(64), 128, nullptr, dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo1.as<float>(), dO1.as<float>(), Tn);
+                O.launch(kn.c_str(), dim3(64), 64 * ks, nullptr, dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo2.as<float>(), dO2.as<float>(), Tn);
+                sync();
+                auto a1 = down<float>(dSo1, S.size()), a2 = down<float>(dSo2, S.size());
+                auto b1 = down<float>(dO1, std::size_t(Tn) * 4096), b2 = down<float>(dO2, std::size_t(Tn) * 4096);
+                d3 += std::memcmp(a1.data(), a2.data(), a1.size() * 4) != 0;
+                d3 += std::memcmp(b1.data(), b2.data(), b1.size() * 4) != 0;
+                worst = std::max({worst, rms_rel_f(a1.data(), a2.data(), a1.size()), rms_rel_f(b1.data(), b2.data(), b1.size())});
+            }
+            std::printf("  %s vs pf_gdn_scan: %ld of 12 buffers differ (bitwise), worst rms relative %.3e\n", kn.c_str(), d3, worst);
+            if (ks == 2) CHECK(d3 == 0);
+            CHECK(worst < 1e-5);
+        }
     }
     std::vector<double> refS, refO;
     std::vector<float> gotS, gotO;
@@ -563,18 +626,20 @@ MAAVO_TEST(prefill_perf_scan) {
     hipEvent_t e0, e1;
     MAAVO_HIP(hipEventCreate(&e0));
     MAAVO_HIP(hipEventCreate(&e1));
-    for (int variant = 0; variant < 2; ++variant) {
+    for (int variant = 0; variant < 4; ++variant) {
+        const char* names[] = {"pf_gdn_scan", "pf_gdn_scan2", "pf_gdn_scan3_k2", "pf_gdn_scan3_k4"};
+        const int nthr[] = {128, 128, 128, 256};
         float best = 1e9f;
         for (int rep = 0; rep < 20; ++rep) {
             MAAVO_HIP(hipEventRecord(e0, nullptr));
-            O.launch(variant ? "pf_gdn_scan2" : "pf_gdn_scan", dim3(64), 128, nullptr, dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo.as<float>(), dO.as<float>(), T);
+            O.launch(names[variant], dim3(64), nthr[variant], nullptr, dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo.as<float>(), dO.as<float>(), T);
             MAAVO_HIP(hipEventRecord(e1, nullptr));
             MAAVO_HIP(hipEventSynchronize(e1));
             float ms = 0;
             MAAVO_HIP(hipEventElapsedTime(&ms, e0, e1));
             best = std::min(best, ms);
         }
-        std::printf("  scan variant %d (%s): best of 20 = %.3f ms per %d-token chunk\n", variant, variant ? "pf_gdn_scan2" : "pf_gdn_scan", best, T);
+        std::printf("  scan variant %d (%s): best of 20 = %.3f ms per %d-token chunk\n", variant, names[variant], best, T);
     }
 }
 
@@ -1150,4 +1215,60 @@ MAAVO_TEST(prefill_split_identity) {
     CHECK(db == 0);
     CHECK(dc == 0);
     CHECK(dd == 0);
+}
+
+// M6.5: QSA attention kernels at one production-sized chunk (T = 4096 at pos0 12288). Synthetic selection: 384 blocks shared by every token plus 128 random
+// ones, so neighbouring tokens overlap partly (the real union statistics differ; this is a relative timing of the kernels only).
+MAAVO_TEST(prefill_perf_qsa) {
+    if (!std::getenv("MAAVO_PF_PERF")) { std::printf("  skipped (MAAVO_PF_PERF not set)\n"); return; }
+    PfLauncher O("prefill_ops");
+    const int T = 4096, pos0 = 12288, ctx = pos0 + T + 8, top = 512, stride = 528;
+    std::mt19937 g(9);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> Qn(std::size_t(T) * 4096), Qf(std::size_t(T) * 8192);
+    for (auto& v : Qn) v = nd(g) * 0.5f;
+    for (auto& v : Qf) v = nd(g);
+    std::vector<std::uint16_t> Kc(std::size_t(ctx) * 512), Vc(Kc.size());
+    for (auto& v : Kc) v = f2h(nd(g) * 0.5f);
+    for (auto& v : Vc) v = f2h(nd(g));
+    std::vector<int> sel(std::size_t(T) * stride, 0), nsel(T);
+    std::vector<int> common;
+    {
+        std::vector<int> all(pos0 / 4);
+        for (int i = 0; i < pos0 / 4; ++i) all[i] = i;
+        std::shuffle(all.begin(), all.end(), g);
+        common.assign(all.begin(), all.begin() + 384);
+    }
+    for (int t = 0; t < T; ++t) {
+        const int nv = (pos0 + t + 1) / 4;
+        std::vector<int> s = common;
+        std::vector<char> used(nv, 0);
+        for (int b : s) used[b] = 1;
+        std::uniform_int_distribution<int> ui(0, nv - 1);
+        while (int(s.size()) < top) { const int b = ui(g); if (!used[b]) { used[b] = 1; s.push_back(b); } }
+        std::sort(s.begin(), s.end());
+        for (int i = 0; i < top; ++i) sel[std::size_t(t) * stride + i] = s[i];
+        nsel[t] = top;
+    }
+    auto dQn = up(Qn), dQf = up(Qf), dK = up(Kc), dV = up(Vc), dSel = up(sel), dN = up(nsel);
+    const int ntile = T / 2, ubs = 2 * 513;
+    DeviceBuffer dub(std::size_t(ntile) * ubs * 4), dnub(std::size_t(ntile) * 4), o(std::size_t(T) * 4096 * 2);
+    O.launch("pf_qsa_union_q2", dim3(ntile), 256, nullptr, dSel.as<int>(), stride, dN.as<int>(), T, pos0, dub.as<unsigned>(), ubs, dnub.as<int>());
+    hipEvent_t e0, e1;
+    MAAVO_HIP(hipEventCreate(&e0));
+    MAAVO_HIP(hipEventCreate(&e1));
+    for (const char* k : {"pf_qsa_attn_q2", "pf_qsa_attn_q2s", "pf_qsa_attn_q2", "pf_qsa_attn_q2s"}) {
+        float best = 1e9f;
+        for (int rep = 0; rep < 10; ++rep) {
+            MAAVO_HIP(hipEventRecord(e0, nullptr));
+            O.launch(k, dim3(ntile, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), dK.as<std::uint16_t>(), dV.as<std::uint16_t>(), dub.as<unsigned>(), ubs, dnub.as<int>(),
+                     o.as<std::uint16_t>(), T, pos0, 1.0f / 16.0f, static_cast<const void*>(nullptr), static_cast<const void*>(nullptr), 0);
+            MAAVO_HIP(hipEventRecord(e1, nullptr));
+            MAAVO_HIP(hipEventSynchronize(e1));
+            float ms = 0;
+            MAAVO_HIP(hipEventElapsedTime(&ms, e0, e1));
+            best = std::min(best, ms);
+        }
+        std::printf("  %s: best of 10 = %.3f ms per %d-token chunk at pos0 %d\n", k, best, T, pos0);
+    }
 }

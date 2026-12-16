@@ -139,13 +139,13 @@ __device__ __forceinline__ void store_tile_f16(const float8 (&acc)[TM][TN], floa
 
 // ---- dense -----------------------------------------------------------------------------------------------------------------------------------------------
 // A: [M][lda] (F16, or BF16 bits for the BF16 kernel), W: raw rows of K / BE blocks, C: [M][ldc] F32. grid = (ceil(M / 128), ceil(N / 128)).
-template <class DQ, bool BF, int BM = 128, int BN = 128, int WGM = 2, int WGN = 4, bool NS = false>
+template <class DQ, bool BF, int BM = 128, int BN = 128, int WGM = 2, int WGN = 4, bool NS = false, bool XN = false>
 __device__ __forceinline__ void gemm_dense(const f16* A, int lda, const uint8_t* W, int M, int N, int K, float* Cg, int ldc, int kofs = 0, int kcnt = -1) {
     using C = Cfg<BM, BN, WGM, WGN>;
     __shared__ __attribute__((aligned(16))) f16 smem[(BM + BN) * LDK];
     f16* As = smem;
     f16* Bs = smem + BM * LDK;
-    const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN;
+    const int m0 = (XN ? blockIdx.y : blockIdx.x) * BM, n0 = (XN ? blockIdx.x : blockIdx.y) * BN;   // M6.5 XN: column tiles fastest in the grid (the tiles that share A rows run together)
     const int tid = threadIdx.x, w = tid >> 5, l = tid & 31;
     const int wm = w / WGN, wn = w % WGN;
     const f16* ap[C::AV];
@@ -202,6 +202,14 @@ __device__ __forceinline__ void gemm_dense(const f16* A, int lda, const uint8_t*
                                                                             unsigned long long pstride) {                                                \
         gemm_dense<DQT, BFF, 64, 128, 2, 4, true>(A, lda, W, M, N, K, C + (size_t)blockIdx.z * pstride, ldc, (int)blockIdx.z * kslice, kslice);      \
     }
+// M6.5: as n_sk with the column tiles fastest in the grid: grid = (ceil(N / 128), ceil(M / 64), slices). Same arithmetic per tile (bit-identical); only the dispatch order differs.
+#define PF_DENSE_SKNX(NAME, DQT, BFF)                                                                                                              \
+    extern "C" __global__ __launch_bounds__(256) void pf_gemm_##NAME##n_skx(const f16* A, int lda, const uint8_t* W, int M, int N, int K, float* C, int ldc, int kslice, \
+                                                                             unsigned long long pstride) {                                               \
+        gemm_dense<DQT, BFF, 64, 128, 2, 4, true, true>(A, lda, W, M, N, K, C + (size_t)blockIdx.z * pstride, ldc, (int)blockIdx.z * kslice, kslice); \
+    }
+PF_DENSE_SKNX(q8_0, DQ_Q8_0, false)
+PF_DENSE_SKNX(q5_k, DQ_Q5_K, false)
 PF_DENSE_SKN(q8_0, DQ_Q8_0, false)
 PF_DENSE_SKN(q5_k, DQ_Q5_K, false)
 PF_DENSE(q8_0, DQ_Q8_0, false)

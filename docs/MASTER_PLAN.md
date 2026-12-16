@@ -988,3 +988,20 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     - LRU evicts exactly the agent that runs next under round-robin. With a 1 GiB pool and 3 agents there were 9 evictions and one failed park.
     - An evicted session restarts from a full prefill, because its checkpoints need its own KV. This is logged.
     - Incremental park is not built.
+- **2026-12-16 13:35: M6.5 accepted** (`docs/reports/task_m6.5_report.md`). Prefill is about 5% faster on top of M6.4.
+  - **Paired A/B against M6.4:**
+
+    | Case | Before | After | CI |
+    | --- | --- | --- | --- |
+    | 16K | 3,465.7 tok/s | 3,658.6 tok/s | −5.2% |
+    | 8K on a 49K prefix | 3,214.0 | 3,394.3 | −5.3% |
+    | 4K | 3,625.7 | 3,800.0 | −4.6% |
+    | 32K | 3,408.5 | 3,596.0 | not valid: one outlier run; the other pairs show about −500 ms |
+
+  - **Modes kept** (`MAAVO_PF_M65=0` turns all off):
+    - hc down tile order (−117 ms at 16K, bit-identical);
+    - a barrier-free per-wave QSA attention kernel (−107 ms);
+    - GDN scan with 4 lanes per row (−18 ms).
+  - **Correctness:** KL 0.011806 / 97.6746%. Needles 6/6. Prefix replay identical. Deterministic. The quick-tier, gpu_prefill and gpu_backend tests pass on the merged tree.
+  - **4K first-token flip:** the token after the 4K prompt changed (0 → 26) only with both new modes together. That points to a near-tie, accepted under the keep rule.
+  - **Ceiling:** 16K is now at about 37% of the floor. Remaining, largest first: GEMM main loop (46–50% of peak), chunked WMMA GDN (362 ms against a 43 ms floor), QSA attention, hc down.
