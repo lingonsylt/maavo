@@ -2593,6 +2593,21 @@ void Engine::eval_window_keep(const std::int32_t* tokens, int n, int start_pos, 
     I.keep_dev_logits = true;
     I.eval_window(tokens, n, start_pos, argmax, nullptr);
 }
+void Engine::debug_row(int row, std::int32_t id[2], float val[2], std::uint64_t* hash) {
+    Impl& I = *impl_;
+    if (!I.win_logits_valid || row < 0 || row >= I.win_n) throw std::runtime_error("debug_row: window position " + std::to_string(row) + " has no stored logits");
+    std::vector<float> h(static_cast<std::size_t>(I.cfg.n_vocab));
+    MAAVO_HIP(hipDeviceSynchronize());
+    MAAVO_HIP(hipMemcpy(h.data(), I.wlogits + std::size_t(row) * I.cfg.n_vocab, h.size() * 4, hipMemcpyDeviceToHost));
+    std::uint64_t x = 1469598103934665603ull;
+    id[0] = id[1] = -1; val[0] = val[1] = -1e30f;
+    for (std::size_t i = 0; i < h.size(); ++i) {
+        std::uint32_t u; std::memcpy(&u, &h[i], 4); x = (x ^ u) * 1099511628211ull;
+        if (h[i] > val[0]) { val[1] = val[0]; id[1] = id[0]; val[0] = h[i]; id[0] = static_cast<std::int32_t>(i); }
+        else if (h[i] > val[1]) { val[1] = h[i]; id[1] = static_cast<std::int32_t>(i); }
+    }
+    *hash = x;
+}
 std::int32_t Engine::sample_row(int row, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index) {
     Impl& I = *impl_;
     if (!I.win_logits_valid || row < 0 || row >= I.win_n) throw std::runtime_error("sample_row: window position " + std::to_string(row) + " has no stored logits (eval_window_keep first)");

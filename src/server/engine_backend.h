@@ -30,6 +30,7 @@ struct EngineBackendOptions {
     int ctx = 4096;               // = EngineOptions::max_ctx the engine was opened with
     bool speculative = false;     // MTP draft + verify (engine opened with mtp = true, ExecMode::Window)
     int spec_k = 3;               // draft length 1..3 (fixed), the maximum when spec_adaptive
+    bool spec_static_cost = false;   // M9.5b: adaptive controller with a static cost table (deterministic k)
     int spec_sampled_k = 0;       // M9.5: > 0: sampled requests use this fixed draft length instead of the adaptive controller (the controller reads the clock, so its k differs between runs and a sampled output with it is not reproducible)
     bool spec_adaptive = false;   // adaptive draft length (engine::DraftController), 1..spec_k
     bool batched_prefill = true;  // M9.2: Engine::prefill (the engine must be opened with prefill_chunk > 0); false: teacher-forced windows

@@ -210,3 +210,37 @@ MAAVO_TEST(quick_spec_exact) {
     CHECK(rounds > 30);
     CHECK(bad == 0);
 }
+
+// M9.5b: a speculative request that ends mid-window must leave the engine where plain decode of the same request leaves it: the same n_past (the last delivered token is not evaluated)
+// and the MTP cache in step with it. Otherwise the next turn cannot continue the live state and re-prefills the previous turn's tokens, so its KV rows (and tokens) differ from plain.
+// max_new 17..28 ends the request at every offset of the 4-token windows, fixed k = 3 and adaptive.
+MAAVO_TEST(quick_spec_end_state) {
+    Fx f;
+    std::string err;
+    if (!open_fx(f, 8192, err)) {
+        if (!err.empty()) std::printf("SKIPPED or failed: %s\n", err.c_str());
+        CHECK(err.empty());
+        return;
+    }
+    CHECK(f.eng->mtp_enabled());
+    auto eog = [&](std::int32_t t) { return f.tk->is_eog(t); };
+    const std::vector<std::int32_t> ids = prompt_ids(f, kPrompts[0]);
+    int bad = 0, runs = 0;
+    for (int mn = 17; mn <= 28; ++mn) {
+        const std::vector<std::int32_t> ref = engine::generate_plain(*f.eng, ids, mn, eog);
+        const int np_plain = f.eng->n_past();
+        for (int k : {3, 0}) {
+            engine::SpecConfig sc;
+            if (k) sc.k = k; else sc.adaptive = true;
+            engine::SpecStats st;
+            const std::vector<std::int32_t> out = engine::generate_spec(*f.eng, ids, mn, eog, sc, st);
+            ++runs;
+            if (out != ref || f.eng->n_past() != np_plain || f.eng->mtp_past() != f.eng->n_past()) {
+                ++bad;
+                std::printf("MISMATCH max_new=%d k=%d: n_past %d (plain %d), mtp_past %d, tokens %s\n", mn, k, f.eng->n_past(), np_plain, f.eng->mtp_past(), out == ref ? "equal" : "differ");
+            }
+        }
+    }
+    std::printf("quick spec end state: %d runs, %d mismatching\n", runs, bad);
+    CHECK(bad == 0);
+}

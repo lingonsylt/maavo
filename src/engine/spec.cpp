@@ -52,6 +52,7 @@ void DraftController::update(int k, int m, double draft_ms, double verify_ms) {
         for (int j = 1; j <= 3; ++j) { kacc_[kk][j] *= cfg_.decay; kreach_[kk][j] *= cfg_.decay; }
     for (int j = 1; j <= k && j <= m + 1; ++j) { kreach_[k][j] += 1; if (j <= m) kacc_[k][j] += 1; }
     for (int j = 1; j <= k && j <= m + 1; ++j) { reach_[j] += 1; if (j <= m) acc_[j] += 1; }
+    if (cfg_.static_cost) return;
     if (!td_seen_[k]) { td_[k] = draft_ms; td_seen_[k] = true; } else td_[k] += 0.1 * (draft_ms - td_[k]);
     if (!tv_seen_[k + 1]) { tv_[k + 1] = verify_ms; tv_seen_[k + 1] = true; } else tv_[k + 1] += 0.1 * (verify_ms - tv_[k + 1]);
 }
@@ -80,6 +81,17 @@ std::int32_t prefill_window(Engine& e, const std::vector<std::int32_t>& prompt, 
     }
     if (sampled && last_w > 0) last = e.sample_row(last_w - 1, *sp, prompt.data(), n, seed, 0);
     return last;
+}
+
+// M9.5b debug (MAAVO_M95B_TRACE=1): one line per verified row: absolute position, window size N, row, argmax, top-2 ids and logits, row hash. Greedy only.
+static bool m95b_trace() {
+    static const bool on = [] { const char* tv = std::getenv("MAAVO_M95B_TRACE"); return tv && *tv == '1'; }();
+    return on;
+}
+static void m95b_row(Engine& e, int row, int pos, int n, int j, std::int32_t am) {
+    std::int32_t id[2]; float v[2]; std::uint64_t h;
+    e.debug_row(row, id, v, &h);
+    std::fprintf(stderr, "M95B pos=%d N=%d row=%d am=%d top=%d:%.9g,%d:%.9g h=%016llx\n", pos, n, j, am, id[0], v[0], id[1], v[1], static_cast<unsigned long long>(h));
 }
 
 GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32_t first, const GenParams& gp, const EogFn& is_eog, const SpecConfig* spec, SpecStats* stats,
@@ -129,7 +141,11 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
                 e.eval_window_keep(&next, 1, pos, &am);
                 next = e.sample_row(0, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated));
             } else if (e.exec_mode() == ExecMode::Window) {
-                e.eval_window(&next, 1, pos, &am, nullptr);   // as in M5.2: the N = 1 window pass is the greedy reference
+                if (m95b_trace()) {
+                    e.eval_window_keep(&next, 1, pos, &am);
+                    m95b_row(e, 0, pos, 1, 0, am);
+                } else
+                    e.eval_window(&next, 1, pos, &am, nullptr);   // as in M5.2: the N = 1 window pass is the greedy reference
                 next = am;
             } else {
                 e.eval(next, pos, nullptr, &am);   // other execution modes (no window pass)
@@ -150,14 +166,24 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     ctoks[0] = pend;
     hsel[0] = -1;
     if (emit(pend)) return finish();
+    // M9.5b: leaves the engine where plain decode would be when the request ends at the token that sits at position tgt (that token is not evaluated), with the MTP cache in step.
+    // Without this, a request ending mid-window leaves evaluated positions the plain run does not have, and the MTP cache lags: the next turn then cannot continue the live state
+    // (and the end-of-turn checkpoint is declined), so it re-prefills the previous turn's tokens from an older checkpoint and sees prefill-computed KV rows where plain decode has
+    // decode-computed ones. The catch-up list (cpos0, ctoks, hsel, nc) must already describe the positions [cpos0, P + 1) of the round that ended.
+    auto settle = [&](int tgt) {
+        if (e.n_past() > tgt) e.rollback(tgt);
+        const int c = tgt - cpos0;
+        if (c > 0) e.mtp_draft(cpos0, ctoks, hsel, c, 0, nullptr);
+        if (c >= 0 && c < nc && hsel[c] >= 0) e.mtp_keep_hidden(hsel[c]);
+    };
     for (;;) {
-        if (cancelled()) { o.stop = GenStop::Cancelled; return finish(); }
+        if (cancelled()) { o.stop = GenStop::Cancelled; settle(e.n_past()); return finish(); }
         const int P = e.n_past();
         int k = ctl.choose();
         static const bool k_trace = [] { const char* tv = std::getenv("MAAVO_M95_HASH"); return tv && *tv == '1'; }();
         if (k_trace && spec->adaptive)   // M9.5: draft length per round (off by default)
             std::fprintf(stderr, "M95 k n_gen=%d k=%d\n", o.n_generated, k);
-        if (gp.ctx_limit > 0 && P + k + 1 > gp.ctx_limit) { o.stop = GenStop::MaxTokens; o.context_limited = true; return finish(); }
+        if (gp.ctx_limit > 0 && P + k + 1 > gp.ctx_limit) { o.stop = GenStop::MaxTokens; o.context_limited = true; settle(P); return finish(); }
         std::int32_t drafts[4] = {};
         const double t0 = now_ms();
         e.prestage_window(pend, P);   // M9.3: the verify window starts with pend at P: its rows are gathered on a host thread while the MTP draft runs
@@ -181,7 +207,11 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
             m = vr.accepted;
             final_tok = vr.token;
         } else {
-            e.eval_window(win, k + 1, P, am, nullptr);
+            if (m95b_trace()) {
+                e.eval_window_keep(win, k + 1, P, am);
+                for (int j = 0; j < k + 1; ++j) m95b_row(e, j, P + j, k + 1, j, am[j]);
+            } else
+                e.eval_window(win, k + 1, P, am, nullptr);
             while (m < k && am[m] == drafts[m]) ++m;
             final_tok = am[m];
         }
@@ -203,20 +233,24 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         ds.first += t1 - t0; ++ds.second;
         auto& vs = st.verify_by_n[k + 1];
         vs.first += t2 - t1; ++vs.second;
-        ctl.update(k, m, t1 - t0, t2 - t1);
-        // commit: d_1..d_m, then the final token (greedy: the bonus argmax am[m]; sampled: residual draw or bonus draw)
-        for (int j = 0; j <= m; ++j) {
-            const std::int32_t x = j < m ? drafts[j] : final_tok;
-            const bool was_eog = is_eog(x);
-            if (!was_eog) ++st.committed;
-            if (emit(x)) return finish();
+        {
+            static const bool r_trace = [] { const char* tv = std::getenv("MAAVO_M95B_ROUNDS"); return tv && *tv == '1'; }();
+            if (r_trace) std::fprintf(stderr, "M95R P=%d k=%d m=%d nc=%d draft_ms=%.4f verify_ms=%.4f\n", P, k, m, nc, t1 - t0, t2 - t1);   // M9.5b: per-round cost data for the static cost table
         }
+        ctl.update(k, m, t1 - t0, t2 - t1);
         // next MTP call: positions P + 1 .. P + m + 1 with the true hidden states of window slots 0..m (position P was done with h_{P-1} by the previous call)
         cpos0 = P + 1;
         nc = m + 1;
         for (int j = 0; j < m; ++j) { ctoks[j] = drafts[j]; hsel[j] = j; }
         ctoks[m] = final_tok;
         hsel[m] = m;
+        // commit: d_1..d_m, then the final token (greedy: the bonus argmax am[m]; sampled: residual draw or bonus draw)
+        for (int j = 0; j <= m; ++j) {
+            const std::int32_t x = j < m ? drafts[j] : final_tok;
+            const bool was_eog = is_eog(x);
+            if (!was_eog) ++st.committed;
+            if (emit(x)) { settle(P + j + 1); return finish(); }
+        }
         pend = final_tok;
     }
 }

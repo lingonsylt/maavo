@@ -342,6 +342,8 @@ public:
     // engram rows on a host thread now, while the caller runs other GPU work (the MTP draft); the next eval_window / eval_window_keep uses them when its first token and position match
     // and gathers them itself otherwise. A no-op unless EngineOptions::engram_prestage. Output is identical either way.
     void prestage_window(std::int32_t token, int pos);
+    // M9.5b debug: top-2 logits (ids, values) and the FNV-1a hash of a stored window row (host copy; only used by MAAVO_M95B_TRACE)
+    void debug_row(int row, std::int32_t id[2], float val[2], std::uint64_t* hash);
     std::int32_t sample_row(int row, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index);
     // Like mtp_draft, but the drafts are drawn from the draft distribution q (temperature, filters and penalties of `sp` applied to the reduced head's logits) by the
     // GPU sampler. nd = 1..3, reduced draft head only. hist includes the pending token; draft j sees hist + the drafts before it. The draw of draft j uses RNG index

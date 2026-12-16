@@ -21,6 +21,8 @@ struct SpecConfig {
     int k = 2;                 // fixed draft length 1..3 (window N = k + 1 <= 4); ignored when adaptive
     bool adaptive = false;     // k in 1..kmax from the running acceptance estimate and the measured costs
     int kmax = 3;
+    bool static_cost = false;  // adaptive (M9.5b): the per-round cost terms come from a static table (measured medians, bench/results/m9.5b/d1_cost, d2_k3) instead of the clock,
+                               // so k is a function of the acceptance history only: the same prompt and sampling seed give the same k sequence and the same output in every run
     double decay = 0.98;       // adaptive: per-round decay of the acceptance counts (window of about 50 rounds)
     int explore_every = 0;     // adaptive: > 0: every n-th round drafts kmax regardless (M5.2 behaviour); 0: exploration only through the optimism bonus
     double mode_w = 16.0;      // adaptive (M5.5): > 0: acceptance of draft position j is estimated per draft length k (the first draft is worse after rounds that drafted
@@ -49,7 +51,13 @@ struct SpecStats {
 // update() feeds back the round (k drafted, m accepted, measured milliseconds). In fixed mode (adaptive = false) choose() returns cfg.k.
 class DraftController {
 public:
-    explicit DraftController(const SpecConfig& c) : cfg_(c) {}
+    explicit DraftController(const SpecConfig& c) : cfg_(c) {
+        if (cfg_.static_cost) {   // M9.5b: median per-round milliseconds measured at 1.8K..53K positions (the slope with depth is within the noise): window N = 2, 3, 4 and MTP draft k = 1, 2, 3
+            tv_[2] = 14.045; tv_[3] = 17.556; tv_[4] = 19.910;
+            td_[1] = 0.900; td_[2] = 1.633; td_[3] = 2.174;
+            for (int i = 1; i <= 3; ++i) td_seen_[i] = tv_seen_[i + 1] = true;
+        }
+    }
     int choose();
     void update(int k, int m, double draft_ms, double verify_ms);
     double acceptance(int j) const { return a(j); }
