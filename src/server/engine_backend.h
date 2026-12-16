@@ -39,6 +39,8 @@ struct EngineBackendOptions {
     int max_sessions = 1;
     std::size_t park_mib = 4096;  // pinned budget of the park pool, allocated in 256 MiB blocks on the first parks (park_prealloc: at startup)
     bool park_prealloc = false;
+    bool park_incremental = true; // keep a parked session's image after its unpark and top it up at the next park (M10.2b); false: every park is a full copy (M10.2)
+    bool evict_lru = false;       // eviction policy: false = predicted next use (session inter-arrival history), true = least recently used (the M10.2 policy)
     int park_ckpts = 3;           // prefix checkpoints a parked session keeps (the highest positions; pageable host RAM, about 63 MiB each)
 };
 
@@ -73,6 +75,7 @@ private:
         engine::Engine::ParkedPtr park;   // null: the live session (its history is the engine's)
         int anchor = 0;                   // prompt length of its last request: a prompt that keeps this whole prefix continues the session
         std::uint64_t last_used = 0;
+        double last_t = -1, gap = 0; int gaps = 0;   // arrival time (ms) of its last request and the moving average of its inter-arrival gaps (eviction prediction)
         int requests = 0;
     };
     bool sessions_on() const { return opt_.max_sessions > 1 && park_ok_; }
@@ -80,7 +83,11 @@ private:
     void route(const std::vector<std::int32_t>& prompt, const std::string& hint, GenResult& r);
     // parks the live session (detach) to make room for another; evicts LRU parked sessions when the pool is full; drops it (logged) when it cannot be parked.
     void park_active(GenResult& r, bool keep_live, const std::string& protect);
-    bool evict_lru(GenResult& r, const char* why, const std::string& protect);   // false: nothing parked to evict
+    bool evict_lru(GenResult& r, const char* why, const std::string& protect);   // false: nothing parked to evict (the policy is opt_.evict_lru)
+    // the session whose next request is expected furthest away (or, with opt_.evict_lru, the least recently used); "" when none qualifies. The live session is a candidate only with include_active.
+    void evict_session(GenResult& r, const char* why, const std::string& id);
+    std::string pick_victim(const std::string& protect, bool include_active) const;
+    double global_gap_ = 0; int global_gaps_ = 0;
     std::map<std::string, Session> sessions_;
     std::string active_;              // id of the live session, "": none
     std::uint64_t use_clock_ = 0;

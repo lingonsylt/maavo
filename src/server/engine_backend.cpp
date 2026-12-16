@@ -43,23 +43,57 @@ int lcp_of(const std::vector<std::int32_t>& a, const std::vector<std::int32_t>& 
 double mib(std::size_t b) { return static_cast<double>(b) / 1048576.0; }
 }   // namespace
 
+std::string EngineBackend::pick_victim(const std::string& protect, bool include_active) const {
+    const double now = now_ms();
+    auto size_of = [&](const Session& s) -> std::size_t { return s.park ? engine::Engine::parked_pinned_bytes(*s.park) : 0; };
+    std::string best;
+    if (opt_.evict_lru) {
+        for (const auto& [id, s] : sessions_)
+            if (id != protect && (id != active_ || include_active) && (best.empty() || s.last_used < sessions_.at(best).last_used)) best = id;
+        return best;
+    }
+    // Predicted next use: last arrival + the session's own mean inter-arrival gap (the mean over all sessions when it has none yet). The session expected furthest away goes first; under
+    // round robin that is the one that just ran, which LRU would keep and then evict the next agent in turn. With no estimate at all, the largest image goes first.
+    double best_t = 0;
+    bool best_known = false;
+    for (const auto& [id, s] : sessions_) {
+        if (id == protect || (id == active_ && !include_active)) continue;
+        double gap = s.gaps > 0 ? s.gap : (global_gaps_ > 0 ? global_gap_ : -1);
+        const bool known = gap >= 0 && s.last_t >= 0;
+        const double t = known ? s.last_t + gap : 0;
+        bool take;
+        if (best.empty()) take = true;
+        else if (known != best_known) take = !known;                         // an unpredictable session goes before a predictable one
+        else if (known) take = t > best_t || (t == best_t && s.last_used < sessions_.at(best).last_used);
+        else take = size_of(s) > size_of(sessions_.at(best)) || (size_of(s) == size_of(sessions_.at(best)) && s.last_used < sessions_.at(best).last_used);
+        if (take) { best = id; best_t = t; best_known = known; }
+    }
+    (void)now;
+    return best;
+}
+
 bool EngineBackend::evict_lru(GenResult& r, const char* why, const std::string& protect) {
-    auto v = sessions_.end();
-    for (auto it = sessions_.begin(); it != sessions_.end(); ++it)
-        if (it->first != active_ && it->first != protect && (v == sessions_.end() || it->second.last_used < v->second.last_used)) v = it;
-    if (v == sessions_.end()) return false;
+    const std::string vid = pick_victim(protect, false);
+    if (vid.empty()) return false;
+    evict_session(r, why, vid);
+    return true;
+}
+
+void EngineBackend::evict_session(GenResult& r, const char* why, const std::string& vid) {
+    auto v = sessions_.find(vid);
     const std::size_t pinned = v->second.park ? engine::Engine::parked_pinned_bytes(*v->second.park) : 0;
     const int np = v->second.park ? static_cast<int>(engine::Engine::parked_history(*v->second.park).size()) : 0;
     r.tags.emplace_back("evicted", v->first + "(" + why + "," + std::to_string(np) + "tok," + std::to_string(pinned >> 20) + "MiB)");
     sessions_.erase(v);   // its pages go back to the pool, its checkpoints are freed: the next request of that agent prefills from scratch
-    return true;
 }
 
 void EngineBackend::park_active(GenResult& r, bool keep_live, const std::string& protect) {
     if (active_.empty()) return;
     auto it = sessions_.find(active_);
     if (it == sessions_.end()) { active_.clear(); return; }
-    const std::size_t need = e_.park_need();
+    // the live session may still hold the image it was unparked from: an incremental park (M10.2b) tops it up with the rows written since
+    engine::Engine::ParkedPtr prev = std::move(it->second.park);
+    const std::size_t need = e_.park_need(prev.get());
     if (need == 0) {   // nothing evaluated (a reset after an error, or a cancelled first prefill): nothing to keep
         r.tags.emplace_back("dropped", active_ + "(empty)");
         sessions_.erase(it);
@@ -67,14 +101,28 @@ void EngineBackend::park_active(GenResult& r, bool keep_live, const std::string&
         if (!keep_live) e_.reset();
         return;
     }
+    // a full park gives the old image back first, so its pages count as free
+    const std::size_t returned = (prev && !e_.park_is_incremental(prev.get())) ? engine::Engine::parked_pinned_bytes(*prev) : 0;
+    it->second.park = prev;   // while sessions are compared and evicted the image stays attached to its session
     for (;;) {
         const engine::Engine::ParkPoolInfo pi = e_.park_pool_info();
-        if (pi.budget - pi.used >= need) break;
-        if (!evict_lru(r, "pool", protect)) break;
+        if (pi.budget - pi.used + returned >= need) break;
+        // the live session is itself a candidate when it is going away (not a fork): if it is the one expected furthest away, it is dropped instead of a session that runs sooner
+        const std::string vid = pick_victim(protect, !keep_live);
+        if (vid.empty()) break;
+        if (vid == active_) {
+            r.tags.emplace_back("dropped", active_ + "(policy)");
+            sessions_.erase(it);
+            active_.clear();
+            if (!keep_live) e_.reset();
+            return;
+        }
+        evict_session(r, "pool", vid);
     }
+    it->second.park.reset();
     engine::Engine::ParkIo io;
     std::string err;
-    engine::Engine::ParkedPtr p = e_.park(keep_live, opt_.park_ckpts, io, err);
+    engine::Engine::ParkedPtr p = e_.park(keep_live, opt_.park_ckpts, io, err, std::move(prev));
     if (!p) {
         r.tags.emplace_back("park_error", "\"" + err + "\"");
         r.tags.emplace_back("dropped", active_ + "(park failed)");
@@ -91,23 +139,24 @@ void EngineBackend::park_active(GenResult& r, bool keep_live, const std::string&
     r.timing.emplace_back("park_mib", mib(io.bytes));
     r.timing.emplace_back("park_tok", io.n_past);
     r.timing.emplace_back("park_ckpts", io.n_ckpt);
+    r.timing.emplace_back("park_incr", io.incremental ? 1 : 0);
     active_.clear();
 }
 
 void EngineBackend::route(const std::vector<std::int32_t>& prompt, const std::string& hint, GenResult& r) {
     const double t0 = now_ms();
     const std::vector<std::int32_t> live = active_.empty() ? std::vector<std::int32_t>() : e_.sequence();
-    auto hist = [&](const Session& s) -> const std::vector<std::int32_t>& { return s.park ? engine::Engine::parked_history(*s.park) : live; };
+    auto hist = [&](const std::string& id, const Session& s) -> const std::vector<std::int32_t>& { return (id != active_ && s.park) ? engine::Engine::parked_history(*s.park) : live; };
     std::string target, how;
     int target_lcp = 0;
     if (!hint.empty()) {
-        if (sessions_.count(hint)) { target = hint; how = "header"; target_lcp = lcp_of(prompt, hist(sessions_[hint])); }
+        if (sessions_.count(hint)) { target = hint; how = "header"; target_lcp = lcp_of(prompt, hist(hint, sessions_[hint])); }
     } else {
         // a prompt that keeps the whole prompt of a session's last request continues that session (the normal agent turn); the longest such match wins, ties go to the most recent
         int best = -1;
         std::uint64_t best_used = 0;
         for (auto& [id, s] : sessions_) {
-            const std::vector<std::int32_t>& h = hist(s);
+            const std::vector<std::int32_t>& h = hist(id, s);
             if (h.empty() || s.anchor <= 0) continue;
             const int L = lcp_of(prompt, h);
             if (L < s.anchor) continue;
@@ -124,7 +173,7 @@ void EngineBackend::route(const std::vector<std::int32_t>& prompt, const std::st
             park_active(r, false, target);
             engine::Engine::ParkIo io;
             std::string err;
-            if (!e_.unpark(*S.park, false, io, err)) {   // the engine is reset; the session continues from scratch
+            if (!e_.unpark(*S.park, false, io, err, opt_.park_incremental)) {   // the engine is reset; the session continues from scratch; the image stays linked for an incremental park
                 r.tags.emplace_back("unpark_error", "\"" + err + "\"");
                 route = "unpark-failed";
             } else {
@@ -135,7 +184,7 @@ void EngineBackend::route(const std::vector<std::int32_t>& prompt, const std::st
                 r.timing.emplace_back("unpark_mib", mib(io.bytes));
                 r.timing.emplace_back("unpark_tok", io.n_past);
             }
-            S.park.reset();   // its pages go back to the pool (the checkpoints moved into the engine)
+            if (route != "unpark" || !opt_.park_incremental) S.park.reset();   // a failed unpark leaves nothing to link to; otherwise the image stays (its checkpoints moved into the engine)
             active_ = target;
         }
     } else {
@@ -144,7 +193,7 @@ void EngineBackend::route(const std::vector<std::int32_t>& prompt, const std::st
         std::string src;
         int best_k = 0;
         for (auto& [id, s] : sessions_) {
-            const int k = s.park ? e_.park_probe(*s.park, prompt.data(), static_cast<int>(prompt.size())) : e_.prefix_probe(prompt.data(), static_cast<int>(prompt.size()));
+            const int k = (id != active_ && s.park) ? e_.park_probe(*s.park, prompt.data(), static_cast<int>(prompt.size())) : e_.prefix_probe(prompt.data(), static_cast<int>(prompt.size()));
             if (k > best_k) { best_k = k; src = id; }
         }
         const std::string id = hint.empty() ? "s" + std::to_string(next_id_++) : hint;
@@ -182,6 +231,14 @@ void EngineBackend::route(const std::vector<std::int32_t>& prompt, const std::st
     }
     Session& S = sessions_[active_];
     S.last_used = ++use_clock_;
+    if (S.last_t >= 0) {   // inter-arrival history for the eviction prediction (moving average, weight 1/2 on the newest gap)
+        const double gap = t0 - S.last_t;
+        S.gap = S.gaps > 0 ? 0.5 * S.gap + 0.5 * gap : gap;
+        ++S.gaps;
+        global_gap_ = global_gaps_ > 0 ? 0.75 * global_gap_ + 0.25 * gap : gap;
+        ++global_gaps_;
+    }
+    S.last_t = t0;
     ++S.requests;
     const engine::Engine::ParkPoolInfo pi = e_.park_pool_info();
     r.tags.emplace_back("session", active_);

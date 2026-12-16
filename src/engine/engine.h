@@ -77,6 +77,9 @@ struct EngineOptions {
     // Default normal (M9.3): with MADV_RANDOM the kernel's multi-gen LRU ignores the accessed bits of the mapping, so the engram pages are evicted first and a second agent session
     // re-read most of its rows (agent replay, bench/results/m9.3/ab1).
     int engram_advice = 1;
+    // Open drops the page cache of the model files before it pins the expert store (M7.5). M10.2b: false keeps the shard with the engram table (a restarted server starts with a
+    // partly warm table). Default true (M7.5): the kernel reclaimed 5-6 of the 6.4 GB anyway while the store was pinned, open took 0.6-1.0 s longer, and no prefill gain was measured.
+    bool evict_engram_cache = true;
     // Decode: gather the embedding and engram rows of the first token of the next window on a host thread while the GPU runs the MTP draft (Engine::prestage_window). Same bytes either way.
     // Default off: with engram_prefetch on it gave no measurable gain in the agent replay (M9.3 report, ab5).
     bool engram_prestage = false;
@@ -264,13 +267,19 @@ public:
         double alloc_ms = 0;            // of which pinned pool growth (park only)
         double kv_ms = 0;               // of which reset + KV growth before the copies (unpark only)
         int n_past = 0, n_ckpt = 0;
+        bool incremental = false;       // park only: the rows already in the image were kept and only the rows written since (plus the fixed-size state) were copied (M10.2b)
     };
     struct ParkPoolInfo { std::size_t budget = 0, page = 0, allocated = 0, used = 0; int images = 0; double alloc_ms_total = 0; };
     bool park_configure(std::size_t budget_bytes, bool prealloc, std::string& error);
     ParkPoolInfo park_pool_info() const;
-    std::size_t park_need() const;          // pool bytes (whole pages) park() needs for the live sequence now; 0 when there is none
-    ParkedPtr park(bool keep_live, int keep_ckpts, ParkIo& io, std::string& error);
-    bool unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& error);
+    // M10.2b incremental park: unpark(.., link = true) leaves the image in the pool and remembers that the live sequence started from it, and tracks the lowest position written
+    // since. park(.., prev) with that image copies only the KV / indexer rows from there on plus the fixed-size state into it (prev is returned); anything else (another sequence ran,
+    // the engine was reset, too many segments or dead bytes) makes a full park into a new image and frees prev. park_need(prev) is the pool bytes (whole pages) the call takes:
+    // the extra pages of an incremental park, or those of a full image (prev is then given back by park(), count it as free).
+    std::size_t park_need(const ParkedState* prev = nullptr) const;   // 0 when there is nothing to park
+    bool park_is_incremental(const ParkedState* prev) const;
+    ParkedPtr park(bool keep_live, int keep_ckpts, ParkIo& io, std::string& error, ParkedPtr prev = nullptr);
+    bool unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& error, bool link = false);
     // What prefix_restore(tokens, n) would keep on the live state, or on the image after unpark (read only). lcp (optional) receives the common prefix with that history.
     int prefix_probe(const std::int32_t* tokens, int n, int* lcp = nullptr) const;
     int park_probe(const ParkedState& s, const std::int32_t* tokens, int n, int* lcp = nullptr) const;

@@ -186,6 +186,66 @@ MAAVO_TEST(backend_session_park_exact) {
             if (s1[i].name != s2[i].name || s1[i].layer != s2[i].layer || s1[i].data.size() != s2[i].data.size() ||
                 std::memcmp(s1[i].data.data(), s2[i].data.data(), s1[i].data.size() * 4) != 0) { if (diff++ < 5) std::printf("state differs: %s layer %d\n", s1[i].name.c_str(), s1[i].layer); }
         CHECK(diff == 0);
+
+        // (1b) M10.2b incremental park: unpark with link, extend the sequence (and, second round, roll it back to an earlier checkpoint and rewrite the tail), park into the same image
+        // (only the new rows + the fixed state are copied), run another sequence, unpark: the state is byte-identical to the one before the incremental park.
+        auto same_state = [&](const auto& a, const auto& b) {
+            int d = 0;
+            if (a.size() != b.size()) return false;
+            for (std::size_t i = 0; i < a.size(); ++i)
+                if (a[i].name != b[i].name || a[i].layer != b[i].layer || a[i].data.size() != b[i].data.size() ||
+                    std::memcmp(a[i].data.data(), b[i].data.data(), a[i].data.size() * 4) != 0) { if (d++ < 5) std::printf("state differs: %s layer %d\n", a[i].name.c_str(), a[i].layer); }
+            return d == 0;
+        };
+        std::string tx;
+        for (int i = 0; i < 24; ++i) tx += "Follow-up question number " + std::to_string(i) + ": continue the list of rules.\n";
+        const std::vector<std::int32_t> more = toks(tx);
+        std::string ty;
+        for (int i = 0; i < 24; ++i) ty += "A different tail, line " + std::to_string(i * 13) + " of the replacement text.\n";
+        const std::vector<std::int32_t> other = toks(ty);
+        CHECK(more.size() > 250 && other.size() > 250);
+        engine::Engine::ParkIo io2;
+        auto im = eng->park(false, 8, io2, err);   // no previous image: a full park
+        CHECK(im != nullptr && !io2.incremental);
+        const double full_mib = io2.bytes / 1048576.0, full_ms = io2.ms;
+        for (int round = 0; round < 2; ++round) {
+            CHECK(eng->prefill(pb.data(), static_cast<int>(pb.size()), &am) == static_cast<int>(pb.size()));
+            CHECK(eng->unpark(*im, false, io2, err, true));
+            CHECK(eng->park_is_incremental(im.get()));
+            std::vector<std::int32_t> seq = eng->sequence();
+            int kept = static_cast<int>(seq.size());
+            // round 0 appends to the sequence, round 1 rewrites its last 200 tokens; both go through prefix_restore (after a decode the MTP cache lags n_past, so a plain prefill is refused)
+            if (round == 1) { seq.resize(seq.size() - 200); seq.insert(seq.end(), other.begin(), other.end()); }
+            else seq.insert(seq.end(), more.begin(), more.end());
+            kept = eng->prefix_restore(seq.data(), static_cast<int>(seq.size()));
+            CHECK(kept > 0 && kept < static_cast<int>(seq.size()));
+            CHECK(eng->park_is_incremental(im.get()));   // the link survives a restore that keeps a prefix
+            CHECK(eng->prefill(seq.data() + kept, static_cast<int>(seq.size()) - kept, &am) == static_cast<int>(seq.size()) - kept);
+            const auto sa = eng->state_snapshot();
+            const auto ha = eng->sequence();
+            const int mtpa = eng->mtp_past();
+            const auto ca = eng->prefix_info().positions;
+            auto im_before = im.get();
+            engine::Engine::ParkedPtr im3 = eng->park(false, 8, io2, err, im);
+            im.reset();
+            CHECK(im3 != nullptr && im3.get() == im_before && io2.incremental);
+            std::printf("incremental park (%s): %d tokens, copied %.1f MiB (full park %.1f MiB, %.2f ms), %.2f ms (copy %.2f)\n", round ? "rewritten tail" : "appended", io2.n_past,
+                        io2.bytes / 1048576.0, full_mib, full_ms, io2.ms, io2.copy_ms);
+            CHECK(io2.bytes < std::size_t(full_mib * 1048576.0));   // less than the full image of the shorter sequence
+            im = im3;
+            CHECK(eng->prefill(pb.data(), static_cast<int>(pb.size()), &am) == static_cast<int>(pb.size()));
+            CHECK(eng->unpark(*im, false, io2, err, false));   // not linked: the next round's full-park check below starts from this image anyway
+            CHECK(eng->sequence() == ha);
+            CHECK(eng->mtp_past() == mtpa);
+            CHECK(eng->prefix_info().positions == ca);
+            const auto sb = eng->state_snapshot();
+            CHECK(same_state(sa, sb));
+            // back to a parked image of this state for the next round: park (full: the engine is not linked), keeping nothing else
+            im = eng->park(false, 8, io2, err);
+            CHECK(im != nullptr && !io2.incremental);
+        }
+        im.reset();
+        CHECK(eng->park_pool_info().images == 0);
     }
 
     // (2) backend level

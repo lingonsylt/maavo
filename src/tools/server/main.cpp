@@ -57,7 +57,7 @@ struct Args {
     int prefix_interval = 2048;
     int sessions = 1;              // M10.2: max sessions (1 = off); park pool budget and checkpoints per parked session
     int park_mib = 4096, park_ckpts = 3;
-    bool park_prealloc = false;
+    bool park_prealloc = false, evict_lru = false, park_full = false;
     bool coop = false;
     int wgs = 0;
     int kv_int8 = -1;   // M7.2: 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
@@ -66,6 +66,7 @@ struct Args {
     double cache_halflife = 125.0;
     // M9.3
     std::string engram_advice = "normal";   // random | normal | keep
+    bool evict_engram_cache = true;
     bool engram_prestage = false, engram_prefetch = true;
     std::string engram_read = "map";        // map | pread
     std::string hip_sched = "default";      // default | spin | yield | blocking | auto
@@ -96,8 +97,11 @@ void usage() {
         "  --prefix-cache-mib N  host RAM for the checkpoints (default 1536; one is about 66 MiB); --prefix-interval N positions between grid checkpoints (default 2048)\n"
         "  --sessions N      M10.2: up to N conversation histories (default 1 = off; needs --prefix-reuse). The live one runs in the engine, the others are parked in pinned host RAM;\n"
         "                    requests are routed by longest prefix match or the X-Maavo-Session header\n"
+        "  --park-full       every park copies the whole image (the M10.2 behaviour); default: incremental park of a session that was parked before\n"
+        "  --evict-policy P  session eviction when the park pool or the session count is full: predict (default; next use from the request gaps) or lru\n"
         "  --park-mib N      pinned budget of the park pool (default 4096; allocated in 256 MiB blocks when first needed, --park-prealloc: at startup)\n"
         "  --park-ckpts N    prefix checkpoints a parked session keeps (default 3, about 63 MiB each, pageable)\n"
+        "  --keep-engram-cache    M10.2b: do not drop the page cache of the engram shard at open (default drops it, as M7.5; no measured prefill gain)\n"
         "  --engram-advice random|normal|keep   read advice for the 11.5 GB engram table mapping (default normal; random makes the kernel evict its pages first)\n"
         "  --engram-prestage     decode: gather the next window's first-token rows on a host thread during the MTP draft (M9.3; default off, no measured gain)\n"
         "  --engram-read pread|map  host reads of engram rows: copies from the model file mapping (default) or positional reads without read-ahead (M9.3: the kernel evicts pread pages first)\n"
@@ -142,6 +146,8 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--park-mib") { if (!next_int(a.park_mib) || a.park_mib < 256) return false; }
         else if (s == "--park-ckpts") { if (!next_int(a.park_ckpts) || a.park_ckpts < 0) return false; }
         else if (s == "--park-prealloc") a.park_prealloc = true;
+        else if (s == "--park-full") a.park_full = true;
+        else if (s == "--evict-policy") { std::string v; if (!next(v) || (v != "lru" && v != "predict")) return false; a.evict_lru = v == "lru"; }
         else if (s == "--coop") a.coop = true;
         else if (s == "--wgs") { if (!next_int(a.wgs)) return false; }
         else if (s == "--kv-int8") { if (!next_int(a.kv_int8)) return false; }
@@ -152,6 +158,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--engram-advice") { if (!next(a.engram_advice) || (a.engram_advice != "random" && a.engram_advice != "normal" && a.engram_advice != "keep")) return false; }
         else if (s == "--no-engram-prestage") a.engram_prestage = false;
         else if (s == "--engram-prestage") a.engram_prestage = true;
+        else if (s == "--keep-engram-cache") a.evict_engram_cache = false;
         else if (s == "--no-engram-prefetch") a.engram_prefetch = false;
         else if (s == "--engram-read") { if (!next(a.engram_read) || (a.engram_read != "pread" && a.engram_read != "map")) return false; }
         else if (s == "--hip-sched") {
@@ -249,6 +256,7 @@ int main(int argc, char** argv) {
         eo.engram_advice = a.engram_advice == "random" ? 2 : a.engram_advice == "normal" ? 1 : 0;
         eo.engram_prestage = a.engram_prestage;
         eo.engram_prefetch = a.engram_prefetch;
+        eo.evict_engram_cache = a.evict_engram_cache;
         eo.engram_read = a.engram_read == "pread" ? 1 : 0;
         eo.hip_sched = a.hip_sched == "spin" ? 1 : a.hip_sched == "yield" ? 2 : a.hip_sched == "blocking" ? 3 : a.hip_sched == "auto" ? 4 : 0;
         eng = engine::Engine::open(*file, eo, err);
@@ -263,6 +271,8 @@ int main(int argc, char** argv) {
         bo.park_mib = static_cast<std::size_t>(a.park_mib);
         bo.park_ckpts = a.park_ckpts;
         bo.park_prealloc = a.park_prealloc;
+        bo.evict_lru = a.evict_lru;
+        bo.park_incremental = !a.park_full;
         bo.batched_prefill = a.prefill == "batched";
         if (!a.model_id.empty()) bo.model_name = a.model_id;
         backend = server::EngineBackend::create(*eng, *tokenizer, bo, err);

@@ -1,6 +1,7 @@
 #include "engine/engine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <cmath>
@@ -114,7 +115,7 @@ struct ParkPool {
     ~ParkPool() { for (std::uint8_t* b : blocks) (void)hipHostFree(b); }
     std::size_t can_take() const { return free_pages.size() * kPage + (budget > allocated ? (budget - allocated) / kBlock * kBlock : 0); }
     // pages for `bytes`; grows the pool by whole blocks. Throws with the reason.
-    std::vector<std::uint8_t*> take(std::size_t bytes, double& alloc_ms) {
+    std::vector<std::uint8_t*> take(std::size_t bytes, double& alloc_ms, bool new_image = true) {
         const std::size_t np = (bytes + kPage - 1) / kPage;
         const auto t0 = std::chrono::steady_clock::now();
         while (free_pages.size() < np) {
@@ -134,7 +135,7 @@ struct ParkPool {
         std::vector<std::uint8_t*> out(free_pages.end() - static_cast<std::ptrdiff_t>(np), free_pages.end());
         free_pages.resize(free_pages.size() - np);
         used += np * kPage;
-        ++images;
+        if (new_image) ++images;   // false: more pages for an image that already exists (incremental park)
         return out;
     }
     void give(std::vector<std::uint8_t*>& pages) {
@@ -761,6 +762,7 @@ struct Engine::Impl {
         MAAVO_HIP(hipMemsetAsync(state.data(), 0, state.size(), stream));
         MAAVO_HIP(hipStreamSynchronize(stream));
         history.clear();
+        link_uid = 0;
         n_past = 0;
         win_start = 0;
         win_n = 0;
@@ -800,8 +802,8 @@ struct Engine::Impl {
         if (*best) { *how = "checkpoint"; return (*best)->pos; }
         return 0;
     }
-    // M10.2: the device ranges of a park image, in image order
-    void park_regions(int np, int mtp_n, std::vector<std::pair<std::uint8_t*, std::size_t>>& out) {
+    // M10.2: the fixed-size part of a park image (recurrent state of the last position, PLE history, MTP hidden state): device ranges in image order, at the start of the image
+    void park_fixed(int np, std::vector<std::pair<std::uint8_t*, std::size_t>>& out) {
         out.clear();
         const std::size_t sl = slot_of(np - 1);
         for (int il = 0; il < static_cast<int>(layers.size()); ++il) {
@@ -812,30 +814,44 @@ struct Engine::Impl {
         }
         out.emplace_back(reinterpret_cast<std::uint8_t*>(ple_hist + sl * std::size_t(9) * HD), std::size_t(9) * HD * 4);
         if (mtp.on) out.emplace_back(reinterpret_cast<std::uint8_t*>(mtp.hprev), std::size_t(HD) * 4);
-        for (std::size_t qi = 0; qi < kv_layer.size(); ++qi)
-            for (int b = 0; b < 6; ++b) {
-                gpu::VmmRegion& r = kvr[qi * 6 + b];
-                if (!r.reserved()) continue;
-                out.emplace_back(static_cast<std::uint8_t*>(r.base()), kv_buf_bytes(b, std::size_t(kv_layer[qi] == static_cast<int>(cfg.n_layer) ? mtp_n : np)));
-            }
     }
-    // copies the ranges to (to_host) or from the pages, packed back to back across page boundaries; async on the stream, then one sync
-    void park_copy(const std::vector<std::uint8_t*>& pages, const std::vector<std::pair<std::uint8_t*, std::size_t>>& regs, bool to_host) {
-        std::size_t pg = 0, off = 0;
-        for (const auto& rg : regs) {
-            std::size_t o = 0;
-            while (o < rg.second) {
-                if (pg >= pages.size()) throw std::logic_error("park_copy: image larger than its pages");
-                const std::size_t n = std::min(rg.second - o, ParkPool::kPage - off);
-                std::uint8_t* h = pages[pg] + off;
-                if (to_host) MAAVO_HIP(hipMemcpyAsync(h, rg.first + o, n, hipMemcpyDeviceToHost, stream));
-                else MAAVO_HIP(hipMemcpyAsync(rg.first + o, h, n, hipMemcpyHostToDevice, stream));
-                o += n;
-                off += n;
-                if (off == ParkPool::kPage) { ++pg; off = 0; }
-            }
+    // M10.2b: lowest position written since the live sequence was unpark-linked to an image (rows below it are the image's rows); lw_np for the main layers, lw_mtp for the MTP block
+    std::uint64_t link_uid = 0;
+    int lw_np = 0, lw_mtp = 0;
+    // What a park of the live sequence does with a previous image: per region the bytes that stay (keep), the bytes of the sequence now, and the stream size afterwards.
+    struct ParkPlan {
+        bool incr = false;
+        std::size_t fixed = 0, total = 0;             // total: bytes of the full image
+        std::vector<std::size_t> keep, now;
+        std::size_t delta = 0;                        // bytes an incremental park copies (without the fixed part)
+        std::size_t tail = 0;                         // stream end after the park
+        std::size_t extra_pages = 0;                  // pages to add to prev (incremental) or the pages of the full image (otherwise)
+    };
+    ParkPlan park_plan(const Engine::ParkedState* prev) const;
+    void note_write(int from) { if (link_uid) { lw_np = std::min(lw_np, from); lw_mtp = std::min(lw_mtp, from); } }
+    // KV region index r = qi * 6 + b; its device bytes for a sequence of np positions (mtp_n for the MTP layer); 0 when the region does not exist
+    std::size_t park_kv_bytes(std::size_t r, int np, int mtp_n) const {
+        const std::size_t qi = r / 6;
+        const int b = static_cast<int>(r % 6);
+        if (!kvr[r].reserved()) return 0;
+        return kv_buf_bytes(b, std::size_t(kv_layer[qi] == static_cast<int>(cfg.n_layer) ? mtp_n : np));
+    }
+    // bytes of region r that stay valid when the rows from position L on may have changed (the pooled keys: the row of a partly filled group of 4 is not)
+    std::size_t park_kv_valid(std::size_t r, int L) const {
+        const int b = static_cast<int>(r % 6);
+        return b == 5 ? std::size_t(L / 4) * 128 * 2 : kv_buf_bytes(b, std::size_t(L));
+    }
+    // copies one host span of the image (byte offset `off` across the pages) from / to a device range, async on the stream (the caller syncs)
+    void park_span(const std::vector<std::uint8_t*>& pages, std::size_t off, std::uint8_t* dev, std::size_t len, bool to_host) {
+        std::size_t o = 0;
+        while (o < len) {
+            const std::size_t pg = (off + o) / ParkPool::kPage, in = (off + o) % ParkPool::kPage;
+            if (pg >= pages.size()) throw std::logic_error("park_span: image larger than its pages");
+            const std::size_t n = std::min(len - o, ParkPool::kPage - in);
+            if (to_host) MAAVO_HIP(hipMemcpyAsync(pages[pg] + in, dev + o, n, hipMemcpyDeviceToHost, stream));
+            else MAAVO_HIP(hipMemcpyAsync(dev + o, pages[pg] + in, n, hipMemcpyHostToDevice, stream));
+            o += n;
         }
-        MAAVO_HIP(hipStreamSynchronize(stream));
     }
     Ckpt ckpt_dup(const Ckpt& c) {
         Ckpt d;
@@ -1293,7 +1309,9 @@ void Engine::Impl::allocate(std::string&) {
     // Whatever touched the model before (a reference run, an earlier engine, an earlier process) leaves page-table entries and clean page cache that make the reclaim for the allocation below slow
     // (pinning took 28 to 37 s instead of 9 to 15 s); the pinned copy replaces the page cache copy anyway, so both go.
     if (!reuse && (mode == ExpertMode::Cache || mode == ExpertMode::HostPinned)) {
-        file->evict_cache();
+        // M10.2b: the shard that holds the engram table (11.5 GB, not part of the pinned store) keeps its page cache, so a restarted server does not begin with a cold table
+        // (M9.3: 578K major faults in the first session). EngineOptions::evict_engram_cache (default true) keeps the M7.5 behaviour.
+        if (opt.evict_engram_cache || !engram) file->evict_cache(); else file->evict_cache_except(engram->shard);
         if (mtp_gguf) mtp_gguf->evict_cache();
     }
     auto store_bytes = [&](int il) { return mode == ExpertMode::Cache ? 256 * store_geom(il).g.stride : expert_src[il].g->n_bytes + expert_src[il].u->n_bytes + expert_src[il].d->n_bytes; };
@@ -1687,6 +1705,7 @@ void Engine::eval(std::int32_t token, int pos, float* host_logits, std::int32_t*
     }
     I.tap("inp_hc", -1, I.H, HD);
     for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) I.layer(il, pos);
+    I.note_write(pos);
     I.n_past = pos + 1;
 
     if (host_logits || argmax) {
@@ -1919,6 +1938,7 @@ void Engine::Impl::eval_persistent(std::int32_t token, int pos, float* host_logi
         MAAVO_HIP(hipMemset(pg.ctl, 0, sizeof(Ctl) - 0));
         throw std::runtime_error("persistent kernel: grid barrier timed out (abort flag set); the grid was not co-resident or a workgroup hung");
     }
+    note_write(pos);
     n_past = pos + 1;
     st.launches_last_eval = 1;
     st.barriers_last_eval = h_ctl->barriers;
@@ -2671,6 +2691,7 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     kvg_poll("eval_window");
     if (tk.want_head && argmax)
         for (int i = 0; i < n; ++i) argmax[i] = h_tok_out[i];
+    note_write(start_pos);
     n_past = start_pos + n;
     win_start = start_pos;
     win_n = n;
@@ -2802,6 +2823,7 @@ void Engine::rollback(int to_pos) {
     // The state after position p lives in ring slot p mod kRing and the window just evaluated overwrote only the slots of its own
     // positions, so every position in [win_start - 1, n_past - 1] still has an intact snapshot; KV entries >= to_pos are rewritten by the
     // next evaluation (and are never read before: attention is bounded by the position).
+    I.note_write(to_pos);
     I.n_past = to_pos;
     I.history.resize(to_pos);
     I.win_n = to_pos - I.win_start;
@@ -2927,6 +2949,7 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     if (n > 0) { try { I.kv_ensure(I.n_past + n); } catch (const std::runtime_error& e) { throw std::runtime_error("prefill: " + std::string(e.what())); } }
     I.pf->bind_cache(I.cache.get());
     I.pf_end = I.n_past + n;
+    I.note_write(I.n_past);
     if (n > 0) I.kv_check(I.n_past, n, "prefill");
     I.pf->run(tokens, n, I.n_past, I.history, argmax_last, want ? &w : nullptr, ps);
     I.kvg_poll("prefill");
@@ -2997,6 +3020,7 @@ int Engine::prefix_restore(const std::int32_t* tokens, int n) {
     if (kept == 0) {
         I.reset_state();
     } else {
+        I.note_write(kept);
         I.n_past = kept;
         I.history.resize(static_cast<std::size_t>(kept));
         if (I.mtp.on) I.mtp.n = kept;
@@ -3223,15 +3247,28 @@ bool Engine::load_state(const std::string& path, std::vector<std::int32_t>& note
 
 // ---- sessions: park / unpark (M10.2) ---------------------------------------------------------------------------------------------------------------------
 struct Engine::ParkedState {
+    // image stream (bytes across `pages`): [fixed part, rewritten at every park][segments of KV rows, appended as parks add rows]. A segment is rows [dev_off, dev_off + len) of KV region reg,
+    // stored at host_off; the live segments of a region are contiguous from 0 and cover its n_past (mtp_n) rows.
+    struct Seg { std::size_t dev_off, len, host_off; };
     std::shared_ptr<ParkPool> pool;
     std::vector<std::uint8_t*> pages;
-    std::size_t bytes = 0;
+    std::size_t bytes = 0;              // bytes of the live image: fixed part + segments (what an unpark copies)
+    std::size_t fixed = 0;              // bytes of the fixed part
+    std::size_t tail = 0;               // end of the stream
+    std::size_t dead = 0;               // stream bytes of segments that were cut off
+    std::vector<std::vector<Seg>> segs; // per KV region (qi * 6 + b)
+    std::uint64_t uid = 0;
     std::vector<std::int32_t> history;
     int n_past = 0, mtp_n = 0;
     std::vector<Impl::Ckpt> ckpts;   // sorted by pos
     const void* owner = nullptr;     // the Impl that parked it
     ~ParkedState() { if (pool && !pages.empty()) pool->give(pages); }
 };
+
+namespace {
+std::atomic<std::uint64_t> g_park_uid{1};
+constexpr int kParkMaxSegs = 8;   // a region with more segments than this is rebuilt by a full park (unpark issues one copy per segment)
+}
 
 const std::vector<std::int32_t>& Engine::parked_history(const ParkedState& s) { return s.history; }
 std::size_t Engine::parked_pinned_bytes(const ParkedState& s) { return s.pages.size() * ParkPool::kPage; }
@@ -3272,17 +3309,64 @@ Engine::ParkPoolInfo Engine::park_pool_info() const {
     return r;
 }
 
-std::size_t Engine::park_need() const {
-    Impl& I = *impl_;
-    if (I.n_past < 1 || static_cast<int>(I.history.size()) != I.n_past) return 0;
-    std::vector<std::pair<std::uint8_t*, std::size_t>> regs;
-    I.park_regions(I.n_past, I.mtp.on ? I.mtp.n : 0, regs);
-    std::size_t b = 0;
-    for (const auto& r : regs) b += r.second;
-    return (b + ParkPool::kPage - 1) / ParkPool::kPage * ParkPool::kPage;
+Engine::Impl::ParkPlan Engine::Impl::park_plan(const Engine::ParkedState* prev) const {
+    Impl& I = const_cast<Impl&>(*this);
+    const void* self = this;
+    ParkPlan P;
+    std::vector<std::pair<std::uint8_t*, std::size_t>> fx;
+    I.park_fixed(I.n_past, fx);
+    for (const auto& r : fx) P.fixed += r.second;
+    const int mtp_n = I.mtp.on ? I.mtp.n : 0;
+    const std::size_t nr = I.kv_layer.size() * 6;
+    P.now.assign(nr, 0);
+    P.keep.assign(nr, 0);
+    for (std::size_t r = 0; r < nr; ++r) { P.now[r] = I.park_kv_bytes(r, I.n_past, mtp_n); P.total += P.now[r]; }
+    P.total += P.fixed;
+    P.tail = P.total;
+    P.extra_pages = (P.total + ParkPool::kPage - 1) / ParkPool::kPage;
+    if (prev && prev->owner == self && I.link_uid != 0 && prev->uid == I.link_uid && prev->segs.size() == nr && prev->fixed == P.fixed) {
+        std::size_t dead = prev->dead, delta = 0;
+        bool ok = true;
+        for (std::size_t r = 0; r < nr && ok; ++r) {
+            std::size_t have = 0;
+            for (const auto& g : prev->segs[r]) have += g.len;
+            const bool mtp_r = I.kv_layer[r / 6] == static_cast<int>(I.cfg.n_layer);
+            const int img_n = mtp_r ? prev->mtp_n : prev->n_past;
+            const int L = std::min({mtp_r ? I.lw_mtp : I.lw_np, img_n, mtp_r ? mtp_n : I.n_past});
+            std::size_t v = std::min({I.park_kv_valid(r, L), have, P.now[r]});
+            if (have != I.park_kv_bytes(r, prev->n_past, prev->mtp_n)) ok = false;   // the image does not hold what it says
+            P.keep[r] = v;
+            dead += have - v;
+            delta += P.now[r] - v;
+            std::size_t nseg = 0;   // segments left after the cut, plus the new one
+            for (const auto& g : prev->segs[r]) if (g.dev_off < v) ++nseg;
+            if (nseg + (P.now[r] > v ? 1 : 0) > std::size_t(kParkMaxSegs)) ok = false;
+        }
+        const std::size_t tail = prev->tail + delta;
+        if (ok && dead * 4 <= tail) {
+            P.incr = true;
+            P.delta = delta;
+            P.tail = tail;
+            const std::size_t np = (tail + ParkPool::kPage - 1) / ParkPool::kPage;
+            P.extra_pages = np > prev->pages.size() ? np - prev->pages.size() : 0;
+        }
+    }
+    return P;
 }
 
-Engine::ParkedPtr Engine::park(bool keep_live, int keep_ckpts, ParkIo& io, std::string& error) {
+std::size_t Engine::park_need(const ParkedState* prev) const {
+    Impl& I = *impl_;
+    if (I.n_past < 1 || static_cast<int>(I.history.size()) != I.n_past) return 0;
+    return I.park_plan(prev).extra_pages * ParkPool::kPage;
+}
+
+bool Engine::park_is_incremental(const ParkedState* prev) const {
+    Impl& I = *impl_;
+    if (I.n_past < 1 || static_cast<int>(I.history.size()) != I.n_past) return false;
+    return I.park_plan(prev).incr;
+}
+
+Engine::ParkedPtr Engine::park(bool keep_live, int keep_ckpts, ParkIo& io, std::string& error, ParkedPtr prev) {
     Impl& I = *impl_;
     io = ParkIo{};
     const auto t0 = std::chrono::steady_clock::now();
@@ -3291,29 +3375,74 @@ Engine::ParkedPtr Engine::park(bool keep_live, int keep_ckpts, ParkIo& io, std::
         if (I.n_past < 1 || static_cast<int>(I.history.size()) != I.n_past) throw std::runtime_error("nothing to park (n_past " + std::to_string(I.n_past) + ", history " + std::to_string(I.history.size()) + ")");
         MAAVO_HIP(hipStreamSynchronize(I.stream));
         const int mtp_n = I.mtp.on ? I.mtp.n : 0;
-        std::vector<std::pair<std::uint8_t*, std::size_t>> regs;
-        I.park_regions(I.n_past, mtp_n, regs);
-        std::size_t bytes = 0;
-        for (const auto& r : regs) bytes += r.second;
-        auto st = std::make_shared<ParkedState>();
-        st->pages = I.park_pool->take(bytes, io.alloc_ms);
-        st->pool = I.park_pool;
-        st->bytes = bytes;
+        const Impl::ParkPlan P = I.park_plan(prev.get());
+        std::shared_ptr<ParkedState> st;
+        std::vector<std::pair<std::uint8_t*, std::size_t>> fx;
+        I.park_fixed(I.n_past, fx);
+        const std::size_t nr = I.kv_layer.size() * 6;
         const auto tc = std::chrono::steady_clock::now();
-        I.park_copy(st->pages, regs, true);
+        if (P.incr) {
+            st = prev;
+            // the pages first: a budget failure leaves the image as it was (the caller drops it)
+            if (P.extra_pages) { auto more = I.park_pool->take(P.extra_pages * ParkPool::kPage, io.alloc_ms, false); st->pages.insert(st->pages.end(), more.begin(), more.end()); }
+            std::size_t host = st->tail;
+            for (std::size_t r = 0; r < nr; ++r) {
+                auto& sg = st->segs[r];
+                while (!sg.empty() && sg.back().dev_off >= P.keep[r]) { st->dead += sg.back().len; sg.pop_back(); }
+                if (!sg.empty() && sg.back().dev_off + sg.back().len > P.keep[r]) {
+                    const std::size_t cut = sg.back().dev_off + sg.back().len - P.keep[r];
+                    st->dead += cut;
+                    sg.back().len -= cut;
+                }
+                if (P.now[r] > P.keep[r]) {
+                    const std::size_t len = P.now[r] - P.keep[r];
+                    I.park_span(st->pages, host, static_cast<std::uint8_t*>(I.kvr[r].base()) + P.keep[r], len, true);
+                    sg.push_back({P.keep[r], len, host});
+                    host += len;
+                }
+            }
+            st->tail = host;
+        } else {
+            prev.reset();   // a full park replaces it (its pages go back to the pool first)
+            st = std::make_shared<ParkedState>();
+            st->pages = I.park_pool->take(P.total, io.alloc_ms);
+            st->pool = I.park_pool;
+            st->fixed = P.fixed;
+            st->segs.assign(nr, {});
+            std::size_t host = P.fixed;
+            for (std::size_t r = 0; r < nr; ++r)
+                if (P.now[r]) {
+                    I.park_span(st->pages, host, static_cast<std::uint8_t*>(I.kvr[r].base()), P.now[r], true);
+                    st->segs[r].push_back({0, P.now[r], host});
+                    host += P.now[r];
+                }
+            st->tail = host;
+            st->dead = 0;
+        }
+        {   // the fixed part, in place
+            std::size_t host = 0;
+            for (const auto& rg : fx) { I.park_span(st->pages, host, rg.first, rg.second, true); host += rg.second; }
+        }
+        MAAVO_HIP(hipStreamSynchronize(I.stream));
         io.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
+        io.incremental = P.incr;
+        st->bytes = P.total;
+        st->uid = g_park_uid++;
         st->history = I.history;
         st->n_past = I.n_past;
         st->mtp_n = mtp_n;
         st->owner = &I;
+        st->ckpts.clear();
         const std::size_t keep = static_cast<std::size_t>(std::max(0, keep_ckpts));
         const std::size_t first = I.ckpts.size() > keep ? I.ckpts.size() - keep : 0;   // the highest positions
         for (std::size_t k = first; k < I.ckpts.size(); ++k) st->ckpts.push_back(keep_live ? I.ckpt_dup(I.ckpts[k]) : std::move(I.ckpts[k]));
         if (!keep_live) {
             I.ckpts.resize(first);
-            I.reset_state();
+            I.reset_state();   // also unlinks
+        } else {
+            I.link_uid = 0;    // the engine goes on as another session than the one the image belongs to
         }
-        io.bytes = bytes;
+        io.bytes = P.incr ? P.delta + P.fixed : P.total;
         io.pinned_bytes = st->pages.size() * ParkPool::kPage;
         io.n_past = st->n_past;
         io.n_ckpt = static_cast<int>(st->ckpts.size());
@@ -3321,28 +3450,39 @@ Engine::ParkedPtr Engine::park(bool keep_live, int keep_ckpts, ParkIo& io, std::
         return st;
     } catch (const std::exception& e) {
         error = e.what();
+        I.link_uid = 0;
         io.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return nullptr;
     }
 }
 
-bool Engine::unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& error) {
+bool Engine::unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& error, bool link) {
     Impl& I = *impl_;
     io = ParkIo{};
     const auto t0 = std::chrono::steady_clock::now();
     try {
         if (s.owner != &I) throw std::runtime_error("unpark: the image was parked by another engine");
         if (s.pages.empty() || s.n_past < 1) throw std::runtime_error("unpark: empty image (already moved back?)");
+        if (link && keep_image) throw std::logic_error("unpark: link and keep_image are exclusive (a fork's rows belong to a new session)");
         I.reset_state();
         I.kv_ensure(s.n_past + 1);   // addressable (and zeroed by the hand-over) before the rows are written
         const auto tc = std::chrono::steady_clock::now();
         io.kv_ms = std::chrono::duration<double, std::milli>(tc - t0).count();
-        std::vector<std::pair<std::uint8_t*, std::size_t>> regs;
-        I.park_regions(s.n_past, s.mtp_n, regs);
-        std::size_t bytes = 0;
-        for (const auto& r : regs) bytes += r.second;
-        if (bytes != s.bytes) throw std::logic_error("unpark: image layout mismatch");
-        I.park_copy(s.pages, regs, false);
+        std::vector<std::pair<std::uint8_t*, std::size_t>> fx;
+        I.park_fixed(s.n_past, fx);
+        std::size_t host = 0, bytes = 0;
+        for (const auto& rg : fx) { I.park_span(s.pages, host, rg.first, rg.second, false); host += rg.second; bytes += rg.second; }
+        if (bytes != s.fixed) throw std::logic_error("unpark: image layout mismatch");
+        for (std::size_t r = 0; r < s.segs.size(); ++r) {
+            std::size_t have = 0;
+            for (const auto& g : s.segs[r]) {
+                I.park_span(s.pages, g.host_off, static_cast<std::uint8_t*>(I.kvr[r].base()) + g.dev_off, g.len, false);
+                have += g.len;
+            }
+            if (have != I.park_kv_bytes(r, s.n_past, s.mtp_n)) throw std::logic_error("unpark: image layout mismatch");
+            bytes += have;
+        }
+        MAAVO_HIP(hipStreamSynchronize(I.stream));
         io.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
         I.n_past = s.n_past;
         I.history = s.history;
@@ -3354,6 +3494,7 @@ bool Engine::unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& er
         for (Impl::Ckpt& c : s.ckpts) I.ckpts.push_back(keep_image ? I.ckpt_dup(c) : std::move(c));
         if (!keep_image) s.ckpts.clear();
         I.blob_pool_trim();
+        if (link) { I.link_uid = s.uid; I.lw_np = s.n_past; I.lw_mtp = s.mtp_n; }
         io.bytes = bytes;
         io.pinned_bytes = s.pages.size() * ParkPool::kPage;
         io.n_past = s.n_past;
