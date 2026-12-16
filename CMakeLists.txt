@@ -86,6 +86,8 @@ endif()
 
 add_executable(maavo-ref src/tools/ref/main.cpp src/tools/ref/mtp_study.cpp src/tools/ref/dflash_study.cpp)
 target_link_libraries(maavo-ref PRIVATE maavo_ref)
+add_executable(maavo-headscreen-dump src/tools/headscreen/dump.cpp)   # M7.15 study
+target_link_libraries(maavo-headscreen-dump PRIVATE maavo_ref)
 
 add_executable(maavo-inspect src/tools/inspect/main.cpp)
 target_link_libraries(maavo-inspect PRIVATE maavo_formats)

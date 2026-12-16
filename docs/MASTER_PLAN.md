@@ -898,3 +898,10 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     - parked sessions move to a fixed 4 GiB pinned budget, then NVMe;
     - a sparse-attention KV block cache (M10.7) is gated on M10.1's measurement of block-selection churn.
   - **Order:** M10.1 (measurements and multi-agent replay) → M10.2 → M10.3 → M10.4 → M10.5–M10.8.
+- **2026-12-16 06:55: M7.15 accepted** (`docs/reports/task_m7.15_report.md`, CPU study).
+  - **Safety:** lossless head screening is provably safe. Over 7,536 positions and 11 sketch designs, no bound failed and no true top-1 or top-20 row was screened out.
+  - **Gain:** small. Only the 4-bit split-plane sketch prunes usefully.
+    - Greedy: about 220 µs per pass at N=1, 2.2% of the pass.
+    - Top-20 sampling (production): about 111 µs at N=1 and 67 µs at N=3, assuming head time scales with bytes read.
+  - **Router:** a bf16 screen of the F32 routers leaves about 10.9 of 256 candidates for an exact top-8. That is about 38 MB less per token, an estimated 66 µs.
+  - **\[DECISION\]** Both are low priority, queued after audit items A, B and E. They are built only as part of a head/router redesign, if it comes cheaply there.
