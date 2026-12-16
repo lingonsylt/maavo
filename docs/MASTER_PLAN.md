@@ -886,3 +886,15 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
 
     The fixed 0.2–0.3 ms bar is dropped, so small gains count when the statistics show them.
   - **\[DECISION\] Draft weights** (MTP block, draft head) may use custom quantization, judged on acceptance and net tok/s only (HANDOFF open decision 2). Verification uses the unchanged target model, so the output is unaffected.
+- **2026-12-16 02:00: M10.0 accepted** (`docs/design/m10_concurrency.md`, design only). Its throughput figures are model estimates built from measured inputs and still need measuring.
+  - **\[DECISION\] Sessions come first.** Today two agents taking turns re-prefill 30–58K tokens at every switch, 9.6–18.5 s each at benchmark speed. M10.2 adds a session table, exact park and unpark of each session to pinned host RAM (about 38 ms for 58K), and request routing by prefix. No kernel change is needed, and it is the largest practical win. It starts after M9.3 lands, because both touch `src/server` and the engine host code.
+  - **\[DECISION\] Batched decode as one shared pass.** Tokens from up to 4 sessions run in one window pass (M10.3). Each session's output stays bit-identical to running it alone, and the C=1 code objects stay ISA-identical.
+    - Model estimates at 32K: C=2 with one draft token each, 79.5–85.6 tok/s per agent and 159–171 aggregate; C=4 without drafting, 43.9–48.2 per agent and 176–193 aggregate.
+    - N ≤ 8 token groups (M10.5) are built only if M10.1 measures them below break-even.
+  - **Prefill never shares a pass with decode.** It runs in chunks between decode passes under a bounded wait, shortest job first, with 1024-token chunks while anyone decodes (M10.4).
+  - **Memory:**
+    - the primary session keeps today's contiguous KV;
+    - other sessions use paged KV taken from expert-slot rows;
+    - parked sessions move to a fixed 4 GiB pinned budget, then NVMe;
+    - a sparse-attention KV block cache (M10.7) is gated on M10.1's measurement of block-selection churn.
+  - **Order:** M10.1 (measurements and multi-agent replay) → M10.2 → M10.3 → M10.4 → M10.5–M10.8.
