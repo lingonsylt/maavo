@@ -1022,3 +1022,17 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - **Cause of the M7.14a figure:** most likely trace overhead plus load (3.9–4.5 then). Not proven.
   - **Kept:** `MAAVO_M94_TRACE=1` (per-pass host stamps, off by default) and the `scripts/bench/m94_*` tools.
   - **Remaining:** the plain-decode gather, 130–220 µs per pass (1–1.5%). It goes with D5, device-side round chaining, together with hiding the gather behind the GPU. Pre-populating the 11.5 GB engram mapping is rejected, because it competes with the pinned store for RAM.
+- **2026-12-16 15:20: Quiet-machine reruns** (`bench/results/quiet1216/`, build_release at `1aa5c42`, one lock hold, load average 1.45–3.73 at the run starts).
+  - **M9.3 staging threshold** (`stagemin3`: 12 turns, tool results of 1–40 tokens, two rounds of 128 / 16 / 32 / 48). The question cannot be measured this way, and it no longer matters:
+    - Every follow-up turn still adds 56–131 new tokens, because the previous answer is part of the new prompt. A turn never goes below 48.
+    - 16, 32 and 48 give the same prefill time: 2,943.8–2,947.2 ms over turns 1–11.
+    - 128 is slower: 3,557–3,690 ms. A 120–131-token turn then runs at 392–722 ms instead of about 254 ms.
+    - **\[DECISION\]** `prefill_stage_min` stays 48. Closed.
+  - **Short turns:** a 130-token turn on a 24K prefix takes about 254 ms (about 512 tok/s), almost all of it `pf_head_ms`. 130 tokens × 8 routed experts touch about 98% of the 256 experts per layer, so the turn reads nearly all expert bytes, including the misses over PCIe. Recorded for M10.4 and the expert-cache work; not a task yet.
+  - **M10.2 C=1** (`c1`, one agent, 16 turns, `--sessions 1` against `--sessions 4`, order ABBA, 2 pairs):
+    - all turns: decode −0.80 tok/s, 95% CI [−2.14, +0.54];
+    - turns 1–15: −0.20, CI [−3.23, +2.84];
+    - prefill: CI includes zero.
+
+    No regression shown. Closed.
+  - **Found: sampled outputs are not reproducible.** Two runs with the same build, flags and seeds (h1 against h2) first differ at turn 5; s1 against s2 at turn 3. Gen counts match until then. A timing-dependent path is likely, for example the expert-cache state choosing a different MoE code path with different rounding, or the draft controller. This conflicts with the keep rule's "deterministic", so it is task M9.5.
