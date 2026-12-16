@@ -427,7 +427,7 @@ struct Engine::Impl {
     void setup_persistent();
     void setup_cache();
     // routing log of the last window / MTP launch -> cache (called after the stream synchronised); steps = number of logged tokens or MTP steps
-    void report_window_route(int ntok, ExpertCache::PassGuard& pg);
+    void report_window_route(int ntok, int pos0, ExpertCache::PassGuard& pg);
     void report_mtp_route(int steps, ExpertCache::PassGuard& pg);
     void check_bad_ptr(const maavo_pk::Ctl* c);
     void eval_persistent(std::int32_t token, int pos, float* host_logits, std::int32_t* argmax, int dbg_layer, float* dbg_h, int dbg_stop = -1);
@@ -2359,8 +2359,22 @@ void Engine::Impl::check_bad_ptr(const maavo_pk::Ctl* c) {
     cache->device_errors(c->bad_ptr, b);
 }
 
-void Engine::Impl::report_window_route(int ntok, ExpertCache::PassGuard& pg) {
+void Engine::Impl::report_window_route(int ntok, int pos0, ExpertCache::PassGuard& pg) {
     using namespace maavo_pk;
+    {   // M10.1 debug (MAAVO_M101_ROUTE=file, off by default): the router top-8 of every window pass. Record: int32 'W', ntok, pos0, then ntok x n_layer x 8 bytes (expert ids < 256).
+        static std::FILE* f = [] { const char* pth = std::getenv("MAAVO_M101_ROUTE"); return (pth && *pth) ? std::fopen(pth, "wb") : static_cast<std::FILE*>(nullptr); }();
+        if (f) {
+            const std::int32_t hdr[3] = {0x57, ntok, pos0};
+            std::fwrite(hdr, 4, 3, f);
+            for (int i = 0; i < ntok; ++i)
+                for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
+                    std::uint8_t r8[8];
+                    for (int k = 0; k < 8; ++k) r8[k] = static_cast<std::uint8_t>(h_route[(std::size_t(i) * kLogLayers + il) * 8 + k]);
+                    std::fwrite(r8, 1, 8, f);
+                }
+            std::fflush(f);
+        }
+    }
     std::vector<int> blk, ids;
     blk.reserve(ntok * 40);
     ids.reserve(ntok * 40 * 8);
@@ -2718,7 +2732,7 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     MAAVO_HIP(hipStreamSynchronize(stream));
     const auto tw1 = std::chrono::steady_clock::now();
     m94();   // 6: sync returned
-    if (cache) { report_window_route(n, pg); check_bad_ptr(h_ctl); }
+    if (cache) { report_window_route(n, start_pos, pg); check_bad_ptr(h_ctl); }
     m94();   // 7: route report (pass_end) done
     st.win_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
     st.win_post_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw1).count();
@@ -2727,6 +2741,19 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
         throw std::runtime_error("window kernel: grid barrier timed out (abort flag set); the grid was not co-resident or a workgroup hung");
     }
     kvg_poll("eval_window");
+    {   // M10.1 debug (MAAVO_M101_DSEL=file, off by default): the selected pooled blocks of the LAST QSA layer (the kernel reuses one buffer for all layers) for every token of this pass.
+        // Record: int32 0x44, ntok, pos0, then per token int32 nsel and nsel x int32 block id.
+        static std::FILE* f = [] { const char* pth = std::getenv("MAAVO_M101_DSEL"); return (pth && *pth) ? std::fopen(pth, "wb") : static_cast<std::FILE*>(nullptr); }();
+        if (f) {
+            std::vector<int> hs(std::size_t(n) * kSelStride), hn(n);
+            MAAVO_HIP(hipMemcpy(hs.data(), pgw.sel, hs.size() * 4, hipMemcpyDeviceToHost));
+            MAAVO_HIP(hipMemcpy(hn.data(), pgw.nsel, std::size_t(n) * 4, hipMemcpyDeviceToHost));
+            const std::int32_t hdr[3] = {0x44, n, start_pos};
+            std::fwrite(hdr, 4, 3, f);
+            for (int i = 0; i < n; ++i) { std::fwrite(&hn[i], 4, 1, f); std::fwrite(hs.data() + std::size_t(i) * kSelStride, 4, hn[i] > 0 ? hn[i] : 0, f); }
+            std::fflush(f);
+        }
+    }
     if (tk.want_head && argmax)
         for (int i = 0; i < n; ++i) argmax[i] = h_tok_out[i];
     note_write(start_pos);
