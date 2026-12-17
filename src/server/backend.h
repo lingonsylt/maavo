@@ -2,7 +2,8 @@
 // Generation backend interface of the maavo server (task M9.1). The HTTP/API layer only talks to this interface:
 //   - EngineBackend (engine_backend.h): the real adapter over engine::Engine (needs the GPU build);
 //   - FakeBackend (fake_backend.h): scripted output for tests and for `maavo-server --fake`, no GPU.
-// One generation at a time: the server serialises calls (queueing), so a backend need not be thread safe.
+// One generation at a time: the server serialises calls (queueing), so a backend need not be thread safe. M10.4: a backend whose max_concurrent() is above 1 (the concurrent
+// scheduler, server/scheduler.h) takes that many generate() calls at once from different threads.
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -84,6 +85,11 @@ public:
 
     // Backend facts for /health and the startup log (free text, no secrets).
     virtual std::string describe() const { return model_name(); }
+
+    // M10.4: generate() calls the backend serves at the same time (the API layer admits up to this many, FIFO); 1: one at a time (every backend before M10.4).
+    virtual int max_concurrent() const { return 1; }
+    // M10.4: counters for /health (name, value), e.g. the concurrent scheduler's passes and sessions. Called from any thread.
+    virtual void status(std::vector<std::pair<std::string, double>>& out) const { (void)out; }
 };
 
 } // namespace maavo::server

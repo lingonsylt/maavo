@@ -651,6 +651,7 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
             case engine::GenStop::MaxTokens: r.stop = StopReason::MaxTokens; break;
             case engine::GenStop::Callback: r.stop = StopReason::Callback; break;
             case engine::GenStop::Cancelled: r.stop = StopReason::Cancelled; break;
+            case engine::GenStop::Yield: r.stop = StopReason::Cancelled; break;   // M10.4: not reached (generate() sets no yield hook; the scheduler does)
         }
         // tokens the engine has evaluated: the prompt, then the generated tokens up to the engine's position (the last delivered token is not evaluated yet)
         if (opt_.speculative) fed_.clear();

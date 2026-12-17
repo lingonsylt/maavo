@@ -25,16 +25,21 @@ add_executable(maavo-server src/tools/server/main.cpp)
 target_link_libraries(maavo-server PRIVATE maavo_server)
 
 if(MAAVO_GPU)
-    add_library(maavo_server_engine STATIC src/server/engine_backend.cpp)
+    add_library(maavo_server_engine STATIC src/server/engine_backend.cpp src/server/scheduler.cpp)
     target_link_libraries(maavo_server_engine PUBLIC maavo_server maavo_engine)
     target_link_libraries(maavo-server PRIVATE maavo_server_engine)
     target_compile_definitions(maavo-server PRIVATE MAAVO_SERVER_WITH_ENGINE)
     # M5.5: EngineBackend GPU test (prefill cancellation)
     target_sources(maavo_gpu_tests PRIVATE tests/test_gpu_backend.cpp)
+    # M10.4: the concurrent scheduler (exactness against agents served alone)
+    target_sources(maavo_gpu_tests PRIVATE tests/test_gpu_scheduler.cpp)
     target_link_libraries(maavo_gpu_tests PRIVATE maavo_server_engine)
     add_test(NAME gpu_backend COMMAND maavo_gpu_tests ^backend_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(gpu_backend PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
+    add_test(NAME gpu_scheduler COMMAND maavo_gpu_tests ^sched_
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(gpu_scheduler PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
 endif()
 
 if(NOT MSVC)

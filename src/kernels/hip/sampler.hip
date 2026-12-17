@@ -122,10 +122,11 @@ __device__ __forceinline__ u64 block_sum_u64(u64 v) {
 // Radix select over the monotone float keys of one row slice. Returns the largest key kappa with F(kappa) >= target, where F counts the elements with
 // key >= kappa (count select, target = top_k) or sums their filter mass (mass select, target = ceil(top_p x total mass), computed from the first pass).
 // Only elements with key >= kres take part.
-__device__ unsigned descent(const SmpArgs& A, Scr* S, Bar& B, bool& ok, int r, int g, int G, bool mass, unsigned kres, const float* zw, int n, float zmax, float invT, int tlast) {
+__device__ unsigned descent(const SmpArgs& A, Scr* S, Bar& B, bool& ok, int r, int g, int G, bool mass, unsigned kres, const float* zw, int n, float zmax, float invT, int tlast, int top_k,
+                            float top_p) {
     const int t = threadIdx.x;
     unsigned pfx = 0;
-    u64 tgt = (u64)A.prm.top_k;
+    u64 tgt = (u64)top_k;
     int lo = 0, hi = 0;
     if (r >= 0) slice_of(n, g, G, lo, hi);
     for (int p = 0; p < 4; ++p) {
@@ -171,7 +172,7 @@ __device__ unsigned descent(const SmpArgs& A, Scr* S, Bar& B, bool& ok, int r, i
             }
             if (mass && p == 0) {
                 const u64 total = l_scan[0];
-                const double tg = ceil((double)A.prm.top_p * (double)total);
+                const double tg = ceil((double)top_p * (double)total);
                 tgt = tg < 1.0 ? 1ull : (tg >= (double)total ? total : (u64)tg);
             }
             const u64 sx = l_scan[t], sn = t < 255 ? l_scan[t + 1] : 0;
@@ -223,7 +224,11 @@ extern "C" __global__ __launch_bounds__(256) void smp_run(SmpArgs A) {
     const int G = nwg / nr;
     const int r = (wg / G < nr) ? wg / G : -1;
     const int g = wg % G;
-    const Prm& P = A.prm;
+    const Prm& P0 = A.prm;
+    // M10.4: with per_row (mode 0) every row has its own parameters; P is this workgroup's row's set. The barrier sequence must be the same in every workgroup, so the stages
+    // run when any row needs them and a row that does not discards their result.
+    const bool per_row = A.mode == 0 && A.per_row;
+    const Prm& P = per_row && r >= 0 ? A.rows[r].prm : P0;
     bool ok = true;
 
     // ---- stage 0: zero the histograms, penalties ----
@@ -233,16 +238,16 @@ extern "C" __global__ __launch_bounds__(256) void smp_run(SmpArgs A) {
             (&S->cnt_hist[0][0][0])[i] = 0;
             (&S->mass_hist[0][0][0])[i] = 0;
         }
-        if (P.has_pen) {
-            for (int q = 0; q < nr; ++q) {
-                const RowDesc& R = A.rows[q];
-                for (int e = gid; e < R.n_ent; e += stride) {
-                    const Ent en = R.ent[e];
-                    float v = R.z[en.idx];
-                    if (P.rep != 1.f) v = v <= 0.f ? v * P.rep : v / P.rep;
-                    v -= (float)en.count * P.freq + (float)(en.count > 0) * P.pres;
-                    R.z[en.idx] = v;
-                }
+        for (int q = 0; q < nr; ++q) {
+            const RowDesc& R = A.rows[q];
+            const Prm& Q = per_row ? R.prm : P0;
+            if (!Q.has_pen) continue;
+            for (int e = gid; e < R.n_ent; e += stride) {
+                const Ent en = R.ent[e];
+                float v = R.z[en.idx];
+                if (Q.rep != 1.f) v = v <= 0.f ? v * Q.rep : v / Q.rep;
+                v -= (float)en.count * Q.freq + (float)(en.count > 0) * Q.pres;
+                R.z[en.idx] = v;
             }
         }
     }
@@ -304,18 +309,32 @@ extern "C" __global__ __launch_bounds__(256) void smp_run(SmpArgs A) {
     // working pointer of this row: the copy if there is one
     const float* zw = r >= 0 ? (RD->zcopy ? RD->zcopy : RD->z) : nullptr;
     const int greedy = P.greedy;
+    // launch-wide decisions (the same in every workgroup)
+    bool all_greedy = P0.greedy, any_k = P0.top_k > 0 && P0.top_k < n, any_p = P0.top_p < 1.f;
+    if (per_row) {
+        all_greedy = true;
+        any_k = any_p = false;
+        for (int q = 0; q < nr; ++q) {
+            const Prm& Q = A.rows[q].prm;
+            all_greedy = all_greedy && Q.greedy;
+            any_k = any_k || (!Q.greedy && Q.top_k > 0 && Q.top_k < n);
+            any_p = any_p || (!Q.greedy && Q.top_p < 1.f);
+        }
+    }
 
-    if (!greedy) {
-        // ---- top-k, top-p (all rows of a launch share the parameters; the barrier sequence is the same for every workgroup) ----
+    if (!all_greedy) {
+        // ---- top-k, top-p (the barrier sequence is the same for every workgroup) ----
         unsigned kappa_k = 0, kappa_p = 0;
         const float zmax = r >= 0 ? s_row[r].zmax : 0.f;
-        if (P.top_k > 0 && P.top_k < n) {
-            kappa_k = descent(A, S, B, ok, r, g, G, false, 0u, zw, n, zmax, P.invT, P.tlast);
+        if (any_k) {
+            kappa_k = descent(A, S, B, ok, r, g, G, false, 0u, zw, n, zmax, P.invT, P.tlast, P.top_k, P.top_p);
             if (!ok) return;
+            if (!(P.top_k > 0 && P.top_k < n)) kappa_k = 0;   // per_row: a row without top-k
         }
-        if (P.top_p < 1.f) {
-            kappa_p = descent(A, S, B, ok, r, g, G, true, kappa_k, zw, n, zmax, P.invT, P.tlast);
+        if (any_p) {
+            kappa_p = descent(A, S, B, ok, r, g, G, true, kappa_k, zw, n, zmax, P.invT, P.tlast, P.top_k, P.top_p);
             if (!ok) return;
+            if (!(P.top_p < 1.f)) kappa_p = 0;   // per_row: a row without top-p
         }
         const unsigned kappa = max(kappa_k, kappa_p);
         if (r >= 0 && g == 0 && t == 0) S->kap[r] = kappa;   // published to every workgroup by the barrier of stage F
@@ -369,8 +388,8 @@ extern "C" __global__ __launch_bounds__(256) void smp_run(SmpArgs A) {
         for (int q = 0; q < nr; ++q) {
             const RowDesc& R = A.rows[q];
             if (!R.sample) continue;
-            if (r == q) {
-                if (greedy) {
+            if (r == q) {   // P is row q's parameter set here
+                if (greedy || all_greedy) {
                     if (g == 0 && t == 0) {
                         const int row = s_row[q].zarg;
                         if (R.out_row) *R.out_row = row;
@@ -379,7 +398,7 @@ extern "C" __global__ __launch_bounds__(256) void smp_run(SmpArgs A) {
                 } else {
                     // owner of the draw
                     if (t == 0) {
-                        const u64 rr = mulhi64(rng64(A.seed, R.rng_index, R.rng_role), s_row[q].W);
+                        const u64 rr = mulhi64(rng64(per_row ? R.seed : A.seed, R.rng_index, R.rng_role), s_row[q].W);
                         u64 cum = 0;
                         int own = G - 1;
                         u64 rem = rr;

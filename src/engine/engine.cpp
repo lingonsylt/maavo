@@ -468,6 +468,10 @@ struct Engine::Impl {
     void ms_pt_upload(int sid);
     void ms_copy_kv(int sid, int qi, int rows, bool to_sess);
     void ms_free_pages(int sid);
+    // M10.4: rows [r0, r1) of QSA layer qi between the live sequence's flat KV and secondary sid's pages (pooled keys: the groups of 4 those rows touch)
+    void ms_copy_kv_range(int sid, int qi, int r0, int r1, bool to_sess);
+    const float* const* hsrc_ovr = nullptr;        // M10.4 mtp_catchup: hidden-state pointers of the catch-up rows (instead of hsel)
+    DeviceBuffer catch_h;                          // M10.4 mtp_catchup: device staging of kMaxCatch hidden rows
     void eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* argmax, float* host_logits);
 
     ~Impl() {
@@ -951,7 +955,18 @@ struct Engine::Impl {
         ckpts.resize(k);
     }
     // Takes the snapshot of the current state at position `pos` (= history.size()). protect: end-of-run snapshots are never the eviction victim of a grid snapshot.
-    int pf_end = 0;   // end position of the running prefill() call
+    int pf_end = 0;   // end position of the running prefill() call (M10.4: of the whole run when the call is a piece of it)
+    // M10.4 prefill_part: first position of the run the running call is a piece of (-1: the call is the whole run, the rule before M10.4). Checkpoints are taken where one
+    // uninterrupted prefill() of the run would take them: at its chunk ends (multiples of prefill_chunk from the run start) that are multiples of prefix_interval, and one
+    // token before an odd run end.
+    int pf_run0 = -1;
+    bool pf_part_on = false;
+    int pf_part_run0 = 0, pf_part_end = 0;
+    bool pf_ckpt_due(int pos_end) const {
+        if (pos_end + 1 == pf_end) return true;
+        if (pos_end % opt.prefix_interval != 0) return false;
+        return pf_run0 < 0 || (pos_end - pf_run0) % opt.prefill_chunk == 0;
+    }
     void ckpt_take(int pos) {
         if (opt.prefix_cache_mib <= 0) return;
         if (pos < 1 || pos != static_cast<int>(history.size())) return;
@@ -2322,7 +2337,7 @@ void Engine::Impl::mtp_draft(int pos0, const std::int32_t* ctoks, const int* hse
             if (m73_dbg_on()) { std::fprintf(stderr, "M73DBG bad catch-up token %d at i %d, pos0 %d, last window pos %d n %d\n", ctoks[i], i, pos0, win_start, win_n); m73_dbg_check(pgw.apart, "window", win_start, win_n); m73_dbg_check(M.pg.apart, "mtp", pos0, ncatch); m73_dbg_state(pgw.apart, wlogits, win_n, cfg.n_vocab, h_tok_out); }
             throw std::runtime_error("mtp_draft: token id outside the vocabulary");
         }
-        if (hsel[i] < -1 || hsel[i] >= kWMax || (hsel[i] >= 0 && (!win_head_valid || hsel[i] >= win_n)))
+        if (!hsrc_ovr && (hsel[i] < -1 || hsel[i] >= kWMax || (hsel[i] >= 0 && (!win_head_valid || hsel[i] >= win_n))))
             throw std::runtime_error("mtp_draft: hidden state selector " + std::to_string(hsel[i]) + " is not available (last window pass: " + std::to_string(win_n) + " positions, " +
                                      (win_head_valid ? "head run" : "no head run, no hidden state kept") + ")");
     }
@@ -2367,7 +2382,7 @@ void Engine::Impl::mtp_draft(int pos0, const std::int32_t* ctoks, const int* hse
     tk.ncatch = ncatch;
     tk.prof = opt.persistent_prof;
     tk.emb_cat = M.emb_cat;
-    for (int i = 0; i < ncatch; ++i) tk.hsrc[i] = hsel[i] < 0 ? M.hprev : win_hidden(hsel[i]);
+    for (int i = 0; i < ncatch; ++i) tk.hsrc[i] = hsrc_ovr ? hsrc_ovr[i] : hsel[i] < 0 ? M.hprev : win_hidden(hsel[i]);
     if (!M.full || nd <= 1) {
         tk.nd = nd;
         launch(tk);
@@ -2681,6 +2696,24 @@ std::int32_t Engine::sample_row(int row, const sampling::Params& sp, const std::
         std::fprintf(stderr, "M95 hash n_hist=%d idx=%llu row=%d %016llx\n", n_hist, static_cast<unsigned long long>(index), row, static_cast<unsigned long long>(x));
     }
     return I.sampler().sample_row(I.wlogits + std::size_t(row) * I.cfg.n_vocab, sp, hist, n_hist, seed, index);
+}
+void Engine::sample_rows(const int* rows, int n, const sampling::Params* const* sp, const std::int32_t* const* hist, const int* n_hist, const std::uint64_t* seed,
+                         const std::uint64_t* index, std::int32_t* out) {
+    Impl& I = *impl_;
+    if (n < 1 || n > 4) throw std::runtime_error("sample_rows: 1..4 rows");
+    GpuSampler::Row r[4];
+    for (int i = 0; i < n; ++i) {
+        if (!I.win_logits_valid || rows[i] < 0 || rows[i] >= I.win_n) throw std::runtime_error("sample_rows: window position " + std::to_string(rows[i]) + " has no stored logits");
+        for (int j = 0; j < i; ++j)
+            if (rows[j] == rows[i]) throw std::runtime_error("sample_rows: a row may appear once (the penalties are applied to it in place)");
+        r[i].z = I.wlogits + std::size_t(rows[i]) * I.cfg.n_vocab;
+        r[i].p = sp[i];
+        r[i].hist = hist[i];
+        r[i].n_hist = n_hist[i];
+        r[i].seed = seed[i];
+        r[i].index = index[i];
+    }
+    I.sampler().sample_rows(r, n, out);
 }
 void Engine::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
                                std::uint64_t index0, std::int32_t* drafts) {
@@ -3073,7 +3106,7 @@ void Engine::Impl::setup_prefill() {
     const int pb_stage = pb.stage_cap;
     pf = std::make_unique<Prefiller>(std::move(pb), opt.prefill_chunk, opt.prefill_prof);
     if (opt.prefix_cache_mib > 0 && opt.prefix_interval > 0)
-        pf->set_chunk_hook([this](int pos_end) { if (pos_end % opt.prefix_interval == 0 || pos_end + 1 == pf_end) ckpt_take(pos_end); });   // pf_end: an odd end of the run is cut off one token early (M6.3)
+        pf->set_chunk_hook([this](int pos_end) { if (pf_ckpt_due(pos_end)) ckpt_take(pos_end); });   // pf_end: an odd end of the run is cut off one token early (M6.3)
     if (opt.verbose)
         std::fprintf(stderr, "engine: batched prefill, chunk %d tokens, scratch %.0f MiB%s\n", opt.prefill_chunk, pf->scratch_bytes() / 1048576.0,
                      pb_stage ? (", expert staging " + std::to_string(2 * pb_stage) + " x " + std::to_string(cgeom[0].g.stride >> 20) + " MiB").c_str() : "");
@@ -3101,10 +3134,16 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     PrefillStats ps;
     if (n > 0) { try { I.kv_ensure(I.n_past + n); } catch (const std::runtime_error& e) { throw std::runtime_error("prefill: " + std::string(e.what())); } }
     I.pf->bind_cache(I.cache.get());
-    I.pf_end = I.n_past + n;
+    // M10.4: a piece of a longer run (prefill_part) keeps the run's checkpoint positions and token pairing; otherwise the call is the whole run
+    const bool part = I.pf_part_on;
+    I.pf_part_on = false;
+    const int run_end = part ? I.pf_part_end : I.n_past + n;
+    const bool final_piece = I.n_past + n >= run_end;
+    I.pf_run0 = part ? I.pf_part_run0 : -1;
+    I.pf_end = run_end;
     I.note_write(I.n_past);
     if (n > 0) I.kv_check(I.n_past, n, "prefill");
-    I.pf->run(tokens, n, I.n_past, I.history, argmax_last, want ? &w : nullptr, ps);
+    I.pf->run(tokens, n, I.n_past, I.history, argmax_last, want ? &w : nullptr, ps, final_piece);
     I.kvg_poll("prefill");
     const int done = ps.tokens_done;
     I.n_past += done;
@@ -3139,11 +3178,14 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     I.pf_info.end_ckpt_ms = 0;
     // end of the prompt: the checkpoint the next turn of a conversation resumes from. Not at an odd position (M6.3): the paired attention kernels make a run that starts there round
     // differently from one uninterrupted run; the chunk hook took the checkpoint one token earlier.
-    if (I.opt.prefix_cache_mib > 0 && done > 0 && (I.n_past & 1) == 0) {
+    // M10.4: a piece that a later call continues (or a paused piece) ends where the uninterrupted run would have a chunk end at most: the run's rule decides.
+    const bool run_done = !part || (final_piece && done == n);
+    if (I.opt.prefix_cache_mib > 0 && done > 0 && (run_done ? (I.n_past & 1) == 0 : (I.opt.prefix_interval > 0 && I.pf_ckpt_due(I.n_past)))) {
         const auto tc = std::chrono::steady_clock::now();
         I.ckpt_take(I.n_past);
         I.pf_info.end_ckpt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
     }
+    I.pf_run0 = -1;
     return done;
 }
 
@@ -4843,6 +4885,154 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
     st.moe_union_cnt = h_ctl->ucnt;
     st.ms_last_eval = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     st.win_total_ms += st.ms_last_eval;
+}
+
+
+// ---- M10.4 scheduler support ----------------------------------------------------------------------------------------------------------------------------------
+int Engine::prefill_part(const std::int32_t* tokens, int n, const PrefillRun& run, std::int32_t* argmax_last, const PrefillLogits* want) {
+    Impl& I = *impl_;
+    if (run.pos0 < 0 || run.pos0 > I.n_past || I.n_past + n > run.end)
+        throw std::runtime_error("prefill_part: piece [" + std::to_string(I.n_past) + ", " + std::to_string(I.n_past + n) + ") is not inside the run [" + std::to_string(run.pos0) + ", " +
+                                 std::to_string(run.end) + ")");
+    if (((I.n_past - run.pos0) & 1) != 0) throw std::runtime_error("prefill_part: a piece must start an even number of positions after the run start (paired attention)");
+    // The uninterrupted call cuts the run into chunks of prefill_chunk positions from run.pos0, and its checkpoints sit at chunk ends: a piece that crosses a chunk end of that
+    // grid is evaluated as sub-pieces split there, so that its own chunks end where the run's do (the state does not depend on the cuts, the checkpoint positions do).
+    const int C = I.opt.prefill_chunk;
+    int done = 0;
+    while (done < n) {
+        const int off = I.n_past - run.pos0;
+        const int m = C > 0 && off % C != 0 ? std::min(n - done, C - off % C) : n - done;   // a call starting on the grid cuts its chunks on it (separate calls cost a setup each)
+        const bool last = done + m == n;
+        I.pf_part_on = true;
+        I.pf_part_run0 = run.pos0;
+        I.pf_part_end = run.end;
+        int got = 0;
+        try {
+            got = prefill(tokens + done, m, last ? argmax_last : nullptr, want);
+        } catch (...) {
+            I.pf_part_on = false;
+            throw;
+        }
+        done += got;
+        if (got < m) break;   // cancelled
+    }
+    return done;
+}
+
+void Engine::Impl::ms_copy_kv_range(int sid, int qi, int r0, int r1, bool to_sess) {
+    using namespace maavo_pk;
+    if (r1 <= r0) return;
+    const LayerW& Lw = layers[kv_layer[qi]];
+    const std::vector<int>& pg = ms.sess[sid].pages[qi];
+    const std::size_t mK = ms.page_bytes / ms.rowb;
+    auto cp = [&](void* flat, std::uint8_t* paged, std::size_t n) {
+        if (n == 0) return;
+        if (to_sess) MAAVO_HIP(hipMemcpyAsync(paged, flat, n, hipMemcpyDeviceToDevice, stream));
+        else MAAVO_HIP(hipMemcpyAsync(flat, paged, n, hipMemcpyDeviceToDevice, stream));
+    };
+    for (int k = r0 / kMsPage; k * kMsPage < r1; ++k) {
+        if (k >= static_cast<int>(pg.size())) throw std::logic_error("ms_copy_kv_range: page missing");
+        const int a = std::max(r0, k * kMsPage), b = std::min(r1, (k + 1) * kMsPage);   // absolute rows of this page
+        const int o = a - k * kMsPage, nr = b - a;
+        std::uint8_t* P = ms.pool.as<std::uint8_t>() + std::size_t(pg[k]) * ms.page_bytes;
+        cp(reinterpret_cast<std::uint8_t*>(Lw.Kc) + std::size_t(a) * ms.rowb, P + std::size_t(o) * ms.rowb, std::size_t(nr) * ms.rowb);
+        cp(reinterpret_cast<std::uint8_t*>(Lw.Vc) + std::size_t(a) * ms.rowb, P + (1024 + std::size_t(o)) * ms.rowb, std::size_t(nr) * ms.rowb);
+        cp(reinterpret_cast<std::uint8_t*>(Lw.idxraw) + std::size_t(a) * 256, P + 2048 * ms.rowb + std::size_t(o) * 256, std::size_t(nr) * 256);
+        const int g0 = a / 4, g1 = b / 4;   // pooled groups complete within [.., b) that contain a row >= a: the group of a (it may have been partial before) up to the last complete one
+        if (g1 > g0) cp(reinterpret_cast<std::uint8_t*>(Lw.pooled) + std::size_t(g0) * 256, P + 2048 * ms.rowb + std::size_t(kMsPage) * 256 + std::size_t(g0 - k * (kMsPage / 4)) * 256,
+                        std::size_t(g1 - g0) * 256);
+        if (ms.scales.data()) {
+            std::uint8_t* ks = ms.scales.as<std::uint8_t>() + (std::size_t(pg[k]) * mK + std::size_t(o)) * 4;
+            std::uint8_t* vs = ms.scales.as<std::uint8_t>() + (std::size_t(ms.npages) * mK + std::size_t(pg[k]) * mK + std::size_t(o)) * 4;
+            cp(reinterpret_cast<std::uint8_t*>(Lw.Ks) + std::size_t(a) * 4, ks, std::size_t(nr) * 4);
+            cp(reinterpret_cast<std::uint8_t*>(Lw.Vs) + std::size_t(a) * 4, vs, std::size_t(nr) * 4);
+        }
+    }
+}
+
+bool Engine::ms_load_extend(int sid, std::string& error) {
+    Impl& I = *impl_;
+    if (I.n_past == 0) return ms_load(sid, error);
+    try {
+        if (!I.ms.on) throw std::runtime_error("ms_load_extend: ms_configure first");
+        if (sid < 1 || sid > I.ms.S || !I.ms.sess[sid].used) throw std::runtime_error("ms_load_extend: session " + std::to_string(sid) + " holds no sequence");
+        const Impl::MsSess& m = I.ms.sess[sid];
+        const int n0 = I.n_past, np = m.n_past;
+        if (np < n0 || static_cast<int>(I.history.size()) != n0 || !std::equal(I.history.begin(), I.history.end(), m.history.begin()))
+            throw std::runtime_error("ms_load_extend: the live sequence (" + std::to_string(n0) + " positions) is not a prefix of secondary " + std::to_string(sid) + " (" + std::to_string(np) + ")");
+        const int mtp0 = I.mtp.on ? I.mtp.n : 0;
+        if (I.mtp.on && m.mtp_n < std::min(mtp0, n0)) throw std::runtime_error("ms_load_extend: the secondary's MTP cache is behind the live sequence's");
+        const auto t0 = std::chrono::steady_clock::now();
+        I.prestage_take(-1, -1, -1, -1);
+        I.kv_ensure(np);
+        I.kv_check(0, np, "ms_load_extend");
+        I.note_write(n0);
+        for (int qi = 0; qi < I.ms.nq; ++qi) {
+            const bool mtp_layer = I.kv_layer[qi] == static_cast<int>(I.cfg.n_layer);
+            if (mtp_layer) I.ms_copy_kv_range(sid, qi, std::min(mtp0, m.mtp_n), m.mtp_n, false);
+            else I.ms_copy_kv_range(sid, qi, n0, np, false);
+        }
+        const std::size_t sp = I.slot_of(np - 1), ss = static_cast<std::size_t>((np - 1) % I.ms.R);
+        int g = 0;
+        for (const LayerW& L : I.layers) {
+            if (!L.gdn) continue;
+            MAAVO_HIP(hipMemcpyAsync(L.gdn_S + sp * maavo_pk::kSSlot, I.ms_gdn_S(sid, g, static_cast<int>(ss)), std::size_t(maavo_pk::kSSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
+            MAAVO_HIP(hipMemcpyAsync(L.gdn_conv + sp * maavo_pk::kCSlot, I.ms_gdn_conv(sid, g, static_cast<int>(ss)), std::size_t(maavo_pk::kCSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
+            ++g;
+        }
+        MAAVO_HIP(hipMemcpyAsync(I.ple_hist + sp * maavo_pk::kHistSlot, I.ms_hist(sid, static_cast<int>(ss)), std::size_t(maavo_pk::kHistSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
+        if (I.mtp.on) MAAVO_HIP(hipMemcpyAsync(I.mtp.hprev, I.ms.hprev.as<float>() + std::size_t(sid) * HD, std::size_t(HD) * 4, hipMemcpyDeviceToDevice, I.stream));
+        MAAVO_HIP(hipStreamSynchronize(I.stream));
+        I.history = m.history;
+        I.n_past = np;
+        I.win_start = np;
+        I.win_n = 0;
+        I.win_head_valid = false;
+        I.win_logits_valid = false;
+        I.mtp.n = I.mtp.on ? m.mtp_n : 0;
+        I.ms.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+
+int Engine::hidden_size() const { return HD; }
+
+void Engine::window_hidden_to_host(int row, float* dst) {
+    Impl& I = *impl_;
+    if (row < 0 || row >= I.win_n || !(I.win_head_valid || I.win_was_ms)) throw std::runtime_error("window_hidden_to_host: row " + std::to_string(row) + " of the last pass has no hidden state");
+    MAAVO_HIP(hipMemcpyAsync(dst, I.win_hidden(row), std::size_t(HD) * 4, hipMemcpyDeviceToHost, I.stream));
+    MAAVO_HIP(hipStreamSynchronize(I.stream));
+}
+
+void Engine::mtp_catchup(const float* const* rows, int n) {
+    using namespace maavo_pk;
+    Impl& I = *impl_;
+    if (!I.mtp.on) throw std::runtime_error("mtp_catchup: the engine was opened without EngineOptions::mtp");
+    const int p0 = I.mtp.n;
+    if (n != I.n_past - p0 || n < 0) throw std::runtime_error("mtp_catchup: " + std::to_string(n) + " rows for MTP positions " + std::to_string(p0) + ".." + std::to_string(I.n_past));
+    if (n == 0) return;
+    if (!I.catch_h.data()) I.catch_h.alloc(std::size_t(kMaxCatch) * HD * 4);
+    float* stage = I.catch_h.as<float>();
+    const float* hs[kMaxCatch];
+    struct Clear { const float* const*& p; ~Clear() { p = nullptr; } } clear{I.hsrc_ovr};
+    for (int b = 0; b < n; b += kMaxCatch) {
+        const int c = std::min(kMaxCatch, n - b);
+        for (int i = 0; i < c; ++i) {   // position p0 + b + i takes h_{p0 + b + i - 1}
+            const int j = b + i - 1;
+            if (j < 0) { hs[i] = I.mtp.hprev; continue; }
+            MAAVO_HIP(hipMemcpyAsync(stage + std::size_t(i) * HD, rows[j], std::size_t(HD) * 4, hipMemcpyHostToDevice, I.stream));
+            hs[i] = stage + std::size_t(i) * HD;
+        }
+        I.hsrc_ovr = hs;
+        int hsel[kMaxCatch] = {};
+        I.mtp_draft(p0 + b, I.history.data() + p0 + b, hsel, c, 0, nullptr);   // synchronises the stream (the staging rows are free again)
+    }
+    I.hsrc_ovr = nullptr;
+    MAAVO_HIP(hipMemcpyAsync(I.mtp.hprev, rows[n - 1], std::size_t(HD) * 4, hipMemcpyHostToDevice, I.stream));
+    MAAVO_HIP(hipStreamSynchronize(I.stream));
 }
 
 } // namespace maavo::engine

@@ -112,6 +112,8 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     if (gp.max_new <= 0) { o.stop = GenStop::MaxTokens; return finish(); }
     std::vector<std::int32_t> hist;   // prompt + delivered tokens (the penalties' view)
     if (sampled) hist = prompt;
+    if (gp.resume) o.n_generated = gp.resume_done;   // M10.4: `first` and the tokens before it were delivered already (hist includes them: the caller passes prompt + delivered)
+    bool skip_emit = gp.resume;
     // Delivers one token; returns true when the generation ends with the stop reason in o.stop.
     auto emit = [&](std::int32_t x) -> bool {
         if (is_eog(x)) { o.stop = GenStop::Eog; return true; }
@@ -128,12 +130,15 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         return false;
     };
     auto cancelled = [&]() { return hooks.cancel && hooks.cancel(); };
+    auto yielded = [&]() { return hooks.yield && hooks.yield(); };
 
     if (!spec) {
         std::int32_t next = first;
         for (;;) {
             if (cancelled()) { o.stop = GenStop::Cancelled; return finish(); }
-            if (emit(next)) return finish();
+            if (skip_emit) skip_emit = false;
+            else if (emit(next)) return finish();
+            if (yielded()) { o.stop = GenStop::Yield; o.pending = next; return finish(); }
             const int pos = e.n_past();
             if (gp.ctx_limit > 0 && pos >= gp.ctx_limit) { o.stop = GenStop::MaxTokens; o.context_limited = true; return finish(); }
             std::int32_t am = -1;
@@ -157,7 +162,8 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     // ---- speculative ----
     SpecStats local;
     SpecStats& st = stats ? *stats : local;
-    DraftController ctl(*spec);
+    DraftController ctl_local(*spec);
+    DraftController& ctl = gp.ctl ? *gp.ctl : ctl_local;
     std::int32_t pend = first;
     // catch-up list of the next MTP call
     std::int32_t ctoks[8];
@@ -165,7 +171,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     int nc = 1, cpos0 = e.n_past();
     ctoks[0] = pend;
     hsel[0] = -1;
-    if (emit(pend)) return finish();
+    if (!skip_emit && emit(pend)) return finish();
     // M9.5b: leaves the engine where plain decode would be when the request ends at the token that sits at position tgt (that token is not evaluated), with the MTP cache in step.
     // Without this, a request ending mid-window leaves evaluated positions the plain run does not have, and the MTP cache lags: the next turn then cannot continue the live state
     // (and the end-of-turn checkpoint is declined), so it re-prefills the previous turn's tokens from an older checkpoint and sees prefill-computed KV rows where plain decode has
@@ -178,6 +184,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     };
     for (;;) {
         if (cancelled()) { o.stop = GenStop::Cancelled; settle(e.n_past()); return finish(); }
+        if (yielded()) { o.stop = GenStop::Yield; o.pending = pend; settle(e.n_past()); return finish(); }
         const int P = e.n_past();
         int k = ctl.choose();
         static const bool k_trace = [] { const char* tv = std::getenv("MAAVO_M95_HASH"); return tv && *tv == '1'; }();

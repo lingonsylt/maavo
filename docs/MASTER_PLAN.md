@@ -1143,3 +1143,28 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - **Decode during background cleans:** −25.6 tok/s, CI [−48.1, −3.0], at 58K. The model file and the spill share one NVMe, and kyber ignores idle I/O priority.
   - **\[DECISION\]** Not merged. **\[RULE\]** Background disk work during decode needs a rate cap and its own decode A/B.
   - **Found, follow-up M10.6c:** greedy replay outputs differ between runs of one build (11 of 33 replies identical). A likely cause is timing-dependent eviction: a dropped session re-prefills, and prefill-computed KV differs from decode-computed KV (the same mechanism as M9.5b). Check whether any path besides a full re-prefill differs. If only re-prefill, document that sessions are exact unless dropped.
+- **2026-12-17 04:50: M10.4 merged opt-in; production keeps time-slicing** (`docs/reports/task_m10.4_report.md`).
+  - **Built:** `--concurrent N` (2..4, default off) puts the scheduler (`src/server/scheduler.{h,cpp}`) in front of the engine:
+    - shared decode passes, with no speculation in them;
+    - a batched sampler (one launch, per-row settings);
+    - prefill interleave: shortest prompt first with aging, a 1 s bounded wait, 1024-token pieces, a 50/50 time share;
+    - session move-out and move-in without a state change, and mid-pass cancel;
+    - piecewise prefill equal to one call;
+    - counters in `/health`.
+  - **Exactness:** every session's output is bit-identical to serving it alone. The GPU tests cover 2 and 4 agents, joins, greedy, seeded sampled, a pool too small for all decoders, and cancels. Production replays at C=1/2/4 gave identical replies. On the merged tree: quick tier, backend 4/4, spec 8/8, smp 6/6, sched 4/4; full ctest 20/20 on the test build.
+  - **Acceptance fails:**
+
+    | Case | Result |
+    | --- | --- |
+    | C=2 aggregate | 0.69× time-sliced (gate 1.2×) |
+    | C=2 TTFT | 1.40× (passes) |
+    | C=4 | 0.60× aggregate, 1.48–1.72× TTFT |
+    | C=1 with the flag on | −10.8 tok/s, CI [−19.3, −2.3] |
+
+    All timings were at load 2.1–4.9, so they are indicative.
+  - **Causes:**
+    - The secondaries' page pool and rings are a fixed VRAM reserve taken from the expert cache: 188 → 153 slots per layer. That costs about 31% of prefill and 6.5% of decode. The scheduler path itself costs nothing measurable: 1.0018× against the same reserve.
+    - Agent turns are prefill-dominated, so decodes rarely overlap: 1.2–1.4 sessions per pass on average. A two-session pass without a draft is no faster per token than solo speculation.
+    - With the reserve held equal, the result is 0.90× time-sliced at C=2 and 0.80× at C=4.
+    - The estimate with one-draft speculation in shared passes and no carve-out is about 1.17×, still under the gate.
+  - **\[DECISION\]** `--concurrent` stays off; `scripts/serve.sh` is unchanged. For this agent workload the concurrency wins are sessions (M10.2), incremental park (M10.2b) and the spill tier (M10.6a): no re-prefill on a switch, about 1.6 s switch TTFT. Further batched-decode work (C=2 k=1, expert-cache page lending, M10.5 N≤8, small appends in decode passes) is shelved until a workload with overlapping decodes appears. Prefill speed is the lever for agents, so the queue moves to prefill: M6.6c (aligned GDN cuts, so the chunked GDN scan of M6.6b can become the default), then the prefill GEMM main loop.

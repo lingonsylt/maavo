@@ -32,6 +32,10 @@ public:
 
     // Draws the token after the logits row `z` (n_vocab floats in device memory, penalised in place). hist[0..n_hist) = tokens the penalties look at. Synchronises.
     std::int32_t sample_row(float* z, const sampling::Params& p, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index);
+    // M10.4: draws from n (1..4) rows in ONE launch, each with its own parameters, penalty history, seed and RNG index (rows of different sessions of an eval_ms pass).
+    // out[i] equals sample_row(z[i], p[i], hist[i], n_hist[i], seed[i], index[i]). Synchronises.
+    struct Row { float* z = nullptr; const sampling::Params* p = nullptr; const std::int32_t* hist = nullptr; int n_hist = 0; std::uint64_t seed = 0, index = 0; };
+    void sample_rows(const Row* rows, int n, std::int32_t* out);
     // Draft step `di` (asynchronous): draws from the draft logits row `z` (draft_rows floats; copied to the step's persistent row), stores the state for verify,
     // writes d_tok[di] / d_row[di]. hist[0..n_hist) includes the previously drafted tokens.
     void draft_step(int di, float* z, const sampling::Params& p, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index);

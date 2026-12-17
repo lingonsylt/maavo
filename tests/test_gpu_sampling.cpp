@@ -98,6 +98,72 @@ MAAVO_TEST(smpgpu_sample_matches_cpu_reference) {
     CHECK(mism == 0);
 }
 
+// M10.4: sample_rows draws from up to 4 rows in one launch with per-row parameters, histories, seeds and indices (rows of different sessions of one eval_ms pass):
+// every draw equals sample_row on that row alone and the CPU reference, for row counts 1..4, mixed parameters (greedy rows among sampled ones, rows with and without
+// top-k / top-p / penalties).
+MAAVO_TEST(smpgpu_sample_rows_batched) {
+    Dev d;
+    engine::GpuSampler::Config c;
+    c.n_vocab = kNV;
+    c.max_ctx = 1024;
+    c.wgs = 60;
+    c.coop = true;
+    c.stream = d.stream;
+    engine::GpuSampler smp(c);
+    std::mt19937_64 g(4104);
+    int cases = 0, mism_row = 0, mism_cpu = 0;
+    double t_batch = 0, t_rows = 0;
+    for (int it = 0; it < 60; ++it) {
+        const int n = 1 + it % 4;
+        std::vector<std::vector<float>> z(static_cast<std::size_t>(n));
+        std::vector<Params> p(static_cast<std::size_t>(n));
+        std::vector<std::vector<std::int32_t>> hist(static_cast<std::size_t>(n));
+        std::vector<std::uint64_t> seed(static_cast<std::size_t>(n)), index(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            z[i] = make_logits(g, kNV, 0.5f + static_cast<float>(g() % 50) / 10.f);
+            p[i] = random_params(g, g() % 6 == 0);
+            hist[i] = make_hist(g, 40 + static_cast<int>(g() % 200));
+            seed[i] = g();
+            index[i] = g() % 1000;
+        }
+        auto upload = [&]() {
+            for (int i = 0; i < n; ++i) MAAVO_HIP(hipMemcpy(d.z.as<float>() + std::size_t(i) * kNV, z[i].data(), std::size_t(kNV) * 4, hipMemcpyHostToDevice));
+        };
+        upload();
+        std::vector<engine::GpuSampler::Row> rows(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            rows[i].z = d.z.as<float>() + std::size_t(i) * kNV;
+            rows[i].p = &p[i];
+            rows[i].hist = hist[i].data();
+            rows[i].n_hist = static_cast<int>(hist[i].size());
+            rows[i].seed = seed[i];
+            rows[i].index = index[i];
+        }
+        std::int32_t got[4] = {-1, -1, -1, -1};
+        auto t0 = std::chrono::steady_clock::now();
+        smp.sample_rows(rows.data(), n, got);
+        t_batch += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        upload();
+        t0 = std::chrono::steady_clock::now();
+        std::int32_t one[4];
+        for (int i = 0; i < n; ++i) one[i] = smp.sample_row(rows[i].z, p[i], hist[i].data(), static_cast<int>(hist[i].size()), seed[i], index[i]);
+        t_rows += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        for (int i = 0; i < n; ++i) {
+            std::vector<Entry> ent;
+            build_entries(hist[i].data(), static_cast<int>(hist[i].size()), p[i].penalty_last_n, kNV, ent);
+            const Dist ref = process(z[i].data(), kNV, p[i], ent.data(), static_cast<int>(ent.size()));
+            const int want = ref.sample(rng64(seed[i], index[i], 0));
+            ++cases;
+            if (got[i] != one[i]) { ++mism_row; std::printf("case %d row %d of %d: batched %d, sample_row %d\n", it, i, n, got[i], one[i]); }
+            if (got[i] != want) { ++mism_cpu; std::printf("case %d row %d of %d: batched %d, CPU %d\n", it, i, n, got[i], want); }
+        }
+    }
+    std::printf("%d draws in 60 launches of 1..4 rows: %d differ from sample_row, %d from the CPU reference; host time %.2f ms batched, %.2f ms per-row calls (all 60 launches)\n",
+                cases, mism_row, mism_cpu, t_batch, t_rows);
+    CHECK(mism_row == 0);
+    CHECK(mism_cpu == 0);
+}
+
 MAAVO_TEST(smpgpu_verify_matches_cpu_reference) {
     Dev d;
     std::mt19937_64 g(99);

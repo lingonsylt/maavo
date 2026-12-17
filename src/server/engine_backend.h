@@ -77,6 +77,7 @@ public:
     void debug_spill_fault(int kind) { e_.debug_spill_fault(kind); }
 
 private:
+    friend class ConcurrentBackend;   // M10.4: the concurrent scheduler (server/scheduler.h) drives the engine, the sessions and the prefix cache of this backend
     EngineBackend(engine::Engine& e, const tok::Tokenizer& t, const EngineBackendOptions& o) : e_(e), tk_(t), opt_(o) {}
     // Evaluates prompt[start..) on top of the first `start` positions already in the engine; returns the token after the last one (greedy, or a draw
     // with RNG index 0 when sampling is on).

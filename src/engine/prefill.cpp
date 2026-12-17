@@ -1058,7 +1058,7 @@ void Prefiller::set_tap(std::function<void(int, int, int, const float*)> f) { p_
 void Prefiller::kv_guard_set_limit(int positions) { gpu::kv_guard_set_limit(p_->O.module(), positions); }
 gpu::KvGuardHit Prefiller::kv_guard_take() { return gpu::kv_guard_take(p_->O.module()); }
 
-void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std::int32_t>& history, std::int32_t* argmax_last, const PrefillLogits* want, PrefillStats& st) {
+void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std::int32_t>& history, std::int32_t* argmax_last, const PrefillLogits* want, PrefillStats& st, bool final_piece) {
     Impl& I = *p_;
     if (n < 1) throw std::runtime_error("prefill: no tokens");
     if (pos0 + n > I.b.max_ctx) throw std::runtime_error("prefill: positions up to " + std::to_string(pos0 + n - 1) + " exceed max_ctx " + std::to_string(I.b.max_ctx));
@@ -1107,7 +1107,7 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
     // prefix cache on, a run that ends on an odd position evaluates its last token as a chunk of its own: the chunk hook (the engine's checkpoint) then sees the even position
     // n - 1, and a later run resumed from that checkpoint pairs the tokens exactly as one uninterrupted run does.
     if (I.stage_on) MAAVO_HIP(hipMemsetAsync(I.rs_acc, 0, 4 * sizeof(int), I.st));   // (after lend(): in lending mode rs_acc lives in lent slots)
-    const bool lone_last = I.chunk_hook && ((pos0 + n) & 1) != 0 && n > 1;
+    const bool lone_last = final_piece && I.chunk_hook && ((pos0 + n) & 1) != 0 && n > 1;   // M10.4: not for a piece that a later call continues
     for (int c0 = 0, T = 0; c0 < n; c0 += T) {
         if (I.cancel && I.cancel()) { st.cancelled = true; break; }
         T = std::min(I.C, n - c0);

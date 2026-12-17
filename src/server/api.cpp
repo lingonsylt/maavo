@@ -1125,13 +1125,18 @@ void ApiServer::acquire_slot() {
     std::unique_lock<std::mutex> lk(mu_);
     const std::uint64_t my = next_ticket_++;
     ++waiting_;
-    cv_.wait(lk, [&] { return serving_ == my; });
+    // M10.4: up to max_concurrent() generations at once (1 for every backend but the concurrent scheduler), admitted in arrival order
+    const int cap = std::max(1, be_.max_concurrent());
+    cv_.wait(lk, [&] { return serving_ == my && running_ < cap; });
+    ++serving_;
+    ++running_;
     --waiting_;
+    cv_.notify_all();
 }
 
 void ApiServer::release_slot() {
     std::lock_guard<std::mutex> lk(mu_);
-    ++serving_;
+    --running_;
     cv_.notify_all();
 }
 
@@ -1153,6 +1158,13 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             r.set("model", S(opt_.model_id.empty() ? be_.model_name() : opt_.model_id));
             r.set("backend", S(be_.describe()));
             r.set("queued", I(waiting_.load()));
+            std::vector<std::pair<std::string, double>> st;   // M10.4: backend counters (the concurrent scheduler's)
+            be_.status(st);
+            if (!st.empty()) {
+                Value c = O();
+                for (const auto& kv : st) c.set(kv.first, Value::number(kv.second));
+                r.set("concurrency", c);
+            }
             w.send(200, "application/json", r.dump(0));
             return;
         }

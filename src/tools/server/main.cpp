@@ -22,6 +22,7 @@
 #include "core/tokenizer/tokenizer.h"
 #include "engine/engine.h"
 #include "server/engine_backend.h"
+#include "server/scheduler.h"
 #endif
 
 using namespace maavo;
@@ -75,6 +76,11 @@ struct Args {
     bool engram_prestage = false, engram_prefetch = true;
     std::string engram_read = "map";        // map | pread
     std::string hip_sched = "default";      // default | spin | yield | blocking | auto
+    // M10.4 concurrent scheduler (0 = off: one request at a time, the M10.2 behaviour)
+    int concurrent = 0;
+    int conc_pool_mib = 2048, conc_chunk = 1024;
+    double conc_phi = 0.5, conc_prefill_wait_ms = 1000;
+    bool conc_batched_sampler = true;
 };
 
 void usage() {
@@ -117,7 +123,15 @@ void usage() {
         "  --engram-prestage     decode: gather the next window's first-token rows on a host thread during the MTP draft (M9.3; default off, no measured gain)\n"
         "  --engram-read pread|map  host reads of engram rows: copies from the model file mapping (default) or positional reads without read-ahead (M9.3: the kernel evicts pread pages first)\n"
         "  --no-engram-prefetch  decode and prefill: do not start the reads of a gather's engram rows together before copying them (M9.3)\n"
-        "  --hip-sched default|spin|yield|blocking|auto   HIP device schedule flag (hipSetDeviceFlags) at open; default: not set\n");
+        "  --hip-sched default|spin|yield|blocking|auto   HIP device schedule flag (hipSetDeviceFlags) at open; default: not set\n"
+        "  --concurrent N    M10.4: serve up to N (2..4) requests at once: their decode tokens share one window pass (continuous batching), prompts are prefilled in pieces\n"
+        "                    between the passes. Needs --sessions >= N (N + 2 recommended), --prefix-reuse, --spec or --no-spec as usual. Default off (one request at a time).\n"
+        "  --conc-pool-mib N    VRAM page pool of the decoding secondaries (default 2048; a 32K secondary takes 363 pages: 838 MiB F16, 476 MiB int8). The engine's\n"
+        "                    --cache-reserve is raised by this pool + the secondaries' rings N x 2 x 63.1 MiB + 64 MiB, which the expert cache gives up.\n"
+        "  --conc-chunk N    prefill piece while other requests decode (default 1024, even)\n"
+        "  --conc-phi X      share of GPU time a prefill gets while others decode (default 0.5)\n"
+        "  --conc-prefill-wait-ms X   a new prompt waits up to X ms while others decode (default 1000, the design's W_max;\n"
+        "                    a lone decoder keeps its speculative decode meanwhile)\n");
 }
 
 bool parse(int argc, char** argv, Args& a) {
@@ -178,6 +192,12 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--keep-engram-cache") a.evict_engram_cache = false;
         else if (s == "--no-engram-prefetch") a.engram_prefetch = false;
         else if (s == "--engram-read") { if (!next(a.engram_read) || (a.engram_read != "pread" && a.engram_read != "map")) return false; }
+        else if (s == "--concurrent") { if (!next_int(a.concurrent) || a.concurrent < 0 || a.concurrent == 1 || a.concurrent > 4) return false; }
+        else if (s == "--conc-pool-mib") { if (!next_int(a.conc_pool_mib) || a.conc_pool_mib < 64) return false; }
+        else if (s == "--conc-chunk") { if (!next_int(a.conc_chunk) || a.conc_chunk < 2 || (a.conc_chunk & 1)) return false; }
+        else if (s == "--conc-phi") { std::string t; if (!next(t)) return false; a.conc_phi = std::atof(t.c_str()); if (!(a.conc_phi > 0 && a.conc_phi <= 1)) return false; }
+        else if (s == "--conc-prefill-wait-ms") { std::string t; if (!next(t)) return false; a.conc_prefill_wait_ms = std::atof(t.c_str()); if (a.conc_prefill_wait_ms < 0) return false; }
+        else if (s == "--conc-no-batched-sampler") a.conc_batched_sampler = false;
         else if (s == "--hip-sched") {
             if (!next(a.hip_sched) || (a.hip_sched != "default" && a.hip_sched != "spin" && a.hip_sched != "yield" && a.hip_sched != "blocking" && a.hip_sched != "auto")) return false;
         }
@@ -191,7 +211,7 @@ bool parse(int argc, char** argv, Args& a) {
 int main(int argc, char** argv) {
     Args a;
     if (!parse(argc, argv, a)) { usage(); return 2; }
-    if (a.fake && (a.spec > 0 || a.prefix_reuse || a.sessions > 1 || a.coop || a.experts != "auto" || a.exec != "window" || !a.mtp_list.empty() || !a.mtp_file.empty())) {
+    if (a.fake && (a.spec > 0 || a.prefix_reuse || a.sessions > 1 || a.concurrent > 1 || a.coop || a.experts != "auto" || a.exec != "window" || !a.mtp_list.empty() || !a.mtp_file.empty())) {
         std::fprintf(stderr, "engine options (--spec, --prefix-reuse, --coop, --experts, --exec, --mtp-list, --mtp-file) do nothing with --fake: refusing to ignore them\n");
         return 2;
     }
@@ -213,6 +233,7 @@ int main(int argc, char** argv) {
     if (!platform::net_available(reason)) { std::fprintf(stderr, "sockets %s\n", reason.c_str()); return 1; }
 
     std::unique_ptr<server::GenerateBackend> backend;
+    std::unique_ptr<server::GenerateBackend> conc;   // M10.4: wraps *backend (destroyed first)
 #ifdef MAAVO_SERVER_WITH_ENGINE
     std::unique_ptr<gguf::GgufFile> file;
     std::unique_ptr<tok::Tokenizer> tokenizer;
@@ -267,6 +288,12 @@ int main(int argc, char** argv) {
         eo.kv_int8 = a.kv_int8;
         eo.cache_slots = a.cache_slots;
         eo.cache_reserve_mib = a.cache_reserve;
+        if (a.concurrent > 1) {   // M10.4: the secondaries' rings and page pool are allocated after the open, from the VRAM the expert cache leaves free
+            const int extra = a.conc_pool_mib + a.concurrent * 2 * 64 + 64;
+            eo.cache_reserve_mib = a.cache_reserve + extra;
+            std::fprintf(stderr, "concurrent: --cache-reserve raised from %d to %d MiB (page pool %d MiB, rings of %d secondaries, 64 MiB headroom)\n", a.cache_reserve, eo.cache_reserve_mib,
+                         a.conc_pool_mib, a.concurrent);
+        }
         eo.cache_profile = a.cache_profile;
         eo.cache_halflife = a.cache_halflife;
         if (a.prefix_reuse) { eo.prefix_cache_mib = a.prefix_cache_mib; eo.prefix_interval = a.prefix_interval; }
@@ -311,6 +338,17 @@ int main(int argc, char** argv) {
             else std::fprintf(stderr, "park spill: up to %d GiB in %s (%s), %d checkpoint(s) per session, %d threads\n", a.spill_gib, eb->spill_dir().c_str(), eb->spill_note().c_str(), a.spill_ckpts,
                               a.spill_threads);
         }
+        if (a.concurrent > 1) {   // M10.4
+            server::ConcurrencyOptions co;
+            co.max_active = a.concurrent;
+            co.pool_mib = static_cast<std::size_t>(a.conc_pool_mib);
+            co.chunk = a.conc_chunk;
+            co.phi = a.conc_phi;
+            co.prefill_wait_ms = a.conc_prefill_wait_ms;
+            co.batched_sampler = a.conc_batched_sampler;
+            conc = server::ConcurrentBackend::create(*static_cast<server::EngineBackend*>(backend.get()), co, err);
+            if (!conc) { std::fprintf(stderr, "backend: %s\n", err.c_str()); return 2; }
+        }
 #else
         std::fprintf(stderr, "this maavo-server was built without the engine (MAAVO_GPU off): only --fake is available\n");
         return 2;
@@ -341,13 +379,14 @@ int main(int argc, char** argv) {
     so.allow_greedy_fallback = a.allow_greedy_fallback;
     so.max_tokens_cap = a.max_tokens_cap;
     so.log_requests = !a.quiet;
-    server::ApiServer api(*backend, so);
+    server::GenerateBackend& serving = conc ? *conc : *backend;
+    server::ApiServer api(serving, so);
     server::HttpServer http([&api](const server::HttpRequest& req, server::ResponseWriter& w) { api.handle(req, w); });
     std::string err;
     if (!http.listen(a.host, a.port, err)) { std::fprintf(stderr, "listen %s:%d: %s\n", a.host.c_str(), a.port, err.c_str()); return 1; }
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
-    std::fprintf(stderr, "maavo-server: listening on http://%s:%d  (%s)\n", a.host.c_str(), http.port(), backend->describe().c_str());
+    std::fprintf(stderr, "maavo-server: listening on http://%s:%d  (%s)\n", a.host.c_str(), http.port(), serving.describe().c_str());
     std::fprintf(stderr, "  OpenAI: /v1/models /v1/chat/completions /v1/completions   Anthropic: /v1/messages   health: /health\n");
     std::fprintf(stderr, "  sampling: %s; thinking default %s%s\n",
                  backend->supports_sampling() ? "temperature / top_p / top_k / min_p / penalties / seed (absent parameters: GGUF defaults unless --no-default-sampling, then greedy)"

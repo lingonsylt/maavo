@@ -48,7 +48,8 @@ private:
     ServerOptions opt_;
     std::mutex mu_;
     std::condition_variable cv_;
-    std::uint64_t next_ticket_ = 0, serving_ = 0;
+    std::uint64_t next_ticket_ = 0, serving_ = 0;   // FIFO admission: tickets are admitted in order while fewer than max_concurrent() generations run
+    int running_ = 0;
     std::atomic<int> waiting_{0};
     std::atomic<bool> shutting_down_{false};
     std::atomic<std::uint64_t> request_counter_{0};

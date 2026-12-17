@@ -376,6 +376,25 @@ public:
     // As rollback(), for session sid (0: rollback()): positions >= to_pos are discarded; to_pos must lie in [first position of its last run, n_past].
     void ms_rollback(int sid, int to_pos);
 
+    // ---- M10.4 scheduler support (docs/reports/task_m10.4_report.md) -----------------------------------------------------------------------------------------------
+    // prefill_part: evaluates tokens[0..n) at n_past() .. as ONE PIECE of the prefill run [run.pos0, run.end) (run.pos0 <= n_past(), n_past() + n <= run.end). Pieces that
+    // follow each other give the state, logits and prefix checkpoints of one uninterrupted prefill() of the run, provided every piece boundary is an even number of positions
+    // after run.pos0 (the paired attention of M6.3): checkpoints are taken only where the uninterrupted call takes them, and the odd-end rule (a lone last token) applies only
+    // to the piece that ends the run. A piece cut short by the prefill cancel callback is a piece too (it ends at a chunk boundary of the call). Same return value as prefill().
+    struct PrefillRun { int pos0 = 0, end = 0; };
+    int prefill_part(const std::int32_t* tokens, int n, const PrefillRun& run, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr);
+    // ms_load_extend(sid): the live sequence (whose history must be a prefix of secondary sid's, e.g. the same session unparked at an earlier position) becomes secondary sid's
+    // sequence WITHOUT a reset: only the KV rows the secondary added are copied, and the prefix checkpoints and the M10.2b park link of the live sequence stay. With an empty live
+    // sequence it is ms_load(). The secondary keeps its copy.
+    bool ms_load_extend(int sid, std::string& error);
+    // Hidden state (the MTP's conditioning, hidden_size() floats) of row `row` of the last window / multi-session pass, copied to host memory (synchronous).
+    int hidden_size() const;
+    void window_hidden_to_host(int row, float* dst);
+    // MTP catch-up of the live sequence from mtp_past() to n_past() with hidden states the caller kept: rows[i] = h_{mtp_past() + i}, n = n_past() - mtp_past() rows (each
+    // hidden_size() floats, host memory). Position p is evaluated with token history[p] and h_{p-1} (the kept hidden state for the first). Afterwards mtp_past() == n_past() and the
+    // kept hidden state is h_{n_past() - 1}, as after a speculative round that settled there.
+    void mtp_catchup(const float* const* rows, int n);
+
     void eval_debug_layer(std::int32_t token, int pos, int layer, float* h, int stop_kind = -1);
 
     // M3.8 attribution harness (window mode, resident experts): loops one phase of the window kernel `reps` times in its own cooperative launch
@@ -417,6 +436,10 @@ public:
     // M9.5b debug: top-2 logits (ids, values) and the FNV-1a hash of a stored window row (host copy; only used by MAAVO_M95B_TRACE)
     void debug_row(int row, std::int32_t id[2], float val[2], std::uint64_t* hash);
     std::int32_t sample_row(int row, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index);
+    // M10.4: sample_row for n (1..4) rows of the last eval_ms_keep / eval_window_keep pass in one sampler launch, each with its own parameters, history, seed and index;
+    // out[i] equals sample_row(rows[i], sp[i], hist[i], n_hist[i], seed[i], index[i]).
+    void sample_rows(const int* rows, int n, const sampling::Params* const* sp, const std::int32_t* const* hist, const int* n_hist, const std::uint64_t* seed, const std::uint64_t* index,
+                     std::int32_t* out);
     // Like mtp_draft, but the drafts are drawn from the draft distribution q (temperature, filters and penalties of `sp` applied to the reduced head's logits) by the
     // GPU sampler. nd = 1..3, reduced draft head only. hist includes the pending token; draft j sees hist + the drafts before it. The draw of draft j uses RNG index
     // index0 + j (role 1). The chain runs without host round trips (with penalties: one per step, the next history needs the previous draft).

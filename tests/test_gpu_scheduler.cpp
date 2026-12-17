@@ -1,0 +1,505 @@
+// M10.4: the concurrent scheduler of maavo-server (src/server/scheduler.{h,cpp}) and the engine support it uses.
+//   sched_prefill_part_exact      Engine::prefill_part: a prefill run cut into pieces (even offsets from the run start, an odd and an even run start) gives the state, the last
+//                                 token and the prefix checkpoint positions of one prefill() call of the run, bit for bit
+//   sched_extend_catchup_exact    Engine::ms_load_extend + mtp_catchup: a session stored into a secondary, decoded there in eval_ms passes, then made live again on top of its
+//                                 earlier live state equals ms_load of the secondary (state) and keeps the live state's checkpoints; the MTP cache caught up from logged
+//                                 hidden states equals the one of the same positions decoded on the live sequence with a settling MTP call
+//   sched_concurrent_exact        two agents, two turns each, the second starting while the first decodes (greedy with adaptive speculation; seeded sampled with plain
+//                                 decode): every turn's tokens equal the agent served alone (quick tier)
+//   sched_agents4_full            four agents, three turns each, staggered, a long prompt among them (full tier)
+// Every test uses one pooled UD-IQ2_XXS engine (batched prefill chunk 256, prefix cache, max_ctx 4096). Skips with a reason when the model file is missing.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "core/gguf/gguf.h"
+#include "core/tokenizer/tokenizer.h"
+#include "engine/engine.h"
+#include "server/engine_backend.h"
+#include "server/scheduler.h"
+#include "gpu_pool.h"
+#include "test_framework.h"
+
+using namespace maavo;
+
+namespace {
+
+engine::EngineOptions sched_options() {
+    engine::EngineOptions eo = gputest::iq2w_options(8192);
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.prefix_cache_mib = 640;
+    eo.prefix_interval = 512;
+    return eo;
+}
+
+struct Env {
+    engine::Engine* e = nullptr;
+    tok::Tokenizer* tk = nullptr;
+};
+
+bool open_env(Env& v) {
+    const std::string path = gputest::find_iq2_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return false; }
+    std::string err;
+    v.e = gputest::pool_engine(path, sched_options(), err);
+    if (!v.e) { std::printf("engine open failed: %s\n", err.c_str()); CHECK(false); return false; }
+    v.tk = gputest::pool_tokenizer(err);
+    if (!v.tk) std::printf("tokenizer: %s\n", err.c_str());
+    CHECK(v.tk != nullptr);
+    return v.tk != nullptr;
+}
+
+int state_diff(const std::vector<engine::Engine::StateTensor>& a, const std::vector<engine::Engine::StateTensor>& b, const char* what) {
+    if (a.size() != b.size()) { std::printf("       %s: %zu vs %zu state tensors\n", what, a.size(), b.size()); return 1 << 20; }
+    int d = 0;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (a[i].name != b[i].name || a[i].layer != b[i].layer || a[i].data.size() != b[i].data.size() ||
+            std::memcmp(a[i].data.data(), b[i].data.data(), a[i].data.size() * 4) != 0) {
+            if (d++ < 5) std::printf("       %s: state differs: %s layer %d\n", what, a[i].name.c_str(), a[i].layer);
+        }
+    return d;
+}
+
+std::string text_of(int seed, int lines) {
+    static const char* const words[] = {"alpha", "kernel", "buffer", "token", "session", "window", "page", "ring", "expert", "cache", "draft", "verify", "prefill", "decode"};
+    std::string s;
+    std::uint64_t h = 1469598103934665603ull ^ static_cast<std::uint64_t>(seed);
+    for (int i = 0; i < lines; ++i) {
+        s += "Line " + std::to_string(i) + ":";
+        for (int w = 0; w < 9; ++w) {
+            h = h * 1099511628211ull + 0x9e3779b97f4a7c15ull;
+            s += " ";
+            s += words[(h >> 33) % (sizeof words / sizeof words[0])];
+        }
+        s += ".\n";
+    }
+    return s;
+}
+
+} // namespace
+
+MAAVO_TEST(sched_prefill_part_exact) {
+    Env v;
+    if (!open_env(v)) return;
+    engine::Engine& e = *v.e;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<std::int32_t> p = v.tk->encode(text_of(1, 120), false, false);
+    std::printf("       prompt %zu tokens\n", p.size());
+    CHECK(p.size() > 1400 && p.size() < 2600);
+    struct Case { int pre; int piece; const char* what; };
+    // pre: tokens evaluated by an earlier prefill() call (the run starts there); piece: piece length (the last one takes the rest)
+    const Case cases[] = {{0, 128, "run start 0, pieces 128"}, {0, 1024, "run start 0, pieces 1024"}, {301, 200, "run start 301 (odd), pieces 200"},
+                          {300, 366, "run start 300, pieces 366"}, {0, 2, "run start 0, first piece 2 then 1024"}};
+    for (const Case& c : cases) {
+        const int n = static_cast<int>(p.size());
+        // reference: prefill(pre), prefill(rest)
+        e.reset();
+        std::int32_t a_ref = -1, a = -1;
+        if (c.pre > 0) CHECK(e.prefill(p.data(), c.pre, nullptr) == c.pre);
+        CHECK(e.prefill(p.data() + c.pre, n - c.pre, &a_ref) == n - c.pre);
+        const auto s_ref = e.state_snapshot();
+        const auto ck_ref = e.prefix_info().positions;
+        const int mtp_ref = e.mtp_past();
+        // pieces
+        e.reset();
+        if (c.pre > 0) CHECK(e.prefill(p.data(), c.pre, nullptr) == c.pre);
+        engine::Engine::PrefillRun run;
+        run.pos0 = c.pre;
+        run.end = n;
+        int pos = c.pre, pieces = 0;
+        while (pos < n) {
+            int m = std::min(n - pos, (c.piece == 2 && pieces > 0) ? 1024 : c.piece);
+            const bool last = pos + m == n;
+            CHECK(last || ((pos + m - run.pos0) & 1) == 0);
+            const int got = e.prefill_part(p.data() + pos, m, run, last ? &a : nullptr);
+            CHECK(got == m);
+            pos += m;
+            ++pieces;
+        }
+        const auto s = e.state_snapshot();
+        const auto ck = e.prefix_info().positions;
+        const int d = state_diff(s_ref, s, c.what);
+        std::printf("       %s: %d pieces, token %d vs %d, checkpoints %zu vs %zu, mtp %d vs %d, %d state tensors differ\n", c.what, pieces, a, a_ref, ck.size(), ck_ref.size(), e.mtp_past(),
+                    mtp_ref, d);
+        CHECK(a == a_ref);
+        CHECK(ck == ck_ref);
+        CHECK(e.mtp_past() == mtp_ref);
+        CHECK(d == 0);
+    }
+    e.reset();
+    std::printf("       sched_prefill_part_exact: %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
+MAAVO_TEST(sched_extend_catchup_exact) {
+    Env v;
+    if (!open_env(v)) return;
+    engine::Engine& e = *v.e;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string err;
+    if (!e.ms_configure(2, 2, std::size_t(64) * 2424832, err)) { std::printf("ms_configure: %s\n", err.c_str()); CHECK(false); return; }
+    const std::vector<std::int32_t> p = v.tk->encode(text_of(2, 70), false, false);
+    const int n = static_cast<int>(p.size());
+    const int steps = 13;
+    // the MTP drafts after the run (they depend on the MTP cache and the kept hidden state, which state_snapshot does not cover); advances the MTP cache by one position
+    auto drafts_now = [&](std::int32_t next, std::int32_t d[3]) {
+        const int hs = -1;
+        e.mtp_draft(e.n_past(), &next, &hs, 1, 3, d);
+    };
+    // natural path (what a speculative round's catch-up does): after each N = 1 pass at position p, mtp_draft(p) with the kept hidden state h_{p-1}, then keep h_p
+    std::int32_t d_nat[3] = {-1, -1, -1}, next_nat = -1;
+    {
+        e.reset();
+        std::int32_t t = -1;
+        CHECK(e.prefill(p.data(), n, &t) == n);
+        for (int i = 0; i < steps; ++i) {
+            std::int32_t am = -1;
+            const int pos = e.n_past();
+            e.eval_window(&t, 1, pos, &am, nullptr);
+            const int hs = -1;
+            e.mtp_draft(pos, &t, &hs, 1, 0, nullptr);
+            e.mtp_keep_hidden(0);
+            t = am;
+        }
+        next_nat = t;
+        CHECK(e.mtp_past() == e.n_past());
+        drafts_now(t, d_nat);
+    }
+    // reference: prefill, then `steps` greedy tokens on the live sequence (N = 1 window passes), keeping the hidden rows; the MTP cache caught up from them at the end
+    std::vector<std::int32_t> toks;
+    std::vector<std::vector<float>> hid;
+    e.reset();
+    std::int32_t t = -1;
+    CHECK(e.prefill(p.data(), n, &t) == n);
+    CHECK(e.mtp_past() == e.n_past());
+    for (int i = 0; i < steps; ++i) {
+        toks.push_back(t);
+        std::int32_t am = -1;
+        e.eval_window(&t, 1, e.n_past(), &am, nullptr);
+        hid.emplace_back(static_cast<std::size_t>(e.hidden_size()));
+        e.window_hidden_to_host(0, hid.back().data());
+        t = am;
+    }
+    std::vector<const float*> rows;
+    for (auto& h : hid) rows.push_back(h.data());
+    e.mtp_catchup(rows.data(), steps);
+    CHECK(e.mtp_past() == e.n_past());
+    CHECK(t == next_nat);
+    const auto s_ref = e.state_snapshot();
+    const auto ck_ref = e.prefix_info().positions;
+    const std::vector<std::int32_t> seq_ref = e.sequence();
+    std::int32_t d_ref[3] = {-1, -1, -1};
+    drafts_now(t, d_ref);
+    // the same with the decode in a secondary: prefill, park (the live state with its checkpoints), ms_store, decode in eval_ms passes, unpark, ms_load_extend, mtp_catchup
+    e.reset();
+    std::int32_t t2 = -1;
+    CHECK(e.prefill(p.data(), n, &t2) == n);
+    CHECK(t2 == toks[0]);
+    const auto ck_live = e.prefix_info().positions;
+    CHECK(e.ms_store(1, err));
+    std::vector<std::vector<float>> hid2;
+    std::int32_t x = t2;
+    for (int i = 0; i < steps; ++i) {
+        CHECK(x == toks[static_cast<std::size_t>(i)]);
+        engine::Engine::MsRun r;
+        r.sid = 1;
+        r.tokens = &x;
+        r.n = 1;
+        std::int32_t am = -1;
+        e.eval_ms(&r, 1, &am, nullptr);
+        hid2.emplace_back(static_cast<std::size_t>(e.hidden_size()));
+        e.window_hidden_to_host(0, hid2.back().data());
+        CHECK(std::memcmp(hid2.back().data(), hid[static_cast<std::size_t>(i)].data(), hid2.back().size() * 4) == 0);
+        x = am;
+    }
+    CHECK(e.ms_load_extend(1, err));
+    CHECK(e.sequence() == seq_ref);
+    CHECK(e.prefix_info().positions == ck_live);
+    std::vector<const float*> rows2;
+    for (auto& h : hid2) rows2.push_back(h.data());
+    CHECK(e.mtp_past() == n);
+    e.mtp_catchup(rows2.data(), steps);
+    const auto s = e.state_snapshot();
+    const int d = state_diff(s_ref, s, "extend + catch-up vs live decode + catch-up");
+    std::printf("       extend: %d positions decoded in a secondary, %d state tensors differ, checkpoints %zu (live %zu)\n", steps, d, e.prefix_info().positions.size(), ck_ref.size());
+    CHECK(d == 0);
+    CHECK(e.prefix_info().positions == ck_ref);
+    std::int32_t d_ext[3] = {-1, -1, -1};
+    drafts_now(x, d_ext);
+    std::printf("       MTP drafts after the run: natural %d %d %d, catch-up %d %d %d, extend + catch-up %d %d %d\n", d_nat[0], d_nat[1], d_nat[2], d_ref[0], d_ref[1], d_ref[2], d_ext[0],
+                d_ext[1], d_ext[2]);
+    CHECK(std::memcmp(d_nat, d_ref, sizeof d_nat) == 0);
+    CHECK(std::memcmp(d_ref, d_ext, sizeof d_ref) == 0);
+    e.ms_drop(1);
+    e.reset();
+    e.ms_release();
+    std::printf("       sched_extend_catchup_exact: %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
+namespace {
+
+struct AgentSpec {
+    std::string context;   // first prompt
+    std::vector<std::string> follow;   // appended per later turn
+    int max_tokens = 24;
+};
+
+// tokens of every turn of every agent; `concurrent`: through a ConcurrentBackend, the agents in threads, agent i (> 0) starting its first turn when agent i - 1 has received
+// `stagger` tokens of its first turn
+// sampled_mask: bit i set: agent i samples (seeded), else greedy; sampled_k > 0: --spec-sampled-k (sampled requests decode with a fixed draft length: reproducible)
+std::vector<std::vector<std::vector<std::int32_t>>> run_agents(Env& v, const std::vector<AgentSpec>& ag, bool spec, unsigned sampled_mask, int sampled_k, bool concurrent, int stagger, double wait_ms, std::size_t pool_mib,
+                                                               server::ConcurrentBackend::Counters* cnt, std::vector<std::vector<server::GenResult>>* results) {
+    engine::Engine& e = *v.e;
+    std::string err;
+    std::vector<std::vector<std::vector<std::int32_t>>> out(ag.size());
+    auto make_be = [&]() {
+        server::EngineBackendOptions bo;
+        bo.ctx = 4096;
+        bo.speculative = spec;
+        bo.spec_k = 3;
+        bo.spec_adaptive = spec;
+        bo.spec_sampled_k = sampled_k;
+        bo.prefix_reuse = true;
+        bo.max_sessions = static_cast<int>(ag.size()) + 2;
+        bo.park_mib = 1024;
+        bo.spill_gib = 0;
+        return server::EngineBackend::create(e, *v.tk, bo, err);
+    };
+    auto opts = [&](std::size_t i) {
+        server::GenOptions go;
+        go.max_tokens = ag[i].max_tokens;
+        if (sampled_mask >> i & 1u) {
+            go.sampling.temperature = 0.8f;
+            go.sampling.top_k = 40;
+            go.sampling.top_p = 0.95f;
+            go.seed = 1000 + i;
+        }
+        return go;
+    };
+    auto agent = [&](server::GenerateBackend& be, std::size_t i, std::atomic<int>* progress) {
+        std::vector<std::int32_t> prompt = v.tk->encode(ag[i].context, false, false);
+        for (std::size_t turn = 0; turn <= ag[i].follow.size(); ++turn) {
+            if (turn > 0) {
+                const std::vector<std::int32_t> f = v.tk->encode(ag[i].follow[turn - 1], false, false);
+                prompt.insert(prompt.end(), f.begin(), f.end());
+            }
+            std::vector<std::int32_t> got;
+            const server::GenResult r = be.generate(prompt, opts(i), [&](std::int32_t x) {
+                got.push_back(x);
+                if (progress && turn == 0) progress->fetch_add(1);
+                return true;
+            }, nullptr);
+            if (r.stop == server::StopReason::Error) std::printf("       agent %zu turn %zu: error %s\n", i, turn, r.error.c_str());
+            CHECK(r.stop != server::StopReason::Error);
+            if (results) (*results)[i].push_back(r);
+            out[i].push_back(got);
+            prompt.insert(prompt.end(), got.begin(), got.end());
+        }
+        if (progress) progress->store(1 << 20);
+    };
+    if (!concurrent) {
+        for (std::size_t i = 0; i < ag.size(); ++i) {
+            e.reset();
+            auto be = make_be();
+            CHECK(be != nullptr);
+            if (!be) return out;
+            agent(*be, i, nullptr);
+        }
+        e.reset();
+        return out;
+    }
+    e.reset();
+    auto be = make_be();
+    CHECK(be != nullptr);
+    if (!be) return out;
+    server::ConcurrencyOptions co;
+    co.max_active = std::min<int>(4, static_cast<int>(ag.size()));
+    co.pool_mib = pool_mib;
+    co.chunk = 256;   // smaller than the engine's chunk: pieces cut prefill chunks
+    co.prefill_wait_ms = wait_ms;
+    auto cb = server::ConcurrentBackend::create(*static_cast<server::EngineBackend*>(be.get()), co, err);
+    if (!cb) { std::printf("       ConcurrentBackend: %s\n", err.c_str()); CHECK(false); return out; }
+    std::vector<std::atomic<int>> prog(ag.size());
+    for (auto& a : prog) a = 0;
+    std::vector<std::thread> th;
+    for (std::size_t i = 0; i < ag.size(); ++i) {
+        if (i > 0) {
+            const auto tw = std::chrono::steady_clock::now();
+            while (prog[i - 1].load() < stagger && std::chrono::steady_clock::now() - tw < std::chrono::seconds(60)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        th.emplace_back([&, i] { agent(*cb, i, &prog[i]); });
+    }
+    for (auto& t : th) t.join();
+    if (cnt) *cnt = cb->counters();
+    std::vector<std::pair<std::string, double>> st;
+    cb->status(st);
+    std::printf("       scheduler:");
+    for (auto& [k, x] : st) std::printf(" %s=%g", k.c_str(), x);
+    std::printf("\n");
+    cb.reset();
+    be.reset();
+    e.reset();
+    e.ms_release();
+    return out;
+}
+
+int compare_agents(const std::vector<std::vector<std::vector<std::int32_t>>>& solo, const std::vector<std::vector<std::vector<std::int32_t>>>& conc, const char* what) {
+    int bad = 0;
+    for (std::size_t i = 0; i < solo.size(); ++i)
+        for (std::size_t t = 0; t < solo[i].size(); ++t) {
+            const bool ok = t < conc[i].size() && conc[i][t] == solo[i][t];
+            std::printf("       %s agent %zu turn %zu: %zu tokens solo, %zu concurrent: %s\n", what, i, t, solo[i][t].size(), t < conc[i].size() ? conc[i][t].size() : 0, ok ? "equal" : "DIFFERENT");
+            if (!ok) ++bad;
+        }
+    return bad;
+}
+
+} // namespace
+
+MAAVO_TEST(sched_concurrent_exact) {
+    Env v;
+    if (!open_env(v)) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string sys = text_of(7, 30);
+    std::vector<AgentSpec> ag(2);
+    ag[0].context = sys + "Agent A task:\n" + text_of(11, 40);
+    ag[0].follow = {"\nTool result A:\n" + text_of(12, 9)};
+    ag[1].context = sys + "Agent B task:\n" + text_of(21, 25);
+    ag[1].follow = {"\nTool result B:\n" + text_of(22, 5)};
+    for (auto& a : ag) a.max_tokens = 24;
+    for (int mode = 0; mode < 3; ++mode) {
+        // 0: greedy, adaptive speculation; 1: seeded sampled, plain decode; 2: agent 0 greedy, agent 1 seeded sampled, speculation with --spec-sampled-k 2 (the sampled agent
+        // decodes in solo rounds between the shared passes)
+        const bool spec = mode != 1;
+        const unsigned mask = mode == 0 ? 0u : mode == 1 ? 3u : 2u;
+        const int sk = mode == 2 ? 2 : 0;
+        const char* what = mode == 0 ? "greedy+spec" : mode == 1 ? "sampled plain" : "mixed spec-sampled-k";
+        const auto solo = run_agents(v, ag, spec, mask, sk, false, 0, 0, 512, nullptr, nullptr);
+        server::ConcurrentBackend::Counters c;
+        const auto conc = run_agents(v, ag, spec, mask, sk, true, 4, mode == 2 ? 40.0 : 0.0, 512, &c, nullptr);
+        CHECK(compare_agents(solo, conc, what) == 0);
+        std::printf("       %s: passes %ld (rows %ld), pieces %ld, yields %ld, vacates %ld, materializations %ld, catch-up rows %ld, ckpts lost %ld\n", what, c.passes, c.pass_rows, c.pieces,
+                    c.yields, c.vacates, c.materializations, c.catchup_rows, c.ckpts_lost);
+        if (mode != 2) CHECK(c.passes > 0);    // the agents shared passes (mode 2: the sampled agent never does; the greedy one alone may not)
+        CHECK(c.ckpts_lost == 0);
+    }
+    // client disconnects: while agent A decodes, request B is cancelled after 5 of its tokens (in shared passes) and request C during its prefill; A's two turns still equal
+    // A alone, and B / C end with Cancelled
+    {
+        std::vector<AgentSpec> one(1, ag[0]);
+        const auto solo = run_agents(v, one, true, 0u, 0, false, 0, 0, 512, nullptr, nullptr);
+        engine::Engine& e = *v.e;
+        std::string err;
+        e.reset();
+        server::EngineBackendOptions bo;
+        bo.ctx = 4096;
+        bo.speculative = true;
+        bo.spec_k = 3;
+        bo.spec_adaptive = true;
+        bo.prefix_reuse = true;
+        bo.max_sessions = 5;
+        bo.park_mib = 1024;
+        bo.spill_gib = 0;
+        auto be = server::EngineBackend::create(e, *v.tk, bo, err);
+        CHECK(be != nullptr);
+        server::ConcurrencyOptions co;
+        co.max_active = 3;
+        co.pool_mib = 512;
+        co.chunk = 256;
+        co.prefill_wait_ms = 0;
+        auto cb = be ? server::ConcurrentBackend::create(*be, co, err) : nullptr;
+        if (!cb) { std::printf("       ConcurrentBackend: %s\n", err.c_str()); CHECK(false); return; }
+        std::atomic<int> a_tokens{0};
+        std::vector<std::vector<std::int32_t>> a_out;
+        std::thread ta([&] {
+            std::vector<std::int32_t> prompt = v.tk->encode(ag[0].context, false, false);
+            for (int turn = 0; turn < 2; ++turn) {
+                if (turn > 0) {
+                    const std::vector<std::int32_t> f = v.tk->encode(ag[0].follow[0], false, false);
+                    prompt.insert(prompt.end(), f.begin(), f.end());
+                }
+                server::GenOptions go;
+                go.max_tokens = ag[0].max_tokens;
+                std::vector<std::int32_t> got;
+                cb->generate(prompt, go, [&](std::int32_t x) { got.push_back(x); a_tokens.fetch_add(1); return true; }, nullptr);
+                a_out.push_back(got);
+                prompt.insert(prompt.end(), got.begin(), got.end());
+            }
+        });
+        while (a_tokens.load() < 3) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::atomic<int> b_tokens{0};
+        server::GenResult rb, rc;
+        std::thread tb([&] {
+            const std::vector<std::int32_t> p = v.tk->encode(ag[1].context, false, false);
+            server::GenOptions go;
+            go.max_tokens = 64;
+            rb = cb->generate(p, go, [&](std::int32_t) { b_tokens.fetch_add(1); return true; }, [&] { return b_tokens.load() >= 5; });
+        });
+        std::thread tc([&] {
+            const std::vector<std::int32_t> p = v.tk->encode(text_of(55, 40), false, false);
+            server::GenOptions go;
+            go.max_tokens = 64;
+            int polls = 0;
+            rc = cb->generate(p, go, [](std::int32_t) { return true; }, [&] { return ++polls > 2; });
+        });
+        ta.join();
+        tb.join();
+        tc.join();
+        std::printf("       cancel: B stop %d after %d tokens (%d delivered), C stop %d after %d tokens; A %zu turns\n", int(rb.stop), rb.n_generated, b_tokens.load(), int(rc.stop), rc.n_generated,
+                    a_out.size());
+        CHECK(rb.stop == server::StopReason::Cancelled);
+        CHECK(rc.stop == server::StopReason::Cancelled);
+        CHECK(a_out.size() == 2 && a_out == solo[0]);
+        const auto c = cb->counters();
+        std::printf("       cancel scenario: passes %ld (rows %ld), pieces %ld\n", c.passes, c.pass_rows, c.pieces);
+        cb.reset();
+        be.reset();
+        e.reset();
+        e.ms_release();
+    }
+    std::printf("       sched_concurrent_exact: %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
+MAAVO_TEST(sched_agents4_full) {
+    Env v;
+    if (!open_env(v)) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string sys = text_of(7, 30);
+    std::vector<AgentSpec> ag(4);
+    ag[0].context = sys + "Agent A task:\n" + text_of(11, 40);
+    ag[0].follow = {"\nTool result A1:\n" + text_of(12, 9), "\nTool result A2:\n" + text_of(13, 3)};
+    ag[1].context = sys + "Agent B task:\n" + text_of(21, 150);   // the long prompt: prefilled in pieces while the others decode
+    ag[1].follow = {"\nTool result B1:\n" + text_of(22, 5), "\nTool result B2:\n" + text_of(23, 40)};
+    ag[2].context = sys + "Agent C task:\n" + text_of(31, 4);
+    ag[2].follow = {"\nTool result C1:\n" + text_of(32, 2), "\nTool result C2:\n" + text_of(33, 2)};
+    ag[3].context = text_of(41, 60);   // no shared prefix
+    ag[3].follow = {"\nTool result D1:\n" + text_of(42, 7), "\nTool result D2:\n" + text_of(43, 1)};
+    ag[0].max_tokens = 40;
+    ag[1].max_tokens = 24;
+    ag[2].max_tokens = 64;
+    ag[3].max_tokens = 32;
+    for (int mode = 0; mode < 4; ++mode) {
+        // mode 2: agents 1 and 3 sampled with --spec-sampled-k 2, 0 and 2 greedy; mode 3: greedy with a page pool too small for every decoder (admissions wait, decoders stall)
+        const bool spec = mode != 1;
+        const unsigned mask = mode == 0 || mode == 3 ? 0u : mode == 1 ? 15u : 10u;
+        const int sk = mode == 2 ? 2 : 0;
+        const char* what = mode == 0 ? "greedy+spec" : mode == 1 ? "sampled plain" : mode == 2 ? "mixed spec-sampled-k" : "greedy, small page pool";
+        const auto solo = run_agents(v, ag, spec, mask, sk, false, 0, 0, 512, nullptr, nullptr);
+        server::ConcurrentBackend::Counters c;
+        const auto conc = run_agents(v, ag, spec, mask, sk, true, 3, mode == 2 ? 40.0 : 0.0, mode == 3 ? 110 : 512, &c, nullptr);
+        CHECK(compare_agents(solo, conc, what) == 0);
+        std::printf("       %s: passes %ld (rows %ld, mean C %.2f), pieces %ld, yields %ld, vacates %ld, materializations %ld, catch-up rows %ld, ckpts lost %ld\n", what, c.passes, c.pass_rows,
+                    c.passes ? double(c.pass_rows) / double(c.passes) : 0.0, c.pieces, c.yields, c.vacates, c.materializations, c.catchup_rows, c.ckpts_lost);
+        std::printf("       %s: pages peak %ld, stalls %ld\n", what, c.pages_peak, c.stalls);
+        if (mode != 3) CHECK(c.passes > 0);
+        CHECK(c.ckpts_lost == 0);
+    }
+    std::printf("       sched_agents4_full: %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}

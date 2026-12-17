@@ -135,7 +135,9 @@ public:
     void set_tap(std::function<void(int il, int T, int pos0, const float* H)> f);   // the cache is created after the scratch; set before run()
     // Evaluates tokens[0..n) at positions pos0 .. pos0 + n - 1. `history` holds the tokens of positions < pos0 on entry and every token on return. The greedy token of
     // the last position goes to *argmax_last (if non-null). Throws on error.
-    void run(const std::int32_t* tokens, int n, int pos0, std::vector<std::int32_t>& history, std::int32_t* argmax_last, const PrefillLogits* want, PrefillStats& st);
+    // M10.4: final_piece = false: the call is a piece of a longer run that continues at pos0 + n (Engine::prefill_part); the odd-end rule (a lone last token) is not applied.
+    void run(const std::int32_t* tokens, int n, int pos0, std::vector<std::int32_t>& history, std::int32_t* argmax_last, const PrefillLogits* want, PrefillStats& st,
+             bool final_piece = true);
 
 private:
     struct Impl;

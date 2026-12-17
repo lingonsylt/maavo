@@ -142,6 +142,42 @@ std::int32_t GpuSampler::sample_row(float* z, const sampling::Params& p, const s
     return I.out_h[0];
 }
 
+void GpuSampler::sample_rows(const Row* rows, int n, std::int32_t* out) {
+    Impl& I = *impl_;
+    if (n < 1 || n > 4) throw std::runtime_error("sampler: sample_rows takes 1..4 rows");
+    SmpArgs a{};
+    a.mode = 0;
+    a.nrows = n;
+    a.per_row = 1;
+    a.prm = Impl::make_prm(*rows[0].p);   // unused with per_row
+    int cnt[kMaxRows] = {};
+    for (int i = 0; i < n; ++i) cnt[i] = I.build(i, rows[i].hist, rows[i].n_hist, *rows[i].p, false, I.c.n_vocab);
+    I.upload_entries(cnt, n);
+    for (int i = 0; i < n; ++i) {
+        RowDesc& r = a.rows[i];
+        r.z = rows[i].z;
+        r.zcopy = nullptr;
+        r.n = I.c.n_vocab;
+        r.n_ent = cnt[i];
+        r.ent = I.ent_d.as<Ent>() + std::size_t(i) * I.ent_cap;
+        r.st = nullptr;
+        r.sample = 1;
+        r.rng_index = rows[i].index;
+        r.rng_role = 0;
+        r.out_tok = I.out_d.as<int>() + i;
+        r.out_row = nullptr;
+        r.idmap = nullptr;
+        r.prm = Impl::make_prm(*rows[i].p);
+        r.seed = rows[i].seed;
+    }
+    a.seed = rows[0].seed;
+    a.scr = reinterpret_cast<Scr*>(I.scr.data());
+    I.launch(a);
+    MAAVO_HIP(hipMemcpyAsync(I.out_h, I.out_d.data(), std::size_t(n) * 4, hipMemcpyDeviceToHost, I.c.stream));
+    I.check_abort();
+    for (int i = 0; i < n; ++i) out[i] = I.out_h[i];
+}
+
 void GpuSampler::draft_step(int di, float* z, const sampling::Params& p, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index) {
     Impl& I = *impl_;
     if (I.c.draft_rows <= 0) throw std::runtime_error("sampler: no draft vocabulary");
