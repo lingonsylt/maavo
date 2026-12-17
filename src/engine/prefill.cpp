@@ -1078,6 +1078,7 @@ int Prefiller::cut_grid() const {
     p_->read_env();
     return p_->gdnc ? p_->cut_grid_() : 0;
 }
+bool Prefiller::poll_cancel() const { return p_->cancel && p_->cancel(); }
 void Prefiller::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 void Prefiller::set_chunk_hook(std::function<void(int, const float*, int)> f) { p_->chunk_hook = std::move(f); }
 void Prefiller::set_tap(std::function<void(int, int, int, const float*)> f) { p_->tap = std::move(f); }
@@ -1145,7 +1146,7 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
     auto grid_end = [&](int p) { return std::min(pos_end, p < tail_cut ? std::min(tail_cut, (p / G + 1) * G) : pos_end); };
     const bool lone_last = G == 0 && final_piece && I.chunk_hook && ((pos0 + n) & 1) != 0 && n > 1;   // M10.4: not for a piece that a later call continues
     for (int c0 = 0, T = 0; c0 < n; c0 += T) {
-        if (I.cancel && I.cancel()) { st.cancelled = true; break; }
+        if (c0 > 0 && poll_cancel()) { st.cancelled = true; break; }
         T = G > 0 ? grid_end(pos0 + c0) - (pos0 + c0) : std::min(I.C, n - c0);
         if (lone_last && c0 + T == n && T > 1) --T;
         I.hist_ref = &history;

@@ -1166,7 +1166,7 @@ int run_spillcheck(Ctx& c) {
         const std::string f = a.out + "/spillcheck.park";
         engine::Engine::SpillIo io;
         for (int r = 0; r < a.runs; ++r) {
-            if (!e.spill_write(nullptr, f, 7, 1, n, io, err)) { std::fprintf(stderr, "spill_write: %s\n", err.c_str()); return 1; }
+            if (!e.spill_write(nullptr, f, 7, 1, io, err)) { std::fprintf(stderr, "spill_write: %s\n", err.c_str()); return 1; }
             std::printf("  L=%d spill from VRAM run %d: %.2f ms (io %.2f), file %.1f MiB (image %.1f MiB, %d checkpoint) = %.3f GB/s\n", n, r + 1, io.ms, io.io_ms, io.bytes / 1048576.0,
                         io.image_bytes / 1048576.0, io.n_ckpt, io.bytes / io.ms / 1e6);
         }
@@ -1195,7 +1195,7 @@ int run_spillcheck(Ctx& c) {
         auto im = e.park(false, 3, pio, err);
         if (!im) { std::fprintf(stderr, "park: %s\n", err.c_str()); return 1; }
         for (int r = 0; r < a.runs; ++r) {
-            if (!e.spill_write(im.get(), f, 7, 1, n, io, err)) { std::fprintf(stderr, "spill_write: %s\n", err.c_str()); return 1; }
+            if (!e.spill_write(im.get(), f, 7, 1, io, err)) { std::fprintf(stderr, "spill_write: %s\n", err.c_str()); return 1; }
             std::printf("  L=%d spill from pool run %d: %.2f ms (io %.2f), file %.1f MiB = %.3f GB/s\n", n, r + 1, io.ms, io.io_ms, io.bytes / 1048576.0, io.bytes / io.ms / 1e6);
         }
         im.reset();

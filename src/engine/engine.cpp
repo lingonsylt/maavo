@@ -800,6 +800,8 @@ struct Engine::Impl {
     // ---- memory --------------------------------------------------------------------------------
     void allocate(std::string& why);
     void reset_state() {
+        tail_pos = -1;
+        tail_hash = 0;
         kv_shrink();   // M7.4: a new context starts with the initial KV mapping and gets the retired slot rows back
         MAAVO_HIP(hipMemsetAsync(state.data(), 0, state.size(), stream));
         MAAVO_HIP(hipStreamSynchronize(stream));
@@ -3145,6 +3147,13 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     if (I.hook) throw std::runtime_error("unsupported: debug taps need teacher-forced evaluation (--prefill teacher)");
     maavo::engine::PrefillLogits w;   // the prefill.h type (Engine::PrefillLogits is the HIP-free public mirror)
     if (want) { w.lo = want->lo; w.hi = want->hi; w.fn = want->fn; }
+    // First poll precedes any rewind. Prefiller polls only at subsequent chunk boundaries.
+    if (n > 0 && I.pf->poll_cancel()) {
+        I.pf_part_on = false;
+        I.pf_info = {};
+        I.pf_info.cancelled = true;
+        return 0;
+    }
     PrefillStats ps;
     // M6.6c: a call that starts at the unaligned end of a previous prefill run rolls back to the checkpoint at the last multiple of 64 and re-evaluates the (at most 63) tokens in between, so
     // that its sub-chunks are those of one uninterrupted run. Without that checkpoint (prefix cache off or too small) it continues in place and says so (resume_inexact).
@@ -3261,6 +3270,12 @@ int Engine::prefill_piece_len(int pos, int n, int rem, int run_pos0) const {
 // ---- prefix cache (M7.1) -------------------------------------------------------------------------------------------------------------------------
 bool Engine::prefix_cache_enabled() const { return impl_->opt.prefix_cache_mib > 0; }
 
+void Engine::limit_session_checkpoints(int keep) {
+    auto& cs = impl_->ckpts;
+    if (keep < 2) throw std::runtime_error("sessions need at least two checkpoints");
+    if (cs.size() > static_cast<std::size_t>(keep)) cs.erase(cs.begin(), cs.end() - keep);
+}
+
 bool Engine::prefix_checkpoint() {
     Impl& I = *impl_;
     if (I.opt.prefix_cache_mib <= 0 || I.n_past < 1) return false;
@@ -3281,7 +3296,7 @@ int Engine::prefix_restore(const std::int32_t* tokens, int n) {
     int lcp = 0;
     int kept = Impl::restore_plan(I.history, I.n_past, !I.mtp.on || I.mtp.n == I.n_past, I.ckpts, tokens, n, &best, &how, &lcp);
     I.pfx.lcp = lcp;
-    if (best) I.ckpt_load(*best);
+    if (best) { I.tail_pos = -1; I.tail_hash = 0; I.ckpt_load(*best); }
     if (kept == 0) {
         I.reset_state();
     } else {
@@ -3525,6 +3540,7 @@ struct Engine::ParkedState {
     std::uint64_t uid = 0;
     std::vector<std::int32_t> history;
     int n_past = 0, mtp_n = 0;
+    bool dirty_tail = false;
     std::vector<Impl::Ckpt> ckpts;   // sorted by pos
     const void* owner = nullptr;     // the Impl that parked it
     ~ParkedState() { if (pool && !pages.empty()) pool->give(pages); }
@@ -3545,6 +3561,10 @@ bool Engine::park_configure(std::size_t budget_bytes, bool prealloc, std::string
         if (I.opt.exec != ExecMode::Window) throw std::runtime_error("unavailable: parking needs the window exec mode");
         if (I.opt.prefix_cache_mib <= 0) throw std::runtime_error("unavailable: parking needs the prefix cache (EngineOptions::prefix_cache_mib > 0)");
         if (I.park_pool && I.park_pool->images > 0) throw std::runtime_error("park_configure: images are still parked");
+        // The layout fingerprint must be stable even if the first spill predates any checkpoint.
+        I.ckpt_bytes_one = I.ckpt_size();
+        if ((std::size_t(I.opt.prefix_cache_mib) << 20) < 2 * I.ckpt_bytes_one)
+            throw std::runtime_error("unavailable: prefix cache must hold both prompt and decode checkpoints");
         if (budget_bytes < ParkPool::kBlock) throw std::runtime_error("park budget " + std::to_string(budget_bytes >> 20) + " MiB is below one block (" + std::to_string(ParkPool::kBlock >> 20) + " MiB)");
         I.park_pool = std::make_shared<ParkPool>();
         I.park_pool->budget = budget_bytes / ParkPool::kBlock * ParkPool::kBlock;
@@ -3694,6 +3714,7 @@ Engine::ParkedPtr Engine::park(bool keep_live, int keep_ckpts, ParkIo& io, std::
         st->bytes = P.total;
         st->uid = g_park_uid++;
         st->history = I.history;
+        st->dirty_tail = I.tail_dirty();
         st->n_past = I.n_past;
         st->mtp_n = mtp_n;
         st->owner = &I;
@@ -3751,6 +3772,7 @@ bool Engine::unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& er
         io.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
         I.n_past = s.n_past;
         I.history = s.history;
+        if (s.dirty_tail) { I.tail_pos = s.n_past; I.tail_hash = Impl::fnv(I.history.data(), s.n_past); }
         if (I.mtp.on) I.mtp.n = s.mtp_n;
         I.win_start = I.n_past;
         I.win_n = 0;
@@ -3795,7 +3817,7 @@ int Engine::park_probe(const ParkedState& s, const std::int32_t* tokens, int n, 
 // Header: SpillHeader, then int32 history[n_hist], uint32 segs per region[n_regions], {dev_off, len, host_off} u64 x 3 [n_segs], {pos, hash} u64 x 2 [n_ckpt], u64 chunk hash[n_chunks].
 namespace {
 constexpr char kSpillMagic[8] = {'M', 'A', 'A', 'V', 'O', 'P', 'K', '1'};
-constexpr std::uint32_t kSpillVersion = 1;
+constexpr std::uint32_t kSpillVersion = 2;
 constexpr std::size_t kSpillChunk = ParkPool::kPage;
 constexpr std::size_t kSpillAl = platform::kSpillAlignment;
 struct SpillHeader {
@@ -3803,6 +3825,7 @@ struct SpillHeader {
     std::uint32_t version, n_past, mtp_n, n_hist, n_regions, n_segs, n_ckpt, n_chunks;
     std::uint64_t build, model_fp, layout_fp, tag;
     std::uint64_t header_bytes, tail, image_bytes, fixed, dead, ckpt_bytes, ckpt_off, file_bytes;
+    std::uint64_t dirty_tail;  // position and hash reconstructed from checked history
     std::uint64_t header_hash;   // spill_hash of the header bytes with this field 0
 };
 std::uint64_t spill_hash(const void* p, std::size_t n) {   // 4 independent multiply chains over 64-bit words (n: multiple of 32 bytes), then the tail; not cryptographic
@@ -3911,12 +3934,13 @@ std::uint64_t spill_layout_fp(bool kv_int8, bool mtp_on, std::size_t ring, std::
 double ms_since(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); }
 }   // namespace
 
-bool Engine::spill_write(const ParkedState* img, const std::string& path, std::uint64_t tag, int max_ckpts, int ckpt_max_pos, SpillIo& io, std::string& error) {
+bool Engine::spill_write(const ParkedState* img, const std::string& path, std::uint64_t tag, int max_ckpts, SpillIo& io, std::string& error) {
     Impl& I = *impl_;
     io = SpillIo{};
     const auto t0 = std::chrono::steady_clock::now();
     platform::SpillFile f;
     bool created = false;
+    hipError_t drained = hipSuccess;
     std::uint8_t* hbuf = nullptr;
     try {
         SpillStaging* S = I.spill.get();
@@ -3960,9 +3984,10 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
             for (const auto& c : I.ckpts) ck_all.push_back(&c);
             io.from_device = true;
         }
-        std::vector<const Impl::Ckpt*> ck;   // the highest max_ckpts at positions <= ckpt_max_pos, ascending
-        for (auto it = ck_all.rbegin(); it != ck_all.rend() && static_cast<int>(ck.size()) < max_ckpts; ++it)
-            if ((*it)->pos <= ckpt_max_pos) ck.insert(ck.begin(), *it);
+        // Same ascending suffix as park(). The routing anchor is not a checkpoint cutoff.
+        if (max_ckpts < 0) throw std::runtime_error("negative spill checkpoint count");
+        if (ck_all.size() > static_cast<std::size_t>(max_ckpts)) ck_all.erase(ck_all.begin(), ck_all.end() - max_ckpts);
+        const auto& ck = ck_all;
         std::size_t nseg = 0;
         for (const auto& v : segs) nseg += v.size();
         // header (its size first: the chunk table is part of it)
@@ -3996,8 +4021,25 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
         std::atomic<bool> injected{false};
         const auto tio = std::chrono::steady_clock::now();
         std::vector<std::thread> th;
+        auto finish = [&] {
+            if (closing) return;
+            {
+                std::lock_guard<std::mutex> lk(m);
+                closing = true;
+            }
+            cv.notify_all();
+            for (auto& t : th) t.join();
+            // Includes DMA submitted before a failed event record or queue insertion.
+            if (!img) drained = hipStreamSynchronize(I.stream);
+        };
+        struct WriterGuard {
+            decltype(finish)& close;
+            ~WriterGuard() { close(); }
+        };
+        std::exception_ptr worker_error;
+        WriterGuard guard{finish};
         for (int t = 0; t < S->threads; ++t)
-            th.emplace_back([&] {
+            th.emplace_back([&] { try {
                 for (;;) {
                     Job j;
                     {
@@ -4020,7 +4062,11 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
                     if (j.slot >= 0) slot_busy[j.slot] = false;
                     cv.notify_all();
                 }
-            });
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(m);
+                if (!fail.exchange(true)) worker_error = std::current_exception();
+                cv.notify_all();
+            } });
         // device ranges of the live stream, in stream order
         struct Span { std::size_t host; std::uint8_t* dev; std::size_t len; };
         std::vector<Span> spans;
@@ -4052,6 +4098,10 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
                         const std::size_t lo = std::max(a, s.host), hi = std::min(b, s.host + s.len);
                         if (lo < hi) MAAVO_HIP(hipMemcpyAsync(buf + (lo - a), s.dev + (lo - s.host), hi - lo, hipMemcpyDeviceToHost, I.stream));
                     }
+                    if (S->fault.load() == 4) {
+                        S->fault = 0;
+                        throw std::runtime_error("spill producer failure after DMA submission (injected)");
+                    }
                     MAAVO_HIP(hipEventRecord(S->ev[j.slot], I.stream));
                     j.ev = true;
                 } else {
@@ -4064,17 +4114,15 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
             q.push_back(j);
             cv.notify_all();
         }
-        {
-            std::lock_guard<std::mutex> lk(m);
-            closing = true;
-            cv.notify_all();
-        }
-        for (auto& t : th) t.join();
+        finish();
+        MAAVO_HIP(drained);
+        if (worker_error) std::rethrow_exception(worker_error);
         if (fail) throw std::runtime_error(ferr);
         // the header, last
         SpillHeader h{};
         std::memcpy(h.magic, kSpillMagic, 8);
         h.version = kSpillVersion;
+        h.dirty_tail = img ? img->dirty_tail : I.tail_dirty();
         h.n_past = static_cast<std::uint32_t>(np);
         h.mtp_n = static_cast<std::uint32_t>(mtp_n);
         h.n_hist = static_cast<std::uint32_t>(hist.size());
@@ -4119,7 +4167,8 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
         platform::spill_close(f);
         if (hbuf) platform::aligned_free(hbuf);
         std::string e2;
-        if (created) platform::spill_remove(path, e2);
+        if (drained != hipSuccess) error += std::string("; spill drain: ") + hipGetErrorString(drained);
+        if (created && !platform::spill_remove(path, e2)) error += "; partial file cleanup: " + e2;
         io.ms = ms_since(t0);
         return false;
     }
@@ -4211,7 +4260,7 @@ Engine::SpillRestorePtr Engine::spill_restore_begin(const std::string& path, std
         J.S = I.spill.get();
         J.t_begin = std::chrono::steady_clock::now();
         J.fault = J.S->fault.exchange(0);
-        if (J.fault == 1) J.S->fault = 1;   // a write fault waits for the next write
+        if (J.fault == 1 || J.fault == 4) J.S->fault = J.fault;   // a write fault waits for the next write
         std::uint64_t fsize = 0;
         if (!platform::spill_open_read(path, J.f, fsize, error)) throw std::runtime_error(error);
         // header: the first 4 KiB, then the rest
@@ -4229,7 +4278,7 @@ Engine::SpillRestorePtr Engine::spill_restore_begin(const std::string& path, std
         if (h.layout_fp != spill_layout_fp(I.opt.kv_int8, I.mtp.on, I.ring_n(), h.fixed, nr, I.ckpt_bytes_one) || h.n_regions != nr) throw stale("written with another KV / MTP / ring layout");
         if (h.tag != tag) throw stale("tag " + std::to_string(h.tag) + ", expected " + std::to_string(tag) + ": another session's file");
         if (h.file_bytes != fsize || h.header_bytes < kSpillAl || h.header_bytes % kSpillAl || h.header_bytes > fsize) throw stale("size " + std::to_string(fsize) + " does not match the header");
-        if (h.n_past < 1 || h.n_hist != h.n_past || static_cast<int>(h.n_past) + 1 > I.opt.max_ctx) throw stale("n_past " + std::to_string(h.n_past));
+        if (h.n_past < 1 || h.n_hist != h.n_past || h.n_past > static_cast<std::uint32_t>(I.opt.max_ctx)) throw stale("n_past " + std::to_string(h.n_past));
         if (h.header_bytes > kSpillAl) {
             std::uint8_t* big = static_cast<std::uint8_t*>(platform::aligned_alloc(h.header_bytes));
             if (!big) throw std::runtime_error("cannot allocate the header buffer");
@@ -4383,6 +4432,7 @@ bool Engine::spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo
         // the sequence is live (as after unpark)
         I.n_past = static_cast<int>(h.n_past);
         I.history = J.hist;
+        if (h.dirty_tail) { I.tail_pos = I.n_past; I.tail_hash = Impl::fnv(I.history.data(), I.n_past); }
         if (I.mtp.on) I.mtp.n = static_cast<int>(h.mtp_n);
         I.win_start = I.n_past;
         I.win_n = 0;
@@ -4402,6 +4452,7 @@ bool Engine::spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo
             st->segs = std::move(J.segs);
             st->uid = g_park_uid++;
             st->history = I.history;
+            st->dirty_tail = I.tail_dirty();
             st->n_past = I.n_past;
             st->mtp_n = static_cast<int>(h.mtp_n);
             st->owner = &I;

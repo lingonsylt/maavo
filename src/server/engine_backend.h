@@ -51,7 +51,6 @@ struct EngineBackendOptions {
     std::size_t spill_gib = 0;
     std::string spill_dir;
     bool spill_required = false;
-    int spill_ckpts = 1;          // checkpoints written with a session: the highest at or below its anchor (the end of its last prompt, which the next turn restores from)
     int spill_threads = 4;        // reader / writer threads (requests in flight)
 };
 
@@ -74,6 +73,7 @@ public:
     const std::string& spill_dir() const { return spill_run_dir_; }
     const std::string& spill_note() const { return spill_note_; }
     // test hook: the next spill write / restore fails (Engine::debug_spill_fault)
+    void debug_freeze_spill_budget() { debug_spill_budget_ = spill_used_; }
     void debug_spill_fault(int kind) { e_.debug_spill_fault(kind); }
 
 private:
@@ -105,16 +105,17 @@ private:
     void park_active(GenResult& r, bool keep_live, const std::string& protect);
     bool evict_lru(GenResult& r, const char* why, const std::string& protect);   // false: nothing parked to evict (the policy is opt_.evict_lru)
     // the session whose next request is expected furthest away (or, with opt_.evict_lru, the least recently used); "" when none qualifies. The live session is a candidate only with include_active.
-    void evict_session(GenResult& r, const char* why, const std::string& id);
+    void evict_session(GenResult& r, const char* why, const std::string& id, const std::string& protect);
     // kind: 0 any session, 1 only sessions holding pool pages (a pool eviction), 2 only spilled sessions (the spill budget)
     std::string pick_victim(const std::string& protect, bool include_active, int kind = 1) const;
     // M10.6a: writes session s (its parked image img, or the live sequence when img is null) to a spill file; false (logged, counted) when it cannot
-    bool spill_session(GenResult& r, Session& s, const engine::Engine::ParkedState* img);
+    bool spill_session(GenResult& r, Session& s, const engine::Engine::ParkedState* img, const std::string& protect);
     void spill_drop_file(Session& s);
     bool spill_setup(std::string& why);
     bool spill_on_ = false;
     std::string spill_run_dir_, spill_note_;
     std::uint64_t spill_nonce_ = 0, spill_seq_ = 0;
+    std::size_t debug_spill_budget_ = 0;
     std::size_t spill_used_ = 0;
     long spill_n_ = 0, spill_fail_n_ = 0, restore_n_ = 0, restore_fail_n_ = 0, spill_evict_n_ = 0;
     double global_gap_ = 0; int global_gaps_ = 0;

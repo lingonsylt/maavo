@@ -61,7 +61,7 @@ struct Args {
     int sessions = 1;              // M10.2: max sessions (1 = off); park pool budget and checkpoints per parked session
     int park_mib = 4096, park_ckpts = 3;
     bool park_prealloc = false, evict_lru = false, park_full = false;
-    int spill_gib = 16, spill_ckpts = 1, spill_threads = 4;   // M10.6a NVMe tier of parked sessions (0 GiB = off)
+    int spill_gib = 16, spill_ckpts = -1, spill_threads = 4;   // M10.6a NVMe tier of parked sessions (0 GiB = off)
     std::string spill_dir;
     bool spill_explicit = false;
     bool coop = false;
@@ -113,11 +113,11 @@ void usage() {
         "  --park-full       every park copies the whole image (the M10.2 behaviour); default: incremental park of a session that was parked before\n"
         "  --evict-policy P  session eviction when the park pool or the session count is full: predict (default; next use from the request gaps) or lru\n"
         "  --park-mib N      pinned budget of the park pool (default 4096; allocated in 256 MiB blocks when first needed, --park-prealloc: at startup)\n"
-        "  --park-ckpts N    prefix checkpoints a parked session keeps (default 3, about 63 MiB each, pageable)\n"
+        "  --park-ckpts N    prefix checkpoints a parked session keeps (minimum 2, default 3, about 63 MiB each, pageable)\n"
         "  --park-spill-gib N   M10.6a: a session evicted from the park pool is written to a spill file (O_DIRECT) and read back when its next request comes; N GiB of disk at most\n"
         "                    (default 16; 0 = off: evicted sessions are dropped and re-prefill). With --sessions > 1 only.\n"
         "  --park-spill-dir D   directory of the spill files (default $XDG_CACHE_HOME/maavo/park, else ~/.cache/maavo/park; each run uses a subdirectory, removed at exit)\n"
-        "  --park-spill-ckpts N checkpoints written with a spilled session (default 1: the one at the end of its last prompt); --park-spill-threads N requests in flight (default 4)\n"
+        "  --park-spill-ckpts N must match --park-ckpts (inherited by default); --park-spill-threads N requests in flight (default 4)\n"
         "  --keep-engram-cache    M10.2b: do not drop the page cache of the engram shard at open (default drops it, as M7.5; no measured prefill gain)\n"
         "  --engram-advice random|normal|keep   read advice for the 11.5 GB engram table mapping (default normal; random makes the kernel evict its pages first)\n"
         "  --engram-prestage     decode: gather the next window's first-token rows on a host thread during the MTP draft (M9.3; default off, no measured gain)\n"
@@ -322,7 +322,10 @@ int main(int argc, char** argv) {
         bo.spill_gib = static_cast<std::size_t>(a.spill_gib);
         bo.spill_dir = a.spill_dir;
         bo.spill_required = a.spill_explicit && a.spill_gib > 0;
-        bo.spill_ckpts = a.spill_ckpts;
+        if (a.spill_ckpts >= 0 && a.spill_ckpts != a.park_ckpts) {
+            std::fprintf(stderr, "--park-spill-ckpts must match --park-ckpts for exact session restore\n");
+            return 1;
+        }
         bo.spill_threads = a.spill_threads;
         bo.batched_prefill = a.prefill == "batched";
         if (!a.model_id.empty()) bo.model_name = a.model_id;
@@ -335,7 +338,7 @@ int main(int argc, char** argv) {
             const auto* eb = static_cast<const server::EngineBackend*>(backend.get());
             if (a.spill_gib <= 0) std::fprintf(stderr, "park spill: off (--park-spill-gib 0): evicted sessions are dropped\n");
             else if (eb->spill_dir().empty()) std::fprintf(stderr, "park spill: %s; evicted sessions are dropped\n", eb->spill_note().c_str());
-            else std::fprintf(stderr, "park spill: up to %d GiB in %s (%s), %d checkpoint(s) per session, %d threads\n", a.spill_gib, eb->spill_dir().c_str(), eb->spill_note().c_str(), a.spill_ckpts,
+            else std::fprintf(stderr, "park spill: up to %d GiB in %s (%s), %d checkpoint(s) per session, %d threads\n", a.spill_gib, eb->spill_dir().c_str(), eb->spill_note().c_str(), a.park_ckpts,
                               a.spill_threads);
         }
         if (a.concurrent > 1) {   // M10.4

@@ -409,10 +409,24 @@ MAAVO_TEST(backend_session_spill_exact) {
         server::GenOptions go;
         go.max_tokens = 20;
         eng->reset();
-        const server::GenResult ra = be->generate(pa, go, [](std::int32_t) { return true; }, nullptr);
-        CHECK(ra.stop == server::StopReason::MaxTokens);
         CHECK(eng->park_configure(std::size_t(512) << 20, false, err));
         CHECK(eng->spill_configure(4, err));
+        {
+            // No checkpoint yet. Taking the first one on another timeline must not change the layout fingerprint.
+            engine::Engine::SpillIo small;
+            engine::Engine::ParkedPtr image;
+            CHECK(eng->prefill(pa.data(), 30) == 30);
+            CHECK(eng->spill_write(nullptr, f1, 10, 3, small, err) && small.n_ckpt == 0);
+            eng->reset();
+            CHECK(eng->prefill(pb.data(), 128) == 128 && eng->prefix_info().n_ckpt > 0);
+            auto job = eng->spill_restore_begin(f1, 10, false, err);
+            CHECK(job && eng->spill_restore_finish(std::move(job), image, small, err));
+            CHECK(eng->prefill(pa.data() + 30, 2) == 2 && eng->prefill_info().rerun_tokens == 30);
+            CHECK(platform::spill_remove(f1, err));
+            eng->reset();
+        }
+        const server::GenResult ra = be->generate(pa, go, [](std::int32_t) { return true; }, nullptr);
+        CHECK(ra.stop == server::StopReason::MaxTokens);
         const auto s1 = eng->state_snapshot();
         const auto c1 = eng->prefix_info().positions;
         const auto h1 = eng->sequence();
@@ -420,7 +434,7 @@ MAAVO_TEST(backend_session_spill_exact) {
         std::int32_t am = -1;
         // (1a) the live sequence, from VRAM, all checkpoints
         engine::Engine::SpillIo io;
-        CHECK(eng->spill_write(nullptr, f1, 11, 8, eng->n_past(), io, err));
+        CHECK(eng->spill_write(nullptr, f1, 11, 8, io, err));
         std::printf("spill from VRAM: %d tokens, %.1f MiB file (image %.1f MiB), %d checkpoints, %.2f ms (io %.2f)\n", io.n_past, io.bytes / 1048576.0, io.image_bytes / 1048576.0,
                     io.n_ckpt, io.ms, io.io_ms);
         CHECK(io.from_device && io.n_ckpt == static_cast<int>(c1.size()));
@@ -438,14 +452,14 @@ MAAVO_TEST(backend_session_spill_exact) {
         CHECK(eng->mtp_past() == mtp1);
         CHECK(eng->prefix_info().positions == c1);
         CHECK(same_state(s1, eng->state_snapshot()));
-        // (1b) a parked image, from the pool, only the checkpoints at or below the second highest position; restored into the pool
+        // (1b) a parked image, from the pool, including the settled checkpoint; restored into the pool
         engine::Engine::ParkIo pio;
         auto im = eng->park(false, 8, pio, err);
         CHECK(im != nullptr);
-        const int lim = c1.size() >= 2 ? c1[c1.size() - 2] : 0;
-        CHECK(eng->spill_write(im.get(), f2, 22, 8, lim, io, err));
+        CHECK(c1.size() >= 2 && c1.back() == static_cast<int>(h1.size()));
+        CHECK(eng->spill_write(im.get(), f2, 22, 8, io, err));
         std::printf("spill from pool: %.1f MiB, %d checkpoints, %.2f ms (io %.2f)\n", io.bytes / 1048576.0, io.n_ckpt, io.ms, io.io_ms);
-        CHECK(!io.from_device && io.n_ckpt == static_cast<int>(c1.size()) - 1);
+        CHECK(!io.from_device && io.n_ckpt == static_cast<int>(c1.size()));
         im.reset();
         CHECK(eng->park_pool_info().images == 0);
         CHECK(eng->prefill(pb.data(), static_cast<int>(pb.size()), &am) == static_cast<int>(pb.size()));
@@ -458,16 +472,36 @@ MAAVO_TEST(backend_session_spill_exact) {
         CHECK(img != nullptr && io.into_pool);
         CHECK(eng->sequence() == h1);
         CHECK(eng->mtp_past() == mtp1);
-        std::vector<int> c1b(c1.begin(), c1.end() - (c1.empty() ? 0 : 1));
-        CHECK(eng->prefix_info().positions == c1b);
+        CHECK(eng->prefix_info().positions == c1);
         CHECK(same_state(s1, eng->state_snapshot()));
         CHECK(img && eng->park_is_incremental(img.get()));   // linked like unpark(.., link = true)
         CHECK(eng->park_pool_info().images == 1);
         img.reset();
 
+        // Measure the actual file and successful read/write volumes with one vs three checkpoints.
+        for (int count : {1, 3}) {
+            const auto path = dir + "/volume.park";
+            CHECK(eng->spill_write(nullptr, path, 44, count, io, err));
+            const auto bytes = fs::file_size(path);
+            CHECK(bytes == io.bytes && io.n_ckpt == count);
+            auto job = eng->spill_restore_begin(path, 44, false, err);
+            CHECK(job != nullptr);
+            // Restore the original image between arms so the second arm has the full set.
+            CHECK(eng->spill_restore_finish(std::move(job), img, io, err));
+            CHECK(io.bytes == bytes);
+            std::printf("volume checkpoints=%d file/write=%zu read=%zu\n", count, std::size_t(bytes), io.bytes);
+            CHECK(platform::spill_remove(path, err));
+            job = eng->spill_restore_begin(f1, 11, false, err);
+            CHECK(job && eng->spill_restore_finish(std::move(job), img, io, err));
+        }
+
         // (2) failures
+        eng->debug_spill_fault(4);
+        CHECK(!eng->spill_write(nullptr, dir + "/test-fail.park", 33, 1, io, err));
+        CHECK(err.find("producer failure") != std::string::npos);
+        CHECK(!platform::path_exists(dir + "/test-fail.park"));
         eng->debug_spill_fault(1);
-        CHECK(!eng->spill_write(nullptr, dir + "/test-fail.park", 33, 1, eng->n_past(), io, err));
+        CHECK(!eng->spill_write(nullptr, dir + "/test-fail.park", 33, 1, io, err));
         std::printf("injected write failure: %s\n", err.c_str());
         CHECK(err.find("No space left") != std::string::npos);
         CHECK(!platform::path_exists(dir + "/test-fail.park"));
@@ -495,10 +529,84 @@ MAAVO_TEST(backend_session_spill_exact) {
         CHECK(eng->park_pool_info().images == 0);
         platform::spill_remove(f1, err);
         platform::spill_remove(f2, err);
+
+        // Independent source turns. The live arm supplies the exact continuation oracle.
+        CHECK(eng->prefill_cut_grid() > 0);
+        for (bool pf_only : {false, true}) for (int odd : {0, 1}) for (bool edit : {false, true}) {
+            const int prompt_n = pf_only ? 130 + odd : 128;
+            const int end = (pf_only ? 130 : 132) + odd;
+            std::vector<std::int32_t> base(pa.begin(), pa.begin() + prompt_n), ref_ids, ref_history;
+            std::uint64_t ref_hash = 0;
+            int ref_kept = -1;
+            for (int route = 0; route < 4; ++route) {
+                eng->reset();
+                go.max_tokens = end - prompt_n + 1;
+                auto result = be->generate(base, go, [](std::int32_t) { return true; }, nullptr);
+                CHECK(result.stop == server::StopReason::MaxTokens && eng->n_past() == end);
+                auto next = eng->sequence();
+                if (!route) ref_history = next;
+                CHECK(next == ref_history);
+                if (edit) next.back() = (next.back() + 1) % eng->n_vocab();
+                next.insert(next.end(), pb.begin(), pb.begin() + 7);
+                const auto checkpoints = eng->prefix_info().positions;
+                CHECK(!checkpoints.empty() && checkpoints.back() == (pf_only ? 128 : end));
+                engine::Engine::ParkedPtr parked;
+                if (route == 1 || route == 3) {
+                    parked = eng->park(false, 3, pio, err);
+                    CHECK(parked != nullptr);
+                }
+                if (route >= 2) {
+                    CHECK(eng->spill_write(parked.get(), f2, 55, 3, io, err));
+                    parked.reset();
+                }
+                if (route) {
+                    eng->reset();
+                    CHECK(eng->prefill(pb.data(), 71) == 71);
+                    if (route == 1) {
+                        CHECK(eng->unpark(*parked, false, pio, err));
+                    } else {
+                        auto job = eng->spill_restore_begin(f2, 55, route == 3, err);
+                        CHECK(job && eng->spill_restore_finish(std::move(job), parked, io, err));
+                        CHECK(io.into_pool == (route == 3));
+                        CHECK(platform::spill_remove(f2, err));
+                    }
+                }
+                CHECK(eng->prefix_info().positions == checkpoints);
+                const int n = static_cast<int>(next.size());
+                const int kept = eng->prefix_restore(next.data(), n);
+                CHECK(kept == (edit || (pf_only && odd) ? 128 : end));
+                if (pf_only && !odd && !edit) {
+                    eng->set_prefill_cancel([] { return true; });
+                    CHECK(eng->prefill(next.data() + kept, n - kept) == 0);
+                    CHECK(eng->prefill_info().cancelled && eng->n_past() == end && eng->sequence() == ref_history);
+                    eng->set_prefill_cancel(nullptr);
+                }
+                std::uint64_t hash = 14695981039346656037ull;
+                int rows = 0;
+                engine::Engine::PrefillLogits want{n - 1, n, [&](int pos, const float* logits) {
+                    CHECK(pos == n - 1);
+                    ++rows;
+                    const auto* bytes = reinterpret_cast<const unsigned char*>(logits);
+                    for (std::size_t i = 0; i < eng->n_vocab() * sizeof(float); ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+                }};
+                CHECK(eng->prefill(next.data() + kept, n - kept, &am, &want) == n - kept);
+                CHECK(rows == 1 && !eng->prefill_info().resume_inexact);
+                if (pf_only && !odd && !edit) CHECK(eng->prefill_info().rerun_tokens == 2);
+                std::vector<std::int32_t> ids{am};
+                for (int i = 0; i < 3; ++i) {
+                    eng->eval_window(&ids.back(), 1, n + i, &am);
+                    ids.push_back(am);
+                }
+                if (!route) { ref_kept = kept; ref_hash = hash; ref_ids = ids; }
+                CHECK(kept == ref_kept && hash == ref_hash && ids == ref_ids);
+                std::printf("matrix pf=%d end=%d edit=%d route=%d kept=%d hash=%llu ids=%d,%d,%d,%d\n",
+                            int(pf_only), end, int(edit), route, kept, (unsigned long long)hash, ids[0], ids[1], ids[2], ids[3]);
+            }
+        }
     }
 
     // (3) backend level: ABCABC with spills against the same order without evictions
-    struct Turn { char agent; std::vector<std::int32_t> out; std::string route; };
+    struct Turn { char agent; std::vector<std::int32_t> out; std::string route; int kept = -1; };
     auto run = [&](std::size_t park_mib, std::size_t spill_gib, const std::string& order, std::vector<Turn>& turns, std::map<std::string, double>* last_timing) {
         server::EngineBackendOptions bo;
         bo.ctx = eo.max_ctx;
@@ -510,6 +618,7 @@ MAAVO_TEST(backend_session_spill_exact) {
         bo.park_mib = park_mib;
         bo.spill_gib = spill_gib;
         bo.spill_dir = dir;
+        if (order.find('P') != std::string::npos) bo.park_incremental = false;
         bo.spill_required = spill_gib > 0;
         eng->reset();
         auto be = server::EngineBackend::create(*eng, *tk, bo, err);
@@ -517,10 +626,19 @@ MAAVO_TEST(backend_session_spill_exact) {
         if (!be) return;
         server::GenOptions go;
         go.max_tokens = 16;
+        engine::Engine::ParkedPtr pressure_image;
         std::vector<std::int32_t> prompt[3] = {pa, pb, pc};
         int n[3] = {0, 0, 0};
         for (std::size_t i = 0; i < order.size(); ++i) {
             const char c = order[i];
+            if (c == 'P') {
+                // Hold a second pool image outside the victim set while B's file fills the disk budget.
+                engine::Engine::ParkIo io;
+                pressure_image = eng->park(true, 0, io, err);
+                CHECK(pressure_image != nullptr);
+                be->debug_freeze_spill_budget();
+                continue;
+            }
             if (c == 'F') { be->debug_spill_fault(2); continue; }   // the next restore fails with a read error
             if (c == 'W') { be->debug_spill_fault(1); continue; }   // the next spill write fails as a full disk
             const int a = c - 'A';
@@ -537,6 +655,7 @@ MAAVO_TEST(backend_session_spill_exact) {
                 if (kv.first == "route") t.route = kv.second;
                 if (kv.first == "spilled" || kv.first == "evicted" || kv.first == "dropped" || kv.first == "spill_error" || kv.first == "spill_restore_error") tags += " " + kv.first + "=" + kv.second;
             }
+            t.kept = r.n_prompt_reused;
             double restore = -1;
             if (last_timing) last_timing->clear();
             for (const auto& kv : r.timing) { if (kv.first == "spill_restore_ms") restore = kv.second; if (last_timing) (*last_timing)[kv.first] = kv.second; }
@@ -554,12 +673,18 @@ MAAVO_TEST(backend_session_spill_exact) {
     CHECK(ref.size() == 6 && spl.size() == 6);
     int restores = 0;
     for (std::size_t i = 0; i < ref.size() && i < spl.size(); ++i) {
-        CHECK(ref[i].out == spl[i].out);
+        CHECK(ref[i].out == spl[i].out && ref[i].kept == spl[i].kept);
         if (ref[i].out != spl[i].out) std::printf("turn %zu (agent %c) differs: route %s vs %s\n", i, ref[i].agent, ref[i].route.c_str(), spl[i].route.c_str());
         restores += spl[i].route == "spill-restore";
     }
     std::printf("restores in the spill run: %d\n", restores);
     CHECK(restores >= 1);
+    std::vector<Turn> pressure;
+    std::map<std::string, double> counts;
+    run(256, 4, "ABCAPB", pressure, &counts);
+    CHECK(pressure.size() == 5 && pressure.back().route == "spill-restore");
+    CHECK(pressure.back().kept == ref[4].kept && pressure.back().out == ref[4].out);
+    CHECK(counts["spill_fail_n"] == 1 && counts["spill_evict_n"] == 0);
     // injected failures through the server: a failed spill write drops the session (counted), a failed restore re-prefills (counted); the outputs stay those of the reference
     // run 1: A2 spills s2 (B), then the restore of B2 fails with a read error and B re-prefills; run 2: A2's spill write fails as a full disk and B is dropped
     for (const char* order : {"ABCAFBC", "ABCWABC"}) {

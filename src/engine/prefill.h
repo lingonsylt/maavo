@@ -125,6 +125,7 @@ public:
     void attach(void* mem, std::size_t bytes);              // defer_mem only
     void bind_cache(ExpertCache* c);
     // Checked before every chunk (not inside one): true stops run() after the chunks done so far (PrefillStats::cancelled, tokens_done).
+    bool poll_cancel() const;
     void set_cancel(std::function<bool()> f);
     // M7.1: called after every chunk with the position after it (the chunk's kernels are enqueued, not necessarily finished); the engine takes prefix checkpoints there.
     // M6.6c: with the chunked GDN scan, chunk ends sit at multiples of the returned grid (absolute positions, a multiple of 64) and a run ends with a tail chunk that starts at the

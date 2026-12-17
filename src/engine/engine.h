@@ -222,6 +222,7 @@ public:
     // n - 1 (one token is always left for the caller). Either the live state already is at `kept` (the whole timeline is a prefix and the MTP cache is in step), or the newest
     // checkpoint at a position <= the common prefix is loaded. Returns kept; 0 means nothing was reusable and the engine has been reset(). Call prefill() with tokens + kept.
     bool prefix_cache_enabled() const;
+    void limit_session_checkpoints(int keep);  // same resume candidates for live, park and spill
     // M6.6c: grid of the chunk ends of the chunked GDN prefill scan (a multiple of 64; 0 when the per-token scan is selected). With it, every chunk end is a multiple of the grid, a
     // run ends with a tail chunk starting at the last multiple of 64, checkpoints sit only at multiples of 64, and a prefill() that starts at the (unaligned) end of a previous
     // prefill() rolls back to the checkpoint at the last multiple of 64 (prefix cache on) and re-evaluates up to 63 tokens.
@@ -300,7 +301,7 @@ public:
     // A spill file holds a park image stream as it is (fixed part + KV segments, dead bytes included), the chosen prefix checkpoints, and a header with the history, the segment table,
     // a hash per 16 MiB chunk and the identity of the writer (format version, build, model and layout fingerprints, and a caller tag). spill_configure() allocates the pinned staging
     // buffers (2 x kSpillSlots x 16 MiB) and needs the park pool. spill_write() writes the parked image `img` from its pool pages, or with img == nullptr the live sequence, streamed from
-    // VRAM through the staging buffers (the engine keeps running it). Checkpoints: the highest `max_ckpts` at positions <= ckpt_max_pos. Nothing is skipped silently: any failure
+    // VRAM through the staging buffers (the engine keeps running it). Checkpoints: the highest `max_ckpts`, including settled decode. Nothing is skipped silently: any failure
     // (the file system, a full disk, a short transfer) returns false with the reason and removes the partial file.
     // Restoring is split so that the reads can start before the live session is parked: spill_restore_begin() reads and checks the header (a file of another build, model, layout or
     // tag fails here) and starts the reader threads, into new pool pages when `into_pool` and the pool has room (the image then stays in the pool, linked for an incremental park,
@@ -322,11 +323,11 @@ public:
     using SpillRestorePtr = std::unique_ptr<SpillRestore, void (*)(SpillRestore*)>;
     static constexpr int kSpillSlots = 4;
     bool spill_configure(int threads, std::string& error);
-    bool spill_write(const ParkedState* img, const std::string& path, std::uint64_t tag, int max_ckpts, int ckpt_max_pos, SpillIo& io, std::string& error);
+    bool spill_write(const ParkedState* img, const std::string& path, std::uint64_t tag, int max_ckpts, SpillIo& io, std::string& error);
     SpillRestorePtr spill_restore_begin(const std::string& path, std::uint64_t tag, bool into_pool, std::string& error);
     // image: the pool image when it was read into the pool (linked to the live sequence), else nullptr
     bool spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo& io, std::string& error);
-    // test hook: the next spill_write fails at its first write (1, as a full disk), the next restore fails at its first read (2, as an I/O error) or sees chunk 0 corrupted (3)
+    // test hook: the next spill_write fails at its first write (1, as a full disk), the next restore fails at its first read (2, as an I/O error) or sees chunk 0 corrupted (3), or the producer throws after a copy (4)
     void debug_spill_fault(int kind);
     // Debug: called after every layer of every prefill chunk with the residual H [T][8192] (host copy; slow). Needs prefill_chunk > 0.
     void set_prefill_tap(std::function<void(int il, int T, int pos0, const float* H)> f);

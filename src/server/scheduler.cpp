@@ -462,6 +462,7 @@ void ConcurrentBackend::prefill_piece(Job& j, int max_tokens, bool pause_on_arri
     const engine::Engine::PrefillInfo& pf = e_.prefill_info();
     T("pf_engine_ms", pf.ms);
     T("pf_chunks", pf.chunks);
+    T("pf_resume_inexact", pf.resume_inexact ? 1 : 0);
     T("pf_lend_ms", pf.lend_ms);
     T("pf_unlend_ms", pf.unlend_ms);
     T("pf_head_ms", pf.head_ms);
@@ -778,26 +779,29 @@ bool ConcurrentBackend::vacate_primary(const char* why) {
 
 bool ConcurrentBackend::activate(const std::string& target, GenResult& r) {
     // the target branch of EngineBackend::route (unpark or spill restore of a session that is not live), without its request accounting
-    EngineBackend::Session& S = be_.sessions_[target];
-    if (S.spill) {
+    const auto spill = be_.sessions_.at(target).spill;
+    if (spill) {
         const engine::Engine::ParkPoolInfo pi = e_.park_pool_info();
         const engine::Engine::ParkedState* live_prev = be_.active_.empty() || !be_.sessions_.count(be_.active_) ? nullptr : be_.sessions_[be_.active_].park.get();
         const std::size_t live_need = be_.active_.empty() ? 0 : e_.park_need(live_prev);
-        const bool into_pool = be_.opt_.park_incremental && pi.budget - pi.used >= S.spill->bytes + live_need;
+        const bool into_pool = be_.opt_.park_incremental && pi.budget - pi.used >= spill->bytes + live_need;
         std::string err;
-        engine::Engine::SpillRestorePtr job = e_.spill_restore_begin(S.spill->path, S.spill->tag, into_pool, err);
+        engine::Engine::SpillRestorePtr job = e_.spill_restore_begin(spill->path, spill->tag, into_pool, err);
         be_.park_active(r, false, target);
         engine::Engine::SpillIo io;
         engine::Engine::ParkedPtr img;
         const bool ok = job && e_.spill_restore_finish(std::move(job), img, io, err);
         if (!ok && !job) e_.reset();
+        auto& S = be_.sessions_.at(target);
+        if (!ok) r.tags.emplace_back("spill_restore_error", err);
         if (ok) S.park = std::move(img);
         be_.spill_drop_file(S);
         be_.active_ = target;
         return ok;
     }
-    if (!S.park) return false;
+    if (!be_.sessions_.at(target).park) return false;
     be_.park_active(r, false, target);
+    auto& S = be_.sessions_.at(target);
     engine::Engine::ParkIo io;
     std::string err;
     const bool ok = e_.unpark(*S.park, false, io, err, be_.opt_.park_incremental);

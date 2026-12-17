@@ -609,7 +609,12 @@ RunSummary run_generation(GenerateBackend& be, const Prepared& p, const std::vec
         if (!sink_ok || stopper.stopped()) go = false;
         return go;
     };
+    // FNV-1a on token IDs before detokenization, including pieces buffered by the parser.
+    auto mix = [](std::uint64_t h, std::int32_t id) { return (h ^ static_cast<std::uint32_t>(id)) * 1099511628211ull; };
+    std::uint64_t ph = 14695981039346656037ull, gh = ph;
+    for (auto id : prompt) ph = mix(ph, id);
     auto on_token = [&](std::int32_t id) {
+        gh = mix(gh, id);
         std::string text;
         u8.push(be.piece(id), text);
         if (!text.empty()) parser.feed(text, events);
@@ -623,6 +628,8 @@ RunSummary run_generation(GenerateBackend& be, const Prepared& p, const std::vec
     const std::uint64_t tg0 = platform::now_ns();
     rs.gen = be.generate(prompt, go, on_token, cancel);
     const std::uint64_t tg1 = platform::now_ns();
+    rs.gen.tags.emplace_back("prompt_hash", "u" + std::to_string(ph));
+    rs.gen.tags.emplace_back("generated_hash", "u" + std::to_string(gh));
     rs.gen_wall_ms = (tg1 - tg0) * 1e-6;
     // flush what the streaming stages still hold
     if (rs.gen.stop != StopReason::Error) {
