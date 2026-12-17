@@ -1208,3 +1208,26 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
 
   - Known: `G2D` also switches dense Q6_K GEMMs, which are slower on the new loop. This model has none.
 - **2026-12-17 14:40: Independent review** (`docs/reports/review_astra_2026-12-17.md`). A review confirmed C1, C3 and the M9.6/M9.5b corrections against the code and logs, and they hold. The other findings are the reviewer's code deductions and are not yet reproduced.
+  - **C1, the M10.6c lead (verified):** in `m10.6b/replay_v2`, request 30 (s3, LCP 55417) has `route=unpark restore_kept=55417` in head1 and `route=spill restore_kept=55246` in head2. Both restores succeeded, with no failed restore and no eviction.
+    - Cause: the server sets the session anchor to `min(n_prompt, n_past)` (`engine_backend.cpp:671`). `spill_write` keeps only checkpoints at or below the anchor, which drops the end-of-decode checkpoint that RAM park keeps. Disk restores therefore re-prefill the generated tail, and prefill arithmetic differs from decode arithmetic (the M9.5b mechanism).
+    - M10.6c's hypothesis (only full re-prefill after a drop differs) is wrong.
+    - The 11-of-33 count also included clock-seeded tool-call IDs in the equality test. Use the M9.5 comparison convention and log token hashes.
+  - **C2:** nested eviction during unpark or spill restore can erase the session being restored, which leaves a dangling reference.
+  - **C3 (verified):** in `spill_write`, a throwing `MAAVO_HIP` after the writer threads start unwinds joinable `std::thread`s, which calls `std::terminate`.
+  - **C4 and I3 (opt-in `--concurrent` only):** these are scheduler lifetime, admission and page-exhaustion bugs.
+  - **I1:** M6.6c's unaligned-tail marker is engine-local and is not saved in park or spill images. The plan's claim that this case is flagged is wrong for a prefill-only turn parked at an even, non-grid end. Cancellation at the first poll also leaves `n_past` rewound.
+  - **I2:** spec decoding stops one window early at the context limit, where plain decoding would emit another token.
+  - **I4:** on an exception, prefill can unlend expert slots before the gather on the copy stream finishes.
+  - **Record corrections:**
+    - M9.6: a CPU/PCIe split *saves* 10–22 ms per chunk against a PCIe-only fetch. It does not add them (report §3.1).
+    - M9.5b: the batch started at load 3.38, not 2.91 (`m95b_ab.log:2`). The 2.91 was a later sample, so the batch fails even the refined rule, and the static-cost result is exploratory.
+    - M10.3: C2k1 is one verify pass over replayed tokens, not four delivered tokens.
+    - `run`'s paired CI prints "excludes 0" for a single pair. It must refuse a verdict without degrees of freedom.
+  - **Follow-up work**
+    1. **M10.6c:** spill-path checkpoint policy and spill hardening (C1, C2, C3, I1), with an exact-route test matrix that asserts equal kept positions, first-logit hashes and generated IDs across live, park, direct spill and pool spill.
+    2. **M6.11:** I2, I4, the cancellation-at-first-poll contract and `run` CI verdicts.
+    3. Resume M6.8.
+    4. Before `--concurrent` is ever on by default: C4 and I3.
+
+    M10.3b (batched MTP for secondaries) stays shelved until production traces show sustained simultaneous decodes.
+  - **\[RULE\]** Every timing arm saves the executable and code-object hashes with it, and `ab.py` logs every load sample. The verdict is based on the start load plus a check for competing jobs.
