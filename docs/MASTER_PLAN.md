@@ -1190,3 +1190,21 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     | 512 tokens at 32K | −5.46 ms | [−7.31, −3.61] |
 
     Unaligned and aligned lengths gain alike.
+- **2026-12-17 13:05: M6.7 accepted: prefill 8–9% faster** (`docs/reports/task_m6.7_report.md`). New WMMA GEMM main loop:
+  - no barrier wait on every global load (that wait was 25–27% of cycles);
+  - next-tile prefetch while the current tile computes;
+  - empty row groups skip their WMMAs;
+  - a cheaper Q4_K/Q5_K dequantiser;
+  - the MoE kernels at full occupancy without spills.
+  - Switches `MAAVO_PF_G2D/G2G/G2N/G2H` (on) and `G2X` (off). `MAAVO_PF_M67=0` restores M6.6c.
+  - Bit-identical: unit tests, a 16K end-to-end run against M6.6c, KL 0.012239 / 97.6063% (unchanged), needles 6/6, prefix replay 5/5, spec hashes; full ctest 20/20. The quick tier and prefill 22/22 pass on the merged tree.
+  - **Quiet A/B** (`bench/results/m6.7/quiet_*`, start load 2.75–2.89, no other job):
+
+    | Case | B − A | 95% CI |
+    | --- | --- | --- |
+    | 4K | −90.34 ms (−9.1%) | [−92.49, −88.19] |
+    | 16K | −346.38 ms (−8.3%) | [−352.32, −340.44] |
+    | 300 tokens at 32K | −10.52 ms (−8.7%) | [−12.32, −8.72] |
+
+  - Known: `G2D` also switches dense Q6_K GEMMs, which are slower on the new loop. This model has none.
+- **2026-12-17 14:40: Independent review** (`docs/reports/review_astra_2026-12-17.md`). A review confirmed C1, C3 and the M9.6/M9.5b corrections against the code and logs, and they hold. The other findings are the reviewer's code deductions and are not yet reproduced.

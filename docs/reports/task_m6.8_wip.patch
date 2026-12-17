@@ -1,0 +1,1223 @@
+diff --git a/docs/reports/task_m6.8_report.md b/docs/reports/task_m6.8_report.md
+new file mode 100644
+index 0000000..9bc7dca
+--- /dev/null
++++ b/docs/reports/task_m6.8_report.md
+@@ -0,0 +1,219 @@
++# Task M6.8 report: non-GEMM prefill phases
++
++Model UD-IQ4_XS, expert cache mode, chunk 4096, RX 7800 XT (gfx1101). Build `build_m68` (uncommitted tree on ae7c4ae). Every number below comes from a log in
++`bench/results/m6.8/` or from a `maavo_gpu_tests` / ctest run quoted here.
++
++## Summary
++
++Four new modes, all **bit-identical** to the kernels they replace and all **on by default**. `MAAVO_PF_M68=0` turns all four off; each also has its own switch.
++
++| switch | what | 16K phase, A to B (ms) |
++|---|---|---|
++| `MAAVO_PF_ATTNP` | `pf_qsa_attn_q2p` / `q2p8`: QSA pair attention with software-pipelined K loads and 6 KB less LDS (3 blocks per WGP instead of 2) | qsa attn 418.1 to 289.5 |
++| `MAAVO_PF_ROUTER` (+ `MAAVO_PF_RTM`) | fused router GEMM + softmax + top-8 + shared gate (`pf_router_topk32` / `topk16`); expert-sliced `pf_router_lg16` + `pf_route_w` for short chunks | moe router + route + sort 204.6 to 86.1 (with SORT2) |
++| `MAAVO_PF_SORT2` | bucketed expert sort: per-block LDS histogram, one prefix block, stable ballot multisplit scatter (no memset, no global atomics on the hot path) | (in the row above) |
++| `MAAVO_PF_CONVN` | `pf_gdn_convn`: GDN causal conv with the q / k L2 norm fused (drops `pf_gdn_norm` and one round trip of q, k) | gdn conv+norm 99.5 to 73.9 |
++
++Paired A/B, `--prefill-ab MAAVO_PF_M68:0:1` (A = off, B = on); every CI excludes zero in the favourable direction, no case is slower:
++
++| case | A median ms | B median ms | mean B - A | 95 % CI | pairs | start load (1 min) |
++|---|---|---|---|---|---|---|
++| 4096 cold | 990.4 | 940.3 | -49.92 ms (-5.044 %) | [-51.43, -48.42] | 8 | 2.98 |
++| 16384 cold | 4168.8 | 3915.5 | -245.43 ms (-5.896 %) | [-252.00, -238.86] | 6 | 2.99 |
++| 32768 cold | 8484.1 | 7972.8 | -507.16 ms (-5.985 %) | [-523.22, -491.09] | 4 | 2.98 |
++| 8192 at 49,152 (incremental) | 2280.4 | 2143.0 | -136.93 ms (-6.006 %) | [-138.80, -135.06] | 5 | 2.98 |
++| 300 at 32,768 (agent turn) | 120.8 | 117.0 | -3.41 ms (-2.803 %) | [-4.89, -1.93] | 10 | 2.97 |
++
++Per-switch, 16384 cold (`--prefill-ab MAAVO_PF_<X>:0:1`, the other three modes on in both arms):
++
++| switch | mean B - A | 95 % CI | pairs | start load |
++|---|---|---|---|---|
++| ATTNP | -114.49 ms (-2.829 %) | [-119.68, -109.31] | 6 | 2.93 |
++| ROUTER | -75.46 ms (-1.886 %) | [-77.62, -73.29] | 6 | 2.85 |
++| SORT2 | -31.17 ms (-0.787 %) | [-35.40, -26.93] | 6 | 2.97 |
++| CONVN | -27.14 ms (-0.687 %) | [-32.62, -21.66] | 6 | 2.97 |
++
++The four per-switch means add up to -248.26 ms, against -245.43 ms for all four together.
++
++Load: every batch started below 3 (the values above, from `uptime` in each log). The batches' own threads and a steady background load (a browser process at about 0.5 core)
++raised the 1-minute average to 3.0-3.4 by the end of most batches; per the 2026-12-17 02:05 refinement this counts as valid. The logs show both values.
++
++## Profile findings (before the changes)
++
++Kernel trace at 16K cold (`kt_base/`, rocprofv3 `--kernel-trace --stats`, one 16K run, per call at T = 4096; this run was at load 4.7 and is used for shares only, not timing):
++
++| kernel | calls | avg µs | total ms | note |
++|---|---|---|---|---|
++| `pf_qsa_attn_q2s` | 50 | 8246.2 | 412.3 | 2 groups per call |
++| `pf_gemm_q8_0n_skx` (hc down) | 401 | 633.8 | 254.2 | M6.7's GEMM main loop |
++| `pf_combine_norm` | 390 | 591.7 | 230.7 | at the DRAM floor already |
++| `pf_hc_upmix_q6_k` | 400 | 508.1 | 203.2 | |
++| `pf_sgemm_f32v` (router) | 200 | 642.9 | 128.6 | |
++| `pf_gdn_conv` | 150 | 437.3 | 65.6 | |
++| `pf_route` | 200 | 193.1 | 38.6 | |
++| `pf_sort_scatter` | 200 | 182.7 | 36.5 | |
++| `pf_gdn_norm` | 150 | 230.4 | 34.6 | |
++
++Short turn, 300 tokens at 32K (`kt_short300/`): router GEMM 91.5 µs, route 27.2 µs, scatter 17.7 µs, conv 27.7 µs + norm 17.2 µs per layer; attention 709.3 µs per call.
++
++Findings, by phase:
++
++- **QSA attention** (counters on `pf_qsa_attn_q2s`, `prefill_perf_qsa`, `pmc_qsa/`): SQ_WAIT_ANY 1.08e10 of SQ_WAVE_CYCLES 1.279e10 (waves wait 84 % of their life),
++  SQ_WAIT_INST_LDS 4.90e8, SQC_LDS_BANK_CONFLICT 9.14e7, 145.2 M LDS and 530.4 M VALU instructions. The ISA shows why: the compiler serialises every K fragment of the
++  16-step S = QKᵀ loop (`global_load_b128` ×2, `s_waitcnt vmcnt(0)`, WMMA), and each of the 4 V passes (4 loads, `vmcnt(0)`). A 16-cell chunk waits for about 20 memory round
++  trips one after another, with 4 waves per SIMD to hide them. LDS (44,304 B per block: Qs 8,448, Vᵀ 24,576, P 6,144, ubs 4,104, m/l 1,024) allows only 2 blocks per WGP,
++  while the 254 VGPRs would allow 6 waves per SIMD (3 blocks).
++- **MoE router** (`pf_sgemm_f32v` + `pf_route`): the F32 GEMM over 256 experts re-reads A per 64-expert column tile and writes 4 MB of logits per 4096 tokens, which
++  `pf_route` reads back with one block per token. A first fused version was LDS-bound (removing its FMAs halved the time): the fix was K tiles of 16, a two-pass logit staging
++  (19 KB LDS) and wave-uniform A rows (scalar loads). At short T the GEMM is load-latency bound (few blocks); slicing the experts over 4 blocks fixes that.
++- **Sort**: `pf_sort_scatter` (183 µs at T = 4096) is one block doing global atomics per pair, plus a memset and a count kernel.
++- **GDN conv + norm**: `pf_gdn_conv` is at the DRAM floor; `pf_gdn_norm` re-reads and re-writes q and k (230 µs). The norm can run inside the conv's blocks that own the q / k
++  heads.
++- **hc ops** (691.2 ms in the M6.5 ceiling, 567.2 ms in this batch's A arm): synthetic `pf_gemm_q8_0n_skx` at T = 4096 takes 0.529 ms at N = 260, 0.512 at N = 256 and 0.410
++  at N = 128 (`MAAVO_PF_EXP_HC` experiment in `prefill_m68_identity`). The cost is the GEMM main loop streaming A, not the extra 4-column tile; that loop is M6.7's domain
++  (`prefill_gemm.hip`), so hc ops is left to M6.7. `pf_combine_norm` runs at the DRAM floor. Fusing `moe_combine` into `combine_norm` was rejected without building it: the
++  134 MB `ypair` buffer does not fit in the MALL, so the fused kernel reads the same bytes.
++
++## What was kept
++
++### `MAAVO_PF_ATTNP`: pipelined, LDS-lean pair attention
++
++`pf_qsa_attn_q2p` (F16 KV) and `pf_qsa_attn_q2p8` (int8 KV), selected in `qsa_layer` by the cache type, replacing `pf_qsa_attn_q2s` where `MAAVO_PF_ATTNS` is on.
++
++- K fragment kk + 1 is loaded before the WMMA of fragment kk, and `__builtin_amdgcn_sched_barrier(0)` stops the scheduler from sinking the load back to its use. The ISA then
++  keeps 2 to 3 fragments in flight (`s_waitcnt vmcnt(4)` instead of `vmcnt(0)`).
++- P lives in rows 0..15 of the wave's Vᵀ tile (same pitch 24) instead of its own 6 KB tile: 38,160 B LDS per block, 3 blocks per WGP (6 waves per SIMD, which the 239-243
++  VGPRs also allow). Within a wave LDS operations execute in issue order, so the Vᵀ writes after the P read and the next chunk's P writes after the last Vᵀ read are safe;
++  `asm volatile("" ::: "memory")` keeps the compiler from reordering them.
++- The KV type is a template parameter (no runtime `kv_i8` branches in the loops).
++- Same arithmetic in the same order as q2s.
++
++`prefill_perf_qsa` (T = 4096 at pos0 12288, synthetic selection, best of 10, final build):
++
++| kernel | F16 KV ms | int8 KV ms |
++|---|---|---|
++| `pf_qsa_attn_q2` (M6.4) | 14.743 | |
++| `pf_qsa_attn_q2s` (M6.5) | 10.936 / 11.049 | 13.110 / 13.096 |
++| `pf_qsa_attn_q2p` / `q2p8` | 7.910 / 7.951 | 10.391 / 10.308 |
++
++Steps on the way (same test, earlier builds): the LDS cut alone (P in the Vᵀ tile) 10.268-10.600 ms; K prefetch without the scheduling barrier 9.018-9.317 ms (the compiler
++still waited `vmcnt(0)` per fragment).
++
++### `MAAVO_PF_ROUTER`: fused router
++
++- `pf_router_topk32` / `pf_router_topk16` (`router_gemm<TM, 16, 1>`): 256 threads, all 256 experts per block, TM tokens per block; W through transposed k-major LDS tiles
++  with a register prefetch of the next tile; A rows wave-uniform (scalar loads); logits staged in LDS in passes of 16 tokens; one wave per token then replays `pf_route`
++  exactly (max, exp, per-lane-group xor-tree sums in the same order, `p = e * (1 / sum)`, 8 argmax rounds with ties to the lower id, shared gate with the same F32 partials
++  and the same double sum).
++- `pf_router_lg16` + `pf_route_w` for short chunks: the GEMM sliced over 4 blocks of 64 experts (more blocks at small T), logits to global, then one wave per token for the
++  tail.
++- `MAAVO_PF_RTM` = 32 | 16 | 1 forces a variant; the default picks 32 at T ≥ 1536, 16 at T ≥ 900, else lg16 + route_w.
++
++`prefill_m68_identity` with `MAAVO_PF_PERF=1` (final build, `m68_identity_perf.log`). Best of 10, old (`pf_sgemm_f32v` + `pf_route`) against new. In bold: the variant
++the default picks at that T.
++
++| T | old ms | topk32 | topk16 | lg16 + route_w |
++|---|---|---|---|---|
++| 300 | 0.123-0.124 | 0.179 | 0.164 | **0.100** |
++| 600 | 0.193-0.195 | 0.241 | 0.222 | **0.178** |
++| 1100 | 0.294-0.308 | 0.318 | **0.215** | 0.320 |
++| 2000 | 0.462-0.544 | **0.273** | 0.365 | 0.504 |
++| 4096 | 0.951-0.988 | **0.406** | 0.546 | 0.976 |
++
++W has 40 duplicated row pairs, so the reference has exact logit ties (740 tied picks at T = 300, 9960 at T = 4096); ids, weights, shared gate and logits are bitwise equal.
++
++### `MAAVO_PF_SORT2`: bucketed sort
++
++`pf_sort_hist` (LDS histogram per 1024 pairs), `pf_sort_prefix2` (one block: per-block exclusive offsets, counts, offsets and the GEMM tile list as `pf_sort_prefix`),
++`pf_sort_scatter2` (4 rounds of 256 pairs per block; rank inside a wave by an 8-bit ballot multisplit, across waves by per-wave counts in LDS). Stable, so `pair_tok` and
++`slot_pos` are the same as the old sort's. Same run: T = 4096 0.228 to 0.027 ms, T = 300 0.040 to 0.024 ms, T = 37 0.028 to 0.025 ms.
++
++### `MAAVO_PF_CONVN`: GDN conv with the q / k norm
++
++`pf_gdn_convn`: the 16 blocks that own the q / k heads also L2-normalise them in registers (per-wave xor tree of v², 8 partials in LDS, head sum in the reference's order,
++then `v * (1 / sqrtf(r / 128 + eps / 128)) * (1 / sqrtf(128))` as `pf_gdn_norm` computes it). Same run, T = 4096: 0.773 to 0.542 ms (conv + norm).
++
++## What was rejected
++
++| attempt | result | why rejected |
++|---|---|---|
++| attention: K in groups of 2 or 4, double-buffered, no scheduling barrier | 9.018-9.433 ms (q2s 10.85-11.0) | slower than one-fragment prefetch with the barrier (7.82-8.03) |
++| attention: K groups of 2 / 4 with the barrier | 9.091-9.106 / 9.381-9.433 ms | more VGPRs (249 / 256), slower than 1 |
++| attention: V pass pp + 1 double-buffered | 9.247-9.518 ms, spills 8 VGPRs | slower |
++| attention: V pass pp + 1 loaded after pass pp's Vᵀ writes (one buffer, barrier) | 8.857-9.242 ms | slower than no V prefetch (b1 7.958-8.035 in the same runs) |
++| attention: only V pass 0 loaded before the softmax | 9.044-9.104 ms | slower |
++| router: first fused kernel (KT 64, one logit pass, 38 KB LDS) | 0.654 ms at T = 4096, slower than old at T = 300 | LDS-bound; replaced by the kept design |
++| router: 8×8 register blocking (`router2`) | no gain over topk32 | removed |
++| router: stride padding against L2 channel camping | no change | not the cause |
++| hc: drop the 4-column third tile of hc down (N 260 to 256) | 0.529 to 0.512 ms synthetic | small; the main loop is M6.7's; left to M6.7 |
++| `moe_combine` fused into `combine_norm` | not built | ypair (134 MB) does not fit the MALL, no byte saved |
++
++All rejected variants were removed from the code.
++
++## Updated ceiling rows
++
++16384 cold, from `ab1_16k.log` (`ceil_16k_A.md`, `ceil_16k_B.md`, clock 2266 MHz busy median; floors as in M6.4/M6.5):
++
++| phase group | A (M6.8 off) ms | B (M6.8 on) ms | floor ms | B efficiency |
++|---|---|---|---|---|
++| qsa attn | 418.1 | 289.5 | 74.1 | 26 % |
++| moe router (+ route + sort) | 204.6 | 86.1 | 19.7 | 23 % |
++| gdn conv+norm | 99.5 | 73.9 | 52.3 | 71 % |
++| hc ops ×80 (+ attn-side combine_norm) | 567.2 | 573.4 | 228.7 | 40 % |
++| combine (+norm, after the MoE) | 114.4 | 114.5 | 95.9 | 84 % |
++| qsa score | 34.3 | 34.4 | 4.9 | 14 % |
++| qsa topk | 31.1 | 31.3 | 4.4 | 14 % |
++| ple | 24.8 | 24.7 | 9.9 | 40 % |
++| **sum of phases** | 4101.1 | 3855.2 | 1677.6 | 44 % |
++
++Host wall median 4168.8 to 3915.5 ms (3930.1 to 4184.4 tok/s); floor 9766 tok/s.
++
++8192 at 49,152, from `ab1_incr49.log` (`ceil_incr_A.md`, `ceil_incr_B.md`, clock 2302 MHz):
++
++| phase group | A ms | B ms | floor ms |
++|---|---|---|---|
++| qsa attn | 242.7 | 164.9 | 38.9 |
++| moe router (+ route + sort) | 101.6 | 43.1 | 9.7 |
++| gdn conv+norm | 49.8 | 36.9 | 26.1 |
++| hc ops | 283.8 | 286.1 | 114.3 |
++| qsa score | 92.1 | 92.7 | 15.8 |
++| qsa topk | 60.8 | 61.2 | 14.2 |
++| **sum of phases** | 2238.3 | 2102.0 | 856.4 |
++
++The rows this task did not change (hc ops, combine, qsa score / topk, ple) move by under 7 ms between arms, within run-to-run spread of the profiled run.
++
++## Tests
++
++All correctness runs use the final build (logs in `bench/results/m6.8/`):
++
++| check | how | result | log |
++|---|---|---|---|
++| Bit-identity, 16K, F16 KV | 16K dump (256 positions + greedy continuation) M6.8 on against `MAAVO_PF_M68=0` | KL 0, max \|logit diff\| 0, greedy identical over 256 | `cmp_m68_0.log` |
++| Bit-identity, 16K, int8 KV | same, `--kv-int8 1` (runs `pf_qsa_attn_q2p8`) | KL 0, max \|logit diff\| 0, greedy identical over 256 | `cmp8.log` |
++| Bit-identity, short (300 tokens, router lg16 path) | same, 300-token dump | KL 0, max \|logit diff\| 0, greedy identical over 256 | `cmp_short.log` |
++| Determinism | two 16K dumps, M6.8 on | KL 0, max \|logit diff\| 0, identical | `cmp_ab.log` |
++| KL gate | `m68_check.sh kl` (ctx 4096, `--kl-base`) | mean KLD 0.012239, top-1 97.6063 % (same as M6.6c) | `kl.log` |
++| Needles | `m68_check.sh needle` (32K + 64K, depths 0.1 / 0.5 / 0.9; int8 KV by auto at ctx 65,872) | 6 of 6 found | `needle.log` |
++| Prefix replay | `m68_check.sh prefix` (5 turns, reuse against full) | 5 of 5 turns identical, first-token max \|logit diff\| 0 | `prefix.log` |
++| `prefill_split_identity` | `maavo_gpu_tests prefill_split_identity` | passed (0 differing logits in every cut) | run output, 92.6 s |
++| Kernel identity | `prefill_m68_identity` (router at T 37 / 300 / 600 / 1100 / 2000 / 4096 with exact ties, sort at T 37 / 300 / 4096, conv+norm at T 3 / 300 / 4096); q2p / q2p8 against q2s in `prefill_qsa_attn_wmma_vs_fma` (pos0 3 / 5001-5003, F16 and int8) and `prefill_perf_qsa` (T 4096) | all bitwise identical | `m68_identity_perf.log` |
++| `ctest -L quick` | | 7 of 7 passed (195.49 s) | `ctest_quick.log` |
++| Full ctest (includes `gpu_spec`, `gpu_spec_sampling`) | | FILL | `ctest_full.log` |
++
++## Changed files
++
++- `src/kernels/hip/prefill_ops.hip`: router kernels (`router_gemm<TM, KT, EQ>`, `pf_router_topk32`, `pf_router_topk16`, `pf_router_lg16`, `pf_route_w`, `route_token`,
++  DPP / permlanex16 helpers), sort kernels (`pf_sort_hist`, `pf_sort_prefix2`, `pf_sort_scatter2`), `pf_gdn_convn`, `qsa_attn_q2p<KV8>` with `pf_qsa_attn_q2p` /
++  `pf_qsa_attn_q2p8`. Existing kernels unchanged (`pf_gdn_c1/c2/convstate` untouched).
++- `src/engine/prefill.cpp`: switches `MAAVO_PF_M68`, `MAAVO_PF_ROUTER`, `MAAVO_PF_RTM`, `MAAVO_PF_SORT2`, `MAAVO_PF_CONVN`, `MAAVO_PF_ATTNP`; two sort scratch arrays
++  in the MoE region; launch changes in `gdn_layer`, `moe_layer` and `qsa_layer` only; mode note extended.
++- `tests/test_gpu_prefill.cpp`: new `prefill_m68_identity` (router, sort, conv+norm bitwise against the old kernels, with exact logit ties); q2p / q2p8 bitwise checks in
++  `prefill_qsa_attn_wmma_vs_fma` and `prefill_perf_qsa` (plus int8 timing there).
++- New scripts: `scripts/bench/m68_ab.sh` (A/B batch), `scripts/bench/m68_check.sh` (correctness batch), `scripts/bench/m68_kt.sh` (rocprofv3 kernel trace).
++
++## Next steps (estimates, not measured)
++
++1. **QSA attention** is still 3.9× its floor. Next levers: 32-cell chunks to halve the Q-fragment LDS reads per WMMA, packed (b32) Vᵀ writes, and fewer VGPRs for O
++   (the 128-VGPR accumulator caps occupancy at 6 waves).
++2. **qsa score / topk at depth** (154 ms per 8K at 49K, floor 30 ms) did not get attention here.
++3. **hc ops**: the down GEMM main loop (M6.7).
+diff --git a/scripts/bench/m68_ab.sh b/scripts/bench/m68_ab.sh
+new file mode 100755
+index 0000000..d1753f6
+--- /dev/null
++++ b/scripts/bench/m68_ab.sh
+@@ -0,0 +1,20 @@
++#!/usr/bin/env bash
++# M6.8 paired A/B batch: MAAVO_PF_M68 0:1 (all M6.8 modes off / on: router, sort2, convn, attnp). Run each step under scripts/gpu_run.sh:
++#   scripts/gpu_run.sh scripts/bench/m68_ab.sh <build> <tag prefix> <step>...   steps: s4, s16, s32, incr49, short32
++# Before each step waits up to 60 s for a 1-minute load average below 3 (the start load is logged by m65_run.sh either way).
++# Other switches: M68_AB=MAAVO_PF_ATTNP:0:1 (default MAAVO_PF_M68:0:1).
++cd "$(dirname "$0")/../.."
++B=$1; P=$2; shift 2
++export M65_OUT=bench/results/m6.8
++AB=${M68_AB:-MAAVO_PF_M68:0:1}
++waitload() { for i in $(seq 12); do awk '{exit !($1 < 3)}' /proc/loadavg && return; sleep 5; done; }
++for s in "$@"; do
++  waitload
++  case $s in
++    s4)      scripts/bench/m65_run.sh $B ${P}_4k --prefill-bench 4096 --runs 8 --prefill-prof --prefill-ab $AB ;;
++    s16)     scripts/bench/m65_run.sh $B ${P}_16k --prefill-bench 16384 --runs 6 --prefill-prof --prefill-ab $AB ;;
++    s32)     scripts/bench/m65_run.sh $B ${P}_32k --prefill-bench 32768 --runs 4 --prefill-prof --prefill-ab $AB ;;
++    incr49)  scripts/bench/m65_run.sh $B ${P}_incr49 --prefill-bench 8192 --prefill-incr 49152 --incr-state bench/results/m6.4/incr49152.state --bench-text bench/long/long_corpus.txt --runs 5 --prefill-prof --prefill-ab $AB ;;
++    short32) scripts/bench/m65_run.sh $B ${P}_short32 --prefill-bench 300 --prefill-incr 32768 --incr-state bench/results/m6.6c/incr32768.state --bench-text bench/long/long_corpus.txt --runs 10 --prefill-prof --prefill-ab $AB ;;
++  esac
++done
+diff --git a/scripts/bench/m68_check.sh b/scripts/bench/m68_check.sh
+new file mode 100755
+index 0000000..a54ac81
+--- /dev/null
++++ b/scripts/bench/m68_check.sh
+@@ -0,0 +1,35 @@
++#!/usr/bin/env bash
++# M6.8 correctness batch (run under scripts/gpu_run.sh): m68_check.sh <build> <step>...
++#   kl (KL gate, ctx 4096), needle (32K + 64K, 3 depths), prefix (5 turns, reuse vs full),
++#   dumpa / dumpb (two 16K dumps) + cmp, dump0 (16K dump with MAAVO_PF_M68=0) + cmp0,
++#   dump8 / dump80 (16K dumps with the int8 KV cache, M6.8 on / off) + cmp8
++# Writes bench/results/m6.8/<step>.log; env MAAVO_PF_* is passed through and logged.
++cd "$(dirname "$0")/../.."
++B=$1; shift
++O=bench/results/m6.8
++mkdir -p $O
++IQ4=$(ls $HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf)
++CP="--experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin"
++run() {   # tag, command...
++  local tag=$1; shift
++  { echo "start $(date -Is) $(cat /proc/loadavg)"; echo "env: $(env | grep '^MAAVO_PF' | tr '\n' ' ')"; echo "cmd: $*"; } > $O/$tag.log
++  "$@" >> $O/$tag.log 2>&1
++  echo "exit $? end $(date -Is) $(cat /proc/loadavg)" >> $O/$tag.log
++}
++for s in "$@"; do
++  case $s in
++    kl) run kl $B/maavo-run --model "$IQ4" --exec window $CP --ctx 4096 --kl-base bench/results/m2.3/ref-f32/base.kld ;;
++    needle) run needle $B/maavo-long --model "$IQ4" --mode needle --lens 32768,65536 --positions 0.1,0.5,0.9 --ctx 65872 --no-mtp ;;
++    prefix) run prefix $B/maavo-long --model "$IQ4" --mode prefix --ctx 32768 --kv-int8 0 --chunk 4096 --prefix-mib 2048 ;;
++    dumpa|dumpb) run $s $B/maavo-long --model "$IQ4" --mode dump --lens 16384 --dump-n 256 --ctx 16656 --no-mtp --out $O/$s.bin ;;
++    dump0) MAAVO_PF_M68=0 run dump0 $B/maavo-long --model "$IQ4" --mode dump --lens 16384 --dump-n 256 --ctx 16656 --no-mtp --out $O/dump0.bin ;;
++    dumps) run dumps $B/maavo-long --model "$IQ4" --mode dump --lens 300 --dump-n 256 --ctx 4096 --no-mtp --out $O/dumps.bin ;;
++    dumps0) MAAVO_PF_M68=0 run dumps0 $B/maavo-long --model "$IQ4" --mode dump --lens 300 --dump-n 256 --ctx 4096 --no-mtp --out $O/dumps0.bin ;;
++    dump8) run dump8 $B/maavo-long --model "$IQ4" --mode dump --lens 16384 --dump-n 256 --ctx 16656 --kv-int8 1 --no-mtp --out $O/dump8.bin ;;
++    dump80) MAAVO_PF_M68=0 run dump80 $B/maavo-long --model "$IQ4" --mode dump --lens 16384 --dump-n 256 --ctx 16656 --kv-int8 1 --no-mtp --out $O/dump80.bin ;;
++    cmp8) run cmp8 $B/maavo-long --model "$IQ4" --mode cmp --in1 $O/dump80.bin --in2 $O/dump8.bin ;;
++    cmp) run cmp_ab $B/maavo-long --model "$IQ4" --mode cmp --in1 $O/dumpa.bin --in2 $O/dumpb.bin ;;
++    cmp0) run cmp_m68_0 $B/maavo-long --model "$IQ4" --mode cmp --in1 $O/dump0.bin --in2 $O/dumpa.bin ;;
++    cmps) run cmp_short $B/maavo-long --model "$IQ4" --mode cmp --in1 $O/dumps0.bin --in2 $O/dumps.bin ;;
++  esac
++done
+diff --git a/scripts/bench/m68_kt.sh b/scripts/bench/m68_kt.sh
+new file mode 100755
+index 0000000..e9cb153
+--- /dev/null
++++ b/scripts/bench/m68_kt.sh
+@@ -0,0 +1,20 @@
++#!/usr/bin/env bash
++# M6.8 kernel trace (rocprofv3 --kernel-trace --stats) of one maavo-run prefill bench. Run under scripts/gpu_run.sh.
++#   m68_kt.sh <build> <tag> <maavo-run prefill args...>     writes bench/results/m6.8/kt_<tag>/ (kt_kernel_stats.csv, run.log, top.txt)
++cd "$(dirname "$0")/../.."
++B=$1; TAG=$2; shift 2
++O=bench/results/m6.8/kt_$TAG
++rm -rf $O; mkdir -p $O
++IQ4=$(ls $HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf)
++R=$HOME/.local/opt/rocm-sdk-7.13
++{ echo "start $(date -Is) $(cat /proc/loadavg)"; echo "env: $(env | grep '^MAAVO_PF' | tr '\n' ' ')"; echo "args: $*"; } > $O/run.log
++$R/bin/rocprofv3 --kernel-trace --stats -f csv -d $O -o kt -- $B/maavo-run --model "$IQ4" --exec window --experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin --prefill batched "$@" >> $O/run.log 2>&1
++echo "exit $? end $(date -Is) $(cat /proc/loadavg)" >> $O/run.log
++f=$(find $O -name kt_kernel_stats.csv | head -1)
++python3 - "$f" > $O/top.txt <<'PY'
++import csv, sys
++for x in list(csv.DictReader(open(sys.argv[1])))[:60]:
++    print(f"{x['Name'][:44]:44s} calls {x['Calls']:>6s} total {float(x['TotalDurationNs'])/1e6:9.2f} ms avg {float(x['AverageNs'])/1e3:9.1f} us")
++PY
++find $O -name "*.csv" ! -name "*stats*" -delete
++cat $O/top.txt | head -40
+diff --git a/src/engine/prefill.cpp b/src/engine/prefill.cpp
+index da4ad9a..8bc1a47 100644
+--- a/src/engine/prefill.cpp
++++ b/src/engine/prefill.cpp
+@@ -119,6 +119,12 @@ struct Prefiller::Impl {
+     bool attns = true;                        // pf_qsa_attn_q2s: wave-split pair attention, no workgroup barrier in the main loop (MAAVO_PF_ATTNS=0: pf_qsa_attn_q2)
+     bool gdnc = false;                        // M6.6b: chunked GDN scan pf_gdn_c1 + pf_gdn_c2 (WMMA, 64-position sub-chunks aligned to absolute positions), opt-in with MAAVO_PF_GDNC=1:
+                                               // bit-identical only across cuts at multiples of 64, so prefix resumes and prefill() splits elsewhere round differently (M6.6b report)
++    // M6.8 switches (same rules; MAAVO_PF_M68=0 turns all of them off)
++    bool router = true;                       // pf_router_topk<TM> (router GEMM + softmax / top-8 / shared gate in one kernel) or pf_router_lg16 + pf_route_w, bit-identical (MAAVO_PF_ROUTER=0: pf_sgemm_f32v + pf_route)
++    int router_tm = 0;                        // MAAVO_PF_RTM=32|16: fused kernel with that token tile, 1: pf_router_lg16 + pf_route_w (0: by chunk size: 32 from 1536 tokens, 16 from 900, else 1)
++    bool sort2 = true;                        // pf_sort_hist + pf_sort_prefix2 + pf_sort_scatter2: bucketed stable sort, identical outputs (MAAVO_PF_SORT2=0: count + prefix + scatter)
++    bool convn = true;                        // pf_gdn_convn: GDN conv with the q / k L2 norm fused, bit-identical (MAAVO_PF_CONVN=0: pf_gdn_conv + pf_gdn_norm)
++    bool attnp = true;                        // pf_qsa_attn_q2p / q2p8: q2s with pipelined K loads and less LDS, bit-identical (MAAVO_PF_ATTNP=0: pf_qsa_attn_q2s); needs attns
+     std::string env_note;
+     float* rs = nullptr;                      // RMS scale of every (token, stream) row of H [T][4]
+     int attn_qt = 2;                          // M6.3: tokens per attention block (union of selections): 4, 2, or 1 = per-token pf_qsa_attn_w (MAAVO_PF_ATTN=q4|q2|w|fma)
+@@ -160,6 +166,7 @@ struct Prefiller::Impl {
+     float *rlog, *wts, *sgate, *shg, *shu, *shout;
+     std::uint16_t* ypair;   // F16, y / 8, one column pass (M6.3)
+     int dn_split = 4;       // column passes of the down projection + combine (env MAAVO_PF_DNSPLIT, 1 / 2 / 4 / 8 / 16)
++    int *sort_bh = nullptr, *sort_boff = nullptr;   // M6.8 sort2: per block of 1024 pairs, the expert counts and their exclusive prefix over the blocks
+     int *ids, *counts, *offsets, *tile_e, *tile_r0, *tile_cnt, *ntiles, *pair_tok, *slot_pos;
+     // M6.6a route-aware staging: tile lists of the experts that are not staged (A) and staged (B), their counts, the staging list of the layer and its length
+     int *tA_e, *tA_r0, *tA_cnt, *tB_e, *tB_r0, *tB_cnt, *ntAB, *rs_list, *rs_n;
+@@ -322,9 +329,17 @@ struct Prefiller::Impl {
+             }
+         }
+         gdnc = flag("MAAVO_PF_GDNC", true);   // M6.6c: default on; MAAVO_PF_GDNC=0 selects the per-token scan
+-        char note[440];
+-        std::snprintf(note, sizeof note, "prefill M6.4 modes: scan2 %d upmix %d sgemmv %d defer %d nskip %d; M6.5 modes: attns %d hcx %d scan3 %d; M6.6a rstage %d (chunks %d..%d tokens) stage_sdma %d; M6.6b gdnc %d", int(scan2), int(upmix), int(sgemmv), int(defer),
+-                      int(nskip), int(attns), int(hcx), int(scan3), rstage, rstage_min, rstage_max, int(stage_sdma), int(gdnc));
++        const bool m68 = flag("MAAVO_PF_M68", true);
++        router = flag("MAAVO_PF_ROUTER", m68);
++        sort2 = flag("MAAVO_PF_SORT2", m68);
++        convn = flag("MAAVO_PF_CONVN", m68);
++        attnp = flag("MAAVO_PF_ATTNP", m68);
++        router_tm = 0;
++        if (const char* e = std::getenv("MAAVO_PF_RTM")) router_tm = std::atoi(e);
++        if (router_tm != 0 && router_tm != 1 && router_tm != 16 && router_tm != 32) throw std::runtime_error("prefill: MAAVO_PF_RTM must be 1 (sliced + tail kernel), 16 or 32");
++        char note[600];
++        std::snprintf(note, sizeof note, "prefill M6.4 modes: scan2 %d upmix %d sgemmv %d defer %d nskip %d; M6.5 modes: attns %d hcx %d scan3 %d; M6.6a rstage %d (chunks %d..%d tokens) stage_sdma %d; M6.6b gdnc %d; M6.8 router %d (tm %d) sort2 %d convn %d attnp %d", int(scan2), int(upmix), int(sgemmv), int(defer),
++                      int(nskip), int(attns), int(hcx), int(scan3), rstage, rstage_min, rstage_max, int(stage_sdma), int(gdnc), int(router), router_tm, int(sort2), int(convn), int(attnp && attns));
+         if (env_note != note) { std::fprintf(stderr, "%s\n", note); env_note = note; }
+     }
+ 
+@@ -405,6 +420,8 @@ struct Prefiller::Impl {
+             sgate = m.take<float>(T);
+             counts = m.take<int>(256);
+             offsets = m.take<int>(257);
++            sort_bh = m.take<int>(std::size_t((T * 8 + 1023) / 1024) * 256);
++            sort_boff = m.take<int>(std::size_t((T * 8 + 1023) / 1024) * 256);
+             tile_e = m.take<int>(max_tiles);
+             tile_r0 = m.take<int>(max_tiles);
+             tile_cnt = m.take<int>(max_tiles);
+@@ -538,10 +555,14 @@ struct Prefiller::Impl {
+         gemm(L.beta_alpha, a16, E, T, ba, 64);
+         tick("gdn gemm in");
+         MAAVO_HIP(hipMemcpyAsync(conv_tmp, c_in, sC * 4, hipMemcpyDeviceToDevice, st));
+-        lo("pf_gdn_conv", dim3(CD / 256, T), 256, static_cast<const float*>(qkvz), L.conv1d, static_cast<const float*>(conv_tmp), c_out, u, static_cast<const float*>(ba), L.dt, L.A,
+-           beta, gdec, T);
++        if (convn)
++            lo("pf_gdn_convn", dim3(CD / 256, T), 256, static_cast<const float*>(qkvz), L.conv1d, static_cast<const float*>(conv_tmp), c_out, u, static_cast<const float*>(ba), L.dt, L.A,
++               beta, gdec, T, eps);
++        else
++            lo("pf_gdn_conv", dim3(CD / 256, T), 256, static_cast<const float*>(qkvz), L.conv1d, static_cast<const float*>(conv_tmp), c_out, u, static_cast<const float*>(ba), L.dt, L.A,
++               beta, gdec, T);
+         if (mid_rows > 0) lo("pf_gdn_convstate", dim3(CD / 256), 256, static_cast<const float*>(qkvz), static_cast<const float*>(conv_tmp), L.gdn_conv + std::size_t(mid_slot) * sC, mid_rows);
+-        lo("pf_gdn_norm", dim3(T * 32), 128, u, eps);
++        if (!convn) lo("pf_gdn_norm", dim3(T * 32), 128, u, eps);
+         tick("gdn conv+norm");
+         if (gdnc) {   // M6.6b: sub-chunk c covers the positions pos0 - a0 + 64 c .. + 63 (a0 = pos0 mod 64: padding rows in front of the first)
+             const int a0 = pos0 & 63, nch = (a0 + T + 63) >> 6;
+@@ -617,7 +638,7 @@ struct Prefiller::Impl {
+         if (attn_qt > 1) {
+             const int ntile = (T + attn_qt - 1) / attn_qt, ubs = attn_qt * 513;
+             const char* ku = attn_qt == 2 ? "pf_qsa_union_q2" : "pf_qsa_union_q4";
+-            const char* ka = attn_qt == 2 ? (attns ? "pf_qsa_attn_q2s" : "pf_qsa_attn_q2") : "pf_qsa_attn_q4";
++            const char* ka = attn_qt == 2 ? (attns ? (attnp ? (b.kv_i8 ? "pf_qsa_attn_q2p8" : "pf_qsa_attn_q2p") : "pf_qsa_attn_q2s") : "pf_qsa_attn_q2") : "pf_qsa_attn_q4";
+             lo(ku, dim3(ntile), 256, static_cast<const int*>(sel), kSelStride, static_cast<const int*>(nsel), T, pos0, ub, ubs, nub);
+             lo(ka, dim3(ntile, 2), 256, static_cast<const float*>(Qn), static_cast<const float*>(Qf), static_cast<const void*>(L.Kc), static_cast<const void*>(L.Vc), static_cast<const unsigned*>(ub), ubs,
+                static_cast<const int*>(nub), O16, T, pos0, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), static_cast<const void*>(L.Ks), static_cast<const void*>(L.Vs), static_cast<int>(b.kv_i8));
+@@ -692,9 +713,23 @@ struct Prefiller::Impl {
+ 
+     void moe_layer(const PfLayer& L, int il, int T, int pos0, bool last_chunk) {
+         const int NP = T * 8;
+-        gemm(L.router, a32, E, T, rlog, 256);
+-        tick("moe router gemm");
+-        lo("pf_route", dim3(T), 256, static_cast<const float*>(rlog), L.shexp_gate, static_cast<const float*>(a32), ids, wts, sgate);
++        const bool rt = router && L.router.kind == PfLin::F32 && L.router.rows == 256 && L.router.cols == E;
++        if (rt) {   // M6.8 (bit-identical): long chunks: router GEMM and tail in one kernel; short chunks: 4 expert slices per token tile, then the tail per wave
++            const int tm = router_tm ? router_tm : (T >= 1536 ? 32 : T >= 900 ? 16 : 1);
++            if (tm == 1) {
++                lo("pf_router_lg16", dim3((T + 15) / 16, 4), 256, static_cast<const float*>(a32), static_cast<const float*>(L.router.w), T, rlog);
++                tick("moe router gemm");
++                lo("pf_route_w", dim3((T + 7) / 8), 256, static_cast<const float*>(rlog), L.shexp_gate, static_cast<const float*>(a32), T, ids, wts, sgate);
++            } else {
++                lo(tm == 32 ? "pf_router_topk32" : "pf_router_topk16", dim3((T + tm - 1) / tm), 256, static_cast<const float*>(a32), static_cast<const float*>(L.router.w), L.shexp_gate, T, ids, wts,
++                   sgate, static_cast<float*>(nullptr));
++                tick("moe router gemm");
++            }
++        } else {
++            gemm(L.router, a32, E, T, rlog, 256);
++            tick("moe router gemm");
++            lo("pf_route", dim3(T), 256, static_cast<const float*>(rlog), L.shexp_gate, static_cast<const float*>(a32), ids, wts, sgate);
++        }
+         {   // routing records: ids of the last <= 128 tokens of this chunk, ring-indexed by absolute position
+             const int m = std::min(T, kRouteKeep);
+             for (int p = pos0 + T - m; p < pos0 + T;) {
+@@ -705,10 +740,17 @@ struct Prefiller::Impl {
+         }
+         (void)last_chunk;
+         tick("moe route");
+-        MAAVO_HIP(hipMemsetAsync(counts, 0, 256 * 4, st));
+-        lo("pf_sort_count", dim3((NP + 255) / 256), 256, static_cast<const int*>(ids), NP, counts);
+-        lo("pf_sort_prefix", dim3(1), 256, static_cast<const int*>(counts), offsets, tile_e, tile_r0, tile_cnt, ntiles);
+-        lo("pf_sort_scatter", dim3(256), 256, static_cast<const int*>(ids), NP, static_cast<const int*>(offsets), pair_tok, slot_pos);
++        if (sort2) {   // M6.8: bucketed stable sort (same outputs)
++            const int nb = (NP + 1023) / 1024;
++            lo("pf_sort_hist", dim3(nb), 256, static_cast<const int*>(ids), NP, sort_bh);
++            lo("pf_sort_prefix2", dim3(1), 256, static_cast<const int*>(sort_bh), nb, counts, sort_boff, offsets, tile_e, tile_r0, tile_cnt, ntiles);
++            lo("pf_sort_scatter2", dim3(nb), 256, static_cast<const int*>(ids), NP, static_cast<const int*>(offsets), static_cast<const int*>(sort_boff), pair_tok, slot_pos);
++        } else {
++            MAAVO_HIP(hipMemsetAsync(counts, 0, 256 * 4, st));
++            lo("pf_sort_count", dim3((NP + 255) / 256), 256, static_cast<const int*>(ids), NP, counts);
++            lo("pf_sort_prefix", dim3(1), 256, static_cast<const int*>(counts), offsets, tile_e, tile_r0, tile_cnt, ntiles);
++            lo("pf_sort_scatter", dim3(256), 256, static_cast<const int*>(ids), NP, static_cast<const int*>(offsets), pair_tok, slot_pos);
++        }
+         if (touch_f && b.cache) touch_stat(il, T, pos0);
+         const bool staged = staging_for(T), rs = route_for(T);
+         if (staged) MAAVO_HIP(hipStreamWaitEvent(st, ev_copy[il & 1], 0));
+diff --git a/src/kernels/hip/prefill_ops.hip b/src/kernels/hip/prefill_ops.hip
+index 21601d5..1f74155 100644
+--- a/src/kernels/hip/prefill_ops.hip
++++ b/src/kernels/hip/prefill_ops.hip
+@@ -1856,6 +1856,197 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_attn_q2s(const float* Q
+                                                                   int pos0, float kq_scale, const f16* Ks, const f16* Vs, int kv_i8) {
+     qsa_attn_q2s(Qn, Qf, Kc, Vc, ub, ub_stride, nub, O16, T, pos0, kq_scale, Ks, Vs, kv_i8);
+ }
++// M6.8: q2s with the K fragment loads software-pipelined and less LDS. In q2s the compiler serialises every K fragment (load, s_waitcnt vmcnt(0), WMMA), so each
++// 16-cell chunk waits for 16 memory round trips one after another. Here fragment kk + 1 is loaded before the WMMA of fragment kk, and a scheduling barrier keeps
++// the compiler from sinking the load back to its use (it then keeps 2 to 3 fragments in flight). P lives in rows 0..15 of the wave's V^T tile (same pitch) instead
++// of a separate 6 KB tile: 38 KB of LDS instead of 44 KB, so 3 blocks (6 waves per SIMD, the VGPR limit) fit in a WGP instead of 2. Within a wave LDS operations
++// execute in issue order, so the V^T writes after the P fragment read and the P writes after the last V^T fragment read are safe; asm barriers stop the compiler
++// from reordering them. Rejected (prefill_perf_qsa): K groups of 2 or 4 (slower, more VGPRs), V pass prefetch (every form slower or spilling). Same arithmetic in
++// the same order as q2s: bit-identical output.
++template <bool KV8>
++struct QsaKRaw { u4x2 v; };   // F16: 16 halves
++template <>
++struct QsaKRaw<true> { uint4 v; };   // int8: 16 bytes
++template <bool KV8>
++__device__ __forceinline__ void qsa_attn_q2p(const float* Qn, const float* Qf, const f16* Kc, const f16* Vc, const unsigned* ub_all, int ub_stride, const int* nub_all,
++                                             f16* O16, int T, int pos0, float kq_scale, const f16* Ks, const f16* Vs) {
++    constexpr int QT = 2, QP = 264, VP = 24, PP = 24;
++    __shared__ __attribute__((aligned(16))) f16 Qs[16 * QP];
++    __shared__ __attribute__((aligned(16))) f16 Vt[8][64 * VP];   // per wave: P (rows 0..15), then V^T of one 64-d pass; Of[16][256] (F32) in the merge
++    __shared__ float wm_s[8][16], wl_s[8][16];
++    __shared__ unsigned ubs[QT * 513];
++    const int tile = blockIdx.x, g = blockIdx.y, t0 = tile * QT, tid = threadIdx.x, w = tid >> 5, l = tid & 31, lr = l & 15, hi = l >> 4;
++    const int nu = nub_all[tile];
++    const unsigned* ub = ub_all + (size_t)tile * ub_stride;
++    int nvq[QT], posq[QT];
++#pragma unroll
++    for (int q = 0; q < QT; ++q) {
++        posq[q] = pos0 + t0 + q;
++        nvq[q] = (t0 + q < T) ? ((posq[q] + 1) >> 2) : -2;
++    }
++    for (int i = tid; i < nu; i += 256) ubs[i] = ub[i];
++    for (int i = tid; i < 16 * 256; i += 256) {
++        const int row = i >> 8, q = row >> 3, h = row & 7, d = i & 255;
++        Qs[row * QP + d] = (t0 + q < T) ? (f16)Qn[(size_t)(t0 + q) * 4096 + (g * 8 + h) * 256 + d] : (f16)0;
++    }
++    __syncthreads();
++    const int ncell = nu * 4, nchunk = (ncell + 15) >> 4;
++    float8 acc[16];
++#pragma unroll
++    for (int j = 0; j < 16; ++j) acc[j] = float8{0, 0, 0, 0, 0, 0, 0, 0};
++    float mrow[8], lrow[8];   // rows 2 i + hi
++#pragma unroll
++    for (int i = 0; i < 8; ++i) { mrow[i] = -INFINITY; lrow[i] = 0.f; }
++    f16* vt = Vt[w];
++    f16* pw = Vt[w];
++    const int8_t* K8 = reinterpret_cast<const int8_t*>(Kc);
++    const int8_t* V8 = reinterpret_cast<const int8_t*>(Vc);
++    auto kload = [&](int rl, int kk) {
++        QsaKRaw<KV8> k;
++        if constexpr (KV8) k.v = *reinterpret_cast<const uint4*>(K8 + (size_t)rl * 512 + g * 256 + kk * 16);
++        else {
++            k.v.a = *reinterpret_cast<const uint4*>(Kc + (size_t)rl * 512 + g * 256 + kk * 16);
++            k.v.b = *reinterpret_cast<const uint4*>(Kc + (size_t)rl * 512 + g * 256 + kk * 16 + 8);
++        }
++        return k;
++    };
++    auto kfrag = [&](const QsaKRaw<KV8>& k, float ksc) {
++        if constexpr (KV8) {
++            u4x2 v;
++            v.a = dq8(make_uint2(k.v.x, k.v.y), ksc);
++            v.b = dq8(make_uint2(k.v.z, k.v.w), ksc);
++            return __builtin_bit_cast(half16, v);
++        } else {
++            (void)ksc;
++            return __builtin_bit_cast(half16, k.v);
++        }
++    };
++    using VRaw = typename std::conditional<KV8, uint2, uint4>::type;
++    auto vload = [&](int r, int pp, VRaw (&x)[4]) {
++        const int d0 = pp * 64 + hi * 32;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            if constexpr (KV8) x[k] = r < 0 ? make_uint2(0, 0) : *reinterpret_cast<const uint2*>(V8 + (size_t)r * 512 + g * 256 + d0 + k * 8);
++            else x[k] = r < 0 ? make_uint4(0, 0, 0, 0) : *reinterpret_cast<const uint4*>(Vc + (size_t)r * 512 + g * 256 + d0 + k * 8);
++        }
++    };
++    for (int ch = w; ch < nchunk; ch += 8) {
++        const int c = ch * 16 + lr;
++        int f = 0, r = -1;
++        if (c < ncell) {
++            const unsigned e = ubs[c >> 2];
++            const int b = (int)(e & 0x0fffffffu), o = c & 3;
++#pragma unroll
++            for (int q = 0; q < QT; ++q)
++                if (((e >> (28 + q)) & 1u) && (b != nvq[q] || o <= posq[q] - 4 * nvq[q])) f |= 1 << q;
++            if (f) r = b * 4 + o;
++        }
++        const int rl = r >= 0 ? r : 0;   // masked cells read row 0 (always present); their scores are discarded
++        float8 s = float8{0, 0, 0, 0, 0, 0, 0, 0};
++        float ksc = 0.f;
++        if (KV8) ksc = (float)Ks[(size_t)rl * 2 + g];
++        QsaKRaw<KV8> kb[2];
++        kb[0] = kload(rl, 0);
++#pragma unroll
++        for (int kk = 0; kk < 16; ++kk) {
++            if (kk + 1 < 16) kb[(kk + 1) & 1] = kload(rl, kk + 1);
++            __builtin_amdgcn_sched_barrier(0);
++            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ld_frag(Qs + lr * QP + kk * 16), kfrag(kb[kk & 1], ksc), s);
++        }
++        asm volatile("" ::: "memory");
++        float alpha[8];
++        bool rescale = false;
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const bool v = (f >> (i >> 2)) & 1;
++            const float sv = v ? s[i] * kq_scale : -INFINITY;
++            float mx = sv;
++            mx = fmaxf(mx, dpp_xm<8>(mx));
++            mx = fmaxf(mx, dpp_xm<4>(mx));
++            mx = fmaxf(mx, dpp_xm<2>(mx));
++            mx = fmaxf(mx, dpp_xm<1>(mx));
++            const float m_new = fmaxf(mrow[i], mx);
++            const f16 p = v ? (f16)expf(sv - m_new) : (f16)0;
++            float ls = (float)p;
++            ls += dpp_xm<8>(ls);
++            ls += dpp_xm<4>(ls);
++            ls += dpp_xm<2>(ls);
++            ls += dpp_xm<1>(ls);
++            alpha[i] = mrow[i] == -INFINITY ? 0.f : expf(mrow[i] - m_new);
++            rescale |= alpha[i] != 1.f;
++            lrow[i] = lrow[i] * alpha[i] + ls;
++            mrow[i] = m_new;
++            pw[(2 * i + hi) * PP + lr] = p;
++        }
++        if (__any(rescale)) {
++#pragma unroll
++            for (int j = 0; j < 16; ++j)
++#pragma unroll
++                for (int i = 0; i < 8; ++i) acc[j][i] *= alpha[i];
++        }
++        const half16 pa = ld_frag(pw + lr * PP);
++        asm volatile("" ::: "memory");
++        float vsc = 0.f;
++        if (KV8 && r >= 0) vsc = (float)Vs[(size_t)r * 2 + g];
++#pragma unroll
++        for (int pp = 0; pp < 4; ++pp) {
++            VRaw xv[4];
++            vload(r, pp, xv);
++#pragma unroll
++            for (int k = 0; k < 4; ++k) {
++                uint4 xk;
++                if constexpr (KV8) xk = r < 0 ? make_uint4(0, 0, 0, 0) : dq8(xv[k], vsc);
++                else xk = xv[k];
++                const uint32_t a[4] = {xk.x, xk.y, xk.z, xk.w};
++#pragma unroll
++                for (int e = 0; e < 8; ++e) {
++                    const unsigned short hv = (unsigned short)((a[e >> 1] >> (16 * (e & 1))) & 0xffffu);
++                    reinterpret_cast<unsigned short*>(vt)[(hi * 32 + k * 8 + e) * VP + lr] = hv;
++                }
++            }
++#pragma unroll
++            for (int jj = 0; jj < 4; ++jj) acc[pp * 4 + jj] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, ld_frag(vt + (jj * 16 + lr) * VP), acc[pp * 4 + jj]);
++        }
++        asm volatile("" ::: "memory");
++    }
++    // merge the 8 wave-partial results: row max, rescale, sum in wave order 0..7 (as q2s)
++    if (lr == 0) {
++#pragma unroll
++        for (int i = 0; i < 8; ++i) { wm_s[w][2 * i + hi] = mrow[i]; wl_s[w][2 * i + hi] = lrow[i]; }
++    }
++    __syncthreads();
++    float fac[8];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        const int row = 2 * i + hi;
++        float M = -INFINITY;
++        for (int v = 0; v < 8; ++v) M = fmaxf(M, wm_s[v][row]);
++        fac[i] = mrow[i] == -INFINITY ? 0.f : expf(mrow[i] - M);
++    }
++    float* Of = reinterpret_cast<float*>(&Vt[0][0]);
++    for (int rr = 0; rr < 8; ++rr) {
++        if (w == rr) {
++#pragma unroll
++            for (int j = 0; j < 16; ++j)
++#pragma unroll
++                for (int i = 0; i < 8; ++i) {
++                    float* dst = Of + (2 * i + hi) * 256 + j * 16 + lr;
++                    const float v = acc[j][i] * fac[i];
++                    *dst = rr == 0 ? v : *dst + v;
++                }
++        }
++        __syncthreads();
++    }
++    for (int i = tid; i < 16 * 256; i += 256) {
++        const int row = i >> 8, q = row >> 3, h = row & 7, d = i & 255, tq = t0 + q;
++        if (tq >= T) continue;
++        float M = -INFINITY, L = 0.f;
++        for (int v = 0; v < 8; ++v) M = fmaxf(M, wm_s[v][row]);
++        for (int v = 0; v < 8; ++v) L += wm_s[v][row] == -INFINITY ? 0.f : wl_s[v][row] * expf(wm_s[v][row] - M);
++        const float gate = Qf[(size_t)tq * 8192 + (g * 8 + h) * 256 * 2 + 256 + d];
++        O16[(size_t)tq * 4096 + (g * 8 + h) * 256 + d] = (f16)((Of[i] / L) * sigm(gate));
++    }
++}
+ 
+ // ---------------------------------------------------------------------------------------------------------------------------------------------------
+ // MTP cache fill (spec 7). X[(t * 4 + s)][4096] = F16 [ rmsnorm(emb_t) * enorm | (rmsnorm(h_{t-1} over all 8192) * hnorm)[s] ] with h_{-1} = hprev (the hidden state of the
+@@ -2189,3 +2380,340 @@ extern "C" __global__ __launch_bounds__(256) void pf_stage_gather_n(unsigned cha
+             reinterpret_cast<uint4*>(d)[i] = reinterpret_cast<const uint4*>(s)[i];
+     }
+ }
++
++// ---------------------------------------------------------------------------------------------------------------------------------------------------
++// M6.8: MoE router GEMM fused with the router tail, bit-identical to pf_sgemm_f32v + pf_route.
++// Every logit is one fmaf chain over k = 0 .. 2047 in order from 0 (as pf_sgemm_f32v). W goes through k-major LDS tiles (register prefetch of the next tile);
++// A is read from wave-uniform addresses (scalar loads, SGPR operands of the FMAs): the token rows of a wave are the same for all its lanes.
++// Tail (route_token): one wave per token; lane l holds the logits of pf_route's threads 32 j + l (j = 0..7), so every reduction of pf_route is replayed in the
++// same order (each of pf_route's wave xor trees, then the sum over its 8 waves in order); top-8 by (p desc, id asc); weights normalised with the same double sum;
++// the shared-expert gate from pf_route's per-thread partial sums. Cross-lane moves by DPP row_xmask / permlanex16 (exact moves, the values of its ds_bpermute shuffles).
++template <int M>
++__device__ __forceinline__ float dpp_xmf(float v) { return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x160 + M, 0xf, 0xf, false)); }
++__device__ __forceinline__ float xor_f(float v, int m) {
++    switch (m) {
++        case 1: return dpp_xmf<1>(v);
++        case 2: return dpp_xmf<2>(v);
++        case 4: return dpp_xmf<4>(v);
++        case 8: return dpp_xmf<8>(v);
++        default: return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
++    }
++}
++__device__ __forceinline__ int xor_i(int v, int m) { return __float_as_int(xor_f(__int_as_float(v), m)); }
++
++__device__ __forceinline__ void route_token(const float (&lg)[8], const float* ar, const float* gate_w, int tk, int l, int* ids, float* wts, float* sgate) {
++    float mx = lg[0];
++#pragma unroll
++    for (int j = 1; j < 8; ++j) mx = fmaxf(mx, lg[j]);
++#pragma unroll
++    for (int m = 16; m > 0; m >>= 1) mx = fmaxf(mx, xor_f(mx, m));
++    float e[8], S[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) { e[j] = expf(lg[j] - mx); S[j] = e[j]; }
++#pragma unroll
++    for (int m = 16; m > 0; m >>= 1) {
++#pragma unroll
++        for (int j = 0; j < 8; ++j) S[j] += xor_f(S[j], m);
++    }
++    float sum = 0.f;
++#pragma unroll
++    for (int j = 0; j < 8; ++j) sum += S[j];
++    float p[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) p[j] = e[j] * (1.0f / sum);
++    unsigned taken = 0u;
++    int pid[8];
++    float pw[8];
++#pragma unroll
++    for (int r = 0; r < 8; ++r) {
++        float v = (taken & 1u) ? -1.f : p[0];
++        int ix = l;
++#pragma unroll
++        for (int j = 1; j < 8; ++j) {
++            const float ov = ((taken >> j) & 1u) ? -1.f : p[j];
++            if (ov > v) { v = ov; ix = 32 * j + l; }   // ids of one lane ascend with j: ties keep the lower id
++        }
++#pragma unroll
++        for (int m = 16; m > 0; m >>= 1) {
++            const float ov = xor_f(v, m);
++            const int oi = xor_i(ix, m);
++            if (ov > v || (ov == v && oi < ix)) { v = ov; ix = oi; }
++        }
++        pid[r] = ix;
++        pw[r] = v;
++        if ((ix & 31) == l) taken |= 1u << (ix >> 5);
++    }
++    float d[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++        float s = 0.f;
++#pragma unroll
++        for (int q = 0; q < 8; ++q) { const int i = 32 * j + l + 256 * q; s += gate_w[i] * ar[i]; }
++        d[j] = s;
++    }
++#pragma unroll
++    for (int m = 16; m > 0; m >>= 1) {
++#pragma unroll
++        for (int j = 0; j < 8; ++j) d[j] += xor_f(d[j], m);
++    }
++    float dd = 0.f;
++#pragma unroll
++    for (int j = 0; j < 8; ++j) dd += d[j];
++    if (l == 0) {
++        double s = 0.0;
++#pragma unroll
++        for (int r = 0; r < 8; ++r) s += (double)pw[r];
++        const float sf = fmaxf((float)s, 6.103515625e-5f);
++#pragma unroll
++        for (int r = 0; r < 8; ++r) { ids[tk * 8 + r] = pid[r]; wts[tk * 8 + r] = pw[r] / sf; }
++        sgate[tk] = sigm(dd);
++    }
++}
++
++// Block: TM tokens x NEX = 256 / EQ experts (expert slice blockIdx.y), 256 threads. Thread (ex = tid % EXG, tg = tid / EXG) owns EPT consecutive experts of the slice
++// and the TMt tokens tg * TMt ..; tg is uniform within a wave (EXG >= 32). EQ = 1: the router tail runs in the same kernel (rlog optional);
++// EQ > 1: only the logits are written (rlog), pf_route_w finishes.
++template <int TM, int KT, int EQ>
++__device__ __forceinline__ void router_gemm(const float* __restrict__ A, const float* __restrict__ W, const float* __restrict__ gate_w, int T, int* ids, float* wts, float* sgate, float* rlog) {
++    constexpr int K = 2048, NE = 256, NEX = NE / EQ, EPT = EQ == 1 ? 4 : 2, EXG = NEX / EPT, TGN = 256 / EXG, TMt = TM / TGN;
++    constexpr int PW = NEX + 4, KV = KT / 4, WV = NEX * KT / 4 / 256, TH = TM < 16 ? TM : 16;   // TH: tokens per logit staging pass of the tail
++    constexpr int SM = KT * PW > TH * (NE + 1) ? KT * PW : TH * (NE + 1);
++    static_assert(EXG >= 32 && TMt >= 1 && WV >= 1, "tile shape");
++    __shared__ __attribute__((aligned(16))) float Ws[SM];
++    const int tid = threadIdx.x, ex = tid % EXG, tg = tid / EXG, m0 = blockIdx.x * TM, n0 = blockIdx.y * NEX;
++    const int tgu = __builtin_amdgcn_readfirstlane(tg);
++    const float* arow[TMt];
++#pragma unroll
++    for (int i = 0; i < TMt; ++i) arow[i] = A + (size_t)min(m0 + tgu * TMt + i, T - 1) * K;   // rows past T: valid memory, outputs never stored
++    float acc[TMt][EPT];
++#pragma unroll
++    for (int i = 0; i < TMt; ++i)
++#pragma unroll
++        for (int j = 0; j < EPT; ++j) acc[i][j] = 0.f;
++    float4 rw[WV];
++    auto fetch = [&](int k0) {
++#pragma unroll
++        for (int r = 0; r < WV; ++r) {
++            const int v = tid + 256 * r, row = v / KV, kc = (v % KV) * 4;
++            rw[r] = *reinterpret_cast<const float4*>(W + (size_t)(n0 + row) * K + k0 + kc);
++        }
++    };
++    fetch(0);
++    for (int k0 = 0; k0 < K; k0 += KT) {
++#pragma unroll
++        for (int r = 0; r < WV; ++r) {
++            const int v = tid + 256 * r, row = v / KV, kc = (v % KV) * 4;
++            Ws[(kc + 0) * PW + row] = rw[r].x; Ws[(kc + 1) * PW + row] = rw[r].y; Ws[(kc + 2) * PW + row] = rw[r].z; Ws[(kc + 3) * PW + row] = rw[r].w;
++        }
++        __syncthreads();
++        if (k0 + KT < K) fetch(k0 + KT);
++#pragma unroll
++        for (int kq = 0; kq < KT; kq += 4) {
++            float4 a4[TMt];
++#pragma unroll
++            for (int i = 0; i < TMt; ++i) a4[i] = *reinterpret_cast<const float4*>(arow[i] + k0 + kq);
++#pragma unroll
++            for (int kk = 0; kk < 4; ++kk) {
++                float bv[EPT];
++                if constexpr (EPT == 4) {
++                    const float4 b = *reinterpret_cast<const float4*>(Ws + (kq + kk) * PW + ex * 4);
++                    bv[0] = b.x; bv[1] = b.y; bv[2] = b.z; bv[3] = b.w;
++                } else {
++                    const float2 b = *reinterpret_cast<const float2*>(Ws + (kq + kk) * PW + ex * 2);
++                    bv[0] = b.x; bv[1] = b.y;
++                }
++#pragma unroll
++                for (int i = 0; i < TMt; ++i) {
++                    const float av = kk == 0 ? a4[i].x : kk == 1 ? a4[i].y : kk == 2 ? a4[i].z : a4[i].w;
++#pragma unroll
++                    for (int j = 0; j < EPT; ++j) acc[i][j] = fmaf(av, bv[j], acc[i][j]);
++                }
++            }
++        }
++        __syncthreads();
++    }
++    if (rlog) {
++#pragma unroll
++        for (int i = 0; i < TMt; ++i)
++#pragma unroll
++            for (int j = 0; j < EPT; ++j) {
++                const int tl = tg * TMt + i;
++                if (m0 + tl < T) rlog[(size_t)(m0 + tl) * NE + n0 + ex * EPT + j] = acc[i][j];
++            }
++    }
++    if constexpr (EQ == 1) {   // tail, in passes of TH tokens staged through LDS (the W tile is free after the last barrier)
++        float* Ls = Ws;
++        const int w = tid >> 5, l = tid & 31;
++#pragma unroll
++        for (int h0 = 0; h0 < TM; h0 += TH) {
++            if (h0) __syncthreads();
++#pragma unroll
++            for (int i = 0; i < TMt; ++i) {
++                const int tl = tg * TMt + i;
++                if (tl >= h0 && tl < h0 + TH)
++#pragma unroll
++                    for (int j = 0; j < EPT; ++j) Ls[(tl - h0) * (NE + 1) + ex * EPT + j] = acc[i][j];
++            }
++            __syncthreads();
++            for (int tq = w; tq < TH; tq += 8) {
++                const int tk = m0 + h0 + tq;
++                if (tk >= T) break;
++                float lg[8];
++#pragma unroll
++                for (int j = 0; j < 8; ++j) lg[j] = Ls[tq * (NE + 1) + 32 * j + l];
++                route_token(lg, A + (size_t)tk * K, gate_w, tk, l, ids, wts, sgate);
++            }
++        }
++    }
++}
++// T >= 1920: TM 32 (T >= 3840) or 16 tokens x all experts, tail fused. grid = ceil(T / TM).
++extern "C" __global__ __launch_bounds__(256) void pf_router_topk32(const float* A, const float* W, const float* gate_w, int T, int* ids, float* wts, float* sgate, float* rlog) {
++    router_gemm<32, 16, 1>(A, W, gate_w, T, ids, wts, sgate, rlog);
++}
++extern "C" __global__ __launch_bounds__(256) void pf_router_topk16(const float* A, const float* W, const float* gate_w, int T, int* ids, float* wts, float* sgate, float* rlog) {
++    router_gemm<16, 16, 1>(A, W, gate_w, T, ids, wts, sgate, rlog);
++}
++// Short chunks: 16 tokens x a quarter of the experts per block (4x the blocks), 64-k tiles; logits to rlog, then pf_route_w. grid = (ceil(T / 16), 4).
++extern "C" __global__ __launch_bounds__(256) void pf_router_lg16(const float* A, const float* W, int T, float* rlog) {
++    router_gemm<16, 64, 4>(A, W, nullptr, T, nullptr, nullptr, nullptr, rlog);
++}
++// Router tail alone, one wave per token (the arithmetic of pf_route). grid = ceil(T / 8), block 256.
++extern "C" __global__ __launch_bounds__(256) void pf_route_w(const float* logits, const float* gate_w, const float* a, int T, int* ids, float* wts, float* sgate) {
++    const int tk = blockIdx.x * 8 + (threadIdx.x >> 5), l = threadIdx.x & 31;
++    if (tk >= T) return;
++    float lg[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) lg[j] = logits[(size_t)tk * 256 + 32 * j + l];
++    route_token(lg, a + (size_t)tk * 2048, gate_w, tk, l, ids, wts, sgate);
++}
++
++// M6.8: bucketed stable counting sort of the (token, slot) pairs by expert, the same outputs as pf_sort_count + pf_sort_prefix + pf_sort_scatter (no memset, no global atomics).
++// Pairs are cut into blocks of 1024 (nb = ceil(npairs / 1024) <= 32).
++// pf_sort_hist: bh[b][e] = pairs of expert e in block b. grid = nb, block 256.
++extern "C" __global__ __launch_bounds__(256) void pf_sort_hist(const int* ids, int npairs, int* bh) {
++    __shared__ int h[256];
++    const int b = blockIdx.x, t = threadIdx.x;
++    h[t] = 0;
++    __syncthreads();
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int p = b * 1024 + i * 256 + t;
++        if (p < npairs) atomicAdd(&h[ids[p]], 1);
++    }
++    __syncthreads();
++    bh[b * 256 + t] = h[t];
++}
++// pf_sort_prefix2: counts[e], boff[b][e] = pairs of expert e in blocks before b, then pf_sort_prefix's offsets and 128-row tile lists. grid = 1, block 256.
++extern "C" __global__ __launch_bounds__(256) void pf_sort_prefix2(const int* bh, int nb, int* counts, int* boff, int* offsets, int* tile_e, int* tile_r0, int* tile_cnt, int* ntiles) {
++    __shared__ int s[256], s2[256];
++    const int e = threadIdx.x;
++    int c = 0;
++    for (int b = 0; b < nb; ++b) { boff[b * 256 + e] = c; c += bh[b * 256 + e]; }
++    counts[e] = c;
++    const int nt = (c + 127) >> 7;
++    s[e] = c;
++    s2[e] = nt;
++    __syncthreads();
++    for (int off = 1; off < 256; off <<= 1) {
++        const int a = e >= off ? s[e - off] : 0, bb = e >= off ? s2[e - off] : 0;
++        __syncthreads();
++        s[e] += a;
++        s2[e] += bb;
++        __syncthreads();
++    }
++    const int base = s[e] - c, tbase = s2[e] - nt;
++    offsets[e] = base;
++    for (int k = 0; k < nt; ++k) {
++        tile_e[tbase + k] = e;
++        tile_r0[tbase + k] = base + k * 128;
++        tile_cnt[tbase + k] = min(128, c - k * 128);
++    }
++    if (e == 255) { offsets[256] = s[255]; *ntiles = s2[255]; }
++}
++// pf_sort_scatter2: block b places its 1024 pairs in (token, slot) order: 4 rounds of 256, within a wave by an 8-bit ballot multisplit, across waves by per-wave counts.
++// pair_tok[pos] = token, slot_pos[pair] = pos (stable, so identical to pf_sort_scatter). grid = nb, block 256.
++extern "C" __global__ __launch_bounds__(256) void pf_sort_scatter2(const int* ids, int npairs, const int* offsets, const int* boff, int* pair_tok, int* slot_pos) {
++    __shared__ int run[256];
++    __shared__ int wc[8][256];
++    const int b = blockIdx.x, t = threadIdx.x, w = t >> 5, l = t & 31;
++    run[t] = offsets[t] + boff[b * 256 + t];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) wc[i][t] = 0;
++    __syncthreads();
++    const unsigned lt = (1u << l) - 1u;
++    for (int q = 0; q < 4; ++q) {
++        const int p = b * 1024 + q * 256 + t;
++        const bool v = p < npairs;
++        const int e = v ? ids[p] : 0;
++        unsigned m = (unsigned)__ballot(v);
++#pragma unroll
++        for (int bit = 0; bit < 8; ++bit) {
++            const unsigned bb = (unsigned)__ballot((e >> bit) & 1);
++            m &= ((e >> bit) & 1) ? bb : ~bb;
++        }
++        const int rk = __popc(m & lt);
++        if (v && rk == 0) wc[w][e] = __popc(m);
++        __syncthreads();
++        if (v) {
++            int pre = 0;
++            for (int i = 0; i < w; ++i) pre += wc[i][e];
++            const int pos = run[e] + pre + rk;
++            pair_tok[pos] = p >> 3;
++            slot_pos[p] = pos;
++        }
++        __syncthreads();
++        int add = 0;
++#pragma unroll
++        for (int i = 0; i < 8; ++i) { add += wc[i][t]; wc[i][t] = 0; }
++        run[t] += add;
++        __syncthreads();
++    }
++}
++
++// M6.8: pf_gdn_conv with pf_gdn_norm fused (bit-identical): blocks 0..15 hold the 32 q / k heads of 128 channels (2 per block, 4 waves each); their silu outputs are
++// L2-normalised in registers with pf_gdn_norm's reduction order (each wave's xor tree, then the 4 wave sums in order) before the single store. grid = (32, T), block 256.
++extern "C" __global__ __launch_bounds__(256) void pf_gdn_convn(const float* qkvz, const float* conv_w, const float* conv_in, float* conv_out, float* u, const float* ba,
++                                                              const float* dt, const float* A, float* beta, float* gdec, int T, float eps) {
++    __shared__ float sh[8];
++    const int t = blockIdx.y, ch = blockIdx.x * 256 + threadIdx.x;
++    auto samp = [&](int tt) -> float { return tt >= 0 ? qkvz[(size_t)tt * 12288 + ch] : conv_in[(size_t)ch * 3 + 3 + tt]; };
++    float sum = 0.f;
++    sum += conv_w[ch * 4 + 0] * samp(t - 3);
++    sum += conv_w[ch * 4 + 1] * samp(t - 2);
++    sum += conv_w[ch * 4 + 2] * samp(t - 1);
++    sum += conv_w[ch * 4 + 3] * samp(t);
++    float v = silu_f(sum);
++    if (blockIdx.x < 16) {   // block-uniform
++        constexpr int D = 128;
++        float s = v * v;
++        for (int m = 16; m > 0; m >>= 1) s += __shfl_xor(s, m);
++        const int w = threadIdx.x >> 5;
++        if ((threadIdx.x & 31) == 0) sh[w] = s;
++        __syncthreads();
++        const int h0 = (w >> 2) * 4;
++        float r = 0.f;
++        for (int i = 0; i < 4; ++i) r += sh[h0 + i];
++        v = v * (1.0f / sqrtf(r / (float)D + eps / (float)D)) * (1.0f / sqrtf((float)D));
++    }
++    u[(size_t)t * 8192 + ch] = v;
++    if (t == 0)
++        for (int j = 0; j < 3; ++j) conv_out[(size_t)ch * 3 + j] = samp(T - 3 + j);
++    if (blockIdx.x == 0 && threadIdx.x < 32) {
++        const int j = threadIdx.x;
++        beta[t * 32 + j] = sigm(ba[t * 64 + j]);
++        const float alpha = ba[t * 64 + 32 + j] + dt[j];
++        const float sp = alpha > 20.f ? alpha : log1pf(expf(alpha));
++        gdec[t * 32 + j] = sp * A[j];
++    }
++}
++
++
++// M6.8 (MAAVO_PF_ATTNP): pipelined, LDS-lean q2s. q2p: F16 KV cache, q2p8: int8 KV cache (fixed at compile time; the kv_i8 argument is ignored).
++extern "C" __global__ __launch_bounds__(256) void pf_qsa_attn_q2p(const float* Qn, const float* Qf, const f16* Kc, const f16* Vc, const unsigned* ub, int ub_stride, const int* nub, f16* O16, int T,
++                                                                  int pos0, float kq_scale, const f16* Ks, const f16* Vs, int) {
++    qsa_attn_q2p<false>(Qn, Qf, Kc, Vc, ub, ub_stride, nub, O16, T, pos0, kq_scale, Ks, Vs);
++}
++extern "C" __global__ __launch_bounds__(256) void pf_qsa_attn_q2p8(const float* Qn, const float* Qf, const f16* Kc, const f16* Vc, const unsigned* ub, int ub_stride, const int* nub, f16* O16, int T,
++                                                                   int pos0, float kq_scale, const f16* Ks, const f16* Vs, int) {
++    qsa_attn_q2p<true>(Qn, Qf, Kc, Vc, ub, ub_stride, nub, O16, T, pos0, kq_scale, Ks, Vs);
++}
+diff --git a/tests/test_gpu_prefill.cpp b/tests/test_gpu_prefill.cpp
+index 9d54c5c..c6628b7 100644
+--- a/tests/test_gpu_prefill.cpp
++++ b/tests/test_gpu_prefill.cpp
+@@ -486,6 +486,15 @@ MAAVO_TEST(prefill_qsa_attn_wmma_vs_fma) {
+                 std::printf("  pos0 %d T %d: q2s wave-split kernel vs fma rms relative %.3e, repeat identical %d\n", pos0, T, e4, int(d4 == d5));
+                 CHECK(e4 < 5e-3);
+                 CHECK(d4 == d5);
++                for (const char* kn : {"pf_qsa_attn_q2p"}) {   // M6.8: the pipelined LDS-lean kernel (F16 cache fixed at compile time) must equal q2s bit for bit
++                    DeviceBuffer o8(std::size_t(T) * 4096 * 2);
++                    O.launch(kn, dim3(ntile, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), dK.as<std::uint16_t>(), dV.as<std::uint16_t>(), dub.as<unsigned>(), ubs,
++                             dnub.as<int>(), o8.as<std::uint16_t>(), T, pos0, 1.0f / 16.0f, static_cast<const void*>(nullptr), static_cast<const void*>(nullptr), 0);
++                    sync();
++                    const bool same = down<std::uint16_t>(o8, std::size_t(T) * 4096) == d4;
++                    std::printf("  pos0 %d T %d: %s identical to q2s %d\n", pos0, T, kn, int(same));
++                    CHECK(same);
++                }
+                 // int8 KV cache (M7.1 layout: int8 rows, one F16 scale per row and KV head): q2s against q2 on the same int8 cache
+                 std::vector<std::int8_t> K8(Kc.size()), V8(Vc.size());
+                 std::vector<std::uint16_t> Ksc(std::size_t(ctx) * 2), Vsc(Ksc.size());
+@@ -515,6 +524,16 @@ MAAVO_TEST(prefill_qsa_attn_wmma_vs_fma) {
+                 const double e7 = rms_rel(f6.data(), f7.data(), f6.size());
+                 std::printf("  pos0 %d T %d: int8 KV q2s vs q2 rms relative %.3e\n", pos0, T, e7);
+                 CHECK(e7 < 5e-3);
++                for (const char* kn : {"pf_qsa_attn_q2p8"}) {   // M6.8: the int8 pipelined kernel must equal int8 q2s bit for bit
++                    DeviceBuffer o9(std::size_t(T) * 4096 * 2);
++                    O.launch(kn, dim3(ntile, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), static_cast<const void*>(dK8.as<std::int8_t>()),
++                             static_cast<const void*>(dV8.as<std::int8_t>()), dub.as<unsigned>(), ubs, dnub.as<int>(), o9.as<std::uint16_t>(), T, pos0, 1.0f / 16.0f,
++                             static_cast<const void*>(dKs.as<std::uint16_t>()), static_cast<const void*>(dVs.as<std::uint16_t>()), 1);
++                    sync();
++                    const bool same = down<std::uint16_t>(o9, std::size_t(T) * 4096) == d7;
++                    std::printf("  pos0 %d T %d: int8 %s identical to q2s %d\n", pos0, T, kn, int(same));
++                    CHECK(same);
++                }
+             }
+         }
+     }
+@@ -1440,7 +1459,7 @@ MAAVO_TEST(prefill_perf_qsa) {
+     hipEvent_t e0, e1;
+     MAAVO_HIP(hipEventCreate(&e0));
+     MAAVO_HIP(hipEventCreate(&e1));
+-    for (const char* k : {"pf_qsa_attn_q2", "pf_qsa_attn_q2s", "pf_qsa_attn_q2", "pf_qsa_attn_q2s"}) {
++    for (const char* k : {"pf_qsa_attn_q2", "pf_qsa_attn_q2s", "pf_qsa_attn_q2p", "pf_qsa_attn_q2s", "pf_qsa_attn_q2p"}) {
+         float best = 1e9f;
+         for (int rep = 0; rep < 10; ++rep) {
+             MAAVO_HIP(hipEventRecord(e0, nullptr));
+@@ -1454,4 +1473,184 @@ MAAVO_TEST(prefill_perf_qsa) {
+         }
+         std::printf("  %s: best of 10 = %.3f ms per %d-token chunk at pos0 %d\n", k, best, T, pos0);
+     }
++    {   // M6.8: q2p must equal q2s bit for bit at this size too
++        DeviceBuffer o2(std::size_t(T) * 4096 * 2);
++        for (int kq = 0; kq < 2; ++kq)
++            O.launch(kq ? "pf_qsa_attn_q2p" : "pf_qsa_attn_q2s", dim3(ntile, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), dK.as<std::uint16_t>(), dV.as<std::uint16_t>(), dub.as<unsigned>(), ubs,
++                     dnub.as<int>(), (kq ? o2 : o).as<std::uint16_t>(), T, pos0, 1.0f / 16.0f, static_cast<const void*>(nullptr), static_cast<const void*>(nullptr), 0);
++        sync();
++        const bool same = down<std::uint16_t>(o, std::size_t(T) * 4096) == down<std::uint16_t>(o2, std::size_t(T) * 4096);
++        std::printf("  T %d pos0 %d: q2p identical to q2s %d\n", T, pos0, int(same));
++        CHECK(same);
++    }
++    // int8 KV cache timing (M6.8): the F16 K / V buffers read as int8 rows; the scales are F16 values from the same buffers (the output is not checked here)
++    for (const char* k : {"pf_qsa_attn_q2s", "pf_qsa_attn_q2p8", "pf_qsa_attn_q2s", "pf_qsa_attn_q2p8"}) {
++        float best = 1e9f;
++        for (int rep = 0; rep < 10; ++rep) {
++            MAAVO_HIP(hipEventRecord(e0, nullptr));
++            O.launch(k, dim3(ntile, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), dK.as<std::uint16_t>(), dV.as<std::uint16_t>(), dub.as<unsigned>(), ubs, dnub.as<int>(),
++                     o.as<std::uint16_t>(), T, pos0, 1.0f / 16.0f, static_cast<const void*>(dK.as<std::uint16_t>()), static_cast<const void*>(dV.as<std::uint16_t>()), 1);
++            MAAVO_HIP(hipEventRecord(e1, nullptr));
++            MAAVO_HIP(hipEventSynchronize(e1));
++            float ms = 0;
++            MAAVO_HIP(hipEventElapsedTime(&ms, e0, e1));
++            best = std::min(best, ms);
++        }
++        std::printf("  int8 KV %s: best of 10 = %.3f ms per %d-token chunk at pos0 %d\n", k, best, T, pos0);
++    }
++}
++
++// M6.8: the fused kernels must reproduce the kernels they replace bit for bit: router GEMM + tail (pf_sgemm_f32v + pf_route -> pf_router_topk<8|16|32>),
++// the bucketed sort (count + prefix + scatter -> hist + prefix2 + scatter2), and the GDN conv with the q / k norm (pf_gdn_conv + pf_gdn_norm -> pf_gdn_convn).
++MAAVO_TEST(prefill_m68_identity) {
++    PfLauncher G("prefill_gemm"), O("prefill_ops");
++    const bool perf = std::getenv("MAAVO_PF_PERF") != nullptr;
++    hipEvent_t e0, e1;
++    MAAVO_HIP(hipEventCreate(&e0));
++    MAAVO_HIP(hipEventCreate(&e1));
++    auto timed = [&](auto&& fn) {
++        float best = 1e9f;
++        for (int r = 0; r < 10; ++r) {
++            MAAVO_HIP(hipEventRecord(e0, nullptr));
++            fn();
++            MAAVO_HIP(hipEventRecord(e1, nullptr));
++            MAAVO_HIP(hipEventSynchronize(e1));
++            float ms = 0;
++            MAAVO_HIP(hipEventElapsedTime(&ms, e0, e1));
++            best = std::min(best, ms);
++        }
++        return best;
++    };
++    {   // router
++        const int K = 2048, NE = 256;
++        auto W = rnd(std::size_t(NE) * K, 81, 0.02f);
++        for (int e = 0; e < 40; ++e) std::copy(W.begin() + std::size_t(2 * e) * K, W.begin() + std::size_t(2 * e + 1) * K, W.begin() + std::size_t(2 * e + 1) * K);   // duplicated rows: exact logit ties
++        auto gw = rnd(K, 82, 0.05f);
++        auto dW = up(W), dgw = up(gw);
++        for (int T : {37, 300, 600, 1100, 2000, 4096}) {
++            auto A = rnd(std::size_t(T) * K, 83 + T);
++            auto dA = up(A);
++            DeviceBuffer dl(std::size_t(T) * NE * 4), di0(std::size_t(T) * 32), dw0(std::size_t(T) * 32), ds0(std::size_t(T) * 4);
++            auto old_path = [&] {
++                G.launch("pf_sgemm_f32v", dim3((T + 63) / 64, NE / 64), 256, nullptr, dA.as<float>(), dW.as<float>(), T, NE, K, dl.as<float>(), NE);
++                O.launch("pf_route", dim3(T), 256, nullptr, dl.as<float>(), dgw.as<float>(), dA.as<float>(), di0.as<int>(), dw0.as<float>(), ds0.as<float>());
++            };
++            old_path();
++            sync();
++            auto i0 = down<int>(di0, std::size_t(T) * 8);
++            auto w0 = down<std::uint32_t>(dw0, std::size_t(T) * 8), s0 = down<std::uint32_t>(ds0, T), l0 = down<std::uint32_t>(dl, std::size_t(T) * NE);
++            int ties = 0;
++            {
++                auto lf = down<float>(dl, std::size_t(T) * NE);
++                for (int t = 0; t < T; ++t)
++                    for (int k = 0; k < 8; ++k) {
++                        const int e = i0[std::size_t(t) * 8 + k];
++                        ties += e < 80 && lf[std::size_t(t) * NE + (e ^ 1)] == lf[std::size_t(t) * NE + e];
++                    }
++            }
++            for (int v : {32, 16, 1}) {
++                DeviceBuffer di(std::size_t(T) * 32), dw(std::size_t(T) * 32), ds(std::size_t(T) * 4), dl2(std::size_t(T) * NE * 4);
++                auto new_path = [&] {
++                    if (v == 1) {
++                        O.launch("pf_router_lg16", dim3((T + 15) / 16, 4), 256, nullptr, dA.as<float>(), dW.as<float>(), T, dl2.as<float>());
++                        O.launch("pf_route_w", dim3((T + 7) / 8), 256, nullptr, dl2.as<float>(), dgw.as<float>(), dA.as<float>(), T, di.as<int>(), dw.as<float>(), ds.as<float>());
++                    } else {
++                        O.launch(v == 32 ? "pf_router_topk32" : "pf_router_topk16", dim3((T + v - 1) / v), 256, nullptr, dA.as<float>(), dW.as<float>(), dgw.as<float>(), T, di.as<int>(), dw.as<float>(),
++                                 ds.as<float>(), dl2.as<float>());
++                    }
++                };
++                new_path();
++                sync();
++                const bool same = down<int>(di, std::size_t(T) * 8) == i0 && down<std::uint32_t>(dw, std::size_t(T) * 8) == w0 && down<std::uint32_t>(ds, T) == s0 &&
++                                  down<std::uint32_t>(dl2, std::size_t(T) * NE) == l0;
++                std::printf("  router T=%d %s: %s (tied picks in the reference: %d)", T, v == 1 ? "lg16 + route_w" : v == 32 ? "topk32" : "topk16", same ? "bit-identical" : "DIFFERENT", ties);
++                if (perf && T >= 300) std::printf(", old %.3f ms, new %.3f ms", timed(old_path), timed(new_path));
++                std::printf("\n");
++                CHECK(same);
++            }
++        }
++    }
++    if (perf && std::getenv("MAAVO_PF_EXP_HC")) {   // experiment: hc down GEMM, 260 columns (3 column tiles) against 256 (2 tiles); upmix
++        const int T = 4096;
++        auto wd = rand_weights(WType::Q8_0, 260, 8192, 23), wu = rand_weights(WType::Q6_K, 8192, 256, 24, 8.f);
++        auto H0 = rnd(std::size_t(T) * 8192, 21), gam = pos_rnd(8192, 22, 0.5f, 1.5f);
++        auto dWd = up(wd), dWu = up(wu), dH = up(H0), dgam = up(gam);
++        DeviceBuffer xn(std::size_t(T) * 8192 * 2), rs(std::size_t(T) * 16), z(std::size_t(4) * T * 272 * 4), lo(std::size_t(T) * 256 * 2), a32(std::size_t(T) * 2048 * 4), a16(std::size_t(T) * 2048 * 2);
++        MAAVO_HIP(hipMemset(xn.as<std::uint8_t>(), 0x11, std::size_t(T) * 8192 * 2));
++        MAAVO_HIP(hipMemset(lo.as<std::uint8_t>(), 0x11, std::size_t(T) * 256 * 2));
++        MAAVO_HIP(hipMemset(rs.as<std::uint8_t>(), 0x3c, std::size_t(T) * 16));
++        const unsigned long long ps = (unsigned long long)T * 272;
++        for (int N : {260, 256, 128}) {
++            const float ms = timed([&] { G.launch("pf_gemm_q8_0n_skx", dim3((N + 127) / 128, (T + 63) / 64, 4), 256, nullptr, static_cast<const void*>(xn.as<std::uint16_t>()), 8192, dWd.as<std::uint8_t>(), T, N, 8192, z.as<float>(), 272, 2048, ps); });
++            std::printf("  hc experiment: down skx N=%d: %.3f ms\n", N, ms);
++        }
++        const float mu = timed([&] { G.launch("pf_hc_upmix_q6_k", dim3(2048 / 32, (T + 127) / 128), 256, nullptr, static_cast<const void*>(lo.as<std::uint16_t>()), static_cast<const void*>(dWu.as<std::uint8_t>()), T,
++                                              static_cast<const float*>(dH.as<float>()), static_cast<const float*>(dgam.as<float>()), static_cast<const float*>(rs.as<float>()), a32.as<float>(), a16.as<std::uint16_t>(), static_cast<std::uint16_t*>(nullptr)); });
++        std::printf("  hc experiment: upmix q6_k: %.3f ms\n", mu);
++    }
++    {   // sort
++        for (int T : {37, 300, 4096}) {
++            const int NP = T * 8, nb = (NP + 1023) / 1024, maxTiles = NP / 128 + 256;
++            std::mt19937 g(91 + T);
++            std::vector<int> ids(NP);
++            for (int t = 0; t < T; ++t) {   // 8 distinct experts per token, skewed (a few hot experts)
++                int k = 0;
++                while (k < 8) {
++                    const int e = (g() % 4 == 0) ? int(g() % 12) : int(g() % 256);
++                    bool dup = false;
++                    for (int j = 0; j < k; ++j) dup |= ids[t * 8 + j] == e;
++                    if (!dup) ids[t * 8 + k++] = e;
++                }
++            }
++            auto dIds = up(ids);
++            DeviceBuffer c0(256 * 4), o0(257 * 4), te0(maxTiles * 4), tr0(maxTiles * 4), tc0(maxTiles * 4), nt0(4), pt0(NP * 4), sp0(NP * 4);
++            DeviceBuffer c1(256 * 4), o1(257 * 4), te1(maxTiles * 4), tr1(maxTiles * 4), tc1(maxTiles * 4), nt1(4), pt1(NP * 4), sp1(NP * 4), bh(nb * 1024), bo(nb * 1024);
++            auto old_path = [&] {
++                MAAVO_HIP(hipMemsetAsync(c0.as<int>(), 0, 1024, nullptr));
++                O.launch("pf_sort_count", dim3((NP + 255) / 256), 256, nullptr, dIds.as<int>(), NP, c0.as<int>());
++                O.launch("pf_sort_prefix", dim3(1), 256, nullptr, c0.as<int>(), o0.as<int>(), te0.as<int>(), tr0.as<int>(), tc0.as<int>(), nt0.as<int>());
++                O.launch("pf_sort_scatter", dim3(256), 256, nullptr, dIds.as<int>(), NP, o0.as<int>(), pt0.as<int>(), sp0.as<int>());
++            };
++            auto new_path = [&] {
++                O.launch("pf_sort_hist", dim3(nb), 256, nullptr, dIds.as<int>(), NP, bh.as<int>());
++                O.launch("pf_sort_prefix2", dim3(1), 256, nullptr, bh.as<int>(), nb, c1.as<int>(), bo.as<int>(), o1.as<int>(), te1.as<int>(), tr1.as<int>(), tc1.as<int>(), nt1.as<int>());
++                O.launch("pf_sort_scatter2", dim3(nb), 256, nullptr, dIds.as<int>(), NP, o1.as<int>(), bo.as<int>(), pt1.as<int>(), sp1.as<int>());
++            };
++            old_path();
++            new_path();
++            sync();
++            const int n0 = down<int>(nt0, 1)[0], n1 = down<int>(nt1, 1)[0];
++            bool same = n0 == n1 && down<int>(c0, 256) == down<int>(c1, 256) && down<int>(o0, 257) == down<int>(o1, 257) && down<int>(te0, n0) == down<int>(te1, n0) &&
++                        down<int>(tr0, n0) == down<int>(tr1, n0) && down<int>(tc0, n0) == down<int>(tc1, n0) && down<int>(pt0, NP) == down<int>(pt1, NP) && down<int>(sp0, NP) == down<int>(sp1, NP);
++            std::printf("  sort T=%d: %s", T, same ? "identical" : "DIFFERENT");
++            if (perf) std::printf(", old %.3f ms, bucketed %.3f ms", timed(old_path), timed(new_path));
++            std::printf("\n");
++            CHECK(same);
++        }
++    }
++    {   // GDN conv + norm
++        for (int T : {3, 300, 4096}) {
++            auto qkvz = rnd(std::size_t(T) * 12288, 101 + T), cw = rnd(8192 * 4, 102, 0.5f), cin = rnd(8192 * 3, 103), ba = rnd(std::size_t(T) * 64, 104), dt = rnd(32, 105), Av = rnd(32, 106);
++            auto dq = up(qkvz), dcw = up(cw), dcin = up(cin), dba = up(ba), ddt = up(dt), dAv = up(Av);
++            const float eps = 1e-6f;
++            DeviceBuffer u0(std::size_t(T) * 8192 * 4), co0(8192 * 12), b0(std::size_t(T) * 128), g0(std::size_t(T) * 128);
++            DeviceBuffer u1(std::size_t(T) * 8192 * 4), co1(8192 * 12), b1(std::size_t(T) * 128), g1(std::size_t(T) * 128);
++            auto old_path = [&] {
++                O.launch("pf_gdn_conv", dim3(32, T), 256, nullptr, dq.as<float>(), dcw.as<float>(), dcin.as<float>(), co0.as<float>(), u0.as<float>(), dba.as<float>(), ddt.as<float>(), dAv.as<float>(), b0.as<float>(), g0.as<float>(), T);
++                O.launch("pf_gdn_norm", dim3(T * 32), 128, nullptr, u0.as<float>(), eps);
++            };
++            auto new_path = [&] {
++                O.launch("pf_gdn_convn", dim3(32, T), 256, nullptr, dq.as<float>(), dcw.as<float>(), dcin.as<float>(), co1.as<float>(), u1.as<float>(), dba.as<float>(), ddt.as<float>(), dAv.as<float>(), b1.as<float>(), g1.as<float>(), T, eps);
++            };
++            old_path();
++            new_path();
++            sync();
++            auto bytes_eq = [&](const DeviceBuffer& a, const DeviceBuffer& b, std::size_t n) { return down<std::uint32_t>(a, n) == down<std::uint32_t>(b, n); };
++            const bool same = bytes_eq(u0, u1, std::size_t(T) * 8192) && bytes_eq(co0, co1, 8192 * 3) && bytes_eq(b0, b1, std::size_t(T) * 32) && bytes_eq(g0, g1, std::size_t(T) * 32);
++            std::printf("  gdn conv+norm T=%d: %s", T, same ? "bit-identical" : "DIFFERENT");
++            if (perf && T == 4096) std::printf(", old %.3f ms, fused %.3f ms", timed(old_path), timed(new_path));
++            std::printf("\n");
++            CHECK(same);
++        }
++    }
+ }

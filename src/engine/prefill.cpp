@@ -119,6 +119,13 @@ struct Prefiller::Impl {
     bool attns = true;                        // pf_qsa_attn_q2s: wave-split pair attention, no workgroup barrier in the main loop (MAAVO_PF_ATTNS=0: pf_qsa_attn_q2)
     bool gdnc = false;                        // M6.6b: chunked GDN scan pf_gdn_c1 + pf_gdn_c2 (WMMA, 64-position sub-chunks aligned to absolute positions), opt-in with MAAVO_PF_GDNC=1:
                                               // bit-identical only across cuts at multiples of 64, so prefix resumes and prefill() splits elsewhere round differently (M6.6b report)
+    // M6.7 switches (MAAVO_PF_M67=0 turns g2d, g2h, g2g, g2n off: the M6.6c kernels; g2x is opt-in on its own). All are bit-identical to the kernels they replace (unit tests).
+    bool g2d = true;    // dense quantised / BF16 GEMMs on mainloop2 (pf_gemm_<type>2, 2_s; MAAVO_PF_G2D=0: pf_gemm_<type>, _s)
+    bool g2h = true;    // hc up+mix with deferred dequantisation (pf_hc_upmix_<type>d; MAAVO_PF_G2H=0: pf_hc_upmix_<type>)
+    bool g2x = false;   // hc down split-K on mainloop2 (pf_gemm_<type>n_skx2), opt-in (MAAVO_PF_G2X=1): faster alone in prefill_perf_dense, slower in the engine
+    bool g2g = true;    // MoE gate/up on mainloop2 (pf_moe_gu_<type>2; MAAVO_PF_G2G=0: pf_moe_gu_<type>d)
+    bool g2n = true;    // MoE down on mainloop2 (pf_moe_dn_<type>2; MAAVO_PF_G2N=0: pf_moe_dn_<type>d). Slower than _d in prefill_perf_moe (2048 tokens,
+                        // synthetic routing) but faster in the engine at 4K..32K (M6.7 report)
     std::string env_note;
     float* rs = nullptr;                      // RMS scale of every (token, stream) row of H [T][4]
     int attn_qt = 2;                          // M6.3: tokens per attention block (union of selections): 4, 2, or 1 = per-token pf_qsa_attn_w (MAAVO_PF_ATTN=q4|q2|w|fma)
@@ -322,9 +329,16 @@ struct Prefiller::Impl {
             }
         }
         gdnc = flag("MAAVO_PF_GDNC", true);   // M6.6c: default on; MAAVO_PF_GDNC=0 selects the per-token scan
-        char note[440];
+        const bool m67 = flag("MAAVO_PF_M67", true);
+        g2d = flag("MAAVO_PF_G2D", m67);
+        g2h = flag("MAAVO_PF_G2H", m67);
+        g2g = flag("MAAVO_PF_G2G", m67);
+        g2n = flag("MAAVO_PF_G2N", m67);
+        g2x = flag("MAAVO_PF_G2X", false);
+        char note[520];
         std::snprintf(note, sizeof note, "prefill M6.4 modes: scan2 %d upmix %d sgemmv %d defer %d nskip %d; M6.5 modes: attns %d hcx %d scan3 %d; M6.6a rstage %d (chunks %d..%d tokens) stage_sdma %d; M6.6b gdnc %d", int(scan2), int(upmix), int(sgemmv), int(defer),
                       int(nskip), int(attns), int(hcx), int(scan3), rstage, rstage_min, rstage_max, int(stage_sdma), int(gdnc));
+        std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note), "; M6.7 g2d %d g2h %d g2g %d g2n %d g2x %d", int(g2d), int(g2h), int(g2g), int(g2n), int(g2x));
         if (env_note != note) { std::fprintf(stderr, "%s\n", note); env_note = note; }
     }
 
@@ -464,13 +478,13 @@ struct Prefiller::Impl {
         switch (l.kind) {
             case PfLin::Quant: {
                 const bool small = small_tiles && ((M + 127) / 128) * ((l.rows + 127) / 128) < 200;
-                const std::string k = std::string("pf_gemm_") + gpu::wtype_info(l.wt).name + dsuf(l.wt) + (small ? "_s" : "");
+                const std::string k = std::string("pf_gemm_") + gpu::wtype_info(l.wt).name + (g2d ? "2" : dsuf(l.wt)) + (small ? "_s" : "");
                 G.launch(k.c_str(), dim3((M + (small ? 63 : 127)) / (small ? 64 : 128), (l.rows + 127) / 128), 256, st, A, lda, l.w, M, l.rows, l.cols, Cm, ldc);
                 break;
             }
             case PfLin::BF16: {
                 const bool small = small_tiles && ((M + 127) / 128) * ((l.rows + 127) / 128) < 200;
-                G.launch(small ? "pf_gemm_bf16_s" : "pf_gemm_bf16", dim3((M + (small ? 63 : 127)) / (small ? 64 : 128), (l.rows + 127) / 128), 256, st, A, lda, l.w, M, l.rows, l.cols, Cm, ldc);
+                G.launch(g2d ? (small ? "pf_gemm_bf162_s" : "pf_gemm_bf162") : (small ? "pf_gemm_bf16_s" : "pf_gemm_bf16"), dim3((M + (small ? 63 : 127)) / (small ? 64 : 128), (l.rows + 127) / 128), 256, st, A, lda, l.w, M, l.rows, l.cols, Cm, ldc);
                 break;
             }
             case PfLin::F32:
@@ -491,7 +505,7 @@ struct Prefiller::Impl {
         const unsigned long long pstride = static_cast<unsigned long long>(T) * 272;
         if (sk) {   // split-K: 4 slices of K / 4 (the 260-column GEMM alone fills fewer than 100 tiles)
             const bool nq = nskip && (w.down.wt == WType::Q8_0 || w.down.wt == WType::Q5_K), x = nq && hcx;
-            const std::string k = std::string("pf_gemm_") + gpu::wtype_info(w.down.wt).name + (nq ? "n" : "") + (x ? "_skx" : "_sk");
+            const std::string k = std::string("pf_gemm_") + gpu::wtype_info(w.down.wt).name + (nq ? "n" : "") + (x ? (g2x ? "_skx2" : "_skx") : "_sk");
             const dim3 grid = x ? dim3((w.down.rows + 127) / 128, (T + 63) / 64, 4) : dim3((T + 63) / 64, (w.down.rows + 127) / 128, 4);
             G.launch(k.c_str(), grid, 256, st, static_cast<const void*>(xn16), HD, w.down.w, T, w.down.rows, w.down.cols, z, 272, w.down.cols / 4, pstride);
         } else {
@@ -500,7 +514,7 @@ struct Prefiller::Impl {
         tick("hc down gemm");
         lo("pf_hc_lo", dim3(T), 256, static_cast<const float*>(z), 272, w.down.rows, lo16, inj, sk ? 4 : 1, pstride);
         if (upmix && w.up.kind == PfLin::Quant && w.up.cols == 256 && w.up.rows == HD && (w.up.wt == WType::Q6_K || w.up.wt == WType::Q8_0 || w.up.wt == WType::Q5_K)) {
-            const std::string k = std::string("pf_hc_upmix_") + gpu::wtype_info(w.up.wt).name;
+            const std::string k = std::string("pf_hc_upmix_") + gpu::wtype_info(w.up.wt).name + (g2h ? "d" : "");
             G.launch(k.c_str(), dim3(E / 32, (T + 127) / 128), 256, st, static_cast<const void*>(lo16), w.up.w, T, Hs, w.norm, static_cast<const float*>(rs), a32, a16_, abf_);
             tick("hc up+mix");
             return;
@@ -748,7 +762,8 @@ struct Prefiller::Impl {
         {   // M6.4: deferred dequantisation (iq4_xsd, q4_kd, q5_kd), bit-identical
             auto ends = [](const std::string& a, const char* b) { const std::size_t n = std::strlen(b); return a.size() > n && a.compare(a.size() - n, n, b) == 0; };
             for (std::string* k : {&kgu, &kdn}) {
-                if (defer && (ends(*k, "iq4_xs") || ends(*k, "q4_k") || ends(*k, "q5_k"))) *k += "d";
+                if ((k == &kgu ? g2g : g2n)) *k += "2";   // M6.7: mainloop2 (every type has a 2 variant)
+                else if (defer && (ends(*k, "iq4_xs") || ends(*k, "q4_k") || ends(*k, "q5_k"))) *k += "d";
             }
         }
         auto gu = [&](const int* te, const int* tr, const int* tc, const int* nt, int grid) {

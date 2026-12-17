@@ -220,6 +220,33 @@ struct DQ_K45_D {
 using DQ_Q4_K_D = DQ_K45_D<false>;
 using DQ_Q5_K_D = DQ_K45_D<true>;
 
+// M6.7: the same loads and float arithmetic as DQ_K45_D, with the 4- and 5-bit values extracted four bytes at a time (one shift and mask per 32-bit word
+// for the nibbles, one shift, mask and shift for the high bits) instead of per element with a lane select. Bit-identical: the integers q and the
+// expression d1 * (float)q - m1 per element are unchanged.
+template <bool Q5>
+struct DQ_K45_E : DQ_K45_D<Q5> {
+    using Raw = typename DQ_K45_D<Q5>::Raw;
+    __device__ static void conv(const Raw& r, int sb, uint32_t* o) {
+        const int sbi = sb & 7;
+        const float d = h2f(r.dd & 0xffffu), dmin = h2f(r.dd >> 16);
+        int sc, mn;
+        if (sbi < 4) { sc = byte_of(r.sc, sbi) & 63; mn = byte_of(r.sc, sbi + 4) & 63; }
+        else { sc = (byte_of(r.sc, sbi + 4) & 0xF) | ((byte_of(r.sc, sbi - 4) >> 6) << 4); mn = (byte_of(r.sc, sbi + 4) >> 4) | ((byte_of(r.sc, sbi) >> 6) << 4); }
+        const float d1 = d * (float)sc, m1 = dmin * (float)mn;
+        const int sh = 4 * (sbi & 1);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint32_t q = (r.qs[i] >> sh) & 0x0F0F0F0Fu;
+            if constexpr (Q5) q |= ((r.qh[i] >> sbi) & 0x01010101u) << 4;
+            o[2 * i] = pack2(d1 * (float)(q & 0xffu) - m1, d1 * (float)((q >> 8) & 0xffu) - m1);
+            o[2 * i + 1] = pack2(d1 * (float)((q >> 16) & 0xffu) - m1, d1 * (float)(q >> 24) - m1);
+        }
+    }
+    __device__ static void deq32(const uint8_t* rowp, int sb, uint32_t* o) { Raw r; DQ_K45_D<Q5>::load(rowp, sb, r); conv(r, sb, o); }
+};
+using DQ_Q4_K_E = DQ_K45_E<false>;
+using DQ_Q5_K_E = DQ_K45_E<true>;
+
 struct DQ_Q6_K_D {
     static constexpr int BE = 256, BB = 210;
     struct Raw { uint32_t ql[8], qh[8], sc, d; };
