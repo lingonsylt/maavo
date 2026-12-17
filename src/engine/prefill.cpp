@@ -95,6 +95,8 @@ struct Prefiller::Impl {
     int* h_stage_idx = nullptr;               // pinned [n_layer][256]
     int* h_stage_list = nullptr;              // pinned [n_layer][256]: experts copied into the staging buffer, in staging order
     const int *d_stage_idx = nullptr, *d_stage_list = nullptr;   // device-visible addresses of the two
+    int* h_rs_n = nullptr;                    // pinned [n_layer]: M6.6a rstage 3: staged experts of the layer (pf_stage_plan writes it and the list into h_stage_list)
+    int* d_rs_n = nullptr;
     float* d_H = nullptr;                     // device-visible address of h_H
     std::uint8_t* d_eng = nullptr;           // device-visible address of h_eng
     std::size_t stage_stride = 0;
@@ -154,6 +156,16 @@ struct Prefiller::Impl {
     std::uint16_t* ypair;   // F16, y / 8, one column pass (M6.3)
     int dn_split = 4;       // column passes of the down projection + combine (env MAAVO_PF_DNSPLIT, 1 / 2 / 4 / 8 / 16)
     int *ids, *counts, *offsets, *tile_e, *tile_r0, *tile_cnt, *ntiles, *pair_tok, *slot_pos;
+    // M6.6a route-aware staging: tile lists of the experts that are not staged (A) and staged (B), their counts, the staging list of the layer and its length
+    int *tA_e, *tA_r0, *tA_cnt, *tB_e, *tB_r0, *tB_cnt, *ntAB, *rs_list, *rs_n;
+    int* rs_acc = nullptr;   // [2]: staged experts, routed non-resident experts left to zero-copy (sums over the run)
+    int rstage = 1;          // MAAVO_PF_RSTAGE: 0 = stage every non-resident expert one layer ahead (M6.2..M9.3); 1 = route-aware, gate/up split; 2 = route-aware, no split;
+                             // 3 = as 1 with DMA copies issued by the host after the plan (experiment: DMA writes into lent slots, see the M6.6a report)
+    int rstage_min = 0, rstage_max = 0;   // MAAVO_PF_RSTAGE_MIN / _MAX: chunk sizes (tokens) that use the route-aware path (min 0: stage_min)
+    bool rs_used = false;
+    bool stage_sdma = false;   // MAAVO_PF_STAGE_SDMA=1: the old path's staging copies by hipMemcpyAsync (experiment, M6.6a item 2)
+    std::FILE* touch_f = nullptr;         // MAAVO_PF_TOUCHSTAT=<file>: per chunk and layer, the routed non-resident experts and their token counts (debug, synchronises)
+    hipEvent_t ev_plan = nullptr;
     std::uint16_t *h16, *shh16;
     int score_stride = 0, max_tiles = 0;
     // host staging (pinned)
@@ -242,6 +254,7 @@ struct Prefiller::Impl {
             for (int k = 0; k < 2; ++k) {
                 MAAVO_HIP(hipEventCreateWithFlags(&ev_copy[k], hipEventDisableTiming));
                 MAAVO_HIP(hipEventCreateWithFlags(&ev_used[k], hipEventDisableTiming));
+            MAAVO_HIP(hipEventCreateWithFlags(&ev_plan, hipEventDisableTiming));
             }
             MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_stage_idx), std::size_t(n_layer) * 256 * 4, hipHostMallocDefault));
             MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_stage_list), std::size_t(n_layer) * 256 * 4, hipHostMallocDefault));
@@ -249,6 +262,9 @@ struct Prefiller::Impl {
             void* p = nullptr;
             MAAVO_HIP(hipHostGetDevicePointer(&p, h_stage_idx, 0));
             d_stage_idx = static_cast<const int*>(p);
+            MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_rs_n), std::size_t(n_layer) * 4, hipHostMallocDefault));
+            MAAVO_HIP(hipHostGetDevicePointer(&p, h_rs_n, 0));
+            d_rs_n = static_cast<int*>(p);
             MAAVO_HIP(hipHostGetDevicePointer(&p, h_stage_list, 0));
             d_stage_list = static_cast<const int*>(p);
             stage_on = true;
@@ -259,9 +275,12 @@ struct Prefiller::Impl {
         if (cst) (void)hipStreamSynchronize(cst);
         for (hipEvent_t e : events) (void)hipEventDestroy(e);
         for (int k = 0; k < 2; ++k) { if (ev_copy[k]) (void)hipEventDestroy(ev_copy[k]); if (ev_used[k]) (void)hipEventDestroy(ev_used[k]); }
+        if (ev_plan) (void)hipEventDestroy(ev_plan);
+        if (touch_f) std::fclose(touch_f);
         if (cst) (void)hipStreamDestroy(cst);
         if (h_stage_idx) (void)hipHostFree(h_stage_idx);
         if (h_stage_list) (void)hipHostFree(h_stage_list);
+        if (h_rs_n) (void)hipHostFree(h_rs_n);
         if (h_H) (void)hipHostFree(h_H);
         if (h_eng) (void)hipHostFree(h_eng);
         if (h_bad) (void)hipHostFree(h_bad);
@@ -283,9 +302,22 @@ struct Prefiller::Impl {
         attns = flag("MAAVO_PF_ATTNS", m65);
         hcx = flag("MAAVO_PF_HCX", m65);
         scan3 = flag("MAAVO_PF_SCAN3", m65);
-        char note[300];
-        std::snprintf(note, sizeof note, "prefill M6.4 modes: scan2 %d upmix %d sgemmv %d defer %d nskip %d; M6.5 modes: attns %d hcx %d scan3 %d", int(scan2), int(upmix), int(sgemmv), int(defer),
-                      int(nskip), int(attns), int(hcx), int(scan3));
+        rstage = 1;
+        if (const char* e = std::getenv("MAAVO_PF_RSTAGE")) rstage = std::atoi(e);
+        stage_sdma = flag("MAAVO_PF_STAGE_SDMA", false);
+        rstage_min = 0;
+        if (const char* e = std::getenv("MAAVO_PF_RSTAGE_MIN")) rstage_min = std::atoi(e);
+        rstage_max = 1 << 30;
+        if (const char* e = std::getenv("MAAVO_PF_RSTAGE_MAX")) rstage_max = std::atoi(e);
+        if (!touch_f) {
+            if (const char* e = std::getenv("MAAVO_PF_TOUCHSTAT"); e && *e) {
+                touch_f = std::fopen(e, "a");
+                if (!touch_f) throw std::runtime_error(std::string("prefill: cannot open MAAVO_PF_TOUCHSTAT file ") + e);
+            }
+        }
+        char note[400];
+        std::snprintf(note, sizeof note, "prefill M6.4 modes: scan2 %d upmix %d sgemmv %d defer %d nskip %d; M6.5 modes: attns %d hcx %d scan3 %d; M6.6a rstage %d (chunks %d..%d tokens) stage_sdma %d", int(scan2), int(upmix), int(sgemmv), int(defer),
+                      int(nskip), int(attns), int(hcx), int(scan3), rstage, rstage_min, rstage_max, int(stage_sdma));
         if (env_note != note) { std::fprintf(stderr, "%s\n", note); env_note = note; }
     }
 
@@ -312,6 +344,7 @@ struct Prefiller::Impl {
         eptr = m.take<unsigned long long>(256 * 3);
         head_tok = m.take<int>(kHeadRows);
         stage_idx_dev = m.take<int>(std::size_t(n_layer) * 256);
+        rs_acc = m.take<int>(4);
         const std::size_t mark = m.off;
         std::size_t peak = 0;
         auto fin = [&] { peak = std::max(peak, m.off); m.off = mark; };
@@ -361,6 +394,15 @@ struct Prefiller::Impl {
             tile_r0 = m.take<int>(max_tiles);
             tile_cnt = m.take<int>(max_tiles);
             ntiles = m.take<int>(1);
+            tA_e = m.take<int>(max_tiles);
+            tA_r0 = m.take<int>(max_tiles);
+            tA_cnt = m.take<int>(max_tiles);
+            tB_e = m.take<int>(max_tiles);
+            tB_r0 = m.take<int>(max_tiles);
+            tB_cnt = m.take<int>(max_tiles);
+            ntAB = m.take<int>(2);
+            rs_list = m.take<int>(256);
+            rs_n = m.take<int>(1);
             pair_tok = m.take<int>(T * 8);
             slot_pos = m.take<int>(T * 8);
             h16 = m.take<std::uint16_t>(T * 8 * FF);
@@ -567,7 +609,10 @@ struct Prefiller::Impl {
 
     // Copies the experts of layer il that are not resident in the VRAM slots (policy view now) into staging buffer il % 2 on the copy stream. The copy waits until the
     // kernels of layer il - 2 (the previous users of that buffer) are done; the main stream waits for the copy before it resolves the layer's expert pointers.
-    bool staging_for(int T) const { return stage_on && b.cache && T >= std::max(1, b.stage_min); }
+    // M6.6a: route_for(T): the chunk stages only the non-resident experts it routes to, after the router of each layer (pf_stage_plan); staging_for(T): the old path
+    // (every non-resident expert, one layer ahead).
+    bool route_for(int T) const { return stage_on && b.cache && rstage > 0 && T >= (rstage_min > 0 ? rstage_min : std::max(1, b.stage_min)) && T <= rstage_max; }
+    bool staging_for(int T) const { return stage_on && b.cache && T >= std::max(1, b.stage_min) && !route_for(T); }
     void prefetch(int il, int T) {
         if (!staging_for(T) || il >= n_layer) return;
         const int buf = il & 1;
@@ -588,12 +633,38 @@ struct Prefiller::Impl {
         }
         n_staged += k;
         // shader copies on the copy stream (the staging buffers are lent expert cache slots: shader writes only, as for every slot refill)
-        if (k > 0)
+        if (k > 0 && stage_sdma) {   // M6.6a experiment (MAAVO_PF_STAGE_SDMA=1): hipMemcpyAsync H2D per run of consecutive experts (DMA writes into lent slots: NOT the cache's shader-only rule)
+            for (int i = 0; i < k;) {
+                int j = i + 1;
+                while (j < k && list[j] == list[j - 1] + 1) ++j;
+                MAAVO_HIP(hipMemcpyAsync(stage_buf + (std::size_t(buf) * b.stage_cap + i) * stage_stride, b.host_store[il] + std::size_t(list[i]) * stage_stride,
+                                         std::size_t(j - i) * stage_stride, hipMemcpyHostToDevice, cst));
+                i = j;
+            }
+        } else if (k > 0)
             O.launch("pf_stage_gather", dim3(stage_blocks), 256, cst, stage_buf + std::size_t(buf) * b.stage_cap * stage_stride, b.host_dev[il], static_cast<const int*>(d_stage_list + std::size_t(il) * 256),
                      static_cast<unsigned long long>(stage_stride), static_cast<unsigned long long>(g.off[2] + g.len[2]), k);
         O.launch("pf_copy_rows", dim3(1, 1), 256, cst, reinterpret_cast<std::uint8_t*>(stage_idx_dev + std::size_t(il) * 256), reinterpret_cast<const std::uint8_t*>(d_stage_idx + std::size_t(il) * 256),
                  1024ull, 1024ull, 1024ull);
         MAAVO_HIP(hipEventRecord(ev_copy[buf], cst));
+    }
+
+    // M6.6a counter (MAAVO_PF_TOUCHSTAT): after the sort of layer il, the experts the chunk routes to that are not resident in the policy's view, with their token counts.
+    // One line per (chunk, layer): T pos0 il routed nonres_routed nonres_all  then the token counts of the routed non-resident experts. Synchronises the stream (debug only).
+    void touch_stat(int il, int T, int pos0) {
+        MAAVO_HIP(hipStreamSynchronize(st));
+        int hc[256];
+        MAAVO_HIP(hipMemcpy(hc, counts, 256 * 4, hipMemcpyDeviceToHost));
+        int routed = 0, nr = 0, nall = 0;
+        std::string toks;
+        for (int e = 0; e < 256; ++e) {
+            const bool res = b.cache->resident(il, e);
+            if (!res) ++nall;
+            if (hc[e] <= 0) continue;
+            ++routed;
+            if (!res) { ++nr; toks += ' '; toks += std::to_string(hc[e]); }
+        }
+        std::fprintf(touch_f, "%d %d %d %d %d %d%s\n", T, pos0, il, routed, nr, nall, toks.c_str());
     }
 
     void moe_layer(const PfLayer& L, int il, int T, int pos0, bool last_chunk) {
@@ -615,11 +686,28 @@ struct Prefiller::Impl {
         lo("pf_sort_count", dim3((NP + 255) / 256), 256, static_cast<const int*>(ids), NP, counts);
         lo("pf_sort_prefix", dim3(1), 256, static_cast<const int*>(counts), offsets, tile_e, tile_r0, tile_cnt, ntiles);
         lo("pf_sort_scatter", dim3(256), 256, static_cast<const int*>(ids), NP, static_cast<const int*>(offsets), pair_tok, slot_pos);
-        const bool staged = staging_for(T);
+        if (touch_f && b.cache) touch_stat(il, T, pos0);
+        const bool staged = staging_for(T), rs = route_for(T);
         if (staged) MAAVO_HIP(hipStreamWaitEvent(st, ev_copy[il & 1], 0));
         const ExpertGeom* gm = b.geom.empty() ? nullptr : &b.geom[il];
-        lo("pf_resolve", dim3(1), 256, L.experts, b.cache_rng ? static_cast<const std::uint8_t*>(b.cache_rng) + std::size_t(il) * 64 : nullptr, il,
-           staged ? static_cast<const int*>(stage_idx_dev + std::size_t(il) * 256) : nullptr,
+        const void* rng_il = b.cache_rng ? static_cast<const std::uint8_t*>(b.cache_rng) + std::size_t(il) * 64 : nullptr;
+        if (rs) {   // M6.6a: list the routed non-resident experts on the device, copy exactly those on the copy stream while the rest of the layer's MoE starts
+            // rstage 3: the list goes to pinned host memory; the host issues DMA copies (hipMemcpyAsync) once the plan is done (below, after the not-staged work is enqueued)
+            int* lst = rstage == 3 ? const_cast<int*>(d_stage_list) + std::size_t(il) * 256 : rs_list;
+            int* nl = rstage == 3 ? d_rs_n + il : rs_n;
+            lo("pf_stage_plan", dim3(1), 256, L.experts, rng_il, static_cast<const int*>(counts), static_cast<const int*>(offsets), b.stage_cap, stage_idx_dev + std::size_t(il) * 256,
+               lst, nl, tA_e, tA_r0, tA_cnt, tB_e, tB_r0, tB_cnt, ntAB, rs_acc);
+            MAAVO_HIP(hipEventRecord(ev_plan, st));
+            if (rstage != 3) {
+                MAAVO_HIP(hipStreamWaitEvent(cst, ev_plan, 0));
+                O.launch("pf_stage_gather_n", dim3(stage_blocks), 256, cst, stage_buf + std::size_t(il & 1) * b.stage_cap * stage_stride, b.host_dev[il], static_cast<const int*>(rs_list),
+                         static_cast<unsigned long long>(stage_stride), static_cast<unsigned long long>(gm->off[2] + gm->len[2]), static_cast<const int*>(rs_n));
+                MAAVO_HIP(hipEventRecord(ev_copy[il & 1], cst));
+            }
+            rs_used = true;
+        }
+        lo("pf_resolve", dim3(1), 256, L.experts, rng_il, il,
+           (staged || rs) ? static_cast<const int*>(stage_idx_dev + std::size_t(il) * 256) : nullptr,
            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(stage_buf) + (std::size_t(il & 1) * b.stage_cap) * stage_stride), static_cast<unsigned long long>(stage_stride),
            static_cast<unsigned>(gm ? gm->off[0] : 0), static_cast<unsigned>(gm ? gm->off[1] : 0), static_cast<unsigned>(gm ? gm->off[2] : 0), eptr, bad);
         tick("moe route+sort");
@@ -640,14 +728,46 @@ struct Prefiller::Impl {
                 if (defer && (ends(*k, "iq4_xs") || ends(*k, "q4_k") || ends(*k, "q5_k"))) *k += "d";
             }
         }
-        G.launch(kgu.c_str(), dim3(max_tiles, FF / 64), 256, st, static_cast<const void*>(a16), static_cast<const int*>(pair_tok), static_cast<const int*>(tile_e),
-                 static_cast<const int*>(tile_r0), static_cast<const int*>(tile_cnt), static_cast<const int*>(ntiles), static_cast<const unsigned long long*>(eptr), h16);
-        tick("moe gate/up");
-        gemm(L.sh_gate, a16, E, T, shg, FF);
-        gemm(L.sh_up, a16, E, T, shu, FF);
-        lo("pf_swiglu", dim3((T * FF + 255) / 256), 256, static_cast<const float*>(shg), static_cast<const float*>(shu), shh16, T * FF);
-        gemm(L.sh_down, shh16, FF, T, shout, E);
-        tick("moe shared gemms");
+        auto gu = [&](const int* te, const int* tr, const int* tc, const int* nt, int grid) {
+            G.launch(kgu.c_str(), dim3(grid, FF / 64), 256, st, static_cast<const void*>(a16), static_cast<const int*>(pair_tok), te, tr, tc, nt, static_cast<const unsigned long long*>(eptr), h16);
+        };
+        auto shared = [&] {
+            gemm(L.sh_gate, a16, E, T, shg, FF);
+            gemm(L.sh_up, a16, E, T, shu, FF);
+            lo("pf_swiglu", dim3((T * FF + 255) / 256), 256, static_cast<const float*>(shg), static_cast<const float*>(shu), shh16, T * FF);
+            gemm(L.sh_down, shh16, FF, T, shout, E);
+        };
+        if (!rs) {
+            gu(tile_e, tile_r0, tile_cnt, ntiles, max_tiles);
+            tick("moe gate/up");
+            shared();
+            tick("moe shared gemms");
+        } else {
+            // The shared expert and (rstage 1) the gate/up tiles of the experts that are not staged run while the copy is in flight; then the staged experts' tiles.
+            // Tiles are independent blocks, so the order changes no result. Staged tiles: at most cap experts, each with ceil(count / 128) tiles.
+            const int gridB = std::min(max_tiles, b.stage_cap + NP / 128 + 1);
+            if (rstage != 2) gu(tA_e, tA_r0, tA_cnt, ntAB, max_tiles);
+            tick("moe gate/up");
+            shared();
+            tick("moe shared gemms");
+            if (rstage == 3) {   // DMA copies of the listed runs of consecutive experts (the host waits for the plan; the GPU meanwhile runs the work enqueued above)
+                MAAVO_HIP(hipEventSynchronize(ev_plan));
+                const int n = h_rs_n[il];
+                const int* list = h_stage_list + std::size_t(il) * 256;
+                for (int i = 0; i < n;) {
+                    int j = i + 1;
+                    while (j < n && list[j] == list[j - 1] + 1) ++j;
+                    MAAVO_HIP(hipMemcpyAsync(stage_buf + (std::size_t(il & 1) * b.stage_cap + i) * stage_stride, b.host_store[il] + std::size_t(list[i]) * stage_stride,
+                                             std::size_t(j - i) * stage_stride, hipMemcpyHostToDevice, cst));
+                    i = j;
+                }
+                MAAVO_HIP(hipEventRecord(ev_copy[il & 1], cst));
+            }
+            MAAVO_HIP(hipStreamWaitEvent(st, ev_copy[il & 1], 0));
+            if (rstage != 2) gu(tB_e, tB_r0, tB_cnt, ntAB + 1, gridB);
+            else gu(tile_e, tile_r0, tile_cnt, ntiles, max_tiles);
+            tick("moe gate/up staged");
+        }
         // M6.3: down projection + combine in dn_split column passes, so that the F16 pair outputs of one pass (T * 8 * E / dn_split * 2 bytes) stay inside the 64 MB MALL
         const int nc = E / dn_split;
         for (int ps = 0; ps < dn_split; ++ps) {
@@ -930,6 +1050,7 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
     const auto t0 = std::chrono::steady_clock::now();
     I.read_env();
     I.n_staged = I.n_zero_copy = 0;
+    I.rs_used = false;
     I.prep_ms = 0;
     I.touch_ms = 0;
     I.enqueue_ms = I.sync_ms = I.head_ms = 0;
@@ -968,6 +1089,7 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
     // M6.3: the attention kernels evaluate tokens in pairs (2k, 2k + 1 of the chunk) that share their K/V tiles, so the rounding of a token depends on its partner. With the
     // prefix cache on, a run that ends on an odd position evaluates its last token as a chunk of its own: the chunk hook (the engine's checkpoint) then sees the even position
     // n - 1, and a later run resumed from that checkpoint pairs the tokens exactly as one uninterrupted run does.
+    if (I.stage_on) MAAVO_HIP(hipMemsetAsync(I.rs_acc, 0, 4 * sizeof(int), I.st));   // (after lend(): in lending mode rs_acc lives in lent slots)
     const bool lone_last = I.chunk_hook && ((pos0 + n) & 1) != 0 && n > 1;
     for (int c0 = 0, T = 0; c0 < n; c0 += T) {
         if (I.cancel && I.cancel()) { st.cancelled = true; break; }
@@ -986,6 +1108,14 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
             st.hook_ms += since(tk);
         }
     }
+    if (I.rs_used) {   // M6.6a: device counters of the route-aware path (one extra stream sync at the end of the call)
+        int acc[2] = {0, 0};
+        MAAVO_HIP(hipMemcpyAsync(acc, I.rs_acc, sizeof acc, hipMemcpyDeviceToHost, I.st));
+        MAAVO_HIP(hipStreamSynchronize(I.st));
+        I.n_staged += static_cast<std::uint64_t>(acc[0]);
+        I.n_zero_copy += static_cast<std::uint64_t>(acc[1]);
+    }
+    if (I.touch_f) std::fflush(I.touch_f);
     if (guard.c) { guard.c = nullptr; const auto t = Clock::now(); I.b.cache->unlend(); st.unlend_ms = since(t); }
     st.launches = I.O.launches + I.G.launches;
     st.staged_experts = I.n_staged;

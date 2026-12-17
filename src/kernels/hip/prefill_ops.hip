@@ -1807,3 +1807,77 @@ extern "C" __global__ __launch_bounds__(256) void pf_stage_gather(unsigned char*
             reinterpret_cast<uint4*>(d)[i] = reinterpret_cast<const uint4*>(s)[i];
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+// M6.6a: route-aware expert staging. After the counting sort of layer il, one block of 256 threads (one expert each) lists the experts the chunk routes to (counts[e] > 0)
+// whose table pointer is in the pinned host store (not resident in a VRAM slot): the first `cap` of them, in expert order, get a staging record (stage_idx[e] = k,
+// list[k] = e, *nlist = number staged), the rest keep stage_idx = -1 and are read through the table (zero-copy). The tile list of pf_sort_prefix is partitioned into the tiles
+// of the experts that are not staged (tA_*, ntAB[0]) and of the staged ones (tB_*, ntAB[1]), both in the original (expert) order, so that the gate/up GEMM of the first part
+// can run while the copy of the second part is in flight. Every tile is computed by one block on its own, so the split does not change any result.
+// acc[0] += staged experts, acc[1] += routed non-resident experts left to the zero-copy path (statistics).
+extern "C" __global__ __launch_bounds__(256) void pf_stage_plan(const maavo_pk::PExpert* table, const maavo_pk::PCacheRng* r, const int* counts, const int* offsets, int cap,
+                                                               int* stage_idx, int* list, int* nlist, int* tA_e, int* tA_r0, int* tA_cnt, int* tB_e, int* tB_r0, int* tB_cnt,
+                                                               int* ntAB, int* acc) {
+    __shared__ int sw[256], sa[256], sb[256];
+    const int e = threadIdx.x;
+    const int c = counts[e];
+    bool host = false;
+    if (c > 0 && r && r->host_lo) {
+        const unsigned long long v = __hip_atomic_load(reinterpret_cast<const unsigned long long*>(table + e), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        host = v >= r->host_lo && v < r->host_hi;
+    }
+    const int want = host ? 1 : 0;
+    sw[e] = want;
+    __syncthreads();
+    for (int off = 1; off < 256; off <<= 1) {
+        const int a = e >= off ? sw[e - off] : 0;
+        __syncthreads();
+        sw[e] += a;
+        __syncthreads();
+    }
+    const int kw = sw[e] - want, nwant = sw[255];
+    const bool staged = want && kw < cap;
+    stage_idx[e] = staged ? kw : -1;
+    if (staged) list[kw] = e;
+    const int nt = (c + 127) >> 7, na = staged ? 0 : nt, nb = staged ? nt : 0;
+    sa[e] = na;
+    sb[e] = nb;
+    __syncthreads();
+    for (int off = 1; off < 256; off <<= 1) {
+        const int a = e >= off ? sa[e - off] : 0, b = e >= off ? sb[e - off] : 0;
+        __syncthreads();
+        sa[e] += a;
+        sb[e] += b;
+        __syncthreads();
+    }
+    const int base = offsets[e];
+    int* te = staged ? tB_e : tA_e;
+    int* tr = staged ? tB_r0 : tA_r0;
+    int* tc = staged ? tB_cnt : tA_cnt;
+    const int tb = staged ? sb[e] - nb : sa[e] - na;
+    for (int k = 0; k < nt; ++k) {
+        te[tb + k] = e;
+        tr[tb + k] = base + k * 128;
+        tc[tb + k] = min(128, c - k * 128);
+    }
+    if (e == 255) {
+        const int ns = min(nwant, cap);
+        *nlist = ns;
+        ntAB[0] = sa[255];
+        ntAB[1] = sb[255];
+        acc[0] += ns;
+        acc[1] += nwant - ns;
+    }
+}
+
+// pf_stage_gather with the record count read from the device (*n, written by pf_stage_plan on the main stream).
+extern "C" __global__ __launch_bounds__(256) void pf_stage_gather_n(unsigned char* dst, const unsigned char* src, const int* list, unsigned long long stride, unsigned long long bytes, const int* np) {
+    const unsigned long long n16 = bytes >> 4;
+    const int n = *np;
+    for (int k = 0; k < n; ++k) {
+        unsigned char* d = dst + (unsigned long long)k * stride;
+        const unsigned char* s = src + (unsigned long long)list[k] * stride;
+        for (unsigned long long i = (unsigned long long)blockIdx.x * 256 + threadIdx.x; i < n16; i += (unsigned long long)gridDim.x * 256)
+            reinterpret_cast<uint4*>(d)[i] = reinterpret_cast<const uint4*>(s)[i];
+    }
+}
