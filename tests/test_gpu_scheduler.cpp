@@ -117,8 +117,9 @@ MAAVO_TEST(sched_prefill_part_exact) {
         int pos = c.pre, pieces = 0;
         while (pos < n) {
             int m = std::min(n - pos, (c.piece == 2 && pieces > 0) ? 1024 : c.piece);
+            m = e.prefill_piece_len(pos, m, n - pos, run.pos0);   // M6.6c: non-final pieces end on multiples of 64 with the chunked GDN scan
             const bool last = pos + m == n;
-            CHECK(last || ((pos + m - run.pos0) & 1) == 0);
+            CHECK(last || e.prefill_cut_grid() > 0 || ((pos + m - run.pos0) & 1) == 0);
             const int got = e.prefill_part(p.data() + pos, m, run, last ? &a : nullptr);
             CHECK(got == m);
             pos += m;

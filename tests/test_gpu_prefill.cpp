@@ -624,11 +624,11 @@ struct GdnChunked {
         gs = DeviceBuffer(nch * 32 * 192 * 4);
     }
     // u, beta, gdec point at the first token of the call; pos0 = absolute position of that token
-    void run(const float* u, const float* beta, const float* gdec, const float* Sin, float* Sout, float* o, int T, int pos0) {
+    void run(const float* u, const float* beta, const float* gdec, const float* Sin, float* Sout, float* o, int T, int pos0, float* Smid = nullptr, int mid_rows = 0) {
         const int a0 = pos0 & 63, nch = (a0 + T + 63) >> 6;
         O.launch("pf_gdn_c1", dim3(16, nch), 256, nullptr, u, beta, gdec, T, a0, kh.as<std::uint16_t>(), kt.as<std::uint16_t>(), qh.as<std::uint16_t>(), tm.as<std::uint16_t>(), pm.as<std::uint16_t>(), gs.as<float>());
         O.launch("pf_gdn_c2", dim3(128), 128, nullptr, u, static_cast<const std::uint16_t*>(kh.as<std::uint16_t>()), static_cast<const std::uint16_t*>(kt.as<std::uint16_t>()), static_cast<const std::uint16_t*>(qh.as<std::uint16_t>()),
-                 static_cast<const std::uint16_t*>(tm.as<std::uint16_t>()), static_cast<const std::uint16_t*>(pm.as<std::uint16_t>()), static_cast<const float*>(gs.as<float>()), Sin, Sout, o, T, a0, nch);
+                 static_cast<const std::uint16_t*>(tm.as<std::uint16_t>()), static_cast<const std::uint16_t*>(pm.as<std::uint16_t>()), static_cast<const float*>(gs.as<float>()), Sin, Sout, o, T, a0, nch, Smid, Smid ? (a0 + mid_rows - 1) >> 6 : -1);
     }
 };
 }
@@ -719,6 +719,18 @@ MAAVO_TEST(prefill_gdn_chunked) {
                         rms_rel_f(o2.data(), O1.data(), o2.size()));
             return ds + dout;
         };
+        // M6.6c: the state recorded inside a call after sub-chunk c is bitwise the state of a call that ends there
+        std::size_t dmid = 0;
+        for (int mr : {128, 192}) {
+            DeviceBuffer dmid_buf(S.size() * 4), dend(S.size() * 4);
+            C.run(dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo.as<float>(), dO.as<float>(), T, 0, dmid_buf.as<float>(), mr);
+            C.run(dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dend.as<float>(), dO.as<float>(), mr, 0);
+            sync();
+            const auto sm = down<float>(dmid_buf, S.size()), se = down<float>(dend, S.size());
+            for (std::size_t i = 0; i < sm.size(); ++i) dmid += std::memcmp(&sm[i], &se[i], 4) != 0;
+        }
+        std::printf("  mid-call state record: %zu values differ from a call ending there\n", dmid);
+        CHECK(dmid == 0);
         const std::size_t d128 = cut(128), d192 = cut(192);
         cut(138);
         std::printf("  deterministic %d, in place %d\n", int(det), int(inpl));
@@ -776,7 +788,7 @@ MAAVO_TEST(prefill_perf_scan) {
                 MAAVO_HIP(hipEventRecord(e1, nullptr));
                 O.launch("pf_gdn_c2", dim3(128), 128, nullptr, dU.as<float>(), static_cast<const std::uint16_t*>(Cg.kh.as<std::uint16_t>()), static_cast<const std::uint16_t*>(Cg.kt.as<std::uint16_t>()), static_cast<const std::uint16_t*>(Cg.qh.as<std::uint16_t>()),
                          static_cast<const std::uint16_t*>(Cg.tm.as<std::uint16_t>()), static_cast<const std::uint16_t*>(Cg.pm.as<std::uint16_t>()), static_cast<const float*>(Cg.gs.as<float>()),
-                         static_cast<const float*>(dS.as<float>()), dSo.as<float>(), dO.as<float>(), T, a0, nch);
+                         static_cast<const float*>(dS.as<float>()), dSo.as<float>(), dO.as<float>(), T, a0, nch, static_cast<float*>(nullptr), -1);
                 MAAVO_HIP(hipEventRecord(e2, nullptr));
                 MAAVO_HIP(hipEventSynchronize(e2));
                 float m1 = 0, m2 = 0, m12 = 0;
@@ -1330,7 +1342,7 @@ MAAVO_TEST(prefill_split_identity) {
         eo.kv_int8 = 0;
         eo.max_ctx = 1024;
         eo.prefill_chunk = chunk;
-        if (mode == 2) eo.prefix_cache_mib = 256;
+        if (mode >= 1) eo.prefix_cache_mib = 256;   // M6.6c: the rollback of an unaligned prefill tail needs the checkpoint at the last multiple of 64
         auto e = gputest::open_engine(*file, eo, err);
         CHECK(e != nullptr);
         std::vector<float> out;
@@ -1348,7 +1360,10 @@ MAAVO_TEST(prefill_split_identity) {
             CHECK(e->prefill(ids.data(), split) == split);
             const int kept = e->prefix_restore(ids.data(), N);
             std::printf("  prefix_restore kept %d of %d\n", kept, split);
-            CHECK(kept == (split & ~1));
+            const int grid = e->prefill_cut_grid();
+            // M6.6c: only multiples of 64 are checkpointed with the chunked GDN scan; a continue at an even end is allowed (the next prefill() rolls back itself)
+            if (grid > 0) CHECK(kept == (split & ~63) || kept == (split & ~1));
+            else CHECK(kept == (split & ~1));
             CHECK(e->prefill(ids.data() + kept, N - kept, nullptr, &w) == N - kept);
         }
         return out;
@@ -1365,6 +1380,24 @@ MAAVO_TEST(prefill_split_identity) {
     CHECK(db == 0);
     CHECK(dc == 0);
     CHECK(dd == 0);
+    // M6.6c: cuts at arbitrary positions through the real checkpoint / restore path (and direct continues): same logits as the single call, bitwise
+    std::size_t bad = 0;
+    for (int sp : {1, 37, 63, 64, 65, 129, 200, 255, 300, 339}) {
+        const auto r2 = run(2048, 2, sp), r1 = run(2048, 1, sp);
+        std::size_t d2 = 0, d1 = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) { d2 += std::memcmp(&a[i], &r2[i], 4) != 0; d1 += std::memcmp(&a[i], &r1[i], 4) != 0; }
+        std::printf("  cut %3d: restore path %zu, direct continue %zu differing logits\n", sp, d2, d1);
+        bad += d2 + d1;
+    }
+    // chunks of 128: the checkpoint at the last multiple of 64 of the cut falls on a chunk end (260: 256) or inside the last chunk (201: 192)
+    for (int sp : {201, 260}) {
+        const auto r2 = run(128, 2, sp), r1 = run(128, 1, sp);
+        std::size_t d2 = 0, d1 = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) { d2 += std::memcmp(&a[i], &r2[i], 4) != 0; d1 += std::memcmp(&a[i], &r1[i], 4) != 0; }
+        std::printf("  chunk 128, cut %3d: restore path %zu, direct continue %zu differing logits\n", sp, d2, d1);
+        bad += d2 + d1;
+    }
+    CHECK(bad == 0);
 }
 
 // M6.5: QSA attention kernels at one production-sized chunk (T = 4096 at pos0 12288). Synthetic selection: 384 blocks shared by every token plus 128 random

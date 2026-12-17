@@ -962,14 +962,28 @@ struct Engine::Impl {
     int pf_run0 = -1;
     bool pf_part_on = false;
     int pf_part_run0 = 0, pf_part_end = 0;
+    // M6.6c (chunked GDN scan, pf_G > 0): checkpoints only at multiples of 64: at the grid chunk ends that are multiples of prefix_interval, and at the tail cut of the run (the last multiple
+    // of 64 before an unaligned run end). The unaligned end itself is never checkpointed: the state there is a partial sub-chunk (see tail_pos).
+    int pf_G = 0;
+    int tail_pos = -1;                  // M6.6c: n_past at the end of the last prefill() when it was not a multiple of 64 (-1: none); tail_hash identifies the timeline
+    std::uint64_t tail_hash = 0;
+    bool tail_dirty() const {   // the live state is the end of a prefill run at an unaligned position (no decode since): a prefill() resumed from it would round differently
+        return tail_pos > 0 && tail_pos == n_past && (n_past & 63) != 0 && static_cast<int>(history.size()) == n_past && tail_hash == fnv(history.data(), n_past);
+    }
     bool pf_ckpt_due(int pos_end) const {
+        if (pf_G > 0) {
+            if ((pos_end & 63) != 0) return false;
+            if ((pf_end & 63) != 0 && pos_end == (pf_end & ~63)) return true;
+            return pos_end % opt.prefix_interval == 0 && pos_end % pf_G == 0;
+        }
         if (pos_end + 1 == pf_end) return true;
         if (pos_end % opt.prefix_interval != 0) return false;
         return pf_run0 < 0 || (pos_end - pf_run0) % opt.prefill_chunk == 0;
     }
-    void ckpt_take(int pos) {
+    // hprev / slot_over: a checkpoint inside the last chunk of a prefill run (M6.6c): the state is in ring slot slot_over, the MTP hidden state in *hprev; history holds the whole run then
+    void ckpt_take(int pos, const float* hprev = nullptr, int slot_over = -1) {
         if (opt.prefix_cache_mib <= 0) return;
-        if (pos < 1 || pos != static_cast<int>(history.size())) return;
+        if (pos < 1 || (hprev ? pos > static_cast<int>(history.size()) : pos != static_cast<int>(history.size()))) return;
         for (const Ckpt& c : ckpts) if (c.pos == pos) return;
         const auto t0 = std::chrono::steady_clock::now();
         if (ckpt_bytes_one == 0) ckpt_bytes_one = ckpt_size();
@@ -999,7 +1013,7 @@ struct Engine::Impl {
         else c.blob = blob_take_fresh();
         pfx.alloc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count();
         std::uint8_t* d = c.blob.get();
-        const std::size_t sl = slot_of(pos - 1);
+        const std::size_t sl = slot_over >= 0 ? static_cast<std::size_t>(slot_over) : slot_of(pos - 1);
         for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
             const LayerW& L = layers[il];
             if (!L.gdn) continue;
@@ -1007,7 +1021,7 @@ struct Engine::Impl {
             MAAVO_HIP(hipMemcpy(d, L.gdn_conv + sl * std::size_t(CD) * 3, std::size_t(CD) * 3 * 4, hipMemcpyDeviceToHost)); d += std::size_t(CD) * 3 * 4;
         }
         MAAVO_HIP(hipMemcpy(d, ple_hist + sl * std::size_t(9) * HD, std::size_t(9) * HD * 4, hipMemcpyDeviceToHost)); d += std::size_t(9) * HD * 4;
-        if (mtp.on) MAAVO_HIP(hipMemcpy(d, mtp.hprev, std::size_t(HD) * 4, hipMemcpyDeviceToHost));
+        if (mtp.on) MAAVO_HIP(hipMemcpy(d, hprev ? hprev : mtp.hprev, std::size_t(HD) * 4, hipMemcpyDeviceToHost));
         auto it = ckpts.begin();
         while (it != ckpts.end() && it->pos < pos) ++it;
         ckpts.insert(it, std::move(c));
@@ -3106,7 +3120,7 @@ void Engine::Impl::setup_prefill() {
     const int pb_stage = pb.stage_cap;
     pf = std::make_unique<Prefiller>(std::move(pb), opt.prefill_chunk, opt.prefill_prof);
     if (opt.prefix_cache_mib > 0 && opt.prefix_interval > 0)
-        pf->set_chunk_hook([this](int pos_end) { if (pf_ckpt_due(pos_end)) ckpt_take(pos_end); });   // pf_end: an odd end of the run is cut off one token early (M6.3)
+        pf->set_chunk_hook([this](int pos_end, const float* hprev, int slot) { if (hprev || pf_ckpt_due(pos_end)) ckpt_take(pos_end, hprev, slot); });   // pf_end: an odd end of the run is cut off one token early (M6.3)
     if (opt.verbose)
         std::fprintf(stderr, "engine: batched prefill, chunk %d tokens, scratch %.0f MiB%s\n", opt.prefill_chunk, pf->scratch_bytes() / 1048576.0,
                      pb_stage ? (", expert staging " + std::to_string(2 * pb_stage) + " x " + std::to_string(cgeom[0].g.stride >> 20) + " MiB").c_str() : "");
@@ -3132,6 +3146,42 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     maavo::engine::PrefillLogits w;   // the prefill.h type (Engine::PrefillLogits is the HIP-free public mirror)
     if (want) { w.lo = want->lo; w.hi = want->hi; w.fn = want->fn; }
     PrefillStats ps;
+    // M6.6c: a call that starts at the unaligned end of a previous prefill run rolls back to the checkpoint at the last multiple of 64 and re-evaluates the (at most 63) tokens in between, so
+    // that its sub-chunks are those of one uninterrupted run. Without that checkpoint (prefix cache off or too small) it continues in place and says so (resume_inexact).
+    I.pf_G = I.pf->cut_grid();
+    std::vector<std::int32_t> merged;
+    int rerun = 0;
+    bool inexact = false;
+    if (I.pf_G > 0 && n > 0 && I.tail_dirty()) {
+        const int A = I.n_past & ~63;
+        const std::uint64_t ha = Impl::fnv(I.history.data(), A);
+        const Impl::Ckpt* ck = nullptr;
+        for (const Impl::Ckpt& c : I.ckpts) if (c.pos == A && c.hash == ha) ck = &c;
+        if (ck || A == 0) {
+            rerun = I.n_past - A;
+            merged.assign(I.history.begin() + A, I.history.end());
+            merged.insert(merged.end(), tokens, tokens + n);
+            I.note_write(A);
+            if (A == 0) {
+                I.reset_state();
+            } else {
+                I.ckpt_load(*ck);
+                I.n_past = A;
+                I.history.resize(static_cast<std::size_t>(A));
+                if (I.mtp.on) I.mtp.n = A;
+                I.win_start = A;
+                I.win_n = 0;
+                I.win_head_valid = false;
+                I.win_logits_valid = false;
+                I.ckpt_drop_after(A);
+            }
+            tokens = merged.data();
+            n = static_cast<int>(merged.size());
+        } else {
+            inexact = true;
+        }
+    }
+    I.tail_pos = -1;
     if (n > 0) { try { I.kv_ensure(I.n_past + n); } catch (const std::runtime_error& e) { throw std::runtime_error("prefill: " + std::string(e.what())); } }
     I.pf->bind_cache(I.cache.get());
     // M10.4: a piece of a longer run (prefill_part) keeps the run's checkpoint positions and token pairing; otherwise the call is the whole run
@@ -3165,7 +3215,9 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     I.pf_info.prep_ms = ps.prep_ms;
     I.pf_info.touch_ms = ps.touch_ms;
     I.pf_info.lend_sync_ms = ps.lend_sync_ms;
-    I.pf_info.tokens_done = done;
+    I.pf_info.tokens_done = std::max(0, done - rerun);
+    I.pf_info.rerun_tokens = rerun;
+    I.pf_info.resume_inexact = inexact;
     I.pf_info.cancelled = ps.cancelled;
     I.pf_info.enqueue_ms = ps.enqueue_ms;
     I.pf_info.sync_ms = ps.sync_ms;
@@ -3180,13 +3232,30 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     // differently from one uninterrupted run; the chunk hook took the checkpoint one token earlier.
     // M10.4: a piece that a later call continues (or a paused piece) ends where the uninterrupted run would have a chunk end at most: the run's rule decides.
     const bool run_done = !part || (final_piece && done == n);
-    if (I.opt.prefix_cache_mib > 0 && done > 0 && (run_done ? (I.n_past & 1) == 0 : (I.opt.prefix_interval > 0 && I.pf_ckpt_due(I.n_past)))) {
+    if (I.opt.prefix_cache_mib > 0 && done > 0 && (run_done ? (I.pf_G > 0 ? (I.n_past & 63) == 0 : (I.n_past & 1) == 0) : (I.opt.prefix_interval > 0 && I.pf_ckpt_due(I.n_past)))) {
         const auto tc = std::chrono::steady_clock::now();
         I.ckpt_take(I.n_past);
         I.pf_info.end_ckpt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
     }
     I.pf_run0 = -1;
-    return done;
+    if (I.pf_G > 0 && done > 0 && (I.n_past & 63) != 0 && static_cast<int>(I.history.size()) == I.n_past) {
+        I.tail_pos = I.n_past;
+        I.tail_hash = Impl::fnv(I.history.data(), I.n_past);
+    }
+    return std::max(0, done - rerun);
+}
+
+int Engine::prefill_cut_grid() const { return impl_->pf ? impl_->pf->cut_grid() : 0; }
+
+int Engine::prefill_piece_len(int pos, int n, int rem, int run_pos0) const {
+    const int G = prefill_cut_grid();
+    if (G == 0 || n >= rem) return n;
+    // a run that starts on an odd position pairs its first chunk (up to the next multiple of G) from that position: no piece may end inside it
+    const int g1 = (run_pos0 / G + 1) * G;
+    if ((run_pos0 & 1) != 0 && pos < g1 && pos + n < g1) return std::min(rem, g1 - pos);
+    const int e = (pos + n) & ~63;
+    if (e > pos) return e - pos;
+    return std::min(rem, ((pos >> 6) + 1) * 64 - pos);
 }
 
 // ---- prefix cache (M7.1) -------------------------------------------------------------------------------------------------------------------------
@@ -3197,6 +3266,7 @@ bool Engine::prefix_checkpoint() {
     if (I.opt.prefix_cache_mib <= 0 || I.n_past < 1) return false;
     if (I.mtp.on && I.mtp.n != I.n_past) return false;
     if (static_cast<int>(I.history.size()) != I.n_past) return false;
+    if (I.tail_dirty()) return false;   // M6.6c: the unaligned end of a prefill run is not a resume point (the checkpoint at the last multiple of 64 serves)
     I.ckpt_take(I.n_past);
     return true;
 }
@@ -4894,14 +4964,16 @@ int Engine::prefill_part(const std::int32_t* tokens, int n, const PrefillRun& ru
     if (run.pos0 < 0 || run.pos0 > I.n_past || I.n_past + n > run.end)
         throw std::runtime_error("prefill_part: piece [" + std::to_string(I.n_past) + ", " + std::to_string(I.n_past + n) + ") is not inside the run [" + std::to_string(run.pos0) + ", " +
                                  std::to_string(run.end) + ")");
-    if (((I.n_past - run.pos0) & 1) != 0) throw std::runtime_error("prefill_part: a piece must start an even number of positions after the run start (paired attention)");
+    const int G0 = I.pf ? I.pf->cut_grid() : 0;   // M6.6c: with the absolute chunk grid the pairing restarts at every multiple of G
+    if (((I.n_past - (G0 > 0 ? std::max(run.pos0, (I.n_past / G0) * G0) : run.pos0)) & 1) != 0) throw std::runtime_error("prefill_part: a piece must start an even number of positions after the run start (paired attention)");
     // The uninterrupted call cuts the run into chunks of prefill_chunk positions from run.pos0, and its checkpoints sit at chunk ends: a piece that crosses a chunk end of that
     // grid is evaluated as sub-pieces split there, so that its own chunks end where the run's do (the state does not depend on the cuts, the checkpoint positions do).
     const int C = I.opt.prefill_chunk;
     int done = 0;
     while (done < n) {
         const int off = I.n_past - run.pos0;
-        const int m = C > 0 && off % C != 0 ? std::min(n - done, C - off % C) : n - done;   // a call starting on the grid cuts its chunks on it (separate calls cost a setup each)
+        const int G = I.pf ? I.pf->cut_grid() : 0;   // M6.6c: the chunk grid is absolute
+        const int m = G > 0 ? (I.n_past % G != 0 ? std::min(n - done, G - I.n_past % G) : n - done) : C > 0 && off % C != 0 ? std::min(n - done, C - off % C) : n - done;   // a call starting on the grid cuts its chunks on it (separate calls cost a setup each)
         const bool last = done + m == n;
         I.pf_part_on = true;
         I.pf_part_run0 = run.pos0;

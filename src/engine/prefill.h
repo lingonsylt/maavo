@@ -127,7 +127,10 @@ public:
     // Checked before every chunk (not inside one): true stops run() after the chunks done so far (PrefillStats::cancelled, tokens_done).
     void set_cancel(std::function<bool()> f);
     // M7.1: called after every chunk with the position after it (the chunk's kernels are enqueued, not necessarily finished); the engine takes prefix checkpoints there.
-    void set_chunk_hook(std::function<void(int pos_end)> f);
+    // M6.6c: with the chunked GDN scan, chunk ends sit at multiples of the returned grid (absolute positions, a multiple of 64) and a run ends with a tail chunk that starts at the
+    // last multiple of 64: the GDN state at an aligned position is then the same whatever the call cuts. 0: per-token scan (MAAVO_PF_GDNC=0), no alignment rule.
+    int cut_grid() const;
+    void set_chunk_hook(std::function<void(int pos_end, const float* hprev, int ring_slot)> f);   // M6.6c: hprev / ring_slot are set (non-null / >= 0) for a checkpoint inside the last chunk of a run: its state is in that ring slot and the hidden state of the position before it is *hprev (device)
     // M7.11: KV overrun guard of the prefill code object (a no-op when it was built without MAAVO_KV_GUARD=1): the limit is the number of addressable KV positions.
     void kv_guard_set_limit(int positions);
     gpu::KvGuardHit kv_guard_take();

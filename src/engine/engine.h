@@ -204,6 +204,8 @@ public:
         double prep_ms = 0;                                        // host time of the embedding / engram row gathers (all chunks)
         int tokens_done = 0;
         bool cancelled = false;
+        int rerun_tokens = 0;                                      // M6.6c: tokens re-evaluated from the aligned checkpoint before the call's own (rollback of an unaligned prefill tail)
+        bool resume_inexact = false;                               // M6.6c: the call resumed from an unaligned prefill tail without an aligned checkpoint to roll back to (rounding differs from one uninterrupted run)
         // M9.3: see PrefillStats (prefill.h)
         double enqueue_ms = 0, sync_ms = 0, head_ms = 0, hook_ms = 0;
         unsigned long long prep_major = 0, prep_minor = 0, touch_major = 0, touch_minor = 0;
@@ -220,6 +222,13 @@ public:
     // n - 1 (one token is always left for the caller). Either the live state already is at `kept` (the whole timeline is a prefix and the MTP cache is in step), or the newest
     // checkpoint at a position <= the common prefix is loaded. Returns kept; 0 means nothing was reusable and the engine has been reset(). Call prefill() with tokens + kept.
     bool prefix_cache_enabled() const;
+    // M6.6c: grid of the chunk ends of the chunked GDN prefill scan (a multiple of 64; 0 when the per-token scan is selected). With it, every chunk end is a multiple of the grid, a
+    // run ends with a tail chunk starting at the last multiple of 64, checkpoints sit only at multiples of 64, and a prefill() that starts at the (unaligned) end of a previous
+    // prefill() rolls back to the checkpoint at the last multiple of 64 (prefix cache on) and re-evaluates up to 63 tokens.
+    int prefill_cut_grid() const;
+    // M6.6c: length of a non-final piece of a run (prefill_part) starting at position pos with `rem` positions left in the run: n, shortened or extended (at most to the next multiple of 64) so
+    // that the piece ends on a multiple of 64 when the chunked scan is on (a run that starts on an odd position, run_pos0, is not split inside its first chunk); n unchanged otherwise.
+    int prefill_piece_len(int pos, int n, int rem, int run_pos0) const;
     int prefix_restore(const std::int32_t* tokens, int n);
     // Snapshot of the state now (end of a turn). False when it cannot be taken: nothing evaluated, no cache, or the MTP cache is not in step with n_past (speculative decoding
     // leaves it behind by the pending positions).

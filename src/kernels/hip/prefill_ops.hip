@@ -296,6 +296,15 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_conv(const float* qkvz,
     }
 }
 
+// M6.6c: the conv state (the last 3 conv inputs, oldest first) after the first Tm rows of the call; conv_in as in pf_gdn_conv. grid = 32, block 256.
+extern "C" __global__ __launch_bounds__(256) void pf_gdn_convstate(const float* qkvz, const float* conv_in, float* conv_out, int Tm) {
+    const int ch = blockIdx.x * 256 + threadIdx.x;
+    for (int j = 0; j < 3; ++j) {
+        const int tt = Tm - 3 + j;
+        conv_out[(size_t)ch * 3 + j] = tt >= 0 ? qkvz[(size_t)tt * 12288 + ch] : conv_in[(size_t)ch * 3 + 3 + tt];
+    }
+}
+
 // L2-normalise q and k heads in place: x * (1 / sqrt(sum x^2 / 128 + eps / 128)) * (1 / sqrt(128)). grid = T * 32 (16 q heads, then 16 k heads), block 128.
 extern "C" __global__ __launch_bounds__(128) void pf_gdn_norm(float* u, float eps) {
     __shared__ float sh[32];
@@ -759,7 +768,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_c1(const float* __restr
 // it (S0h: Y, Z; sg: R, Z, U2T and gl; RT: U; UT, U2T: O and the state update, rewritten after the first barrier of the next sub-chunk).
 extern "C" __global__ __launch_bounds__(128) GC_OCC void pf_gdn_c2(const float* __restrict__ u, const f16* __restrict__ Kh, const f16* __restrict__ KhT, const f16* __restrict__ Qh,
                                                                   const f16* __restrict__ Tm, const f16* __restrict__ Pm, const float* __restrict__ gsc, const float* S_in,
-                                                                  float* S_out, float* __restrict__ o, int T, int a0, int nch) {
+                                                                  float* S_out, float* __restrict__ o, int T, int a0, int nch, float* S_mid, int mid_ch) {
     constexpr int D = 128, SP = 136, TP = 72;
     __shared__ __attribute__((aligned(16))) f16 S0h[32 * SP];
     __shared__ __attribute__((aligned(16))) f16 RT[32 * TP], UT[32 * TP], U2T[32 * TP];   // [value column][row]
@@ -871,6 +880,12 @@ extern "C" __global__ __launch_bounds__(128) GC_OCC void pf_gdn_c2(const float* 
             for (int r = 0; r < 8; ++r) S[e][r] *= gl;
 #pragma unroll
             for (int k = 0; k < 4; ++k) S[e] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fu[k], fk[e][k], S[e]);
+        }
+        if (ch == mid_ch) {   // M6.6c: the state after this sub-chunk (the last one before an aligned checkpoint position inside the call), same bits as the state a call ending there would leave
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) S_mid[((size_t)j * D + c0 + 16 * sm + 2 * r + hi) * D + 16 * (sn0 + e) + lr] = S[e][r];
         }
     }
 #pragma unroll

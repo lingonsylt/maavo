@@ -1168,3 +1168,25 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
     - With the reserve held equal, the result is 0.90× time-sliced at C=2 and 0.80× at C=4.
     - The estimate with one-draft speculation in shared passes and no carve-out is about 1.17×, still under the gate.
   - **\[DECISION\]** `--concurrent` stays off; `scripts/serve.sh` is unchanged. For this agent workload the concurrency wins are sessions (M10.2), incremental park (M10.2b) and the spill tier (M10.6a): no re-prefill on a switch, about 1.6 s switch TTFT. Further batched-decode work (C=2 k=1, expert-cache page lending, M10.5 N≤8, small appends in decode passes) is shelved until a workload with overlapping decodes appears. Prefill speed is the lever for agents, so the queue moves to prefill: M6.6c (aligned GDN cuts, so the chunked GDN scan of M6.6b can become the default), then the prefill GEMM main loop.
+- **2026-12-17 06:15: M6.6c accepted; the chunked GDN prefill scan (M6.6b) is now the default** (`docs/reports/task_m6.6c_report.md`; `MAAVO_PF_GDNC=0` restores the old scan).
+  - **Invariant:** GDN sub-chunks are 64 positions at absolute multiples of 64. Every prefill chunk end and every checkpoint is a multiple of 64. The unaligned end of a prefill run is never a resume point. A later `prefill()` that starts exactly there rolls back to the last aligned checkpoint and re-runs at most 63 tokens.
+  - **No extra tail chunk:** the last chunk records the aligned state in passing, into a spare ring slot (`S_mid` in `pf_gdn_c2`, plus `pf_gdn_convstate`). The tail-chunk split survives only as the fallback when there is no spare slot. That fallback costs about 30 ms per call, and production never takes it.
+  - **Evidence:**
+    - `prefill_split_identity` passes;
+    - cuts at 1–339 through restore and through a direct second call give 0 differing logits;
+    - prefix replay 5 of 5 identical;
+    - KL 0.012239 / 97.6063%; needles 6/6; deterministic;
+    - full ctest 18/18 on the test build; quick tier, prefill 22/22, backend 4/4 and sched 4/4 on the merged tree.
+  - **Limits, flagged rather than silent:** with the prefix cache off, or after a park of a prefill-only state, a resume at an unaligned end continues in place with different rounding (`resume_inexact`). The server runs with the cache on. Non-final scheduler pieces now end on multiples of 64.
+  - **Quiet A/B** (`bench/results/m6.6c/quiet_*`, build_release, start load 2.65, no other job):
+
+    | Case | B − A | 95% CI |
+    | --- | --- | --- |
+    | 16K | −208.69 ms (−4.76%) | [−211.64, −205.73] |
+    | 128 tokens at 32K | −1.10 ms | [−1.30, −0.89] |
+    | 300 tokens at 32K | −4.51 ms | [−6.37, −2.66] |
+    | 320 tokens at 32K | −3.85 ms | [−4.02, −3.69] |
+    | 500 tokens at 32K | −6.53 ms | [−6.81, −6.25] |
+    | 512 tokens at 32K | −5.46 ms | [−7.31, −3.61] |
+
+    Unaligned and aligned lengths gain alike.

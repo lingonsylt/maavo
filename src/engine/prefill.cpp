@@ -137,7 +137,8 @@ struct Prefiller::Impl {
     std::uint8_t* ext_mem = nullptr;           // defer_mem: the attached memory (scratch, then staging)
     bool lending = false;
     // common
-    float *H, *gate32, *z, *inj, *a32, *y, *hist_tmp, *conv_tmp, *emb_dev;
+    float *H, *gate32, *z, *inj, *a32, *y, *hist_tmp, *conv_tmp, *emb_dev, *hprev_mid;
+    int mid_rows = 0, mid_slot = 0;   // M6.6c: rows of the running chunk before the aligned checkpoint position that lies inside it (0: none) and the ring slot that receives the recurrent state there
     std::uint16_t *xn16, *lo16, *a16, *abf;
     std::uint8_t* eng_dev;
     int* route_log;                // [n_layer][kRouteKeep][8]
@@ -189,7 +190,7 @@ struct Prefiller::Impl {
     std::uint64_t launches_at_start = 0;
     std::function<void(int, int, int, const float*)> tap;
     std::function<bool()> cancel;
-    std::function<void(int)> chunk_hook;   // M7.1
+    std::function<void(int, const float*, int)> chunk_hook;   // M7.1; M6.6c: (position, hidden state of its last row, ring slot of its recurrent state) for a checkpoint taken inside the last chunk, (pos, nullptr, -1) at a chunk end
     std::vector<float> tap_buf;
 
     Impl(PrefillBinding bb, int chunk, bool profile) : b(std::move(bb)), cfg(*b.cfg), C(chunk), prof(profile), st(b.stream) {
@@ -294,6 +295,7 @@ struct Prefiller::Impl {
     }
 
     // M6.4: switches that may change between runs (paired A/B in one process). Printed to stderr when their combination changes.
+    int cut_grid_() const { return C >= 64 ? (C / 64) * 64 : 0; }   // M6.6c: grid of the chunk ends (0: chunks shorter than a sub-chunk, no alignment possible)
     void read_env() {
         auto flag = [](const char* n, bool def) { const char* e = std::getenv(n); return e ? std::string(e) != "0" : def; };
         const bool m64 = flag("MAAVO_PF_M64", true);   // MAAVO_PF_M64=0: every M6.4 mode off by default (the M6.3 kernels; for the paired before / after A/B)
@@ -319,7 +321,7 @@ struct Prefiller::Impl {
                 if (!touch_f) throw std::runtime_error(std::string("prefill: cannot open MAAVO_PF_TOUCHSTAT file ") + e);
             }
         }
-        gdnc = flag("MAAVO_PF_GDNC", false);
+        gdnc = flag("MAAVO_PF_GDNC", true);   // M6.6c: default on; MAAVO_PF_GDNC=0 selects the per-token scan
         char note[440];
         std::snprintf(note, sizeof note, "prefill M6.4 modes: scan2 %d upmix %d sgemmv %d defer %d nskip %d; M6.5 modes: attns %d hcx %d scan3 %d; M6.6a rstage %d (chunks %d..%d tokens) stage_sdma %d; M6.6b gdnc %d", int(scan2), int(upmix), int(sgemmv), int(defer),
                       int(nskip), int(attns), int(hcx), int(scan3), rstage, rstage_min, rstage_max, int(stage_sdma), int(gdnc));
@@ -342,6 +344,7 @@ struct Prefiller::Impl {
         y = m.take<float>(T * E);
         hist_tmp = m.take<float>(9 * HD);
         conv_tmp = m.take<float>(std::size_t(CD) * 3);
+        hprev_mid = m.take<float>(HD);
         emb_dev = b.mtp_hprev ? m.take<float>(T * E) : nullptr;
         eng_dev = m.take<std::uint8_t>(T * 16 * 72);
         route_log = m.take<int>(std::size_t(n_layer) * kRouteKeep * 8);
@@ -521,6 +524,7 @@ struct Prefiller::Impl {
         lo("pf_ple_gate", dim3(T * HC), 256, static_cast<const float*>(key), static_cast<const float*>(value), static_cast<const float*>(H), L.ple_nk, L.ple_nq, L.ple_nc, eps, Gp, Nn);
         lo("pf_ple_conv", dim3(HD / 256, T), 256, H, static_cast<const float*>(Gp), static_cast<const float*>(Nn), static_cast<const float*>(hist_tmp), L.ple_conv);
         lo("pf_ple_hist", dim3(HD / 256, 9), 256, static_cast<const float*>(Nn), static_cast<const float*>(hist_tmp), hout, T);
+        if (mid_rows > 0) lo("pf_ple_hist", dim3(HD / 256, 9), 256, static_cast<const float*>(Nn), static_cast<const float*>(hist_tmp), b.ple_hist + std::size_t(mid_slot) * hist_slot, mid_rows);
         tick("ple");
     }
 
@@ -536,13 +540,15 @@ struct Prefiller::Impl {
         MAAVO_HIP(hipMemcpyAsync(conv_tmp, c_in, sC * 4, hipMemcpyDeviceToDevice, st));
         lo("pf_gdn_conv", dim3(CD / 256, T), 256, static_cast<const float*>(qkvz), L.conv1d, static_cast<const float*>(conv_tmp), c_out, u, static_cast<const float*>(ba), L.dt, L.A,
            beta, gdec, T);
+        if (mid_rows > 0) lo("pf_gdn_convstate", dim3(CD / 256), 256, static_cast<const float*>(qkvz), static_cast<const float*>(conv_tmp), L.gdn_conv + std::size_t(mid_slot) * sC, mid_rows);
         lo("pf_gdn_norm", dim3(T * 32), 128, u, eps);
         tick("gdn conv+norm");
         if (gdnc) {   // M6.6b: sub-chunk c covers the positions pos0 - a0 + 64 c .. + 63 (a0 = pos0 mod 64: padding rows in front of the first)
             const int a0 = pos0 & 63, nch = (a0 + T + 63) >> 6;
             lo("pf_gdn_c1", dim3(16, nch), 256, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), T, a0, gc_kh, gc_kt, gc_qh, gc_t, gc_p, gc_g);
             lo("pf_gdn_c2", dim3(NV * 4), 128, static_cast<const float*>(u), static_cast<const std::uint16_t*>(gc_kh), static_cast<const std::uint16_t*>(gc_kt), static_cast<const std::uint16_t*>(gc_qh),
-               static_cast<const std::uint16_t*>(gc_t), static_cast<const std::uint16_t*>(gc_p), static_cast<const float*>(gc_g), static_cast<const float*>(S_in), S_out, os, T, a0, nch);
+               static_cast<const std::uint16_t*>(gc_t), static_cast<const std::uint16_t*>(gc_p), static_cast<const float*>(gc_g), static_cast<const float*>(S_in), S_out, os, T, a0, nch,
+               mid_rows > 0 ? L.gdn_S + std::size_t(mid_slot) * sS : nullptr, mid_rows > 0 ? (a0 + mid_rows - 1) >> 6 : -1);
         } else if (scan3)
             lo("pf_gdn_scan3_k4", dim3(64), 256, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), static_cast<const float*>(S_in), S_out, os, T);
         else
@@ -851,6 +857,7 @@ struct Prefiller::Impl {
         const int nrot = static_cast<int>(cfg.n_rot);
         std::uint16_t* X = reinterpret_cast<std::uint16_t*>(gate32);
         lo("pf_mtp_prep", dim3(T), 256, static_cast<const float*>(emb_dev), static_cast<const float*>(H), static_cast<const float*>(b.mtp_hprev), b.mtp_enorm, b.mtp_hnorm, eps, X);
+        if (mid_rows > 0) MAAVO_HIP(hipMemcpyAsync(hprev_mid, H + std::size_t(mid_rows - 1) * HD, HD * 4, hipMemcpyDeviceToDevice, st));
         MAAVO_HIP(hipMemcpyAsync(b.mtp_hprev, H + std::size_t(T - 1) * HD, HD * 4, hipMemcpyDeviceToDevice, st));
         gemm(b.mtp_eh, X, 4096, T * 4, H, E);
         hc_mix(L.hc_attn, H, T, a16, abf);
@@ -1052,8 +1059,12 @@ void Prefiller::attach(void* mem, std::size_t bytes) {
     I.lending = true;
 }
 void Prefiller::bind_cache(ExpertCache* c) { p_->b.cache = c; }
+int Prefiller::cut_grid() const {
+    p_->read_env();
+    return p_->gdnc ? p_->cut_grid_() : 0;
+}
 void Prefiller::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
-void Prefiller::set_chunk_hook(std::function<void(int)> f) { p_->chunk_hook = std::move(f); }
+void Prefiller::set_chunk_hook(std::function<void(int, const float*, int)> f) { p_->chunk_hook = std::move(f); }
 void Prefiller::set_tap(std::function<void(int, int, int, const float*)> f) { p_->tap = std::move(f); }
 void Prefiller::kv_guard_set_limit(int positions) { gpu::kv_guard_set_limit(p_->O.module(), positions); }
 gpu::KvGuardHit Prefiller::kv_guard_take() { return gpu::kv_guard_take(p_->O.module()); }
@@ -1107,21 +1118,39 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
     // prefix cache on, a run that ends on an odd position evaluates its last token as a chunk of its own: the chunk hook (the engine's checkpoint) then sees the even position
     // n - 1, and a later run resumed from that checkpoint pairs the tokens exactly as one uninterrupted run does.
     if (I.stage_on) MAAVO_HIP(hipMemsetAsync(I.rs_acc, 0, 4 * sizeof(int), I.st));   // (after lend(): in lending mode rs_acc lives in lent slots)
-    const bool lone_last = final_piece && I.chunk_hook && ((pos0 + n) & 1) != 0 && n > 1;   // M10.4: not for a piece that a later call continues
+    const int G = I.gdnc ? I.cut_grid_() : 0;   // M6.6c: chunk ends on the absolute grid (multiples of G, G a multiple of 64)
+    const int pos_end = pos0 + n;
+    // The aligned checkpoint position A = the last multiple of 64 of an unaligned run end: when it lies inside the last chunk (p = its start) the chunk records the recurrent state there
+    // on the way (mid_M, into a spare ring slot) instead of splitting off a tail chunk; without ring slots to spare (ring 1) the tail chunk is split off (split, tail_cut = A).
+    int mid_M = -1, tail_cut = pos_end;
+    if (G > 0 && final_piece && I.chunk_hook && (pos_end & 63) != 0 && (pos_end & ~63) > pos0) {
+        const int A = pos_end & ~63, p = std::max(pos0, ((pos_end - 1) / G) * G);
+        if (A > p) { if (I.b.ring > 1) mid_M = A; else tail_cut = A; }
+    }
+    auto grid_end = [&](int p) { return std::min(pos_end, p < tail_cut ? std::min(tail_cut, (p / G + 1) * G) : pos_end); };
+    const bool lone_last = G == 0 && final_piece && I.chunk_hook && ((pos0 + n) & 1) != 0 && n > 1;   // M10.4: not for a piece that a later call continues
     for (int c0 = 0, T = 0; c0 < n; c0 += T) {
         if (I.cancel && I.cancel()) { st.cancelled = true; break; }
-        T = std::min(I.C, n - c0);
+        T = G > 0 ? grid_end(pos0 + c0) - (pos0 + c0) : std::min(I.C, n - c0);
         if (lone_last && c0 + T == n && T > 1) --T;
         I.hist_ref = &history;
-        I.nxt_T = std::min(I.C, n - c0 - T);
+        I.mid_rows = mid_M > 0 && c0 + T >= n ? mid_M - (pos0 + c0) : 0;
+        I.mid_slot = I.b.ring > 1 ? static_cast<int>((((pos_end - 2) % I.b.ring) + I.b.ring) % I.b.ring) : 0;
+        I.nxt_T = G > 0 && c0 + T < n ? grid_end(pos0 + c0 + T) - (pos0 + c0 + T) : std::min(I.C, n - c0 - T);
         I.nxt_tokens = I.nxt_T > 0 ? tokens + c0 + T : nullptr;
         I.nxt_pos0 = pos0 + c0 + T;
         I.chunk(tokens + c0, T, pos0 + c0, history, c0 + T >= n, argmax_last, want, n, pos0);
         ++st.chunks;
         st.tokens_done = c0 + T;
+        if (I.mid_rows > 0) {   // M6.6c: the aligned checkpoint inside this last chunk: its state is in the spare ring slot, the hidden state of its last row in hprev_mid
+            const auto tk = Clock::now();
+            I.chunk_hook(mid_M, I.hprev_mid, I.mid_slot);
+            st.hook_ms += since(tk);
+        }
+        I.mid_rows = 0;
         if (I.chunk_hook && c0 + T < n) {   // the end of the run is handled by the caller
             const auto tk = Clock::now();
-            I.chunk_hook(pos0 + c0 + T);
+            I.chunk_hook(pos0 + c0 + T, nullptr, -1);
             st.hook_ms += since(tk);
         }
     }
