@@ -60,6 +60,9 @@ struct Args {
     int sessions = 1;              // M10.2: max sessions (1 = off); park pool budget and checkpoints per parked session
     int park_mib = 4096, park_ckpts = 3;
     bool park_prealloc = false, evict_lru = false, park_full = false;
+    int spill_gib = 16, spill_ckpts = 1, spill_threads = 4;   // M10.6a NVMe tier of parked sessions (0 GiB = off)
+    std::string spill_dir;
+    bool spill_explicit = false;
     bool coop = false;
     int wgs = 0;
     int kv_int8 = -1;   // M7.2: 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
@@ -105,6 +108,10 @@ void usage() {
         "  --evict-policy P  session eviction when the park pool or the session count is full: predict (default; next use from the request gaps) or lru\n"
         "  --park-mib N      pinned budget of the park pool (default 4096; allocated in 256 MiB blocks when first needed, --park-prealloc: at startup)\n"
         "  --park-ckpts N    prefix checkpoints a parked session keeps (default 3, about 63 MiB each, pageable)\n"
+        "  --park-spill-gib N   M10.6a: a session evicted from the park pool is written to a spill file (O_DIRECT) and read back when its next request comes; N GiB of disk at most\n"
+        "                    (default 16; 0 = off: evicted sessions are dropped and re-prefill). With --sessions > 1 only.\n"
+        "  --park-spill-dir D   directory of the spill files (default $XDG_CACHE_HOME/maavo/park, else ~/.cache/maavo/park; each run uses a subdirectory, removed at exit)\n"
+        "  --park-spill-ckpts N checkpoints written with a spilled session (default 1: the one at the end of its last prompt); --park-spill-threads N requests in flight (default 4)\n"
         "  --keep-engram-cache    M10.2b: do not drop the page cache of the engram shard at open (default drops it, as M7.5; no measured prefill gain)\n"
         "  --engram-advice random|normal|keep   read advice for the 11.5 GB engram table mapping (default normal; random makes the kernel evict its pages first)\n"
         "  --engram-prestage     decode: gather the next window's first-token rows on a host thread during the MTP draft (M9.3; default off, no measured gain)\n"
@@ -152,6 +159,10 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--park-mib") { if (!next_int(a.park_mib) || a.park_mib < 256) return false; }
         else if (s == "--park-ckpts") { if (!next_int(a.park_ckpts) || a.park_ckpts < 0) return false; }
         else if (s == "--park-prealloc") a.park_prealloc = true;
+        else if (s == "--park-spill-gib") { if (!next_int(a.spill_gib) || a.spill_gib < 0) return false; a.spill_explicit = true; }
+        else if (s == "--park-spill-dir") { if (!next(a.spill_dir) || a.spill_dir.empty()) return false; a.spill_explicit = true; }
+        else if (s == "--park-spill-ckpts") { if (!next_int(a.spill_ckpts) || a.spill_ckpts < 0) return false; }
+        else if (s == "--park-spill-threads") { if (!next_int(a.spill_threads) || a.spill_threads < 1 || a.spill_threads > 16) return false; }
         else if (s == "--park-full") a.park_full = true;
         else if (s == "--evict-policy") { std::string v; if (!next(v) || (v != "lru" && v != "predict")) return false; a.evict_lru = v == "lru"; }
         else if (s == "--coop") a.coop = true;
@@ -281,6 +292,11 @@ int main(int argc, char** argv) {
         bo.park_prealloc = a.park_prealloc;
         bo.evict_lru = a.evict_lru;
         bo.park_incremental = !a.park_full;
+        bo.spill_gib = static_cast<std::size_t>(a.spill_gib);
+        bo.spill_dir = a.spill_dir;
+        bo.spill_required = a.spill_explicit && a.spill_gib > 0;
+        bo.spill_ckpts = a.spill_ckpts;
+        bo.spill_threads = a.spill_threads;
         bo.batched_prefill = a.prefill == "batched";
         if (!a.model_id.empty()) bo.model_name = a.model_id;
         backend = server::EngineBackend::create(*eng, *tokenizer, bo, err);
@@ -289,6 +305,11 @@ int main(int argc, char** argv) {
             const engine::Engine::ParkPoolInfo pi = eng->park_pool_info();
             std::fprintf(stderr, "sessions: up to %d, park pool budget %zu MiB, %zu MiB pinned at start (%.0f ms), %d checkpoints per parked session\n", a.sessions, pi.budget >> 20, pi.allocated >> 20,
                          pi.alloc_ms_total, a.park_ckpts);
+            const auto* eb = static_cast<const server::EngineBackend*>(backend.get());
+            if (a.spill_gib <= 0) std::fprintf(stderr, "park spill: off (--park-spill-gib 0): evicted sessions are dropped\n");
+            else if (eb->spill_dir().empty()) std::fprintf(stderr, "park spill: %s; evicted sessions are dropped\n", eb->spill_note().c_str());
+            else std::fprintf(stderr, "park spill: up to %d GiB in %s (%s), %d checkpoint(s) per session, %d threads\n", a.spill_gib, eb->spill_dir().c_str(), eb->spill_note().c_str(), a.spill_ckpts,
+                              a.spill_threads);
         }
 #else
         std::fprintf(stderr, "this maavo-server was built without the engine (MAAVO_GPU off): only --fake is available\n");

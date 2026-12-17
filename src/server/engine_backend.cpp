@@ -2,11 +2,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <exception>
 #include <stdexcept>
 
 #include "engine/spec.h"
 #include "platform/platform.h"
+#include "platform/platform_spill.h"
 #include "server/prefix_plan.h"
 
 namespace maavo::server {
@@ -30,8 +33,56 @@ std::unique_ptr<EngineBackend> EngineBackend::create(engine::Engine& engine, con
         if (opt.park_ckpts < 0) { error = "park_ckpts must be >= 0"; return nullptr; }
         if (!engine.park_configure(opt.park_mib << 20, opt.park_prealloc, error)) { error = "sessions: " + error; return nullptr; }
         be->park_ok_ = true;
+        if (opt.spill_gib > 0) {   // M10.6a
+            std::string why;
+            if (!be->spill_setup(why)) {
+                if (opt.spill_required) { error = "park spill: " + why; return nullptr; }
+                be->spill_note_ = why;   // reported by describe() and the startup line; sessions run without the NVMe tier
+            }
+        }
     }
     return be;
+}
+
+// M10.6a: the spill directory of this run, after removing the run directories of processes that no longer run
+bool EngineBackend::spill_setup(std::string& why) {
+    std::string base = opt_.spill_dir;
+    if (base.empty()) {
+        const std::string c = platform::user_cache_dir(why);
+        if (c.empty()) return false;
+        base = c + "/maavo/park";
+    }
+    std::string note;
+    if (!platform::spill_prepare_dir(base, note, why)) return false;
+    std::vector<std::string> names;
+    int stale = 0;
+    if (platform::spill_list_dir(base, names, why)) {
+        for (const std::string& n : names) {
+            if (n.rfind("run-", 0) != 0) continue;
+            const long pid = std::strtol(n.c_str() + 4, nullptr, 10);
+            if (pid <= 0 || pid == platform::spill_process_id() || platform::spill_process_alive(pid)) continue;
+            std::vector<std::string> files;
+            std::string e;
+            const std::string d = base + "/" + n;
+            if (platform::spill_list_dir(d, files, e))
+                for (const std::string& fn : files) platform::spill_remove(d + "/" + fn, e);
+            if (platform::spill_remove_dir(d, e)) ++stale;
+        }
+    }
+    spill_nonce_ = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^ (static_cast<std::uint64_t>(platform::spill_process_id()) << 40);
+    spill_run_dir_ = base + "/run-" + std::to_string(platform::spill_process_id()) + "-" + std::to_string(spill_nonce_ & 0xFFFFFFFFu);
+    if (!platform::make_directories(spill_run_dir_)) { why = "cannot create " + spill_run_dir_; spill_run_dir_.clear(); return false; }
+    if (!e_.spill_configure(opt_.spill_threads, why)) { std::string e; platform::spill_remove_dir(spill_run_dir_, e); spill_run_dir_.clear(); return false; }
+    spill_note_ = note + (stale ? ", removed " + std::to_string(stale) + " stale run dir(s)" : "");
+    spill_on_ = true;
+    return true;
+}
+
+EngineBackend::~EngineBackend() {
+    if (spill_run_dir_.empty()) return;
+    for (auto& [id, s] : sessions_) if (s.spill) spill_drop_file(s);
+    std::string e;
+    platform::spill_remove_dir(spill_run_dir_, e);
 }
 
 namespace {
@@ -44,13 +95,20 @@ int lcp_of(const std::vector<std::int32_t>& a, const std::vector<std::int32_t>& 
 double mib(std::size_t b) { return static_cast<double>(b) / 1048576.0; }
 }   // namespace
 
-std::string EngineBackend::pick_victim(const std::string& protect, bool include_active) const {
+std::string EngineBackend::pick_victim(const std::string& protect, bool include_active, int kind) const {
     const double now = now_ms();
     auto size_of = [&](const Session& s) -> std::size_t { return s.park ? engine::Engine::parked_pinned_bytes(*s.park) : 0; };
     std::string best;
+    // kind 1: a pool eviction frees pool pages, so only sessions that hold some (a spilled session, or the live one without an image unless it is a candidate itself); kind 2: spilled only
+    auto eligible = [&](const std::string& id, const Session& s) {
+        if (id == protect || (id == active_ && !include_active)) return false;
+        if (kind == 1) return id == active_ || s.park != nullptr;
+        if (kind == 2) return s.spill != nullptr;
+        return true;
+    };
     if (opt_.evict_lru) {
         for (const auto& [id, s] : sessions_)
-            if (id != protect && (id != active_ || include_active) && (best.empty() || s.last_used < sessions_.at(best).last_used)) best = id;
+            if (eligible(id, s) && (best.empty() || s.last_used < sessions_.at(best).last_used)) best = id;
         return best;
     }
     // Predicted next use: last arrival + the session's own mean inter-arrival gap (the mean over all sessions when it has none yet). The session expected furthest away goes first; under
@@ -58,7 +116,7 @@ std::string EngineBackend::pick_victim(const std::string& protect, bool include_
     double best_t = 0;
     bool best_known = false;
     for (const auto& [id, s] : sessions_) {
-        if (id == protect || (id == active_ && !include_active)) continue;
+        if (!eligible(id, s)) continue;
         double gap = s.gaps > 0 ? s.gap : (global_gaps_ > 0 ? global_gap_ : -1);
         const bool known = gap >= 0 && s.last_t >= 0;
         const double t = known ? s.last_t + gap : 0;
@@ -74,14 +132,88 @@ std::string EngineBackend::pick_victim(const std::string& protect, bool include_
 }
 
 bool EngineBackend::evict_lru(GenResult& r, const char* why, const std::string& protect) {
-    const std::string vid = pick_victim(protect, false);
+    const std::string vid = pick_victim(protect, false, std::strcmp(why, "count") == 0 ? 0 : 1);
     if (vid.empty()) return false;
     evict_session(r, why, vid);
     return true;
 }
 
+namespace {
+void add_timing(GenResult& r, const char* k, double v) {   // summed when one request records it more than once (several spills)
+    for (auto& kv : r.timing) if (kv.first == k) { kv.second += v; return; }
+    r.timing.emplace_back(k, v);
+}
+}   // namespace
+
+void EngineBackend::spill_drop_file(Session& s) {
+    if (!s.spill) return;
+    std::string e;
+    if (!platform::spill_remove(s.spill->path, e)) std::fprintf(stderr, "park spill: %s\n", e.c_str());
+    spill_used_ -= std::min(spill_used_, s.spill->bytes);
+    s.spill.reset();
+}
+
+bool EngineBackend::spill_session(GenResult& r, Session& s, const engine::Engine::ParkedState* img) {
+    const std::vector<std::int32_t> hist = img ? engine::Engine::parked_history(*img) : e_.sequence();
+    const std::size_t est = (img ? engine::Engine::parked_pinned_bytes(*img) : e_.park_need(nullptr)) + static_cast<std::size_t>(std::max(0, opt_.spill_ckpts)) * e_.prefix_info().ckpt_bytes +
+                            hist.size() * 4 + (std::size_t(4) << 20);
+    const std::size_t budget = opt_.spill_gib << 30;
+    std::string err;
+    auto fail = [&](const std::string& why) {
+        ++spill_fail_n_;
+        r.tags.emplace_back("spill_error", "\"" + why + "\"");
+        std::fprintf(stderr, "park spill: session %s (%zu tokens) not spilled: %s\n", s.id.c_str(), hist.size(), why.c_str());
+        return false;
+    };
+    if (hist.empty()) return fail("nothing to spill");
+    if (est > budget) return fail("the image (about " + std::to_string(est >> 20) + " MiB) is larger than the spill budget (" + std::to_string(budget >> 20) + " MiB)");
+    while (spill_used_ + est > budget) {   // older spilled sessions make room (the policy's choice among them)
+        const std::string vid = pick_victim(s.id, false, 2);
+        if (vid.empty()) break;
+        Session& v = sessions_[vid];
+        r.tags.emplace_back("evicted", vid + "(spill budget," + std::to_string(v.spill->history.size()) + "tok," + std::to_string(v.spill->bytes >> 20) + "MiB)");
+        ++spill_evict_n_;
+        spill_drop_file(v);
+        sessions_.erase(vid);
+    }
+    if (spill_used_ + est > budget) return fail("spill budget full (" + std::to_string(spill_used_ >> 20) + " of " + std::to_string(budget >> 20) + " MiB used)");
+    std::uint64_t free_b = 0;
+    if (!platform::spill_free_bytes(spill_run_dir_, free_b, err)) return fail(err);
+    if (free_b < est + (std::size_t(1) << 30)) return fail("disk nearly full: " + std::to_string(free_b >> 20) + " MiB free, the image needs about " + std::to_string(est >> 20) + " MiB plus 1 GiB kept free");
+    ++spill_seq_;
+    const std::string path = spill_run_dir_ + "/" + s.id + "-" + std::to_string(spill_seq_) + ".park";
+    const std::uint64_t tag = spill_nonce_ * 0x9E3779B97F4A7C15ull + spill_seq_;
+    engine::Engine::SpillIo io;
+    if (!e_.spill_write(img, path, tag, opt_.spill_ckpts, s.anchor, io, err)) return fail(err);
+    auto sp = std::make_shared<Session::Spilled>();
+    sp->path = path;
+    sp->history = hist;
+    sp->tag = tag;
+    sp->bytes = io.bytes;
+    s.spill = std::move(sp);
+    spill_used_ += io.bytes;
+    ++spill_n_;
+    r.tags.emplace_back("spilled", s.id + "(" + std::to_string(io.n_past) + "tok," + std::to_string(io.bytes >> 20) + "MiB," + (io.from_device ? "vram" : "pool") + ")");
+    add_timing(r, "spill_ms", io.ms);
+    add_timing(r, "spill_io_ms", io.io_ms);
+    add_timing(r, "spill_mib", mib(io.bytes));
+    add_timing(r, "spill_tok", io.n_past);
+    return true;
+}
+
 void EngineBackend::evict_session(GenResult& r, const char* why, const std::string& vid) {
     auto v = sessions_.find(vid);
+    if (v->second.spill) {   // a spilled session (only a count eviction picks one): it goes with its file
+        r.tags.emplace_back("evicted", v->first + "(" + why + "," + std::to_string(v->second.spill->history.size()) + "tok,spilled " + std::to_string(v->second.spill->bytes >> 20) + "MiB)");
+        spill_drop_file(v->second);
+        sessions_.erase(v);
+        return;
+    }
+    // M10.6a: a pool eviction writes the image to the spill tier; the session stays (spilled) and its pool pages go back
+    if (spill_on_ && std::strcmp(why, "count") != 0 && v->second.park && spill_session(r, v->second, v->second.park.get())) {
+        v->second.park.reset();
+        return;
+    }
     const std::size_t pinned = v->second.park ? engine::Engine::parked_pinned_bytes(*v->second.park) : 0;
     const int np = v->second.park ? static_cast<int>(engine::Engine::parked_history(*v->second.park).size()) : 0;
     r.tags.emplace_back("evicted", v->first + "(" + why + "," + std::to_string(np) + "tok," + std::to_string(pinned >> 20) + "MiB)");
@@ -95,7 +227,9 @@ void EngineBackend::park_active(GenResult& r, bool keep_live, const std::string&
     // the live session may still hold the image it was unparked from: an incremental park (M10.2b) tops it up with the rows written since
     engine::Engine::ParkedPtr prev = std::move(it->second.park);
     const std::size_t need = e_.park_need(prev.get());
-    if (need == 0) {   // nothing evaluated (a reset after an error, or a cancelled first prefill): nothing to keep
+    // nothing evaluated (a reset after an error, or a cancelled first prefill): nothing to keep. M10.6a fix: an incremental park whose new rows fit in the image's last page also
+    // needs 0 extra bytes; before, such a session was dropped as "empty".
+    if (need == 0 && !e_.park_is_incremental(prev.get())) {
         r.tags.emplace_back("dropped", active_ + "(empty)");
         sessions_.erase(it);
         active_.clear();
@@ -112,6 +246,13 @@ void EngineBackend::park_active(GenResult& r, bool keep_live, const std::string&
         const std::string vid = pick_victim(protect, !keep_live);
         if (vid.empty()) break;
         if (vid == active_) {
+            if (spill_on_ && spill_session(r, it->second, nullptr)) {   // M10.6a: written from VRAM; its old pool image goes back
+                it->second.park.reset();
+                prev.reset();
+                active_.clear();
+                if (!keep_live) e_.reset();
+                return;
+            }
             r.tags.emplace_back("dropped", active_ + "(policy)");
             sessions_.erase(it);
             active_.clear();
@@ -147,7 +288,10 @@ void EngineBackend::park_active(GenResult& r, bool keep_live, const std::string&
 void EngineBackend::route(const std::vector<std::int32_t>& prompt, const std::string& hint, GenResult& r) {
     const double t0 = now_ms();
     const std::vector<std::int32_t> live = active_.empty() ? std::vector<std::int32_t>() : e_.sequence();
-    auto hist = [&](const std::string& id, const Session& s) -> const std::vector<std::int32_t>& { return (id != active_ && s.park) ? engine::Engine::parked_history(*s.park) : live; };
+    auto hist = [&](const std::string& id, const Session& s) -> const std::vector<std::int32_t>& {
+        if (s.spill) return s.spill->history;
+        return (id != active_ && s.park) ? engine::Engine::parked_history(*s.park) : live;
+    };
     std::string target, how;
     int target_lcp = 0;
     if (!hint.empty()) {
@@ -170,6 +314,39 @@ void EngineBackend::route(const std::vector<std::int32_t>& prompt, const std::st
         Session& S = sessions_[target];
         if (target == active_) {
             route = "live";
+        } else if (S.spill) {
+            // M10.6a: restore from the spill file. The reads start before the live session is parked (they overlap the park); into the pool when it has room for this image and
+            // the live session's park, so that the session keeps an image for an incremental park
+            const engine::Engine::ParkPoolInfo pi = e_.park_pool_info();
+            const engine::Engine::ParkedState* live_prev = active_.empty() || !sessions_.count(active_) ? nullptr : sessions_[active_].park.get();
+            const std::size_t live_need = active_.empty() ? 0 : e_.park_need(live_prev);
+            const bool into_pool = opt_.park_incremental && pi.budget - pi.used >= S.spill->bytes + live_need;
+            std::string err;
+            engine::Engine::SpillRestorePtr job = e_.spill_restore_begin(S.spill->path, S.spill->tag, into_pool, err);
+            park_active(r, false, target);
+            engine::Engine::SpillIo io;
+            engine::Engine::ParkedPtr img;
+            if (job && e_.spill_restore_finish(std::move(job), img, io, err)) {
+                route = "spill-restore";
+                ++restore_n_;
+                S.park = std::move(img);
+                r.timing.emplace_back("spill_restore_ms", io.ms);
+                r.timing.emplace_back("spill_restore_begin_ms", io.begin_ms);
+                r.timing.emplace_back("spill_restore_io_ms", io.io_ms);
+                r.timing.emplace_back("spill_restore_wait_ms", io.wait_ms);
+                r.timing.emplace_back("spill_restore_kv_ms", io.kv_ms);
+                r.timing.emplace_back("spill_restore_mib", mib(io.bytes));
+                r.timing.emplace_back("spill_restore_tok", io.n_past);
+                r.timing.emplace_back("spill_restore_pool", io.into_pool ? 1 : 0);
+            } else {   // the engine is reset: the session continues with a full prefill
+                if (!job) e_.reset();
+                route = "spill-restore-failed";
+                ++restore_fail_n_;
+                r.tags.emplace_back("spill_restore_error", "\"" + err + "\"");
+                std::fprintf(stderr, "park spill: session %s not restored, it re-prefills: %s\n", target.c_str(), err.c_str());
+            }
+            spill_drop_file(S);
+            active_ = target;
         } else {
             park_active(r, false, target);
             engine::Engine::ParkIo io;
@@ -194,6 +371,7 @@ void EngineBackend::route(const std::vector<std::int32_t>& prompt, const std::st
         std::string src;
         int best_k = 0;
         for (auto& [id, s] : sessions_) {
+            if (s.spill) continue;   // M10.6a: a spilled session is not a fork source (it would need a restore first)
             const int k = (id != active_ && s.park) ? e_.park_probe(*s.park, prompt.data(), static_cast<int>(prompt.size())) : e_.prefix_probe(prompt.data(), static_cast<int>(prompt.size()));
             if (k > best_k) { best_k = k; src = id; }
         }
@@ -249,6 +427,17 @@ void EngineBackend::route(const std::vector<std::int32_t>& prompt, const std::st
     r.timing.emplace_back("sessions", static_cast<double>(sessions_.size()));
     r.timing.emplace_back("pool_used_mib", mib(pi.used));
     r.timing.emplace_back("pool_alloc_mib", mib(pi.allocated));
+    if (spill_on_) {   // M10.6a counters since start
+        int spilled = 0;
+        for (const auto& kv : sessions_) spilled += kv.second.spill != nullptr;
+        r.timing.emplace_back("spilled", spilled);
+        r.timing.emplace_back("spill_used_mib", mib(spill_used_));
+        r.timing.emplace_back("spill_n", static_cast<double>(spill_n_));
+        r.timing.emplace_back("spill_fail_n", static_cast<double>(spill_fail_n_));
+        r.timing.emplace_back("spill_restore_n", static_cast<double>(restore_n_));
+        r.timing.emplace_back("spill_restore_fail_n", static_cast<double>(restore_fail_n_));
+        r.timing.emplace_back("spill_evict_n", static_cast<double>(spill_evict_n_));
+    }
     r.timing.emplace_back("route_ms", now_ms() - t0);
 }
 
@@ -266,6 +455,8 @@ std::string EngineBackend::describe() const {
     if (sessions_on()) d += ", sessions " + std::to_string(opt_.max_sessions) + " (park pool " + std::to_string(opt_.park_mib) + " MiB" + (opt_.park_prealloc ? " preallocated" : " on demand") +
                             ", " + std::to_string(opt_.park_ckpts) + " checkpoints per parked session)";
     else d += ", sessions off";
+    if (sessions_on() && opt_.spill_gib > 0)
+        d += spill_on_ ? ", park spill " + std::to_string(opt_.spill_gib) + " GiB in " + spill_run_dir_ + " (" + spill_note_ + ")" : ", park spill " + spill_note_;
     return d;
 }
 

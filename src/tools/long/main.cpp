@@ -7,6 +7,7 @@
 //   --mode prefix   multi-turn agentic replay with and without prefix reuse
 //   --save-state FILE / --load-state FILE (depth mode, one --lens value): after the prefill of the first run the engine state (KV, GDN / conv states, positions, first token) is written to FILE;
 //                   with --load-state every run restores it instead of prefilling (M7.5; bit-exact, see --mode statecheck)
+//   --mode spillcheck  M10.6a: spill / restore times at depth --lens L1,L2 (from VRAM, from the pool, restore through staging and into the pool) and exactness (logits of 32 steps)
 //   --mode statecheck  prefill L tokens, save the state, decode 32 tokens and hash their logits; reset, load the state, decode again: the logits and tokens must be bit-identical
 //   --mode passes   M7.7: ms per window pass at fixed N (--ns 1,2,3,4) at depth --lens L, replaying the greedy continuation (all drafts "accepted"), with cache counters and, with --prof,
 //                   the per-phase profile; --fixk K (1..3) in depth mode runs fixed-k speculation and prints draft / verify ms per round
@@ -30,6 +31,7 @@
 #include "core/tokenizer/tokenizer.h"
 #include "engine/engine.h"
 #include "engine/spec.h"
+#include "platform/platform_spill.h"
 #include "kernels/hip/persistent_params.h"
 #include "kernels/hip/window_params.h"
 #include <map>
@@ -1119,6 +1121,97 @@ int run_statecheck(Ctx& c) {
     return ok ? 0 : 3;
 }
 
+// ---- spillcheck: M10.6a spill tier at production depth ----------------------------------------------------------------------------------------------------
+// Per L in --lens: prefill L tokens (with the end-of-prompt checkpoint), then --runs times each: spill the live sequence from VRAM, park it and spill the image from the pool, restore
+// through the staging slots, restore into the pool. Exactness: 32 plain decode steps after each kind of restore hash their full logits; they must equal those after the prefill.
+// --out DIR: the spill directory (files are removed afterwards). Needs --prefix-mib > 0 (parking needs the prefix cache).
+int run_spillcheck(Ctx& c) {
+    const Args& a = c.a;
+    if (a.out.empty() || a.prefix_mib <= 0) { std::fprintf(stderr, "spillcheck needs --out DIR and --prefix-mib N\n"); return 2; }
+    std::string err, note;
+    if (!platform::spill_prepare_dir(a.out, note, err)) { std::fprintf(stderr, "spill dir: %s\n", err.c_str()); return 1; }
+    const std::vector<int> lens = split_ints(a.lens);
+    const int maxL = *std::max_element(lens.begin(), lens.end());
+    if (!open_all(c, a.ctx > 0 ? a.ctx : maxL + 256, true, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    engine::Engine& e = *c.eng;
+    if (!e.park_configure(std::size_t(2048) << 20, true, err) || !e.spill_configure(4, err)) { std::fprintf(stderr, "park / spill: %s\n", err.c_str()); return 1; }
+    std::printf("spillcheck: dir %s (%s), park pool 2048 MiB preallocated, 4 I/O threads, %d runs per cell\n", a.out.c_str(), note.c_str(), a.runs);
+    const int V = e.n_vocab();
+    auto fnv = [](const void* p, std::size_t n, std::uint64_t h) { const auto* b = static_cast<const std::uint8_t*>(p); for (std::size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; } return h; };
+    auto steps = [&](std::int32_t t) {
+        std::vector<std::uint64_t> o;
+        std::vector<float> lg(static_cast<std::size_t>(V));
+        for (int i = 0; i < 32; ++i) {
+            std::int32_t am = -1;
+            e.eval(t, e.n_past(), lg.data(), &am);
+            o.push_back(fnv(lg.data(), lg.size() * 4, 1469598103934665603ull) ^ static_cast<std::uint64_t>(am));
+            t = am;
+        }
+        return o;
+    };
+    bool all_ok = true;
+    for (const int L : lens) {
+        std::vector<std::int32_t> prompt = build_prompt(c, L, a.text_off, kQuestion, err);
+        if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        e.reset();
+        std::int32_t first = -1;
+        double t0 = now_s();
+        e.prefill(prompt.data(), static_cast<int>(prompt.size()), &first);
+        const int n = static_cast<int>(prompt.size());
+        std::printf("L=%d: prefill %.1f ms, checkpoints at", n, (now_s() - t0) * 1000.0);
+        for (int p : e.prefix_info().positions) std::printf(" %d", p);
+        std::printf("\n");
+        const std::string f = a.out + "/spillcheck.park";
+        engine::Engine::SpillIo io;
+        for (int r = 0; r < a.runs; ++r) {
+            if (!e.spill_write(nullptr, f, 7, 1, n, io, err)) { std::fprintf(stderr, "spill_write: %s\n", err.c_str()); return 1; }
+            std::printf("  L=%d spill from VRAM run %d: %.2f ms (io %.2f), file %.1f MiB (image %.1f MiB, %d checkpoint) = %.3f GB/s\n", n, r + 1, io.ms, io.io_ms, io.bytes / 1048576.0,
+                        io.image_bytes / 1048576.0, io.n_ckpt, io.bytes / io.ms / 1e6);
+        }
+        const std::vector<std::uint64_t> ref = steps(first);
+        for (int pool = 0; pool < 2; ++pool)
+            for (int r = 0; r < a.runs; ++r) {
+                e.reset();
+                engine::Engine::ParkedPtr img;
+                t0 = now_s();
+                auto job = e.spill_restore_begin(f, 7, pool == 1, err);
+                if (!job || !e.spill_restore_finish(std::move(job), img, io, err)) { std::fprintf(stderr, "restore: %s\n", err.c_str()); return 1; }
+                const double ms = (now_s() - t0) * 1000.0;
+                const bool exact = steps(first) == ref && e.n_past() == n + 32;
+                all_ok = all_ok && exact && (img != nullptr) == (pool == 1);
+                std::printf("  L=%d restore %s run %d: %.2f ms wall (kv %.2f, io %.2f, waited %.2f), %.1f MiB = %.3f GB/s; 32 steps after it bit-identical: %s\n", n, pool ? "into pool" : "staging", r + 1,
+                            ms, io.kv_ms, io.io_ms, io.wait_ms, io.bytes / 1048576.0, io.bytes / ms / 1e6, exact ? "yes" : "NO");
+            }
+        // spill of a parked image from the pool (the pool eviction path)
+        e.reset();
+        {
+            engine::Engine::ParkedPtr img;
+            auto job = e.spill_restore_begin(f, 7, false, err);
+            if (!job || !e.spill_restore_finish(std::move(job), img, io, err)) { std::fprintf(stderr, "restore: %s\n", err.c_str()); return 1; }
+        }
+        engine::Engine::ParkIo pio;
+        auto im = e.park(false, 3, pio, err);
+        if (!im) { std::fprintf(stderr, "park: %s\n", err.c_str()); return 1; }
+        for (int r = 0; r < a.runs; ++r) {
+            if (!e.spill_write(im.get(), f, 7, 1, n, io, err)) { std::fprintf(stderr, "spill_write: %s\n", err.c_str()); return 1; }
+            std::printf("  L=%d spill from pool run %d: %.2f ms (io %.2f), file %.1f MiB = %.3f GB/s\n", n, r + 1, io.ms, io.io_ms, io.bytes / 1048576.0, io.bytes / io.ms / 1e6);
+        }
+        im.reset();
+        e.reset();
+        {
+            engine::Engine::ParkedPtr img;
+            auto job = e.spill_restore_begin(f, 7, false, err);
+            if (!job || !e.spill_restore_finish(std::move(job), img, io, err)) { std::fprintf(stderr, "restore: %s\n", err.c_str()); return 1; }
+            const bool exact = steps(first) == ref;
+            all_ok = all_ok && exact;
+            std::printf("  L=%d restore of the pool-written file: %.2f ms; 32 steps bit-identical: %s\n", n, io.ms, exact ? "yes" : "NO");
+        }
+        platform::spill_remove(f, err);
+    }
+    std::printf("SPILLCHECK %s\n", all_ok ? "PASS" : "FAIL");
+    return all_ok ? 0 : 3;
+}
+
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -1129,6 +1222,7 @@ int main(int argc, char** argv) {
     }
     if (c.a.mode == "depth") return run_depth(c);
     if (c.a.mode == "statecheck") return run_statecheck(c);
+    if (c.a.mode == "spillcheck") return run_spillcheck(c);
     if (c.a.mode == "quick") return run_quick(c);
     if (c.a.mode == "needle") return run_needle(c);
     if (c.a.mode == "kvstat") return run_kvstat(c);

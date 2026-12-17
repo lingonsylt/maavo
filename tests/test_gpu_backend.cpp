@@ -3,12 +3,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <map>
 #include <vector>
 
 #include "core/gguf/gguf.h"
 #include "core/tokenizer/tokenizer.h"
 #include "engine/engine.h"
 #include "engine/spec.h"
+#include "platform/platform.h"
+#include "platform/platform_spill.h"
 #include "server/engine_backend.h"
 #include "gpu_pool.h"
 #include "test_framework.h"
@@ -339,4 +343,242 @@ MAAVO_TEST(backend_session_park_exact) {
             std::printf("header routing: %s -> x -> x -> %s -> %s\n", s1.c_str(), s4.c_str(), s5.c_str());
         }
     }
+}
+
+// M10.6a NVMe tier: spill -> restore -> continue is bit-identical to never evicting, and every failure falls back cleanly.
+//  (1) engine level: the live sequence written from VRAM, and a parked image written from the pool, are restored after another sequence ran in between: the state snapshot, the
+//      history, mtp_past and the checkpoint positions are byte-identical; a restore into the pool returns an image linked for an incremental park.
+//  (2) failures: a write that fails (as a full disk) removes its file; a read error, a corrupted chunk, a file of another build and a file of another session (tag) are refused and
+//      leave the engine reset.
+//  (3) backend level: three agents ABCABC through a 256 MiB pool (room for two images, so sessions are spilled) give the same tokens per turn as the same order through a pool
+//      large enough that nothing is evicted; the routes show spills and restores. Then the server counts injected failures and re-prefills.
+// Spill files go to $MAAVO_SPILL_TEST_DIR, else <user cache dir>/maavo/park-test; they are removed at the end.
+MAAVO_TEST(backend_session_spill_exact) {
+    gputest::pool_close();
+    const std::string path = find_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
+    std::string err;
+    std::string dir;
+    if (const char* d = std::getenv("MAAVO_SPILL_TEST_DIR")) dir = d;
+    else {
+        const std::string c = platform::user_cache_dir(err);
+        if (c.empty()) { std::printf("SKIPPED: %s\n", err.c_str()); return; }
+        dir = c + "/maavo/park-test";
+    }
+    std::string note;
+    if (!platform::spill_prepare_dir(dir, note, err)) { std::printf("SKIPPED: spill directory %s: %s\n", dir.c_str(), err.c_str()); return; }
+    std::printf("spill test directory %s (%s)\n", dir.c_str(), note.c_str());
+    auto file = gguf::GgufFile::open(path, err);
+    if (!file) { std::printf("SKIPPED or failed: %s\n", err.c_str()); return; }
+    auto tk = tok::Tokenizer::from_gguf(*file, err);
+    CHECK(tk != nullptr);
+    engine::EngineOptions eo = gputest::iq2w_options(8192);
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.prefix_cache_mib = 640;
+    eo.prefix_interval = 512;
+    auto eng = gputest::open_engine(*file, eo, err);
+    if (!eng) { std::printf("SKIPPED or failed: %s\n", err.c_str()); return; }
+    auto toks = [&](const std::string& s) { return tk->encode(s, false, false); };
+    std::string sys, ta, tb, tc;
+    for (int i = 0; i < 48; ++i) sys += "Rule " + std::to_string(i) + ": the assistant answers briefly and never invents numbers. ";
+    for (int i = 0; i < 40; ++i) ta += "The quick brown fox jumps over the lazy dog number " + std::to_string(i) + ". ";
+    for (int i = 0; i < 36; ++i) tb += "Lorem ipsum dolor sit amet, item " + std::to_string(i * 7) + " of the inventory list. ";
+    for (int i = 0; i < 30; ++i) tc += "Weather report " + std::to_string(i) + ": light wind from the west, " + std::to_string(i % 9 + 3) + " degrees. ";
+    const std::vector<std::int32_t> pa = toks(sys + "\nAgent A context:\n" + ta), pb = toks(sys + "\nAgent B context:\n" + tb), pc = toks(sys + "\nAgent C context:\n" + tc);
+    auto same_state = [&](const std::vector<engine::Engine::StateTensor>& a, const std::vector<engine::Engine::StateTensor>& b) {
+        int d = 0;
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i)
+            if (a[i].name != b[i].name || a[i].layer != b[i].layer || a[i].data.size() != b[i].data.size() ||
+                std::memcmp(a[i].data.data(), b[i].data.data(), a[i].data.size() * 4) != 0) { if (d++ < 5) std::printf("state differs: %s layer %d\n", a[i].name.c_str(), a[i].layer); }
+        return d == 0;
+    };
+    const std::string f1 = dir + "/test-live.park", f2 = dir + "/test-image.park";
+
+    // (1) engine level
+    {
+        server::EngineBackendOptions bo;
+        bo.ctx = eo.max_ctx;
+        bo.speculative = true;
+        bo.spec_k = 3;
+        bo.spec_adaptive = true;
+        bo.prefix_reuse = true;
+        auto be = server::EngineBackend::create(*eng, *tk, bo, err);
+        CHECK(be != nullptr);
+        server::GenOptions go;
+        go.max_tokens = 20;
+        eng->reset();
+        const server::GenResult ra = be->generate(pa, go, [](std::int32_t) { return true; }, nullptr);
+        CHECK(ra.stop == server::StopReason::MaxTokens);
+        CHECK(eng->park_configure(std::size_t(512) << 20, false, err));
+        CHECK(eng->spill_configure(4, err));
+        const auto s1 = eng->state_snapshot();
+        const auto c1 = eng->prefix_info().positions;
+        const auto h1 = eng->sequence();
+        const int mtp1 = eng->mtp_past();
+        std::int32_t am = -1;
+        // (1a) the live sequence, from VRAM, all checkpoints
+        engine::Engine::SpillIo io;
+        CHECK(eng->spill_write(nullptr, f1, 11, 8, eng->n_past(), io, err));
+        std::printf("spill from VRAM: %d tokens, %.1f MiB file (image %.1f MiB), %d checkpoints, %.2f ms (io %.2f)\n", io.n_past, io.bytes / 1048576.0, io.image_bytes / 1048576.0,
+                    io.n_ckpt, io.ms, io.io_ms);
+        CHECK(io.from_device && io.n_ckpt == static_cast<int>(c1.size()));
+        CHECK(eng->sequence() == h1);   // the engine keeps the sequence
+        CHECK(eng->prefill(pb.data(), static_cast<int>(pb.size()), &am) == static_cast<int>(pb.size()));
+        engine::Engine::ParkedPtr img;
+        {
+            auto job = eng->spill_restore_begin(f1, 11, false, err);
+            CHECK(job != nullptr);
+            CHECK(eng->spill_restore_finish(std::move(job), img, io, err));
+        }
+        std::printf("restore (staging): %.2f ms (kv %.2f, io %.2f, wait %.2f), into pool %d\n", io.ms, io.kv_ms, io.io_ms, io.wait_ms, int(io.into_pool));
+        CHECK(img == nullptr && !io.into_pool);
+        CHECK(eng->sequence() == h1);
+        CHECK(eng->mtp_past() == mtp1);
+        CHECK(eng->prefix_info().positions == c1);
+        CHECK(same_state(s1, eng->state_snapshot()));
+        // (1b) a parked image, from the pool, only the checkpoints at or below the second highest position; restored into the pool
+        engine::Engine::ParkIo pio;
+        auto im = eng->park(false, 8, pio, err);
+        CHECK(im != nullptr);
+        const int lim = c1.size() >= 2 ? c1[c1.size() - 2] : 0;
+        CHECK(eng->spill_write(im.get(), f2, 22, 8, lim, io, err));
+        std::printf("spill from pool: %.1f MiB, %d checkpoints, %.2f ms (io %.2f)\n", io.bytes / 1048576.0, io.n_ckpt, io.ms, io.io_ms);
+        CHECK(!io.from_device && io.n_ckpt == static_cast<int>(c1.size()) - 1);
+        im.reset();
+        CHECK(eng->park_pool_info().images == 0);
+        CHECK(eng->prefill(pb.data(), static_cast<int>(pb.size()), &am) == static_cast<int>(pb.size()));
+        {
+            auto job = eng->spill_restore_begin(f2, 22, true, err);
+            CHECK(job != nullptr);
+            CHECK(eng->spill_restore_finish(std::move(job), img, io, err));
+        }
+        std::printf("restore (into pool): %.2f ms (kv %.2f, io %.2f, wait %.2f), into pool %d\n", io.ms, io.kv_ms, io.io_ms, io.wait_ms, int(io.into_pool));
+        CHECK(img != nullptr && io.into_pool);
+        CHECK(eng->sequence() == h1);
+        CHECK(eng->mtp_past() == mtp1);
+        std::vector<int> c1b(c1.begin(), c1.end() - (c1.empty() ? 0 : 1));
+        CHECK(eng->prefix_info().positions == c1b);
+        CHECK(same_state(s1, eng->state_snapshot()));
+        CHECK(img && eng->park_is_incremental(img.get()));   // linked like unpark(.., link = true)
+        CHECK(eng->park_pool_info().images == 1);
+        img.reset();
+
+        // (2) failures
+        eng->debug_spill_fault(1);
+        CHECK(!eng->spill_write(nullptr, dir + "/test-fail.park", 33, 1, eng->n_past(), io, err));
+        std::printf("injected write failure: %s\n", err.c_str());
+        CHECK(err.find("No space left") != std::string::npos);
+        CHECK(!platform::path_exists(dir + "/test-fail.park"));
+        for (int kind = 2; kind <= 3; ++kind) {
+            eng->debug_spill_fault(kind);
+            auto job = eng->spill_restore_begin(f1, 11, false, err);
+            CHECK(job != nullptr);
+            CHECK(!eng->spill_restore_finish(std::move(job), img, io, err));
+            std::printf("injected %s: %s\n", kind == 2 ? "read error" : "corruption", err.c_str());
+            CHECK(err.find(kind == 2 ? "Input/output error" : "checksum mismatch") != std::string::npos);
+            CHECK(eng->n_past() == 0);
+        }
+        CHECK(eng->spill_restore_begin(f1, 12, false, err) == nullptr);   // another session's file
+        std::printf("wrong tag: %s\n", err.c_str());
+        CHECK(err.find("stale") != std::string::npos);
+        {   // another build: the build id (bytes 40..47 of the header) differs
+            std::fstream fs(f1, std::ios::in | std::ios::out | std::ios::binary);
+            fs.seekp(40);
+            const char junk[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+            fs.write(junk, 8);
+        }
+        CHECK(eng->spill_restore_begin(f1, 11, false, err) == nullptr);
+        std::printf("other build: %s\n", err.c_str());
+        CHECK(err.find("another build") != std::string::npos);
+        CHECK(eng->park_pool_info().images == 0);
+        platform::spill_remove(f1, err);
+        platform::spill_remove(f2, err);
+    }
+
+    // (3) backend level: ABCABC with spills against the same order without evictions
+    struct Turn { char agent; std::vector<std::int32_t> out; std::string route; };
+    auto run = [&](std::size_t park_mib, std::size_t spill_gib, const std::string& order, std::vector<Turn>& turns, std::map<std::string, double>* last_timing) {
+        server::EngineBackendOptions bo;
+        bo.ctx = eo.max_ctx;
+        bo.speculative = true;
+        bo.spec_k = 3;
+        bo.spec_adaptive = true;
+        bo.prefix_reuse = true;
+        bo.max_sessions = 4;
+        bo.park_mib = park_mib;
+        bo.spill_gib = spill_gib;
+        bo.spill_dir = dir;
+        bo.spill_required = spill_gib > 0;
+        eng->reset();
+        auto be = server::EngineBackend::create(*eng, *tk, bo, err);
+        CHECK(be != nullptr);
+        if (!be) return;
+        server::GenOptions go;
+        go.max_tokens = 16;
+        std::vector<std::int32_t> prompt[3] = {pa, pb, pc};
+        int n[3] = {0, 0, 0};
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            const char c = order[i];
+            if (c == 'F') { be->debug_spill_fault(2); continue; }   // the next restore fails with a read error
+            if (c == 'W') { be->debug_spill_fault(1); continue; }   // the next spill write fails as a full disk
+            const int a = c - 'A';
+            if (n[a] > 0) {
+                const std::vector<std::int32_t> more = toks(std::string("\nFollow-up ") + std::to_string(n[a]) + " for agent " + c + ": continue the list.\n");
+                prompt[a].insert(prompt[a].end(), more.begin(), more.end());
+            }
+            Turn t;
+            t.agent = c;
+            const server::GenResult r = be->generate(prompt[a], go, [&](std::int32_t x) { t.out.push_back(x); return true; }, nullptr);
+            CHECK(r.stop == server::StopReason::MaxTokens || r.stop == server::StopReason::Eog);
+            std::string tags;
+            for (const auto& kv : r.tags) {
+                if (kv.first == "route") t.route = kv.second;
+                if (kv.first == "spilled" || kv.first == "evicted" || kv.first == "dropped" || kv.first == "spill_error" || kv.first == "spill_restore_error") tags += " " + kv.first + "=" + kv.second;
+            }
+            double restore = -1;
+            if (last_timing) last_timing->clear();
+            for (const auto& kv : r.timing) { if (kv.first == "spill_restore_ms") restore = kv.second; if (last_timing) (*last_timing)[kv.first] = kv.second; }
+            std::printf("  pool %zu MiB spill %zu GiB, turn %c%d: prompt %zu reused %d restore %s route %s spill_restore_ms %.2f%s; engine n_past %d history %zu, stop %d gen %zu\n", park_mib, spill_gib, c, n[a] + 1, prompt[a].size(),
+                        r.n_prompt_reused, r.restore.c_str(), t.route.c_str(), restore, tags.c_str(), eng->n_past(), eng->sequence().size(), int(r.stop), t.out.size());
+            prompt[a].insert(prompt[a].end(), t.out.begin(), t.out.end());
+            ++n[a];
+            turns.push_back(std::move(t));
+        }
+        CHECK(be->spill_dir().empty() == (spill_gib == 0));
+    };
+    std::vector<Turn> ref, spl;
+    run(1024, 0, "ABCABC", ref, nullptr);
+    run(256, 4, "ABCABC", spl, nullptr);
+    CHECK(ref.size() == 6 && spl.size() == 6);
+    int restores = 0;
+    for (std::size_t i = 0; i < ref.size() && i < spl.size(); ++i) {
+        CHECK(ref[i].out == spl[i].out);
+        if (ref[i].out != spl[i].out) std::printf("turn %zu (agent %c) differs: route %s vs %s\n", i, ref[i].agent, ref[i].route.c_str(), spl[i].route.c_str());
+        restores += spl[i].route == "spill-restore";
+    }
+    std::printf("restores in the spill run: %d\n", restores);
+    CHECK(restores >= 1);
+    // injected failures through the server: a failed spill write drops the session (counted), a failed restore re-prefills (counted); the outputs stay those of the reference
+    // run 1: A2 spills s2 (B), then the restore of B2 fails with a read error and B re-prefills; run 2: A2's spill write fails as a full disk and B is dropped
+    for (const char* order : {"ABCAFBC", "ABCWABC"}) {
+        std::vector<Turn> flt;
+        std::map<std::string, double> tm;
+        run(256, 4, order, flt, &tm);
+        CHECK(flt.size() == 6);
+        // a dropped or re-prefilled session is not required to give the reference tokens (its earlier replies are re-prefilled instead of coming from the decode windows, M10.2 report)
+        int same = 0;
+        for (std::size_t i = 0; i < flt.size() && i < ref.size(); ++i) same += flt[i].out == ref[i].out;
+        std::printf("fault run %s: %d of %zu turns equal the reference\n", order, same, flt.size());
+        std::printf("fault run %s counters: spill_n %.0f spill_fail_n %.0f spill_restore_n %.0f spill_restore_fail_n %.0f\n", order, tm["spill_n"], tm["spill_fail_n"], tm["spill_restore_n"],
+                    tm["spill_restore_fail_n"]);
+        if (order[3] == 'A') CHECK(tm["spill_restore_fail_n"] == 1 && flt[4].route == "spill-restore-failed");
+        else CHECK(tm["spill_fail_n"] == 1);
+    }
+    eng->debug_spill_fault(0);
+    std::vector<std::string> left;
+    platform::spill_list_dir(dir, left, err);
+    for (const auto& n : left) if (n.rfind("run-", 0) == 0) std::printf("left behind: %s\n", n.c_str());
+    for (const auto& n : left) CHECK(n.rfind("run-", 0) != 0);   // each backend removed its run directory
 }

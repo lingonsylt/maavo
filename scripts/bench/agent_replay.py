@@ -366,7 +366,7 @@ class Agent:
 
 def summarize_switches(turns):
     """TTFT of the turns that follow another agent's request (switches) vs the others, with the server's routing fields."""
-    hdr = ("req", "agent", "turn", "switch", "prompt", "new", "ttft_s", "prefill_ms", "route", "restore", "park_ms", "unpark_ms", "queue_ms")
+    hdr = ("req", "agent", "turn", "switch", "prompt", "new", "ttft_s", "prefill_ms", "route", "restore", "park_ms", "unpark_ms", "spill_ms", "spill_rst", "queue_ms")
     print("per request, in server order:")
     print(" ".join(f"{h:>10}" for h in hdr))
     rows = sorted((r for r in turns if "req" in r), key=lambda r: r["req"])
@@ -377,6 +377,7 @@ def summarize_switches(turns):
         row = [r["req"], r["agent"], r["turn"], int(r.get("switch", False)), s.get("prompt"), new, None if r["ttft_s"] is None else round(r["ttft_s"], 3),
                None if tm.get("prefill") is None else round(tm["prefill"], 1), tm.get("route"), tm.get("restore"),
                None if tm.get("park_ms") is None else round(tm["park_ms"], 2), None if tm.get("unpark_ms") is None else round(tm["unpark_ms"], 2),
+               None if tm.get("spill_ms") is None else round(tm["spill_ms"], 2), None if tm.get("spill_restore_ms") is None else round(tm["spill_restore_ms"], 2),  # M10.6a
                None if tm.get("queue") is None else round(tm["queue"], 1)]
         print(" ".join(f"{str(x):>10}" for x in row))
     for sw in (True, False):

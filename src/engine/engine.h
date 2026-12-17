@@ -286,6 +286,39 @@ public:
     static const std::vector<std::int32_t>& parked_history(const ParkedState& s);
     static std::size_t parked_pinned_bytes(const ParkedState& s);
     static int parked_ckpts(const ParkedState& s);
+
+    // ---- M10.6a: NVMe tier of parked sessions (spill files; platform_spill.h does the direct I/O) --------------------------------------------------------------
+    // A spill file holds a park image stream as it is (fixed part + KV segments, dead bytes included), the chosen prefix checkpoints, and a header with the history, the segment table,
+    // a hash per 16 MiB chunk and the identity of the writer (format version, build, model and layout fingerprints, and a caller tag). spill_configure() allocates the pinned staging
+    // buffers (2 x kSpillSlots x 16 MiB) and needs the park pool. spill_write() writes the parked image `img` from its pool pages, or with img == nullptr the live sequence, streamed from
+    // VRAM through the staging buffers (the engine keeps running it). Checkpoints: the highest `max_ckpts` at positions <= ckpt_max_pos. Nothing is skipped silently: any failure
+    // (the file system, a full disk, a short transfer) returns false with the reason and removes the partial file.
+    // Restoring is split so that the reads can start before the live session is parked: spill_restore_begin() reads and checks the header (a file of another build, model, layout or
+    // tag fails here) and starts the reader threads, into new pool pages when `into_pool` and the pool has room (the image then stays in the pool, linked for an incremental park,
+    // as unpark(.., link = true) does) or else into the staging slots. spill_restore_finish() does reset(), the KV growth and the device copies of each chunk as soon as it is read
+    // and its hash matches. A failure leaves the engine reset (as a failed unpark does). Destroying a SpillRestore that was not finished stops its readers.
+    struct SpillIo {
+        std::size_t bytes = 0;          // file bytes moved (header, image stream with its dead bytes, checkpoints)
+        std::size_t image_bytes = 0;    // of which the live bytes of the image (what an unpark copies)
+        double ms = 0;                  // host wall time of the call (restore: begin + finish)
+        double io_ms = 0;               // from the first disk request to the last completion
+        double kv_ms = 0;               // restore: reset + KV growth
+        double wait_ms = 0;             // restore: time the finish waited for reads
+        double begin_ms = 0;            // restore: from begin to the start of finish (reads ran meanwhile)
+        int n_past = 0, n_ckpt = 0;
+        bool from_device = false;       // write: the live sequence was streamed from VRAM
+        bool into_pool = false;         // restore: the image was read into the pool
+    };
+    struct SpillRestore;                // defined in engine.cpp
+    using SpillRestorePtr = std::unique_ptr<SpillRestore, void (*)(SpillRestore*)>;
+    static constexpr int kSpillSlots = 4;
+    bool spill_configure(int threads, std::string& error);
+    bool spill_write(const ParkedState* img, const std::string& path, std::uint64_t tag, int max_ckpts, int ckpt_max_pos, SpillIo& io, std::string& error);
+    SpillRestorePtr spill_restore_begin(const std::string& path, std::uint64_t tag, bool into_pool, std::string& error);
+    // image: the pool image when it was read into the pool (linked to the live sequence), else nullptr
+    bool spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo& io, std::string& error);
+    // test hook: the next spill_write fails at its first write (1, as a full disk), the next restore fails at its first read (2, as an I/O error) or sees chunk 0 corrupted (3)
+    void debug_spill_fault(int kind);
     // Debug: called after every layer of every prefill chunk with the residual H [T][8192] (host copy; slow). Needs prefill_chunk > 0.
     void set_prefill_tap(std::function<void(int il, int T, int pos0, const float* H)> f);
     bool prefill_available() const;

@@ -134,16 +134,12 @@ bool make_directories(const std::string& path) {
     if (path.empty()) return false;
     struct stat st;
     if (stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
-    std::string cur;
-    for (size_t i = 0; i < path.size(); ++i) {
-        cur.push_back(path[i]);
-        if (path[i] == '/' && i + 1 < path.size()) {
-            cur.pop_back();
-            // A leading "/" leaves cur empty; mkdir("") would fail with
-            // ENOENT and abort the whole walk (root needs no creation).
-            if (cur.empty()) continue;
-            if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
-        }
+    for (size_t i = 1; i < path.size(); ++i) {
+        // Create every ancestor prefix path[0, i) that ends before a '/'.
+        // i starts at 1 so a leading "/" (the root) is never passed to mkdir.
+        if (path[i] != '/') continue;
+        const std::string cur = path.substr(0, i);
+        if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
     }
     return mkdir(path.c_str(), 0755) == 0 || errno == EEXIST;
 }

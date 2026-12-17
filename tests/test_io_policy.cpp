@@ -1,7 +1,9 @@
 // Unit tests for the I/O test policy (task 0.2c bug 3 and item 10):
 // filesystem refusal, mountinfo parsing on the real capture, backing-device
 // resolution, and the NVMe plausibility check.
+#include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <string>
 
 #include "core/gpu_info.h"
@@ -165,4 +167,21 @@ MAAVO_TEST(io_plausibility_latency_floor) {
     NvmePlausibility both = assess_nvme_plausibility(true, 30e9, true, 5.0, 16.0, 4);
     CHECK_EQ(both.reasons.size(), (std::size_t)2);
     CHECK(both.summary().find("suspect:") == 0);
+}
+
+// make_directories must create every missing ancestor (M10.6a found the Linux
+// walk dropped the separators, so "/a/b/c" became "/a", "/ab", ...).
+MAAVO_TEST(platform_make_directories_nested) {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::path(platform::temp_dir()) /
+        ("maavo_mkdirs_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path deep = root / "a" / "bb" / "ccc";
+    CHECK(platform::make_directories(deep.string()));
+    CHECK(fs::is_directory(deep));
+    CHECK(platform::make_directories(deep.string()));          // existing: still true
+    CHECK(platform::make_directories((root / "a" / "x/").string())); // trailing slash
+    CHECK(fs::is_directory(root / "a" / "x"));
+    fs::remove_all(root, ec);
 }

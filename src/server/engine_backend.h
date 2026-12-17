@@ -44,6 +44,15 @@ struct EngineBackendOptions {
     bool park_incremental = true; // keep a parked session's image after its unpark and top it up at the next park (M10.2b); false: every park is a full copy (M10.2)
     bool evict_lru = false;       // eviction policy: false = predicted next use (session inter-arrival history), true = least recently used (the M10.2 policy)
     int park_ckpts = 3;           // prefix checkpoints a parked session keeps (the highest positions; pageable host RAM, about 63 MiB each)
+    // M10.6a NVMe tier: a session evicted from the park pool (or the live session the policy drops) is written to a spill file instead of being lost, and read back when a request
+    // routes to it. spill_gib = 0: off. spill_dir "": <user cache dir>/maavo/park. Each server run uses its own subdirectory run-<pid>-<nonce> (removed at exit; those of dead
+    // processes are removed at start). spill_required: a spill tier that cannot be set up refuses the backend (true when the options were given explicitly); otherwise it is
+    // reported as "unavailable: <reason>" in describe() and sessions run without it.
+    std::size_t spill_gib = 0;
+    std::string spill_dir;
+    bool spill_required = false;
+    int spill_ckpts = 1;          // checkpoints written with a session: the highest at or below its anchor (the end of its last prompt, which the next turn restores from)
+    int spill_threads = 4;        // reader / writer threads (requests in flight)
 };
 
 class EngineBackend final : public GenerateBackend {
@@ -60,6 +69,12 @@ public:
     GenResult generate(const std::vector<std::int32_t>& prompt, const GenOptions& opt, const TokenCallback& on_token, const CancelFn& cancel) override;
     bool supports_sampling() const override { return e_.exec_mode() == engine::ExecMode::Window; }
     std::string describe() const override;
+    ~EngineBackend() override;
+    // M10.6a: the spill tier as set up (empty when off) and its note (file system, NOCOW, or the reason it is unavailable)
+    const std::string& spill_dir() const { return spill_run_dir_; }
+    const std::string& spill_note() const { return spill_note_; }
+    // test hook: the next spill write / restore fails (Engine::debug_spill_fault)
+    void debug_spill_fault(int kind) { e_.debug_spill_fault(kind); }
 
 private:
     EngineBackend(engine::Engine& e, const tok::Tokenizer& t, const EngineBackendOptions& o) : e_(e), tk_(t), opt_(o) {}
@@ -79,6 +94,8 @@ private:
         std::uint64_t last_used = 0;
         double last_t = -1, gap = 0; int gaps = 0;   // arrival time (ms) of its last request and the moving average of its inter-arrival gaps (eviction prediction)
         int requests = 0;
+        struct Spilled { std::string path; std::vector<std::int32_t> history; std::uint64_t tag = 0; std::size_t bytes = 0; };
+        std::shared_ptr<Spilled> spill;   // M10.6a: set while the session lives in a spill file (park is null then)
     };
     bool sessions_on() const { return opt_.max_sessions > 1 && park_ok_; }
     // picks or creates the session of `prompt` and makes it live in the engine; appends the log fields to r. Throws on engine failures.
@@ -88,7 +105,17 @@ private:
     bool evict_lru(GenResult& r, const char* why, const std::string& protect);   // false: nothing parked to evict (the policy is opt_.evict_lru)
     // the session whose next request is expected furthest away (or, with opt_.evict_lru, the least recently used); "" when none qualifies. The live session is a candidate only with include_active.
     void evict_session(GenResult& r, const char* why, const std::string& id);
-    std::string pick_victim(const std::string& protect, bool include_active) const;
+    // kind: 0 any session, 1 only sessions holding pool pages (a pool eviction), 2 only spilled sessions (the spill budget)
+    std::string pick_victim(const std::string& protect, bool include_active, int kind = 1) const;
+    // M10.6a: writes session s (its parked image img, or the live sequence when img is null) to a spill file; false (logged, counted) when it cannot
+    bool spill_session(GenResult& r, Session& s, const engine::Engine::ParkedState* img);
+    void spill_drop_file(Session& s);
+    bool spill_setup(std::string& why);
+    bool spill_on_ = false;
+    std::string spill_run_dir_, spill_note_;
+    std::uint64_t spill_nonce_ = 0, spill_seq_ = 0;
+    std::size_t spill_used_ = 0;
+    long spill_n_ = 0, spill_fail_n_ = 0, restore_n_ = 0, restore_fail_n_ = 0, spill_evict_n_ = 0;
     double global_gap_ = 0; int global_gaps_ = 0;
     std::map<std::string, Session> sessions_;
     std::string active_;              // id of the live session, "": none

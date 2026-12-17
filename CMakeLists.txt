@@ -29,10 +29,12 @@ target_compile_features(maavo_core PUBLIC cxx_std_20)
 # Shared code never contains #ifdef _WIN32 / __linux__ (plan D11).
 if(WIN32)
     set(MAAVO_PLATFORM_SRC src/platform/windows/windows_platform.cpp
-                           src/platform/windows/windows_platform_ext.cpp)
+                           src/platform/windows/windows_platform_ext.cpp
+                           src/platform/windows/windows_platform_spill.cpp)
 else()
     set(MAAVO_PLATFORM_SRC src/platform/linux/linux_platform.cpp
-                           src/platform/linux/linux_platform_ext.cpp)
+                           src/platform/linux/linux_platform_ext.cpp
+                           src/platform/linux/linux_platform_spill.cpp)
 endif()
 
 add_library(maavo_platform STATIC ${MAAVO_PLATFORM_SRC})
@@ -104,6 +106,8 @@ add_library(maavo_tokenizer STATIC
 )
 target_include_directories(maavo_tokenizer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(maavo_tokenizer PUBLIC maavo_formats)
+add_executable(maavo-spillbench src/tools/spillbench/main.cpp)   # M10.6a: sequential direct-I/O rates of the park spill directory
+target_link_libraries(maavo-spillbench PRIVATE maavo_platform)
 add_executable(maavo-tokenize src/tools/tokenize/main.cpp)
 target_link_libraries(maavo-tokenize PRIVATE maavo_tokenizer)
 if(NOT MSVC)
@@ -276,7 +280,7 @@ endforeach()
 if(MAAVO_GPU)
     # The quick tier: the subtests of the list, in this order (grouped by engine configuration so that the pooled engine is opened as few times as possible; tests/gpu_pool.h).
     # Filter items are name substrings, comma separated.
-    set(MAAVO_GPU_QUICK_FILTER "gemv_quantize_x,gemv_synthetic_q4_k,gemv_synthetic_iq2_xxs,gemv_real_ud_iq4_xs,moe_real_experts_iq2_xxs,ops_rmsnorm,ops_gdn_step,ops_gemv_f32_bf16,prefill_sgemm_f32,prefill_gdn_scan,prefill_hc_ops,smpgpu_sample_matches_cpu_reference,smpgpu_verify_matches_cpu_reference,persistent_matches_ops_iq2xxs,window_matches_sequential,window_rollback,window_state_roundtrip,quick_spec_exact,quick_spec_end_state,specsmp_window_rows_follow_the_model,backend_draft_controller_settles,backend_session_park_exact,forward_vs_ref_iq4xs,cache_spec_exact")
+    set(MAAVO_GPU_QUICK_FILTER "gemv_quantize_x,gemv_synthetic_q4_k,gemv_synthetic_iq2_xxs,gemv_real_ud_iq4_xs,moe_real_experts_iq2_xxs,ops_rmsnorm,ops_gdn_step,ops_gemv_f32_bf16,prefill_sgemm_f32,prefill_gdn_scan,prefill_hc_ops,smpgpu_sample_matches_cpu_reference,smpgpu_verify_matches_cpu_reference,persistent_matches_ops_iq2xxs,window_matches_sequential,window_rollback,window_state_roundtrip,quick_spec_exact,quick_spec_end_state,specsmp_window_rows_follow_the_model,backend_draft_controller_settles,backend_session_park_exact,backend_session_spill_exact,forward_vs_ref_iq4xs,cache_spec_exact")
     add_test(NAME gpu_quick COMMAND maavo_gpu_tests "${MAAVO_GPU_QUICK_FILTER}"
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(gpu_quick PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE LABELS "quick")
