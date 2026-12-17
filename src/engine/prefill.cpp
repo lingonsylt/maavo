@@ -117,6 +117,8 @@ struct Prefiller::Impl {
     bool hcx = true;                          // pf_gemm_<type>n_skx: hc down split-K GEMM with the column tiles fastest in the grid, bit-identical (MAAVO_PF_HCX=0: n_sk)
     bool scan3 = true;                        // pf_gdn_scan3_k4: GDN scan with the keys of a state row split over 4 lanes, other summation order (MAAVO_PF_SCAN3=0: pf_gdn_scan2)
     bool attns = true;                        // pf_qsa_attn_q2s: wave-split pair attention, no workgroup barrier in the main loop (MAAVO_PF_ATTNS=0: pf_qsa_attn_q2)
+    bool gdnc = false;                        // M6.6b: chunked GDN scan pf_gdn_c1 + pf_gdn_c2 (WMMA, 64-position sub-chunks aligned to absolute positions), opt-in with MAAVO_PF_GDNC=1:
+                                              // bit-identical only across cuts at multiples of 64, so prefix resumes and prefill() splits elsewhere round differently (M6.6b report)
     std::string env_note;
     float* rs = nullptr;                      // RMS scale of every (token, stream) row of H [T][4]
     int attn_qt = 2;                          // M6.3: tokens per attention block (union of selections): 4, 2, or 1 = per-token pf_qsa_attn_w (MAAVO_PF_ATTN=q4|q2|w|fma)
@@ -149,6 +151,8 @@ struct Prefiller::Impl {
     std::uint16_t* Ebf;
     float *qkvz, *ba, *u, *beta, *gdec, *os;
     std::uint16_t* og16;
+    std::uint16_t *gc_kh = nullptr, *gc_kt = nullptr, *gc_qh = nullptr, *gc_t = nullptr, *gc_p = nullptr;   // M6.6b chunked GDN scratch (pf_gdn_c1 -> pf_gdn_c2)
+    float* gc_g = nullptr;
     float *Qf, *Kp, *Vp, *Ik, *Iq, *Qn, *IQn, *scores;
     std::uint16_t* O16;
     int *sel, *nsel;
@@ -315,9 +319,10 @@ struct Prefiller::Impl {
                 if (!touch_f) throw std::runtime_error(std::string("prefill: cannot open MAAVO_PF_TOUCHSTAT file ") + e);
             }
         }
-        char note[400];
-        std::snprintf(note, sizeof note, "prefill M6.4 modes: scan2 %d upmix %d sgemmv %d defer %d nskip %d; M6.5 modes: attns %d hcx %d scan3 %d; M6.6a rstage %d (chunks %d..%d tokens) stage_sdma %d", int(scan2), int(upmix), int(sgemmv), int(defer),
-                      int(nskip), int(attns), int(hcx), int(scan3), rstage, rstage_min, rstage_max, int(stage_sdma));
+        gdnc = flag("MAAVO_PF_GDNC", false);
+        char note[440];
+        std::snprintf(note, sizeof note, "prefill M6.4 modes: scan2 %d upmix %d sgemmv %d defer %d nskip %d; M6.5 modes: attns %d hcx %d scan3 %d; M6.6a rstage %d (chunks %d..%d tokens) stage_sdma %d; M6.6b gdnc %d", int(scan2), int(upmix), int(sgemmv), int(defer),
+                      int(nskip), int(attns), int(hcx), int(scan3), rstage, rstage_min, rstage_max, int(stage_sdma), int(gdnc));
         if (env_note != note) { std::fprintf(stderr, "%s\n", note); env_note = note; }
     }
 
@@ -365,6 +370,13 @@ struct Prefiller::Impl {
             gdec = m.take<float>(T * NV);
             os = m.take<float>(T * 4096);
             og16 = m.take<std::uint16_t>(T * 4096);
+            const std::size_t nch = (T + 63 + 63) / 64;   // sub-chunks of 64 positions at any alignment of pos0
+            gc_kh = m.take<std::uint16_t>(nch * 16 * 64 * 128);
+            gc_kt = m.take<std::uint16_t>(nch * 16 * 64 * 128);
+            gc_qh = m.take<std::uint16_t>(nch * 16 * 64 * 128);
+            gc_t = m.take<std::uint16_t>(nch * NV * 10 * 256);
+            gc_p = m.take<std::uint16_t>(nch * NV * 10 * 256);
+            gc_g = m.take<float>(nch * NV * 192);
             fin();
         }
         {   // QSA
@@ -526,7 +538,12 @@ struct Prefiller::Impl {
            beta, gdec, T);
         lo("pf_gdn_norm", dim3(T * 32), 128, u, eps);
         tick("gdn conv+norm");
-        if (scan3)
+        if (gdnc) {   // M6.6b: sub-chunk c covers the positions pos0 - a0 + 64 c .. + 63 (a0 = pos0 mod 64: padding rows in front of the first)
+            const int a0 = pos0 & 63, nch = (a0 + T + 63) >> 6;
+            lo("pf_gdn_c1", dim3(16, nch), 256, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), T, a0, gc_kh, gc_kt, gc_qh, gc_t, gc_p, gc_g);
+            lo("pf_gdn_c2", dim3(NV * 4), 128, static_cast<const float*>(u), static_cast<const std::uint16_t*>(gc_kh), static_cast<const std::uint16_t*>(gc_kt), static_cast<const std::uint16_t*>(gc_qh),
+               static_cast<const std::uint16_t*>(gc_t), static_cast<const std::uint16_t*>(gc_p), static_cast<const float*>(gc_g), static_cast<const float*>(S_in), S_out, os, T, a0, nch);
+        } else if (scan3)
             lo("pf_gdn_scan3_k4", dim3(64), 256, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), static_cast<const float*>(S_in), S_out, os, T);
         else
             lo(scan2 ? "pf_gdn_scan2" : "pf_gdn_scan", dim3(64), 128, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), static_cast<const float*>(S_in), S_out, os, T);

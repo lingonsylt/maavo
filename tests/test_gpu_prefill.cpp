@@ -608,6 +608,127 @@ MAAVO_TEST(prefill_gdn_scan) {
     CHECK(es < 1e-5);
 }
 
+// M6.6b: chunked GDN (pf_gdn_c1 + pf_gdn_c2) against the F64 recurrence (all columns of 4 heads, state and output), against pf_gdn_scan3_k4 (all heads),
+// determinism, in-place state, and the alignment rule: a run cut at a multiple of 64 positions gives the same bits as one uninterrupted run.
+namespace {
+struct GdnChunked {
+    PfLauncher& O;
+    DeviceBuffer kh, kt, qh, tm, pm, gs;
+    explicit GdnChunked(PfLauncher& o, int Tmax) : O(o) {
+        const std::size_t nch = (Tmax + 126) / 64;
+        kh = DeviceBuffer(nch * 16 * 64 * 128 * 2);
+        kt = DeviceBuffer(nch * 16 * 64 * 128 * 2);
+        qh = DeviceBuffer(nch * 16 * 64 * 128 * 2);
+        tm = DeviceBuffer(nch * 32 * 10 * 256 * 2);
+        pm = DeviceBuffer(nch * 32 * 10 * 256 * 2);
+        gs = DeviceBuffer(nch * 32 * 192 * 4);
+    }
+    // u, beta, gdec point at the first token of the call; pos0 = absolute position of that token
+    void run(const float* u, const float* beta, const float* gdec, const float* Sin, float* Sout, float* o, int T, int pos0) {
+        const int a0 = pos0 & 63, nch = (a0 + T + 63) >> 6;
+        O.launch("pf_gdn_c1", dim3(16, nch), 256, nullptr, u, beta, gdec, T, a0, kh.as<std::uint16_t>(), kt.as<std::uint16_t>(), qh.as<std::uint16_t>(), tm.as<std::uint16_t>(), pm.as<std::uint16_t>(), gs.as<float>());
+        O.launch("pf_gdn_c2", dim3(128), 128, nullptr, u, static_cast<const std::uint16_t*>(kh.as<std::uint16_t>()), static_cast<const std::uint16_t*>(kt.as<std::uint16_t>()), static_cast<const std::uint16_t*>(qh.as<std::uint16_t>()),
+                 static_cast<const std::uint16_t*>(tm.as<std::uint16_t>()), static_cast<const std::uint16_t*>(pm.as<std::uint16_t>()), static_cast<const float*>(gs.as<float>()), Sin, Sout, o, T, a0, nch);
+    }
+};
+}
+
+MAAVO_TEST(prefill_gdn_chunked) {
+    PfLauncher O("prefill_ops");
+    const int D = 128, TM = 300;
+    for (int strong = 0; strong < 2; ++strong) {   // decay exponents in [-0.5, 0] and in [-5, 0] (most of a sub-chunk's gammas underflow in the second)
+        std::mt19937 g(7 + strong);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::uniform_real_distribution<float> ud(0.f, 1.f);
+        std::vector<float> u(std::size_t(TM) * 8192), beta(TM * 32), gdec(TM * 32), S(std::size_t(32) * D * D);
+        for (auto& v : u) v = nd(g) * 0.3f;
+        for (int t = 0; t < TM; ++t)
+            for (int h = 0; h < 32; ++h) {
+                float* x = &u[std::size_t(t) * 8192 + (h < 16 ? h * D : 2048 + (h - 16) * D)];
+                double s = 0;
+                for (int i = 0; i < D; ++i) s += x[i] * x[i];
+                for (int i = 0; i < D; ++i) x[i] = float(x[i] / std::sqrt(s));
+            }
+        for (auto& v : beta) v = ud(g);
+        for (auto& v : gdec) v = -ud(g) * (strong ? 5.f : 0.5f);
+        for (auto& v : S) v = nd(g) * 0.05f;
+        auto dU = up(u), dB = up(beta), dG = up(gdec), dS = up(S);
+        DeviceBuffer dSo(S.size() * 4), dO(std::size_t(TM) * 4096 * 4), dSo2(S.size() * 4), dO2(std::size_t(TM) * 4096 * 4);
+        GdnChunked C(O, TM);
+        double worst_ref_o = 0, worst_ref_s = 0, worst_k4 = 0;
+        for (auto [T, pos0] : std::vector<std::pair<int, int>>{{1, 0}, {1, 77}, {37, 0}, {64, 64}, {100, 13}, {200, 63}, {300, 5}}) {
+            C.run(dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo.as<float>(), dO.as<float>(), T, pos0);
+            O.launch("pf_gdn_scan3_k4", dim3(64), 256, nullptr, dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo2.as<float>(), dO2.as<float>(), T);
+            sync();
+            auto So = down<float>(dSo, S.size()), Oo = down<float>(dO, std::size_t(T) * 4096);
+            auto Sk = down<float>(dSo2, S.size()), Ok = down<float>(dO2, std::size_t(T) * 4096);
+            worst_k4 = std::max({worst_k4, rms_rel_f(So.data(), Sk.data(), S.size()), rms_rel_f(Oo.data(), Ok.data(), Oo.size())});
+            std::vector<double> refS, refO;
+            std::vector<float> gotS, gotO;
+            for (int j : {0, 5, 16, 31}) {
+                const int kh = j & 15;
+                for (int c = 0; c < D; ++c) {
+                    std::vector<double> r(D);
+                    for (int i = 0; i < D; ++i) r[i] = S[(std::size_t(j) * D + c) * D + i];
+                    for (int t = 0; t < T; ++t) {
+                        const float* q = &u[std::size_t(t) * 8192 + kh * D];
+                        const float* k = &u[std::size_t(t) * 8192 + 2048 + kh * D];
+                        const double vc = u[std::size_t(t) * 8192 + 4096 + j * D + c], dec = std::exp(double(gdec[t * 32 + j]));
+                        double dot = 0;
+                        for (int i = 0; i < D; ++i) { r[i] *= dec; dot += r[i] * k[i]; }
+                        const double delta = (vc - dot) * beta[t * 32 + j];
+                        double ov = 0;
+                        for (int i = 0; i < D; ++i) { r[i] += k[i] * delta; ov += r[i] * q[i]; }
+                        refO.push_back(ov / std::sqrt(double(D)));
+                        gotO.push_back(Oo[std::size_t(t) * 4096 + j * D + c]);
+                    }
+                    for (int i = 0; i < D; ++i) { refS.push_back(r[i]); gotS.push_back(So[(std::size_t(j) * D + c) * D + i]); }
+                }
+            }
+            const double eo = rms_rel(gotO.data(), refO.data(), refO.size()), es = rms_rel(gotS.data(), refS.data(), refS.size());
+            std::printf("  %s decay, T %d at pos0 %d: output rms relative %.3e, state %.3e (F64 reference)\n", strong ? "strong" : "weak", T, pos0, eo, es);
+            worst_ref_o = std::max(worst_ref_o, eo);
+            worst_ref_s = std::max(worst_ref_s, es);
+        }
+        std::printf("  %s decay: worst against F64 output %.3e, state %.3e; worst against pf_gdn_scan3_k4 %.3e\n", strong ? "strong" : "weak", worst_ref_o, worst_ref_s, worst_k4);
+        CHECK(worst_ref_o < 2e-3);
+        CHECK(worst_ref_s < 2e-3);
+        // determinism, in place, aligned and unaligned cuts (T = 300 from pos0 = 0)
+        const int T = 300;
+        C.run(dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo.as<float>(), dO.as<float>(), T, 0);
+        sync();
+        const auto S1 = down<float>(dSo, S.size()), O1 = down<float>(dO, std::size_t(T) * 4096);
+        C.run(dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo.as<float>(), dO.as<float>(), T, 0);
+        sync();
+        const bool det = down<float>(dSo, S.size()) == S1 && down<float>(dO, std::size_t(T) * 4096) == O1;
+        DeviceBuffer dSi(S.size() * 4);
+        dSi.upload(S.data(), S.size() * 4);
+        C.run(dU.as<float>(), dB.as<float>(), dG.as<float>(), dSi.as<float>(), dSi.as<float>(), dO.as<float>(), T, 0);
+        sync();
+        const bool inpl = down<float>(dSi, S.size()) == S1 && down<float>(dO, std::size_t(T) * 4096) == O1;
+        auto cut = [&](int c1) {   // [0, c1) then [c1, T): state, outputs
+            DeviceBuffer dm(S.size() * 4);
+            C.run(dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dm.as<float>(), dO.as<float>(), c1, 0);
+            C.run(dU.as<float>() + std::size_t(c1) * 8192, dB.as<float>() + c1 * 32, dG.as<float>() + c1 * 32, dm.as<float>(), dSo.as<float>(), dO.as<float>() + std::size_t(c1) * 4096, T - c1, c1);
+            sync();
+            const auto s2 = down<float>(dSo, S.size()), o2 = down<float>(dO, std::size_t(T) * 4096);
+            std::size_t ds = 0, dout = 0;
+            for (std::size_t i = 0; i < s2.size(); ++i) ds += std::memcmp(&s2[i], &S1[i], 4) != 0;
+            for (std::size_t i = 0; i < o2.size(); ++i) dout += std::memcmp(&o2[i], &O1[i], 4) != 0;
+            std::printf("  cut at %d: %zu state and %zu output values differ from one run (bitwise; rms relative %.3e / %.3e)\n", c1, ds, dout, rms_rel_f(s2.data(), S1.data(), s2.size()),
+                        rms_rel_f(o2.data(), O1.data(), o2.size()));
+            return ds + dout;
+        };
+        const std::size_t d128 = cut(128), d192 = cut(192);
+        cut(138);
+        std::printf("  deterministic %d, in place %d\n", int(det), int(inpl));
+        CHECK(det);
+        CHECK(inpl);
+        CHECK(d128 == 0);
+        CHECK(d192 == 0);
+    }
+}
+
 // M6.3 micro benchmark (MAAVO_PF_PERF=1): GDN scan of one 2048-token chunk.
 MAAVO_TEST(prefill_perf_scan) {
     if (!std::getenv("MAAVO_PF_PERF")) { std::printf("  skipped (MAAVO_PF_PERF not set)\n"); return; }
@@ -640,6 +761,35 @@ MAAVO_TEST(prefill_perf_scan) {
             best = std::min(best, ms);
         }
         std::printf("  scan variant %d (%s): best of 20 = %.3f ms per %d-token chunk\n", variant, names[variant], best, T);
+    }
+    {   // M6.6b: chunked scan, the two kernels separately and together (pos0 = 0 and pos0 = 13)
+        GdnChunked Cg(O, T);
+        for (int pos0 : {0, 13}) {
+            const int a0 = pos0 & 63, nch = (a0 + T + 63) >> 6;
+            float b1 = 1e9f, b2 = 1e9f, b12 = 1e9f;
+            hipEvent_t e2;
+            MAAVO_HIP(hipEventCreate(&e2));
+            for (int rep = 0; rep < 20; ++rep) {
+                MAAVO_HIP(hipEventRecord(e0, nullptr));
+                O.launch("pf_gdn_c1", dim3(16, nch), 256, nullptr, dU.as<float>(), dB.as<float>(), dG.as<float>(), T, a0, Cg.kh.as<std::uint16_t>(), Cg.kt.as<std::uint16_t>(), Cg.qh.as<std::uint16_t>(), Cg.tm.as<std::uint16_t>(),
+                         Cg.pm.as<std::uint16_t>(), Cg.gs.as<float>());
+                MAAVO_HIP(hipEventRecord(e1, nullptr));
+                O.launch("pf_gdn_c2", dim3(128), 128, nullptr, dU.as<float>(), static_cast<const std::uint16_t*>(Cg.kh.as<std::uint16_t>()), static_cast<const std::uint16_t*>(Cg.kt.as<std::uint16_t>()), static_cast<const std::uint16_t*>(Cg.qh.as<std::uint16_t>()),
+                         static_cast<const std::uint16_t*>(Cg.tm.as<std::uint16_t>()), static_cast<const std::uint16_t*>(Cg.pm.as<std::uint16_t>()), static_cast<const float*>(Cg.gs.as<float>()),
+                         static_cast<const float*>(dS.as<float>()), dSo.as<float>(), dO.as<float>(), T, a0, nch);
+                MAAVO_HIP(hipEventRecord(e2, nullptr));
+                MAAVO_HIP(hipEventSynchronize(e2));
+                float m1 = 0, m2 = 0, m12 = 0;
+                MAAVO_HIP(hipEventElapsedTime(&m1, e0, e1));
+                MAAVO_HIP(hipEventElapsedTime(&m2, e1, e2));
+                MAAVO_HIP(hipEventElapsedTime(&m12, e0, e2));
+                b1 = std::min(b1, m1);
+                b2 = std::min(b2, m2);
+                b12 = std::min(b12, m12);
+            }
+            MAAVO_HIP(hipEventDestroy(e2));
+            std::printf("  chunked (pf_gdn_c1 + pf_gdn_c2), pos0 %d: best of 20: c1 %.3f ms, c2 %.3f ms, both %.3f ms per %d-token chunk\n", pos0, b1, b2, b12, T);
+        }
     }
 }
 
