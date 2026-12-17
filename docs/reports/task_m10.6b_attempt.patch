@@ -1,0 +1,1446 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ab37835..c5c30f7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -284,7 +284,7 @@ endforeach()
+ if(MAAVO_GPU)
+     # The quick tier: the subtests of the list, in this order (grouped by engine configuration so that the pooled engine is opened as few times as possible; tests/gpu_pool.h).
+     # Filter items are name substrings, comma separated.
+-    set(MAAVO_GPU_QUICK_FILTER "gemv_quantize_x,gemv_synthetic_q4_k,gemv_synthetic_iq2_xxs,gemv_real_ud_iq4_xs,moe_real_experts_iq2_xxs,ops_rmsnorm,ops_gdn_step,ops_gemv_f32_bf16,prefill_sgemm_f32,prefill_gdn_scan,prefill_hc_ops,smpgpu_sample_matches_cpu_reference,smpgpu_verify_matches_cpu_reference,persistent_matches_ops_iq2xxs,window_matches_sequential,window_rollback,window_state_roundtrip,quick_spec_exact,quick_spec_end_state,specsmp_window_rows_follow_the_model,backend_draft_controller_settles,backend_session_park_exact,backend_session_spill_exact,forward_vs_ref_iq4xs,cache_spec_exact,window_ms_exact_quick")
++    set(MAAVO_GPU_QUICK_FILTER "gemv_quantize_x,gemv_synthetic_q4_k,gemv_synthetic_iq2_xxs,gemv_real_ud_iq4_xs,moe_real_experts_iq2_xxs,ops_rmsnorm,ops_gdn_step,ops_gemv_f32_bf16,prefill_sgemm_f32,prefill_gdn_scan,prefill_hc_ops,smpgpu_sample_matches_cpu_reference,smpgpu_verify_matches_cpu_reference,persistent_matches_ops_iq2xxs,window_matches_sequential,window_rollback,window_state_roundtrip,quick_spec_exact,quick_spec_end_state,specsmp_window_rows_follow_the_model,backend_draft_controller_settles,backend_session_park_exact,backend_session_spill_exact,backend_session_clean_exact,forward_vs_ref_iq4xs,cache_spec_exact,window_ms_exact_quick")
+     add_test(NAME gpu_quick COMMAND maavo_gpu_tests "${MAAVO_GPU_QUICK_FILTER}"
+              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+     set_tests_properties(gpu_quick PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE LABELS "quick")
+diff --git a/scripts/bench/m10_6b_cleanbench.sh b/scripts/bench/m10_6b_cleanbench.sh
+new file mode 100755
+index 0000000..310bb5b
+--- /dev/null
++++ b/scripts/bench/m10_6b_cleanbench.sh
+@@ -0,0 +1,18 @@
++#!/usr/bin/env bash
++# M10.6b: plain decode tok/s with and without a background write-back clean (maavo-long --mode cleanbench: paired, ABBA rounds, one engine process).
++#   scripts/gpu_run.sh scripts/bench/m10_6b_cleanbench.sh [OUTDIR] [BUILD]
++# Env: L (58000: a 58K image, the largest in the M10.6a replay), N (256 decode tokens per block), RUNS (4 rounds = 8 pairs), THREADS (2, the server default).
++set -uo pipefail
++cd "$(dirname "$0")/../.."
++OUT=${1:-bench/results/m10.6b/cleanbench}
++B=${2:-build_release}
++mkdir -p "$OUT/spill"
++MODEL=$(ls "$HOME"/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf | head -1)
++LOG="$OUT/cleanbench_L${L:-58000}.log"
++st() { echo "[$(date +%T)] $1: load $(cut -d' ' -f1-3 /proc/loadavg), MemAvailable $(awk '/MemAvailable/{print $2}' /proc/meminfo) kB" | tee -a "$LOG"; }
++st start
++cmd=("$B/maavo-long" --model "$MODEL" --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin --mtp-file "$HOME/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf"
++     --mtp-list config/draft_vocab_corpus.i32 --ctx 131344 --kv-int8 1 --prefix-mib 1536 --mode cleanbench --lens "${L:-58000}" --n "${N:-256}" --runs "${RUNS:-4}" --fixk "${THREADS:-2}" --out "$PWD/$OUT/spill")
++echo "cmd: ${cmd[*]}" | tee -a "$LOG"
++"${cmd[@]}" 2>&1 | tee -a "$LOG"
++st end
+diff --git a/scripts/bench/m10_6b_replay_ab.sh b/scripts/bench/m10_6b_replay_ab.sh
+new file mode 100755
+index 0000000..183a9f4
+--- /dev/null
++++ b/scripts/bench/m10_6b_replay_ab.sh
+@@ -0,0 +1,16 @@
++#!/usr/bin/env bash
++# M10.6b: write-back cleaning against HEAD in the M10.6a 3-agent replay (--sessions 4 --park-mib 1024), paired in ONE lock hold, order HEAD, new, new, HEAD.
++# Greedy (--temperature 0), so both builds see the same prompts and must give the same replies (checked by m10_6b_summary.py).
++#   scripts/gpu_run.sh scripts/bench/m10_6b_replay_ab.sh [OUT] [NEW_BUILD] [HEAD_BUILD]
++# Env: TURNS (11, as the M10.6a deep11 run), EXTRA (more server args for the new build, e.g. --no-clean-prefer).
++set -uo pipefail
++cd "$(dirname "$0")/../.."
++OUT=${1:-bench/results/m10.6b/replay}
++NEW=${2:-build_release}
++HEADB=${3:-bench/results/m10.6b/head_build}
++SP=$PWD/bench/results/m10.6b/spill
++mkdir -p "$SP" "$OUT"
++ARGS="--sessions 4 --park-mib 1024 --park-spill-dir $SP"
++AGENTS=3 PORT=8100 TURNS=${TURNS:-11} REPLAY_ARGS="--temperature 0" scripts/bench/agent_replay.sh "$OUT" "$NEW" \
++    "head1|cold|$ARGS||$HEADB" "clean1|cold|$ARGS ${EXTRA:-}" "clean2|cold|$ARGS ${EXTRA:-}" "head2|cold|$ARGS||$HEADB"
++python3 -I scripts/bench/m10_6b_summary.py "$OUT" head1 clean1 clean2 head2 | tee "$OUT/summary.txt"
+diff --git a/scripts/bench/m10_6b_summary.py b/scripts/bench/m10_6b_summary.py
+new file mode 100644
+index 0000000..bc211d8
+--- /dev/null
++++ b/scripts/bench/m10_6b_summary.py
+@@ -0,0 +1,64 @@
++#!/usr/bin/env python3
++"""M10.6b: summary of a replay A/B (m10_6b_replay_ab.sh). Per run: switch TTFT mean / median / max, the spill write on the request path (spill_ms: synchronous spill
++writes of the switching request), restores, clean counters; then the paired differences (clean - head) per pair (head1, clean1) and (head2, clean2), and whether the
++replies of every turn are identical across runs (greedy).
++    python3 -I scripts/bench/m10_6b_summary.py OUTDIR head1 clean1 clean2 head2
++"""
++import json, statistics, sys
++
++def load(path):
++    return [json.loads(l) for l in open(path)]
++
++def stats(rows):
++    sw = [r for r in rows if r.get("switch")]
++    t = [r["ttft_s"] for r in sw]
++    tm = [r.get("timing", {}) for r in sw]
++    sp = [x.get("spill_ms", 0.0) for x in tm]
++    return {
++        "n": len(rows), "switches": len(sw),
++        "ttft_mean": statistics.mean(t) if t else None, "ttft_median": statistics.median(t) if t else None, "ttft_max": max(t) if t else None,
++        "spill_ms_mean": statistics.mean(sp) if sp else None, "spill_ms_sum": sum(sp), "spill_req": sum(1 for x in sp if x > 0),
++        "restore_ms_mean": statistics.mean([x["spill_restore_ms"] for x in tm if "spill_restore_ms" in x]) if any("spill_restore_ms" in x for x in tm) else None,
++        "restores": sum(1 for x in tm if x.get("route") == "spill-restore"),
++        "unparks": sum(1 for x in tm if x.get("route") == "unpark"),
++        "clean_wait_ms_mean": statistics.mean([x.get("clean_wait_ms", 0.0) for x in tm]) if tm else None,
++        "clean_wait_ms_max": max([x.get("clean_wait_ms", 0.0) for x in tm]) if tm else None,
++        "park_ms_mean": statistics.mean([x.get("park_ms", 0.0) for x in tm]) if tm else None,
++        "last": {k: rows[-1].get("timing", {}).get(k) for k in ("spill_n", "spill_restore_n", "clean_n", "evict_clean_n", "clean_stale_n", "clean_fail_n", "clean_cancel_n", "clean_skip_n", "clean_drop_n", "spill_evict_n")},
++        "decode_tps": statistics.mean([r["server"]["gen"] / (r["server"]["decode_ms"] / 1000.0) for r in rows if r.get("server", {}).get("decode_ms", 0) > 0]),
++    }
++
++def main():
++    out, labels = sys.argv[1], sys.argv[2:]
++    runs = {l: load(f"{out}/{l}_s1.jsonl") for l in labels}
++    S = {}
++    for l in labels:
++        s = stats(runs[l])
++        S[l] = s
++        print(f"{l}: requests {s['n']}, switches {s['switches']}; switch TTFT mean {s['ttft_mean']:.3f} / median {s['ttft_median']:.3f} / max {s['ttft_max']:.3f} s; "
++              f"spill_ms on the request path: mean {s['spill_ms_mean']:.2f} per switch, {s['spill_req']} requests with a synchronous spill, sum {s['spill_ms_sum']:.1f} ms; "
++              f"restores {s['restores']} (mean {s['restore_ms_mean'] if s['restore_ms_mean'] is None else round(s['restore_ms_mean'], 2)} ms), unparks {s['unparks']}; "
++              f"park_ms mean {s['park_ms_mean']:.2f}; clean_wait_ms mean {s['clean_wait_ms_mean']:.2f} max {s['clean_wait_ms_max']:.2f}; decode {s['decode_tps']:.2f} tok/s (mean per request); "
++              f"counters {s['last']}")
++    # replies per (agent, turn)
++    def key(r): return (r["agent"], r["turn"])
++    base = {key(r): (r.get("content"), json.dumps(r.get("tool_calls"), sort_keys=True), r.get("usage", {}).get("prompt_tokens")) for r in runs[labels[0]]}
++    for l in labels[1:]:
++        other = {key(r): (r.get("content"), json.dumps(r.get("tool_calls"), sort_keys=True), r.get("usage", {}).get("prompt_tokens")) for r in runs[l]}
++        same = sum(1 for k in base if other.get(k) == base[k])
++        print(f"replies identical to {labels[0]}: {l} {same} of {len(base)}")
++    # pairs: (head1, clean1), (head2, clean2) when the labels follow m10_6b_replay_ab.sh
++    if len(labels) == 4:
++        pairs = [(labels[0], labels[1]), (labels[3], labels[2])]
++        for h, c in pairs:
++            hs = [r for r in runs[h] if r.get("switch")]
++            cs = {key(r): r for r in runs[c] if r.get("switch")}
++            d = [cs[key(r)]["ttft_s"] - r["ttft_s"] for r in hs if key(r) in cs]
++            dsp = [cs[key(r)].get("timing", {}).get("spill_ms", 0.0) - r.get("timing", {}).get("spill_ms", 0.0) for r in hs if key(r) in cs]
++            m = statistics.mean(d)
++            sd = statistics.stdev(d) if len(d) > 1 else 0.0
++            hw = 2.0 * sd / len(d) ** 0.5 if d else 0.0   # about 95% (t ~ 2.0-2.1 for 20-30 pairs)
++            print(f"pair {c} - {h}: switch TTFT mean {S[c]['ttft_mean'] - S[h]['ttft_mean']:+.3f} s; per-switch paired diff {m:+.3f} s (n {len(d)}, ~95% CI [{m - hw:+.3f}, {m + hw:+.3f}]); "
++                  f"spill_ms per switch {statistics.mean(dsp):+.2f} ms")
++
++main()
+diff --git a/src/engine/engine.cpp b/src/engine/engine.cpp
+index e2416a8..ea6d794 100644
+--- a/src/engine/engine.cpp
++++ b/src/engine/engine.cpp
+@@ -3799,74 +3799,70 @@ std::uint64_t spill_layout_fp(bool kv_int8, bool mtp_on, std::size_t ring, std::
+ double ms_since(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); }
+ }   // namespace
+ 
+-bool Engine::spill_write(const ParkedState* img, const std::string& path, std::uint64_t tag, int max_ckpts, int ckpt_max_pos, SpillIo& io, std::string& error) {
+-    Impl& I = *impl_;
+-    io = SpillIo{};
+-    const auto t0 = std::chrono::steady_clock::now();
++// M10.6b: everything one spill write needs, captured on the engine's thread. spill_write() fills it from a parked image or the live sequence and runs it at once; a write-back clean
++// (spill_clean_prepare) fills it from a parked image only and runs it later on another thread. A background job touches no engine state, no HIP API, no stream and no staging
++// slot: its stream chunks are the pool pages themselves and its checkpoint chunks go through heap buffers of its own.
++struct Engine::SpillClean {
++    std::string path;
++    std::uint64_t tag = 0;
++    bool background = false;
++    bool from_device = false;
++    int threads = 4;
++    bool inject = false;                              // debug_spill_fault(1): the first write fails (synchronous writes only)
++    SpillStaging* S = nullptr;                        // synchronous writes: staging slots and events
++    hipStream_t stream = nullptr;                     // synchronous writes of the live sequence
++    std::vector<std::uint8_t*> pages;                 // the image's pool pages (stream chunk k = page k); empty: the live sequence (spans)
++    struct Span { std::size_t host; std::uint8_t* dev; std::size_t len; };
++    std::vector<Span> spans;                          // device ranges of the live stream, in stream order
++    std::vector<std::vector<ParkedState::Seg>> segs;
++    std::vector<std::int32_t> hist;
++    struct Ck { int pos; std::uint64_t hash; const std::uint8_t* blob; };
++    std::vector<Ck> ck;                               // ascending
++    std::size_t fixed = 0, tail = 0, dead = 0, image_bytes = 0, nr = 0, ckpt_bytes = 0;
++    int np = 0, mtp_n = 0;
++    std::uint64_t model_fp = 0, layout_fp = 0;
++    std::chrono::steady_clock::time_point t0;
++};
++
++namespace {
++// the header + chunk writer shared by spill_write and spill_clean_run
++bool spill_exec(Engine::SpillClean& J, const std::atomic<bool>* cancel, Engine::SpillIo& io, std::string& error) {
+     platform::SpillFile f;
+     bool created = false;
+     std::uint8_t* hbuf = nullptr;
++    std::uint8_t* own[Engine::kSpillSlots] = {};
++    auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
+     try {
+-        SpillStaging* S = I.spill.get();
+-        if (!S) throw std::runtime_error("unavailable: no spill tier (spill_configure was not called or failed)");
+-        // the source: a parked image (pool pages) or the live sequence (device ranges in the order of a full park)
+-        using Seg = ParkedState::Seg;
+-        std::vector<std::vector<Seg>> segs;
+-        std::vector<std::int32_t> hist;
+-        std::vector<const Impl::Ckpt*> ck_all;
+-        std::vector<std::pair<std::uint8_t*, std::size_t>> fx;
+-        std::size_t fixed = 0, tail = 0, dead = 0, image_bytes = 0;
+-        int np = 0, mtp_n = 0;
+-        const std::size_t nr = I.kv_layer.size() * 6;
+-        if (img) {
+-            if (img->owner != &I) throw std::runtime_error("spill_write: the image was parked by another engine");
+-            if (img->pages.empty() || img->n_past < 1) throw std::runtime_error("spill_write: empty image");
+-            segs = img->segs;
+-            hist = img->history;
+-            np = img->n_past;
+-            mtp_n = img->mtp_n;
+-            fixed = img->fixed;
+-            tail = img->tail;
+-            dead = img->dead;
+-            image_bytes = img->bytes;
+-            for (const auto& c : img->ckpts) ck_all.push_back(&c);
+-        } else {
+-            if (I.n_past < 1 || static_cast<int>(I.history.size()) != I.n_past) throw std::runtime_error("nothing to spill (n_past " + std::to_string(I.n_past) + ")");
+-            MAAVO_HIP(hipStreamSynchronize(I.stream));
+-            const Impl::ParkPlan P = I.park_plan(nullptr);
+-            I.park_fixed(I.n_past, fx);
+-            segs.assign(nr, {});
+-            std::size_t host = P.fixed;
+-            for (std::size_t r = 0; r < nr; ++r)
+-                if (P.now[r]) { segs[r].push_back({0, P.now[r], host}); host += P.now[r]; }
+-            hist = I.history;
+-            np = I.n_past;
+-            mtp_n = I.mtp.on ? I.mtp.n : 0;
+-            fixed = P.fixed;
+-            tail = host;
+-            image_bytes = P.total;
+-            for (const auto& c : I.ckpts) ck_all.push_back(&c);
+-            io.from_device = true;
++        if (J.background && (J.pages.empty() || !J.spans.empty())) throw std::logic_error("spill_exec: a background write needs a parked image");
++        if (!J.background && !J.S) throw std::logic_error("spill_exec: no staging slots");
++        std::uint8_t* slotbuf[Engine::kSpillSlots] = {};
++        for (int i = 0; i < Engine::kSpillSlots; ++i) {
++            if (J.background) {   // checkpoint chunks only: no device copy, so pageable memory does
++                own[i] = static_cast<std::uint8_t*>(platform::aligned_alloc(kSpillChunk));
++                if (!own[i]) throw std::runtime_error("spill clean: cannot allocate a 16 MiB write buffer");
++                slotbuf[i] = own[i];
++            } else {
++                slotbuf[i] = J.S->slot[i];
++            }
+         }
+-        std::vector<const Impl::Ckpt*> ck;   // the highest max_ckpts at positions <= ckpt_max_pos, ascending
+-        for (auto it = ck_all.rbegin(); it != ck_all.rend() && static_cast<int>(ck.size()) < max_ckpts; ++it)
+-            if ((*it)->pos <= ckpt_max_pos) ck.insert(ck.begin(), *it);
++        const std::size_t nr = J.nr;
+         std::size_t nseg = 0;
+-        for (const auto& v : segs) nseg += v.size();
++        for (const auto& v : J.segs) nseg += v.size();
+         // header (its size first: the chunk table is part of it)
+-        const std::size_t meta = sizeof(SpillHeader) + hist.size() * 4 + nr * 4 + nseg * 24 + ck.size() * 16;
++        const std::size_t meta = sizeof(SpillHeader) + J.hist.size() * 4 + nr * 4 + nseg * 24 + J.ck.size() * 16;
+         std::size_t n_chunks = 0;
+         {
+             std::uint64_t co = 0, fb = 0;
+-            n_chunks = spill_chunks(0, tail, I.ckpt_bytes_one, static_cast<int>(ck.size()), co, fb).size();
++            n_chunks = spill_chunks(0, J.tail, J.ckpt_bytes, static_cast<int>(J.ck.size()), co, fb).size();
+         }
+         const std::size_t hb = align_up(meta + n_chunks * 8, kSpillAl);
+         std::uint64_t ckpt_off = 0, file_bytes = 0;
+-        const std::vector<SpillChunk> chunks = spill_chunks(hb, tail, I.ckpt_bytes_one, static_cast<int>(ck.size()), ckpt_off, file_bytes);
++        const std::vector<SpillChunk> chunks = spill_chunks(hb, J.tail, J.ckpt_bytes, static_cast<int>(J.ck.size()), ckpt_off, file_bytes);
+         hbuf = static_cast<std::uint8_t*>(platform::aligned_alloc(hb));
+         if (!hbuf) throw std::runtime_error("spill_write: cannot allocate the header buffer");
+         std::memset(hbuf, 0, hb);
+-        if (!platform::spill_create(path, file_bytes, f, error)) throw std::runtime_error(error);
++        if (cancelled()) throw std::runtime_error("cancelled");
++        if (!platform::spill_create(J.path, file_bytes, f, error)) throw std::runtime_error(error);
+         created = true;
+         // the chunks: writer threads take them from a queue; a chunk of a parked image is written straight from its pool page, the others go through a staging slot (filled by
+         // device copies of the live sequence, or a copy of a checkpoint), freed when its write is done
+@@ -3876,16 +3872,17 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
+         std::condition_variable cv;
+         std::deque<Job> q;
+         bool closing = false;
+-        bool slot_busy[kSpillSlots] = {};
++        bool slot_busy[Engine::kSpillSlots] = {};
+         std::atomic<bool> fail{false};
+         std::string ferr;
+-        const bool inject = S->fault.load() == 1;
+-        if (inject) S->fault = 0;
+         std::atomic<bool> injected{false};
++        std::string prio_note;
++        if (J.background) platform::spill_thread_background(prio_note);
+         const auto tio = std::chrono::steady_clock::now();
+         std::vector<std::thread> th;
+-        for (int t = 0; t < S->threads; ++t)
++        for (int t = 0; t < J.threads; ++t)
+             th.emplace_back([&] {
++                if (J.background) { std::string pn; platform::spill_thread_background(pn); }
+                 for (;;) {
+                     Job j;
+                     {
+@@ -3897,10 +3894,11 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
+                     }
+                     std::string e;
+                     bool ok = true;
+-                    if (j.ev && hipEventSynchronize(S->ev[j.slot]) != hipSuccess) { ok = false; e = "hipEventSynchronize failed"; }
++                    if (j.ev && hipEventSynchronize(J.S->ev[j.slot]) != hipSuccess) { ok = false; e = "hipEventSynchronize failed"; }
++                    if (ok && cancelled()) { ok = false; e = "cancelled"; }
+                     if (ok && !fail) {
+                         hashes[j.ci] = spill_hash(j.buf, chunks[j.ci].len);
+-                        if (inject && !injected.exchange(true)) { ok = false; e = "pwrite: No space left on device (injected by debug_spill_fault)"; }
++                        if (J.inject && !injected.exchange(true)) { ok = false; e = "pwrite: No space left on device (injected by debug_spill_fault)"; }
+                         else ok = platform::spill_pwrite(f, chunks[j.ci].file_off, j.buf, chunks[j.ci].len, e);
+                     }
+                     std::lock_guard<std::mutex> lk(m);
+@@ -3909,21 +3907,17 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
+                     cv.notify_all();
+                 }
+             });
+-        // device ranges of the live stream, in stream order
+-        struct Span { std::size_t host; std::uint8_t* dev; std::size_t len; };
+-        std::vector<Span> spans;
+-        if (!img) {
+-            std::size_t h = 0;
+-            for (const auto& r : fx) { spans.push_back({h, r.first, r.second}); h += r.second; }
+-            for (std::size_t r = 0; r < nr; ++r)
+-                for (const auto& g : segs[r]) spans.push_back({g.host_off, static_cast<std::uint8_t*>(I.kvr[r].base()) + g.dev_off, g.len});
+-        }
+         int next_slot = 0;
+         for (std::size_t ci = 0; ci < chunks.size() && !fail; ++ci) {
++            if (cancelled()) {
++                std::lock_guard<std::mutex> lk(m);
++                if (!fail.exchange(true)) ferr = "cancelled";
++                break;
++            }
+             const SpillChunk& c = chunks[ci];
+             Job j{ci, nullptr, -1, false};
+-            if (c.stream >= 0 && img) {
+-                j.buf = img->pages.at(static_cast<std::size_t>(c.stream));
++            if (c.stream >= 0 && !J.pages.empty()) {
++                j.buf = J.pages.at(static_cast<std::size_t>(c.stream));
+             } else {
+                 {
+                     std::unique_lock<std::mutex> lk(m);
+@@ -3932,18 +3926,18 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
+                     slot_busy[next_slot] = true;
+                 }
+                 j.slot = next_slot;
+-                std::uint8_t* buf = S->slot[next_slot];
+-                next_slot = (next_slot + 1) % kSpillSlots;
+-                if (c.stream >= 0) {
++                std::uint8_t* buf = slotbuf[next_slot];
++                next_slot = (next_slot + 1) % Engine::kSpillSlots;
++                if (c.stream >= 0) {   // the live sequence (synchronous writes only)
+                     const std::size_t a = static_cast<std::size_t>(c.stream) * kSpillChunk, b = a + c.valid;
+-                    for (const Span& s : spans) {
++                    for (const auto& s : J.spans) {
+                         const std::size_t lo = std::max(a, s.host), hi = std::min(b, s.host + s.len);
+-                        if (lo < hi) MAAVO_HIP(hipMemcpyAsync(buf + (lo - a), s.dev + (lo - s.host), hi - lo, hipMemcpyDeviceToHost, I.stream));
++                        if (lo < hi) MAAVO_HIP(hipMemcpyAsync(buf + (lo - a), s.dev + (lo - s.host), hi - lo, hipMemcpyDeviceToHost, J.stream));
+                     }
+-                    MAAVO_HIP(hipEventRecord(S->ev[j.slot], I.stream));
++                    MAAVO_HIP(hipEventRecord(J.S->ev[j.slot], J.stream));
+                     j.ev = true;
+                 } else {
+-                    std::memcpy(buf, ck[static_cast<std::size_t>(c.ckpt)]->blob.get() + c.ck_off, c.valid);
++                    std::memcpy(buf, J.ck[static_cast<std::size_t>(c.ckpt)].blob + c.ck_off, c.valid);
+                     if (c.len > c.valid) std::memset(buf + c.valid, 0, c.len - c.valid);
+                 }
+                 j.buf = buf;
+@@ -3959,35 +3953,36 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
+         }
+         for (auto& t : th) t.join();
+         if (fail) throw std::runtime_error(ferr);
++        if (cancelled()) throw std::runtime_error("cancelled");
+         // the header, last
+         SpillHeader h{};
+         std::memcpy(h.magic, kSpillMagic, 8);
+         h.version = kSpillVersion;
+-        h.n_past = static_cast<std::uint32_t>(np);
+-        h.mtp_n = static_cast<std::uint32_t>(mtp_n);
+-        h.n_hist = static_cast<std::uint32_t>(hist.size());
++        h.n_past = static_cast<std::uint32_t>(J.np);
++        h.mtp_n = static_cast<std::uint32_t>(J.mtp_n);
++        h.n_hist = static_cast<std::uint32_t>(J.hist.size());
+         h.n_regions = static_cast<std::uint32_t>(nr);
+         h.n_segs = static_cast<std::uint32_t>(nseg);
+-        h.n_ckpt = static_cast<std::uint32_t>(ck.size());
++        h.n_ckpt = static_cast<std::uint32_t>(J.ck.size());
+         h.n_chunks = static_cast<std::uint32_t>(chunks.size());
+         h.build = spill_build_id();
+-        h.model_fp = I.state_fingerprint();
+-        h.layout_fp = spill_layout_fp(I.opt.kv_int8, I.mtp.on, I.ring_n(), fixed, nr, I.ckpt_bytes_one);
+-        h.tag = tag;
++        h.model_fp = J.model_fp;
++        h.layout_fp = J.layout_fp;
++        h.tag = J.tag;
+         h.header_bytes = hb;
+-        h.tail = tail;
+-        h.image_bytes = image_bytes;
+-        h.fixed = fixed;
+-        h.dead = dead;
+-        h.ckpt_bytes = I.ckpt_bytes_one;
++        h.tail = J.tail;
++        h.image_bytes = J.image_bytes;
++        h.fixed = J.fixed;
++        h.dead = J.dead;
++        h.ckpt_bytes = J.ckpt_bytes;
+         h.ckpt_off = ckpt_off;
+         h.file_bytes = file_bytes;
+         std::uint8_t* w = hbuf + sizeof(SpillHeader);
+         auto put = [&](const void* p, std::size_t n) { std::memcpy(w, p, n); w += n; };
+-        put(hist.data(), hist.size() * 4);
+-        for (const auto& v : segs) { const std::uint32_t n = static_cast<std::uint32_t>(v.size()); put(&n, 4); }
+-        for (const auto& v : segs) for (const auto& g : v) { const std::uint64_t x[3] = {g.dev_off, g.len, g.host_off}; put(x, 24); }
+-        for (const auto* c : ck) { const std::uint64_t x[2] = {static_cast<std::uint64_t>(c->pos), c->hash}; put(x, 16); }
++        put(J.hist.data(), J.hist.size() * 4);
++        for (const auto& v : J.segs) { const std::uint32_t n = static_cast<std::uint32_t>(v.size()); put(&n, 4); }
++        for (const auto& v : J.segs) for (const auto& g : v) { const std::uint64_t x[3] = {g.dev_off, g.len, g.host_off}; put(x, 24); }
++        for (const auto& c : J.ck) { const std::uint64_t x[2] = {static_cast<std::uint64_t>(c.pos), c.hash}; put(x, 16); }
+         put(hashes.data(), hashes.size() * 8);
+         std::memcpy(hbuf, &h, sizeof h);
+         h.header_hash = spill_hash(hbuf, hb);
+@@ -3996,22 +3991,129 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
+         io.io_ms = ms_since(tio);
+         platform::spill_close(f);
+         platform::aligned_free(hbuf);
++        for (auto* p : own) if (p) platform::aligned_free(p);
+         io.bytes = file_bytes;
+-        io.image_bytes = image_bytes;
+-        io.n_past = np;
+-        io.n_ckpt = static_cast<int>(ck.size());
+-        io.ms = ms_since(t0);
++        io.image_bytes = J.image_bytes;
++        io.n_past = J.np;
++        io.n_ckpt = static_cast<int>(J.ck.size());
++        io.from_device = J.from_device;
++        io.ms = ms_since(J.t0);
+         return true;
+     } catch (const std::exception& e) {
+         error = e.what();
+         platform::spill_close(f);
+         if (hbuf) platform::aligned_free(hbuf);
++        for (auto* p : own) if (p) platform::aligned_free(p);
+         std::string e2;
+-        if (created) platform::spill_remove(path, e2);
+-        io.ms = ms_since(t0);
++        if (created) platform::spill_remove(J.path, e2);
++        io.from_device = J.from_device;
++        io.ms = ms_since(J.t0);
+         return false;
+     }
+ }
++}   // namespace
++
++// fills J from a parked image (img) or the live sequence (img == nullptr; synchronises the stream). Throws with the reason.
++void Engine::spill_capture(SpillClean& J, const ParkedState* img, int max_ckpts, int ckpt_max_pos) const {
++    Impl& I = *impl_;
++    const std::size_t nr = I.kv_layer.size() * 6;
++    J.nr = nr;
++    std::vector<const Impl::Ckpt*> ck_all;
++    if (img) {
++        if (img->owner != &I) throw std::runtime_error("spill_write: the image was parked by another engine");
++        if (img->pages.empty() || img->n_past < 1) throw std::runtime_error("spill_write: empty image");
++        J.pages = img->pages;
++        J.segs = img->segs;
++        J.hist = img->history;
++        J.np = img->n_past;
++        J.mtp_n = img->mtp_n;
++        J.fixed = img->fixed;
++        J.tail = img->tail;
++        J.dead = img->dead;
++        J.image_bytes = img->bytes;
++        for (const auto& c : img->ckpts) ck_all.push_back(&c);
++    } else {
++        if (I.n_past < 1 || static_cast<int>(I.history.size()) != I.n_past) throw std::runtime_error("nothing to spill (n_past " + std::to_string(I.n_past) + ")");
++        MAAVO_HIP(hipStreamSynchronize(I.stream));
++        const Impl::ParkPlan P = I.park_plan(nullptr);
++        std::vector<std::pair<std::uint8_t*, std::size_t>> fx;
++        I.park_fixed(I.n_past, fx);
++        J.segs.assign(nr, {});
++        std::size_t host = P.fixed;
++        for (std::size_t r = 0; r < nr; ++r)
++            if (P.now[r]) { J.segs[r].push_back({0, P.now[r], host}); host += P.now[r]; }
++        J.hist = I.history;
++        J.np = I.n_past;
++        J.mtp_n = I.mtp.on ? I.mtp.n : 0;
++        J.fixed = P.fixed;
++        J.tail = host;
++        J.image_bytes = P.total;
++        for (const auto& c : I.ckpts) ck_all.push_back(&c);
++        std::size_t h = 0;
++        for (const auto& r : fx) { J.spans.push_back({h, r.first, r.second}); h += r.second; }
++        for (std::size_t r = 0; r < nr; ++r)
++            for (const auto& g : J.segs[r]) J.spans.push_back({g.host_off, static_cast<std::uint8_t*>(I.kvr[r].base()) + g.dev_off, g.len});
++        J.stream = I.stream;
++        J.from_device = true;
++    }
++    // the highest max_ckpts at positions <= ckpt_max_pos, ascending
++    for (auto it = ck_all.rbegin(); it != ck_all.rend() && static_cast<int>(J.ck.size()) < max_ckpts; ++it)
++        if ((*it)->pos <= ckpt_max_pos) J.ck.insert(J.ck.begin(), SpillClean::Ck{(*it)->pos, (*it)->hash, (*it)->blob.get()});
++    J.ckpt_bytes = I.ckpt_bytes_one;
++    J.model_fp = I.state_fingerprint();
++    J.layout_fp = spill_layout_fp(I.opt.kv_int8, I.mtp.on, I.ring_n(), J.fixed, nr, I.ckpt_bytes_one);
++}
++
++bool Engine::spill_write(const ParkedState* img, const std::string& path, std::uint64_t tag, int max_ckpts, int ckpt_max_pos, SpillIo& io, std::string& error) {
++    Impl& I = *impl_;
++    io = SpillIo{};
++    SpillClean J;
++    J.t0 = std::chrono::steady_clock::now();
++    J.path = path;
++    J.tag = tag;
++    try {
++        SpillStaging* S = I.spill.get();
++        if (!S) throw std::runtime_error("unavailable: no spill tier (spill_configure was not called or failed)");
++        J.S = S;
++        J.threads = S->threads;
++        spill_capture(J, img, max_ckpts, ckpt_max_pos);
++        J.inject = S->fault.load() == 1;
++        if (J.inject) S->fault = 0;
++    } catch (const std::exception& e) {
++        error = e.what();
++        io.ms = ms_since(J.t0);
++        return false;
++    }
++    return spill_exec(J, nullptr, io, error);
++}
++
++Engine::SpillCleanPtr Engine::spill_clean_prepare(const ParkedState& img, const std::string& path, std::uint64_t tag, int max_ckpts, int ckpt_max_pos, int threads, std::string& error) const {
++    auto del = [](SpillClean* p) { delete p; };
++    SpillCleanPtr job(nullptr, del);
++    try {
++        if (!impl_->spill) throw std::runtime_error("unavailable: no spill tier (spill_configure was not called or failed)");
++        if (threads < 1 || threads > 16) throw std::runtime_error("spill clean threads must be 1..16");
++        job.reset(new SpillClean());
++        job->t0 = std::chrono::steady_clock::now();
++        job->path = path;
++        job->tag = tag;
++        job->background = true;
++        job->threads = threads;
++        spill_capture(*job, &img, max_ckpts, ckpt_max_pos);
++        return job;
++    } catch (const std::exception& e) {
++        error = e.what();
++        return SpillCleanPtr(nullptr, del);
++    }
++}
++
++bool Engine::spill_clean_run(SpillClean& job, const std::atomic<bool>* cancel, SpillIo& io, std::string& error) {
++    io = SpillIo{};
++    job.t0 = std::chrono::steady_clock::now();   // the write's own time, not the time the job waited
++    return spill_exec(job, cancel, io, error);
++}
++
++std::uint64_t Engine::parked_uid(const ParkedState& s) { return s.uid; }
+ 
+ struct Engine::SpillRestore {
+     Impl* I = nullptr;
+diff --git a/src/engine/engine.h b/src/engine/engine.h
+index 9d2d7e8..0a022c4 100644
+--- a/src/engine/engine.h
++++ b/src/engine/engine.h
+@@ -4,6 +4,7 @@
+ // routed experts are either all resident in VRAM or in pinned host memory read zero-copy by the MoE kernel.
+ // KV and indexer caches are F16 (int8 KV is later work). State is for one sequence.
+ // Spec: docs/spec/qwen4exp_model.md; CPU oracle: src/cpu/ref.
++#include <atomic>
+ #include <cstdint>
+ #include <functional>
+ #include <memory>
+@@ -319,6 +320,19 @@ public:
+     bool spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo& io, std::string& error);
+     // test hook: the next spill_write fails at its first write (1, as a full disk), the next restore fails at its first read (2, as an I/O error) or sees chunk 0 corrupted (3)
+     void debug_spill_fault(int kind);
++    // ---- M10.6b: write-back cleaning of parked images --------------------------------------------------------------------------------------------------------------
++    // A parked image is written to a spill file on another thread while it stays in the pool, so that a later eviction only gives its pages back. spill_clean_prepare() runs on
++    // the engine's thread and captures what the write needs: the image's page pointers, segment table and history, the chosen checkpoints' blobs and the header identity.
++    // spill_clean_run() may then run on any thread: it touches no engine state, no HIP API, no stream and no staging slot (the stream chunks are written straight from the pool
++    // pages, the checkpoint chunks through heap buffers of its own), and lowers its threads' CPU and I/O priority (platform::spill_thread_background). The caller keeps the image
++    // alive and unchanged until the run returns: no park into it, no unpark that moves its checkpoints (keep_image = false), no destruction. A read-only unpark (keep_image = true)
++    // may run meanwhile. cancel is polled between chunks; a cancelled or failed run removes its partial file. The file has spill_write's format and restores the same way.
++    struct SpillClean;                  // defined in engine.cpp
++    using SpillCleanPtr = std::unique_ptr<SpillClean, void (*)(SpillClean*)>;
++    SpillCleanPtr spill_clean_prepare(const ParkedState& img, const std::string& path, std::uint64_t tag, int max_ckpts, int ckpt_max_pos, int threads, std::string& error) const;
++    static bool spill_clean_run(SpillClean& job, const std::atomic<bool>* cancel, SpillIo& io, std::string& error);
++    // changes at every park into the image (an incremental park keeps the object but takes a new uid): a clean file written at another uid is stale
++    static std::uint64_t parked_uid(const ParkedState& s);
+     // Debug: called after every layer of every prefill chunk with the residual H [T][8192] (host copy; slow). Needs prefill_chunk > 0.
+     void set_prefill_tap(std::function<void(int il, int T, int pos0, const float* H)> f);
+     bool prefill_available() const;
+@@ -435,6 +449,7 @@ public:
+     void set_debug_hook(DebugHook hook);
+ 
+ private:
++    void spill_capture(SpillClean& job, const ParkedState* img, int max_ckpts, int ckpt_max_pos) const;   // M10.6b: fills a spill write job (engine thread)
+     Engine();
+     struct Impl;
+     std::unique_ptr<Impl> impl_;
+diff --git a/src/platform/linux/linux_platform_spill.cpp b/src/platform/linux/linux_platform_spill.cpp
+index 7e66c7f..b957323 100644
+--- a/src/platform/linux/linux_platform_spill.cpp
++++ b/src/platform/linux/linux_platform_spill.cpp
+@@ -11,6 +11,8 @@
+ #include <linux/magic.h>
+ #include <signal.h>
+ #include <sys/ioctl.h>
++#include <sys/resource.h>
++#include <sys/syscall.h>
+ #include <sys/stat.h>
+ #include <sys/statfs.h>
+ #include <sys/statvfs.h>
+@@ -159,6 +161,20 @@ bool spill_remove_dir(const std::string& dir, std::string& error) {
+     return true;
+ }
+ 
++bool spill_thread_background(std::string& note) {
++    const pid_t tid = static_cast<pid_t>(::syscall(SYS_gettid));
++    std::string out;
++    bool any = false;
++    // Linux applies setpriority(PRIO_PROCESS, tid) to that thread alone
++    if (::setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 19) == 0) { out = "nice 19"; any = true; }
++    else out = std::string("nice: ") + std::strerror(errno);
++    constexpr int kWhoProcess = 1, kClassIdle = 3, kClassShift = 13;   // IOPRIO_WHO_PROCESS, IOPRIO_CLASS_IDLE (linux/ioprio.h)
++    if (::syscall(SYS_ioprio_set, kWhoProcess, static_cast<int>(tid), kClassIdle << kClassShift) == 0) { out += ", I/O class idle"; any = true; }
++    else out += std::string(", ioprio_set: ") + std::strerror(errno);
++    note = out;
++    return any;
++}
++
+ long spill_process_id() { return static_cast<long>(::getpid()); }
+ 
+ bool spill_process_alive(long pid) {
+diff --git a/src/platform/platform_spill.h b/src/platform/platform_spill.h
+index 71cf02d..fe8558d 100644
+--- a/src/platform/platform_spill.h
++++ b/src/platform/platform_spill.h
+@@ -37,6 +37,10 @@ bool spill_remove(const std::string& path, std::string& error);
+ // Directory housekeeping: the names in `dir` (no "." / ".."), removing an empty directory, this process's id and whether a process id is running.
+ bool spill_list_dir(const std::string& dir, std::vector<std::string>& names, std::string& error);
+ bool spill_remove_dir(const std::string& dir, std::string& error);
++// M10.6b: lowers the calling thread's CPU and I/O priority for background spill writes (Linux: nice 19 and I/O class idle for this thread only). `note` says what was set;
++// false with the reason when nothing could be set (the write still runs, at normal priority). An I/O scheduler without priority classes (Linux: none, kyber) ignores the
++// I/O class.
++bool spill_thread_background(std::string& note);
+ long spill_process_id();
+ bool spill_process_alive(long pid);
+ 
+diff --git a/src/platform/windows/windows_platform_spill.cpp b/src/platform/windows/windows_platform_spill.cpp
+index c81d135..ed47c8c 100644
+--- a/src/platform/windows/windows_platform_spill.cpp
++++ b/src/platform/windows/windows_platform_spill.cpp
+@@ -22,6 +22,7 @@ void spill_close(SpillFile& f) { f.handle = nullptr; }
+ bool spill_remove(const std::string&, std::string& error) { error = kNo; return false; }
+ bool spill_list_dir(const std::string&, std::vector<std::string>& names, std::string& error) { names.clear(); error = kNo; return false; }
+ bool spill_remove_dir(const std::string&, std::string& error) { error = kNo; return false; }
++bool spill_thread_background(std::string& note) { note = kNo; return false; }
+ long spill_process_id() { return static_cast<long>(GetCurrentProcessId()); }
+ bool spill_process_alive(long) { return false; }
+ 
+diff --git a/src/server/engine_backend.cpp b/src/server/engine_backend.cpp
+index f71ec0f..a2978fe 100644
+--- a/src/server/engine_backend.cpp
++++ b/src/server/engine_backend.cpp
+@@ -79,8 +79,14 @@ bool EngineBackend::spill_setup(std::string& why) {
+ }
+ 
+ EngineBackend::~EngineBackend() {
++    if (clean_thread_.joinable()) {   // M10.6b: stop a running clean; its partial file is removed by the writer
++        clean_cancel_ = true;
++        clean_thread_.join();
++    }
++    for (CleanItem& it : clean_items_) if (it.ok) { std::string e; platform::spill_remove(it.path, e); }
++    clean_items_.clear();
+     if (spill_run_dir_.empty()) return;
+-    for (auto& [id, s] : sessions_) if (s.spill) spill_drop_file(s);
++    for (auto& [id, s] : sessions_) { if (s.spill) spill_drop_file(s); clean_drop(s); }
+     std::string e;
+     platform::spill_remove_dir(spill_run_dir_, e);
+ }
+@@ -95,15 +101,19 @@ int lcp_of(const std::vector<std::int32_t>& a, const std::vector<std::int32_t>&
+ double mib(std::size_t b) { return static_cast<double>(b) / 1048576.0; }
+ }   // namespace
+ 
+-std::string EngineBackend::pick_victim(const std::string& protect, bool include_active, int kind) const {
++std::string EngineBackend::pick_victim(const std::string& protect, bool include_active, int kind, const std::set<std::string>* skip) const {
+     const double now = now_ms();
+     auto size_of = [&](const Session& s) -> std::size_t { return s.park ? engine::Engine::parked_pinned_bytes(*s.park) : 0; };
+     std::string best;
+     // kind 1: a pool eviction frees pool pages, so only sessions that hold some (a spilled session, or the live one without an image unless it is a candidate itself); kind 2: spilled only
+     auto eligible = [&](const std::string& id, const Session& s) {
+         if (id == protect || (id == active_ && !include_active)) return false;
++        if (skip && skip->count(id)) return false;
+         if (kind == 1) return id == active_ || s.park != nullptr;
+         if (kind == 2) return s.spill != nullptr;
++        if (kind == 3) return id != active_ && s.park != nullptr && clean_valid(s);
++        if (kind == 4) return id != active_ && s.park != nullptr && !clean_valid(s);
++        if (kind == 5) return s.clean != nullptr;
+         return true;
+     };
+     if (opt_.evict_lru) {
+@@ -167,7 +177,15 @@ bool EngineBackend::spill_session(GenResult& r, Session& s, const engine::Engine
+     };
+     if (hist.empty()) return fail("nothing to spill");
+     if (est > budget) return fail("the image (about " + std::to_string(est >> 20) + " MiB) is larger than the spill budget (" + std::to_string(budget >> 20) + " MiB)");
+-    while (spill_used_ + est > budget) {   // older spilled sessions make room (the policy's choice among them)
++    while (spill_used_ + est > budget) {   // M10.6b: clean files first (their images are still in the pool, nothing is lost), then older spilled sessions (the policy's choice)
++        const std::string cid = pick_victim(s.id, true, 5);
++        if (!cid.empty()) {
++            Session& c = sessions_[cid];
++            r.tags.emplace_back("clean_dropped", cid + "(spill budget," + std::to_string(c.clean->bytes >> 20) + "MiB)");
++            ++clean_drop_n_;
++            clean_drop(c);
++            continue;
++        }
+         const std::string vid = pick_victim(s.id, false, 2);
+         if (vid.empty()) break;
+         Session& v = sessions_[vid];
+@@ -201,8 +219,141 @@ bool EngineBackend::spill_session(GenResult& r, Session& s, const engine::Engine
+     return true;
+ }
+ 
++// ---- M10.6b write-back cleaning ----
++bool EngineBackend::clean_valid(const Session& s) const {
++    return s.clean && s.park && s.clean_uid == engine::Engine::parked_uid(*s.park) && s.clean->history.size() == engine::Engine::parked_history(*s.park).size();
++}
++
++void EngineBackend::clean_drop(Session& s) {
++    if (!s.clean) return;
++    std::string e;
++    if (!platform::spill_remove(s.clean->path, e)) std::fprintf(stderr, "park spill: %s\n", e.c_str());
++    spill_used_ -= std::min(spill_used_, s.clean->bytes);
++    s.clean.reset();
++    s.clean_uid = 0;
++}
++
++void EngineBackend::clean_launch(GenResult& r) {
++    if (!spill_on_ || opt_.clean_sessions <= 0 || clean_thread_.joinable()) return;
++    const std::size_t budget = opt_.spill_gib << 30;
++    std::set<std::string> chosen;
++    for (int k = 0; k < opt_.clean_sessions; ++k) {
++        const std::string id = pick_victim("", false, 4, &chosen);   // the parked session a pool eviction would take next, among those not clean yet
++        if (id.empty()) break;
++        chosen.insert(id);
++        Session& s = sessions_[id];
++        if (s.clean) { ++clean_stale_n_; r.tags.emplace_back("clean_stale", id + "(image changed)"); clean_drop(s); }
++        const std::vector<std::int32_t>& hist = engine::Engine::parked_history(*s.park);
++        const std::size_t est = engine::Engine::parked_pinned_bytes(*s.park) + static_cast<std::size_t>(std::max(0, opt_.spill_ckpts)) * e_.prefix_info().ckpt_bytes + hist.size() * 4 +
++                                (std::size_t(4) << 20);
++        std::string why;
++        std::uint64_t free_b = 0;
++        if (spill_used_ + est > budget) why = "spill budget (" + std::to_string(spill_used_ >> 20) + " of " + std::to_string(budget >> 20) + " MiB used)";   // a clean never evicts a spilled session
++        else if (!platform::spill_free_bytes(spill_run_dir_, free_b, why)) {}
++        else if (free_b < est + (std::size_t(1) << 30)) why = "disk nearly full (" + std::to_string(free_b >> 20) + " MiB free)";
++        if (!why.empty()) {
++            ++clean_skip_n_;
++            r.tags.emplace_back("clean_skip", id + "(" + why + ")");
++            continue;
++        }
++        CleanItem it;
++        it.id = id;
++        ++spill_seq_;
++        it.path = spill_run_dir_ + "/" + id + "-" + std::to_string(spill_seq_) + ".park";
++        it.tag = spill_nonce_ * 0x9E3779B97F4A7C15ull + spill_seq_;
++        it.uid = engine::Engine::parked_uid(*s.park);
++        it.n_hist = static_cast<int>(hist.size());
++        std::string err;
++        it.job = e_.spill_clean_prepare(*s.park, it.path, it.tag, opt_.spill_ckpts, s.anchor, opt_.clean_threads, err);
++        if (!it.job) {
++            ++clean_fail_n_;
++            r.tags.emplace_back("clean_error", "\"" + err + "\"");
++            std::fprintf(stderr, "park spill: session %s not cleaned: %s\n", id.c_str(), err.c_str());
++            continue;
++        }
++        it.reserve = est;
++        spill_used_ += est;
++        clean_items_.push_back(std::move(it));
++    }
++    if (clean_items_.empty()) return;
++    std::string ids;
++    for (const CleanItem& it : clean_items_) ids += (ids.empty() ? "" : ",") + it.id;
++    r.tags.emplace_back("clean_start", ids);
++    clean_cancel_ = false;
++    // the worker touches only the items (their jobs hold the images' page and checkpoint pointers); route() joins it before any image is changed or freed
++    clean_thread_ = std::thread([this] {
++        std::string note;
++        platform::spill_thread_background(note);
++        for (CleanItem& it : clean_items_) {
++            if (clean_cancel_) { it.err = "cancelled"; continue; }
++            it.ok = engine::Engine::spill_clean_run(*it.job, &clean_cancel_, it.io, it.err);
++        }
++    });
++}
++
++void EngineBackend::clean_join(const std::string& target, GenResult& r) {
++    if (!clean_thread_.joinable()) return;
++    const double t0 = now_ms();
++    for (const CleanItem& it : clean_items_)
++        if (!target.empty() && it.id == target) { clean_cancel_ = true; break; }   // the session is about to change: its file would be stale
++    const bool cancelling = clean_cancel_;
++    clean_thread_.join();
++    add_timing(r, "clean_wait_ms", now_ms() - t0);
++    if (cancelling) r.tags.emplace_back("clean_cancel", target);
++    for (CleanItem& it : clean_items_) {
++        spill_used_ -= std::min(spill_used_, it.reserve);
++        it.job.reset();
++        auto sit = sessions_.find(it.id);
++        const bool same = sit != sessions_.end() && sit->second.park && engine::Engine::parked_uid(*sit->second.park) == it.uid;
++        if (it.ok && same) {
++            Session& s = sit->second;
++            auto sp = std::make_shared<Session::Spilled>();
++            sp->path = it.path;
++            sp->history = engine::Engine::parked_history(*s.park);
++            sp->tag = it.tag;
++            sp->bytes = it.io.bytes;
++            s.clean = std::move(sp);
++            s.clean_uid = it.uid;
++            spill_used_ += it.io.bytes;
++            ++clean_n_;
++            r.tags.emplace_back("cleaned", it.id + "(" + std::to_string(it.io.n_past) + "tok," + std::to_string(it.io.bytes >> 20) + "MiB)");
++            add_timing(r, "clean_write_ms", it.io.ms);   // ran in the background during the previous request (and the idle time after it), not on this request's path
++            add_timing(r, "clean_mib", mib(it.io.bytes));
++        } else if (it.ok) {   // cannot happen (nothing changes an image while the worker runs); handled rather than assumed
++            std::string e;
++            platform::spill_remove(it.path, e);
++            ++clean_stale_n_;
++            r.tags.emplace_back("clean_stale", it.id + "(changed while written)");
++        } else if (it.err == "cancelled") {
++            ++clean_cancel_n_;
++        } else {
++            ++clean_fail_n_;
++            r.tags.emplace_back("clean_error", "\"" + it.err + "\"");
++            std::fprintf(stderr, "park spill: session %s not cleaned: %s\n", it.id.c_str(), it.err.c_str());
++        }
++    }
++    clean_items_.clear();
++    clean_cancel_ = false;
++}
++
+ void EngineBackend::evict_session(GenResult& r, const char* why, const std::string& vid) {
+     auto v = sessions_.find(vid);
++    const bool count = std::strcmp(why, "count") == 0;
++    if (v->second.clean) {
++        if (!count && v->second.park && clean_valid(v->second)) {   // M10.6b: written ahead; the eviction only gives the pool pages back
++            Session& s = v->second;
++            const std::size_t pinned = engine::Engine::parked_pinned_bytes(*s.park);
++            s.spill = std::move(s.clean);
++            s.clean_uid = 0;
++            s.park.reset();
++            ++evict_clean_n_;
++            r.tags.emplace_back("evict_clean", s.id + "(" + std::to_string(s.spill->history.size()) + "tok," + std::to_string(s.spill->bytes >> 20) + "MiB file," + std::to_string(pinned >> 20) + "MiB pool)");
++            add_timing(r, "evict_clean_mib", mib(pinned));
++            return;
++        }
++        if (!count) ++clean_stale_n_;   // the image changed since it was written (cannot happen while route drops it on use; counted if it does)
++        clean_drop(v->second);
++    }
+     if (v->second.spill) {   // a spilled session (only a count eviction picks one): it goes with its file
+         r.tags.emplace_back("evicted", v->first + "(" + why + "," + std::to_string(v->second.spill->history.size()) + "tok,spilled " + std::to_string(v->second.spill->bytes >> 20) + "MiB)");
+         spill_drop_file(v->second);
+@@ -210,7 +361,7 @@ void EngineBackend::evict_session(GenResult& r, const char* why, const std::stri
+         return;
+     }
+     // M10.6a: a pool eviction writes the image to the spill tier; the session stays (spilled) and its pool pages go back
+-    if (spill_on_ && std::strcmp(why, "count") != 0 && v->second.park && spill_session(r, v->second, v->second.park.get())) {
++    if (spill_on_ && !count && v->second.park && spill_session(r, v->second, v->second.park.get())) {
+         v->second.park.reset();
+         return;
+     }
+@@ -243,7 +394,15 @@ void EngineBackend::park_active(GenResult& r, bool keep_live, const std::string&
+         const engine::Engine::ParkPoolInfo pi = e_.park_pool_info();
+         if (pi.budget - pi.used + returned >= need) break;
+         // the live session is itself a candidate when it is going away (not a fork): if it is the one expected furthest away, it is dropped instead of a session that runs sooner
+-        const std::string vid = pick_victim(protect, !keep_live);
++        std::string vid = pick_victim(protect, !keep_live);
++        // M10.6b: the policy's choice needs a write (the live session from VRAM, or a dirty image from the pool) while a clean parked session costs none: take that one first
++        if (spill_on_ && opt_.clean_prefer && (vid.empty() || vid == active_ || !clean_valid(sessions_.at(vid)))) {
++            const std::string cid = pick_victim(protect, false, 3);
++            if (!cid.empty()) {
++                if (!vid.empty() && vid != cid) r.tags.emplace_back("clean_prefer", cid + "(policy:" + vid + ")");
++                vid = cid;
++            }
++        }
+         if (vid.empty()) break;
+         if (vid == active_) {
+             if (spill_on_ && spill_session(r, it->second, nullptr)) {   // M10.6a: written from VRAM; its old pool image goes back
+@@ -309,6 +468,7 @@ void EngineBackend::route(const std::vector<std::int32_t>& prompt, const std::st
+         }
+         if (!target.empty()) { how = "prefix"; target_lcp = best; }
+     }
++    clean_join(target, r);   // M10.6b: no clean runs while sessions are parked, evicted or unparked below
+     std::string route;
+     if (!target.empty()) {
+         Session& S = sessions_[target];
+@@ -348,6 +508,7 @@ void EngineBackend::route(const std::vector<std::int32_t>& prompt, const std::st
+             spill_drop_file(S);
+             active_ = target;
+         } else {
++            if (S.clean) { ++clean_stale_n_; r.tags.emplace_back("clean_stale", target + "(routed to)"); clean_drop(S); }   // M10.6b: the session goes on and its image changes at the next park
+             park_active(r, false, target);
+             engine::Engine::ParkIo io;
+             std::string err;
+@@ -437,6 +598,18 @@ void EngineBackend::route(const std::vector<std::int32_t>& prompt, const std::st
+         r.timing.emplace_back("spill_restore_n", static_cast<double>(restore_n_));
+         r.timing.emplace_back("spill_restore_fail_n", static_cast<double>(restore_fail_n_));
+         r.timing.emplace_back("spill_evict_n", static_cast<double>(spill_evict_n_));
++        if (opt_.clean_sessions > 0) {   // M10.6b
++            int clean = 0;
++            for (const auto& kv : sessions_) clean += kv.second.clean != nullptr;
++            r.timing.emplace_back("clean", clean);
++            r.timing.emplace_back("clean_n", static_cast<double>(clean_n_));
++            r.timing.emplace_back("clean_stale_n", static_cast<double>(clean_stale_n_));
++            r.timing.emplace_back("clean_fail_n", static_cast<double>(clean_fail_n_));
++            r.timing.emplace_back("clean_cancel_n", static_cast<double>(clean_cancel_n_));
++            r.timing.emplace_back("clean_drop_n", static_cast<double>(clean_drop_n_));
++            r.timing.emplace_back("clean_skip_n", static_cast<double>(clean_skip_n_));
++            r.timing.emplace_back("evict_clean_n", static_cast<double>(evict_clean_n_));
++        }
+     }
+     r.timing.emplace_back("route_ms", now_ms() - t0);
+ }
+@@ -456,7 +629,11 @@ std::string EngineBackend::describe() const {
+                             ", " + std::to_string(opt_.park_ckpts) + " checkpoints per parked session)";
+     else d += ", sessions off";
+     if (sessions_on() && opt_.spill_gib > 0)
+-        d += spill_on_ ? ", park spill " + std::to_string(opt_.spill_gib) + " GiB in " + spill_run_dir_ + " (" + spill_note_ + ")" : ", park spill " + spill_note_;
++        d += spill_on_ ? ", park spill " + std::to_string(opt_.spill_gib) + " GiB in " + spill_run_dir_ + " (" + spill_note_ + ")" +
++                             (opt_.clean_sessions > 0 ? ", write-back cleaning of " + std::to_string(opt_.clean_sessions) + " session(s), " + std::to_string(opt_.clean_threads) + " threads" +
++                                                            (opt_.clean_prefer ? ", clean victims first" : "")
++                                                      : ", write-back cleaning off")
++                       : ", park spill " + spill_note_;
+     return d;
+ }
+ 
+@@ -529,7 +706,9 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
+     try {
+         if (opt_.batched_prefill && !e_.prefill_available()) throw std::runtime_error("batched prefill requested but the engine was opened without a prefill scratch");
+         int start = 0;
+-        if (sessions_on()) route(prompt, opt.session, r);   // M10.2: the request's session is live in the engine afterwards
++        if (sessions_on()) {
++            route(prompt, opt.session, r);   // M10.2: the request's session is live in the engine afterwards
++        }
+         if (opt_.prefix_reuse && e_.prefix_cache_enabled()) {
+             // M7.1: the engine finds the longest usable common prefix (live state or a host checkpoint of the recurrent state) and resets itself when there is none
+             start = e_.prefix_restore(prompt.data(), r.n_prompt);
+@@ -597,6 +776,9 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
+             return r;
+         }
+         if (first < 0) throw std::runtime_error("prefill produced no token");
++        // M10.6b: the next eviction victims are written while this request decodes (and in the idle time after it). Not during the prefill: the clean's writes share the NVMe
++        // with the model file, and the prefill's engram reads (page cache misses of the mapping) then wait behind them (replay: pf_prep 22-28 -> 173-251 ms per switch).
++        if (sessions_on()) clean_launch(r);
+         if (opt.max_tokens <= 0) { r.stop = StopReason::MaxTokens; return r; }
+         engine::GenParams gp;
+         gp.max_new = opt.max_tokens;
+diff --git a/src/server/engine_backend.h b/src/server/engine_backend.h
+index 010b2a9..97f8762 100644
+--- a/src/server/engine_backend.h
++++ b/src/server/engine_backend.h
+@@ -13,10 +13,13 @@
+ // windows of 4 positions (eval_window) in window mode, token by token otherwise.
+ // Prefix reuse: see prefix_plan.h; only without the MTP draft (the MTP cache would need the matching hidden states), and only
+ // when enabled explicitly. Default: every request resets the engine and prefills the whole prompt.
++#include <atomic>
+ #include <cstddef>
+ #include <map>
+ #include <memory>
++#include <set>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ #include "core/tokenizer/tokenizer.h"
+@@ -53,6 +56,12 @@ struct EngineBackendOptions {
+     bool spill_required = false;
+     int spill_ckpts = 1;          // checkpoints written with a session: the highest at or below its anchor (the end of its last prompt, which the next turn restores from)
+     int spill_threads = 4;        // reader / writer threads (requests in flight)
++    // M10.6b write-back cleaning: after each request's prefill (its route done: the previous live session parked or kept), the parked sessions the eviction policy would pick next are written to
++    // spill files on a background thread while their pool images stay ("clean"). A pool eviction of a clean session then only gives its pages back; the session becomes spilled
++    // with that file. A clean file is dropped when its session is routed to (it changes) and is checked against the image's park uid before use. Needs the spill tier.
++    int clean_sessions = 0;       // parked sessions cleaned ahead of eviction per request (0: off, the default: no TTFT gain measured and background writes can slow decode, M10.6b report)
++    int clean_threads = 2;        // writer threads of a clean (each at nice 19, I/O class idle)
++    bool clean_prefer = true;     // a pool eviction takes a clean parked session (no I/O) before the policy's choice when that choice would need a write (a dirty image or the live session)
+ };
+ 
+ class EngineBackend final : public GenerateBackend {
+@@ -96,6 +105,8 @@ private:
+         int requests = 0;
+         struct Spilled { std::string path; std::vector<std::int32_t> history; std::uint64_t tag = 0; std::size_t bytes = 0; };
+         std::shared_ptr<Spilled> spill;   // M10.6a: set while the session lives in a spill file (park is null then)
++        std::shared_ptr<Spilled> clean;   // M10.6b: a spill file of its parked image written ahead of eviction (park is set); valid while the image's park uid is clean_uid
++        std::uint64_t clean_uid = 0;
+     };
+     bool sessions_on() const { return opt_.max_sessions > 1 && park_ok_; }
+     // picks or creates the session of `prompt` and makes it live in the engine; appends the log fields to r. Throws on engine failures.
+@@ -105,11 +116,32 @@ private:
+     bool evict_lru(GenResult& r, const char* why, const std::string& protect);   // false: nothing parked to evict (the policy is opt_.evict_lru)
+     // the session whose next request is expected furthest away (or, with opt_.evict_lru, the least recently used); "" when none qualifies. The live session is a candidate only with include_active.
+     void evict_session(GenResult& r, const char* why, const std::string& id);
+-    // kind: 0 any session, 1 only sessions holding pool pages (a pool eviction), 2 only spilled sessions (the spill budget)
+-    std::string pick_victim(const std::string& protect, bool include_active, int kind = 1) const;
++    // kind: 0 any session, 1 only sessions holding pool pages (a pool eviction), 2 only spilled sessions (the spill budget), 3 only parked sessions with a valid clean file,
++    // 4 only parked sessions without one (cleaning candidates; `skip` excludes ids), 5 only parked sessions with a clean file (valid or not; the budget drops those first)
++    std::string pick_victim(const std::string& protect, bool include_active, int kind = 1, const std::set<std::string>* skip = nullptr) const;
+     // M10.6a: writes session s (its parked image img, or the live sequence when img is null) to a spill file; false (logged, counted) when it cannot
+     bool spill_session(GenResult& r, Session& s, const engine::Engine::ParkedState* img);
+     void spill_drop_file(Session& s);
++    // ---- M10.6b write-back cleaning ----
++    bool clean_valid(const Session& s) const;
++    void clean_drop(Session& s);                       // removes its clean file (if any) and gives its bytes back to the spill budget
++    void clean_launch(GenResult& r);                   // after the prefill: prepares the clean jobs (engine thread) and starts the background worker
++    void clean_join(const std::string& target, GenResult& r);   // before route() touches any image: waits for the worker (cancels it when it writes `target`) and commits results
++    struct CleanItem {
++        std::string id;
++        engine::Engine::SpillCleanPtr job{nullptr, nullptr};
++        std::string path;
++        std::uint64_t tag = 0, uid = 0;
++        std::size_t reserve = 0;                       // spill budget held while the write runs
++        int n_hist = 0;
++        bool ok = false;
++        engine::Engine::SpillIo io;
++        std::string err;
++    };
++    std::vector<CleanItem> clean_items_;               // owned by the worker between clean_launch and clean_join
++    std::thread clean_thread_;
++    std::atomic<bool> clean_cancel_{false};
++    long clean_n_ = 0, clean_stale_n_ = 0, clean_fail_n_ = 0, clean_cancel_n_ = 0, clean_drop_n_ = 0, clean_skip_n_ = 0, evict_clean_n_ = 0;
+     bool spill_setup(std::string& why);
+     bool spill_on_ = false;
+     std::string spill_run_dir_, spill_note_;
+diff --git a/src/tools/long/main.cpp b/src/tools/long/main.cpp
+index 22c388a..6cbb36a 100644
+--- a/src/tools/long/main.cpp
++++ b/src/tools/long/main.cpp
+@@ -8,6 +8,7 @@
+ //   --save-state FILE / --load-state FILE (depth mode, one --lens value): after the prefill of the first run the engine state (KV, GDN / conv states, positions, first token) is written to FILE;
+ //                   with --load-state every run restores it instead of prefilling (M7.5; bit-exact, see --mode statecheck)
+ //   --mode spillcheck  M10.6a: spill / restore times at depth --lens L1,L2 (from VRAM, from the pool, restore through staging and into the pool) and exactness (logits of 32 steps)
++//   --mode cleanbench  M10.6b: plain decode tok/s at depth --lens L with and without a background write-back clean of a parked image running, paired, order ABBA (run_cleanbench)
+ //   --mode statecheck  prefill L tokens, save the state, decode 32 tokens and hash their logits; reset, load the state, decode again: the logits and tokens must be bit-identical
+ //   --mode passes   M7.7: ms per window pass at fixed N (--ns 1,2,3,4) at depth --lens L, replaying the greedy continuation (all drafts "accepted"), with cache counters and, with --prof,
+ //                   the per-phase profile; --fixk K (1..3) in depth mode runs fixed-k speculation and prints draft / verify ms per round
+@@ -15,6 +16,7 @@
+ //   --mode quick    M7.5: the quick benchmark in ONE engine process (scripts/bench/quick.sh): plain and adaptive-spec decode on short prompts, prefill, plain and spec decode at depth
+ // Corpus: --text FILE (default bench/long/long_corpus.txt, real text, 1.05 MB, about 300K tokens).
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cmath>
+ #include <cstdio>
+@@ -23,7 +25,9 @@
+ #include <fstream>
+ #include <memory>
+ #include <sstream>
++#include <stdexcept>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ #include "core/gguf/gguf.h"
+@@ -1214,6 +1218,114 @@ int run_spillcheck(Ctx& c) {
+     return all_ok ? 0 : 3;
+ }
+ 
++// ---- cleanbench: M10.6b, does a background clean slow decode? ---------------------------------------------------------------------------------------------
++// Session X (L tokens, corpus at --text-off + 60000) is parked in the pool; session Y (L tokens at --text-off) is parked too and unparked with keep_image before every block, so
++// every block decodes the same --n greedy plain tokens (Engine::eval, N = 1) from the same state. Block A: a background thread writes clean files of X's image back to back
++// (each file removed after it is written) for the whole block, as EngineBackend's worker does, at nice 19 / I/O class idle with --clean-threads writer threads (default 2);
++// block B: nothing in the background. --runs rounds of ABBA; prints each block's tok/s and the paired difference A - B with a 95% CI (t distribution). --out DIR: the spill
++// directory. Decode tokens must be identical in every block (checked). Load and MemAvailable are logged by the caller (the tool has no platform code for them).
++int run_cleanbench(Ctx& c) {
++    const Args& a = c.a;
++    if (a.out.empty() || a.prefix_mib <= 0) { std::fprintf(stderr, "cleanbench needs --out DIR and --prefix-mib N\n"); return 2; }
++    std::string err, note;
++    if (!platform::spill_prepare_dir(a.out, note, err)) { std::fprintf(stderr, "spill dir: %s\n", err.c_str()); return 1; }
++    const int L = split_ints(a.lens).at(0);
++    if (!open_all(c, a.ctx > 0 ? a.ctx : L + a.n + 512, true, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
++    engine::Engine& e = *c.eng;
++    if (!e.park_configure(std::size_t(3072) << 20, true, err) || !e.spill_configure(4, err)) { std::fprintf(stderr, "park / spill: %s\n", err.c_str()); return 1; }
++    const int threads = a.fixk > 0 ? a.fixk : 2;   // --fixk reused as the clean thread count
++    std::vector<std::int32_t> px = build_prompt(c, L, a.text_off + 60000, kQuestion, err), py = build_prompt(c, L, a.text_off, kQuestion, err);
++    if (px.empty() || py.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
++    std::int32_t fx = -1, fy = -1;
++    engine::Engine::ParkIo pio;
++    e.reset();
++    e.prefill(px.data(), static_cast<int>(px.size()), &fx);
++    auto imx = e.park(false, 1, pio, err);
++    if (!imx) { std::fprintf(stderr, "park X: %s\n", err.c_str()); return 1; }
++    e.prefill(py.data(), static_cast<int>(py.size()), &fy);
++    auto imy = e.park(false, 1, pio, err);
++    if (!imy) { std::fprintf(stderr, "park Y: %s\n", err.c_str()); return 1; }
++    std::printf("cleanbench: L=%d (X %zu, Y %zu tokens), image X %.1f MiB pinned, %d decode tokens per block, %d clean threads, %d rounds ABBA, dir %s (%s)\n", L, px.size(), py.size(),
++                engine::Engine::parked_pinned_bytes(*imx) / 1048576.0, a.n, threads, a.runs, a.out.c_str(), note.c_str());
++    std::vector<std::int32_t> ref_toks;
++    bool same_toks = true;
++    long seq = 0;
++    auto block = [&](bool clean, double& tps, int& files, double& gbps) {
++        if (!e.unpark(*imy, true, pio, err)) throw std::runtime_error("unpark Y: " + err);
++        std::atomic<bool> stop{false};
++        std::vector<engine::Engine::SpillCleanPtr> jobs;
++        std::vector<std::string> paths;
++        std::size_t bytes = 0;
++        files = 0;
++        double busy = 0;
++        if (clean) for (int k = 0; k < 64; ++k) {   // prepared on this thread (engine thread), run back to back by the worker
++            paths.push_back(a.out + "/cleanbench-" + std::to_string(++seq) + ".park");
++            auto j = e.spill_clean_prepare(*imx, paths.back(), static_cast<std::uint64_t>(seq), 1, 1 << 30, threads, err);
++            if (!j) throw std::runtime_error("spill_clean_prepare: " + err);
++            jobs.push_back(std::move(j));
++        }
++        std::thread th;
++        if (clean)
++            th = std::thread([&] {
++                for (std::size_t k = 0; k < jobs.size() && !stop; ++k) {
++                    engine::Engine::SpillIo io;
++                    std::string e2;
++                    if (engine::Engine::spill_clean_run(*jobs[k], &stop, io, e2)) { bytes += io.bytes; ++files; busy += io.ms; platform::spill_remove(paths[k], e2); }
++                }
++            });
++        std::vector<std::int32_t> out;
++        std::int32_t t = fy;
++        const double t0 = now_s();
++        for (int i = 0; i < a.n; ++i) {
++            std::int32_t am = -1;
++            e.eval(t, e.n_past(), nullptr, &am);
++            out.push_back(am);
++            t = am;
++        }
++        const double dt = now_s() - t0;
++        stop = true;
++        if (th.joinable()) th.join();
++        tps = a.n / dt;
++        gbps = busy > 0 ? bytes / busy / 1e6 : 0;
++        if (ref_toks.empty()) ref_toks = out;
++        else same_toks = same_toks && out == ref_toks;
++    };
++    std::vector<double> d;
++    try {
++        double w;
++        int f;
++        double g;
++        block(false, w, f, g);   // warm-up
++        for (int r = 0; r < a.runs; ++r) {
++            double ta1, tb1, tb2, ta2, g1, g2, g3, g4;
++            int f1, f2, f3, f4;
++            block(true, ta1, f1, g1);
++            block(false, tb1, f2, g2);
++            block(false, tb2, f3, g3);
++            block(true, ta2, f4, g4);
++            std::printf("  round %d: A(clean) %.3f tok/s [%d files, %.2f GB/s while writing], B %.3f, B %.3f, A(clean) %.3f tok/s [%d files, %.2f GB/s]\n", r + 1, ta1, f1, g1, tb1, tb2, ta2, f4, g4);
++            d.push_back(ta1 - tb1);
++            d.push_back(ta2 - tb2);
++        }
++    } catch (const std::exception& ex) {
++        std::fprintf(stderr, "cleanbench: %s\n", ex.what());
++        return 1;
++    }
++    double m = 0, v = 0;
++    for (double x : d) m += x;
++    m /= static_cast<double>(d.size());
++    for (double x : d) v += (x - m) * (x - m);
++    const std::size_t n = d.size();
++    const double sd = n > 1 ? std::sqrt(v / static_cast<double>(n - 1)) : 0;
++    static const double tq[] = {0, 12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086};
++    const double tcrit = n - 1 < 21 ? tq[n - 1] : 1.96;
++    const double hw = n > 1 ? tcrit * sd / std::sqrt(static_cast<double>(n)) : 0;
++    std::printf("CLEANBENCH A - B: %.3f tok/s, 95%% CI [%.3f, %.3f], %zu pairs; decode tokens identical in every block: %s\n", m, m - hw, m + hw, n, same_toks ? "yes" : "NO");
++    imx.reset();
++    imy.reset();
++    return same_toks ? 0 : 3;
++}
++
+ // ---- mspasses (M10.3) -----------------------------------------------------------------------------------------------------------------------------------
+ // ms per pass of the multi-session window (Engine::eval_ms, decode_window_ms.co) against the single-session window passes, at depth --lens L, in ONE engine process.
+ // Four sessions: chat prompts of exactly L tokens around different parts of the corpus (corpus offsets 0, 50000, 100000, 150000 + --text-off), each with its own
+@@ -1386,6 +1498,7 @@ int main(int argc, char** argv) {
+     if (c.a.mode == "depth") return run_depth(c);
+     if (c.a.mode == "statecheck") return run_statecheck(c);
+     if (c.a.mode == "spillcheck") return run_spillcheck(c);
++    if (c.a.mode == "cleanbench") return run_cleanbench(c);
+     if (c.a.mode == "quick") return run_quick(c);
+     if (c.a.mode == "needle") return run_needle(c);
+     if (c.a.mode == "kvstat") return run_kvstat(c);
+diff --git a/src/tools/server/main.cpp b/src/tools/server/main.cpp
+index 4fbca7d..e8f786c 100644
+--- a/src/tools/server/main.cpp
++++ b/src/tools/server/main.cpp
+@@ -63,6 +63,8 @@ struct Args {
+     int spill_gib = 16, spill_ckpts = 1, spill_threads = 4;   // M10.6a NVMe tier of parked sessions (0 GiB = off)
+     std::string spill_dir;
+     bool spill_explicit = false;
++    int clean_sessions = 0, clean_threads = 2;   // M10.6b write-back cleaning (opt-in)
++    bool clean_prefer = true;
+     bool coop = false;
+     int wgs = 0;
+     int kv_int8 = -1;   // M7.2: 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
+@@ -112,6 +114,9 @@ void usage() {
+         "                    (default 16; 0 = off: evicted sessions are dropped and re-prefill). With --sessions > 1 only.\n"
+         "  --park-spill-dir D   directory of the spill files (default $XDG_CACHE_HOME/maavo/park, else ~/.cache/maavo/park; each run uses a subdirectory, removed at exit)\n"
+         "  --park-spill-ckpts N checkpoints written with a spilled session (default 1: the one at the end of its last prompt); --park-spill-threads N requests in flight (default 4)\n"
++        "  --park-clean N       M10.6b: parked sessions the eviction policy would take next are written to spill files in the background while they stay in the pool, so that\n"
++        "                    their eviction needs no I/O on the request path (default 0 = off; opt-in, see the M10.6b report). --park-clean-threads N writer threads (default 2, nice 19, I/O idle)\n"
++        "  --no-clean-prefer    a pool eviction follows the policy only (default: a clean parked session goes first when the policy's choice would need a write)\n"
+         "  --keep-engram-cache    M10.2b: do not drop the page cache of the engram shard at open (default drops it, as M7.5; no measured prefill gain)\n"
+         "  --engram-advice random|normal|keep   read advice for the 11.5 GB engram table mapping (default normal; random makes the kernel evict its pages first)\n"
+         "  --engram-prestage     decode: gather the next window's first-token rows on a host thread during the MTP draft (M9.3; default off, no measured gain)\n"
+@@ -163,6 +168,9 @@ bool parse(int argc, char** argv, Args& a) {
+         else if (s == "--park-spill-dir") { if (!next(a.spill_dir) || a.spill_dir.empty()) return false; a.spill_explicit = true; }
+         else if (s == "--park-spill-ckpts") { if (!next_int(a.spill_ckpts) || a.spill_ckpts < 0) return false; }
+         else if (s == "--park-spill-threads") { if (!next_int(a.spill_threads) || a.spill_threads < 1 || a.spill_threads > 16) return false; }
++        else if (s == "--park-clean") { if (!next_int(a.clean_sessions) || a.clean_sessions < 0) return false; }
++        else if (s == "--park-clean-threads") { if (!next_int(a.clean_threads) || a.clean_threads < 1 || a.clean_threads > 16) return false; }
++        else if (s == "--no-clean-prefer") a.clean_prefer = false;
+         else if (s == "--park-full") a.park_full = true;
+         else if (s == "--evict-policy") { std::string v; if (!next(v) || (v != "lru" && v != "predict")) return false; a.evict_lru = v == "lru"; }
+         else if (s == "--coop") a.coop = true;
+@@ -297,6 +305,9 @@ int main(int argc, char** argv) {
+         bo.spill_required = a.spill_explicit && a.spill_gib > 0;
+         bo.spill_ckpts = a.spill_ckpts;
+         bo.spill_threads = a.spill_threads;
++        bo.clean_sessions = a.clean_sessions;
++        bo.clean_threads = a.clean_threads;
++        bo.clean_prefer = a.clean_prefer;
+         bo.batched_prefill = a.prefill == "batched";
+         if (!a.model_id.empty()) bo.model_name = a.model_id;
+         backend = server::EngineBackend::create(*eng, *tokenizer, bo, err);
+@@ -308,8 +319,9 @@ int main(int argc, char** argv) {
+             const auto* eb = static_cast<const server::EngineBackend*>(backend.get());
+             if (a.spill_gib <= 0) std::fprintf(stderr, "park spill: off (--park-spill-gib 0): evicted sessions are dropped\n");
+             else if (eb->spill_dir().empty()) std::fprintf(stderr, "park spill: %s; evicted sessions are dropped\n", eb->spill_note().c_str());
+-            else std::fprintf(stderr, "park spill: up to %d GiB in %s (%s), %d checkpoint(s) per session, %d threads\n", a.spill_gib, eb->spill_dir().c_str(), eb->spill_note().c_str(), a.spill_ckpts,
+-                              a.spill_threads);
++            else std::fprintf(stderr, "park spill: up to %d GiB in %s (%s), %d checkpoint(s) per session, %d threads; write-back cleaning %s\n", a.spill_gib, eb->spill_dir().c_str(),
++                              eb->spill_note().c_str(), a.spill_ckpts, a.spill_threads,
++                              a.clean_sessions > 0 ? ("of " + std::to_string(a.clean_sessions) + " session(s), " + std::to_string(a.clean_threads) + " threads" + (a.clean_prefer ? ", clean victims first" : "")).c_str() : "off");
+         }
+ #else
+         std::fprintf(stderr, "this maavo-server was built without the engine (MAAVO_GPU off): only --fake is available\n");
+diff --git a/tests/test_gpu_backend.cpp b/tests/test_gpu_backend.cpp
+index 648aeb8..046fff5 100644
+--- a/tests/test_gpu_backend.cpp
++++ b/tests/test_gpu_backend.cpp
+@@ -4,7 +4,9 @@
+ #include <cstring>
+ #include <filesystem>
+ #include <fstream>
++#include <atomic>
+ #include <map>
++#include <thread>
+ #include <vector>
+ 
+ #include "core/gguf/gguf.h"
+@@ -511,6 +513,7 @@ MAAVO_TEST(backend_session_spill_exact) {
+         bo.spill_gib = spill_gib;
+         bo.spill_dir = dir;
+         bo.spill_required = spill_gib > 0;
++        bo.clean_sessions = 0;   // M10.6b: this test covers the synchronous spill path (its injected write fault needs a synchronous write); backend_session_clean_exact covers cleaning
+         eng->reset();
+         auto be = server::EngineBackend::create(*eng, *tk, bo, err);
+         CHECK(be != nullptr);
+@@ -582,3 +585,208 @@ MAAVO_TEST(backend_session_spill_exact) {
+     for (const auto& n : left) if (n.rfind("run-", 0) == 0) std::printf("left behind: %s\n", n.c_str());
+     for (const auto& n : left) CHECK(n.rfind("run-", 0) != 0);   // each backend removed its run directory
+ }
++
++// M10.6b write-back cleaning: a parked image written on a background thread (while the engine prefills another sequence) restores bit-identically, a cancelled clean leaves no
++// file, and a park into the image changes its uid (a clean file of the old uid is stale). Backend level: ABCABCABC through a 256 MiB pool with cleaning gives the reference tokens
++// of a pool large enough that nothing is evicted, and evictions take clean files (evict_clean_n > 0); the same order with cleaning off gives them too.
++MAAVO_TEST(backend_session_clean_exact) {
++    gputest::pool_close();
++    const std::string path = find_model();
++    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
++    std::string err;
++    std::string dir;
++    if (const char* d = std::getenv("MAAVO_SPILL_TEST_DIR")) dir = d;
++    else {
++        const std::string c = platform::user_cache_dir(err);
++        if (c.empty()) { std::printf("SKIPPED: %s\n", err.c_str()); return; }
++        dir = c + "/maavo/park-test";
++    }
++    std::string note;
++    if (!platform::spill_prepare_dir(dir, note, err)) { std::printf("SKIPPED: spill directory %s: %s\n", dir.c_str(), err.c_str()); return; }
++    auto file = gguf::GgufFile::open(path, err);
++    if (!file) { std::printf("SKIPPED or failed: %s\n", err.c_str()); return; }
++    auto tk = tok::Tokenizer::from_gguf(*file, err);
++    CHECK(tk != nullptr);
++    engine::EngineOptions eo = gputest::iq2w_options(8192);
++    eo.max_ctx = 4096;
++    eo.prefill_chunk = 256;
++    eo.prefix_cache_mib = 640;
++    eo.prefix_interval = 512;
++    auto eng = gputest::open_engine(*file, eo, err);
++    if (!eng) { std::printf("SKIPPED or failed: %s\n", err.c_str()); return; }
++    auto toks = [&](const std::string& s) { return tk->encode(s, false, false); };
++    std::string sys, ta, tb, tc;
++    for (int i = 0; i < 48; ++i) sys += "Rule " + std::to_string(i) + ": the assistant answers briefly and never invents numbers. ";
++    for (int i = 0; i < 40; ++i) ta += "The quick brown fox jumps over the lazy dog number " + std::to_string(i) + ". ";
++    for (int i = 0; i < 36; ++i) tb += "Lorem ipsum dolor sit amet, item " + std::to_string(i * 7) + " of the inventory list. ";
++    for (int i = 0; i < 30; ++i) tc += "Weather report " + std::to_string(i) + ": light wind from the west, " + std::to_string(i % 9 + 3) + " degrees. ";
++    const std::vector<std::int32_t> pa = toks(sys + "\nAgent A context:\n" + ta), pb = toks(sys + "\nAgent B context:\n" + tb), pc = toks(sys + "\nAgent C context:\n" + tc);
++    auto same_state = [&](const std::vector<engine::Engine::StateTensor>& a, const std::vector<engine::Engine::StateTensor>& b) {
++        int d = 0;
++        if (a.size() != b.size()) return false;
++        for (std::size_t i = 0; i < a.size(); ++i)
++            if (a[i].name != b[i].name || a[i].layer != b[i].layer || a[i].data.size() != b[i].data.size() ||
++                std::memcmp(a[i].data.data(), b[i].data.data(), a[i].data.size() * 4) != 0) { if (d++ < 5) std::printf("state differs: %s layer %d\n", a[i].name.c_str(), a[i].layer); }
++        return d == 0;
++    };
++    const std::string f1 = dir + "/test-clean.park", f2 = dir + "/test-clean-cancel.park";
++
++    // (1) engine level
++    {
++        server::EngineBackendOptions bo;
++        bo.ctx = eo.max_ctx;
++        bo.speculative = true;
++        bo.spec_k = 3;
++        bo.spec_adaptive = true;
++        bo.prefix_reuse = true;
++        auto be = server::EngineBackend::create(*eng, *tk, bo, err);
++        CHECK(be != nullptr);
++        server::GenOptions go;
++        go.max_tokens = 20;
++        eng->reset();
++        const server::GenResult ra = be->generate(pa, go, [](std::int32_t) { return true; }, nullptr);
++        CHECK(ra.stop == server::StopReason::MaxTokens);
++        CHECK(eng->park_configure(std::size_t(512) << 20, false, err));
++        CHECK(eng->spill_configure(4, err));
++        const auto s1 = eng->state_snapshot();
++        const auto c1 = eng->prefix_info().positions;
++        const auto h1 = eng->sequence();
++        const int mtp1 = eng->mtp_past();
++        engine::Engine::ParkIo pio;
++        auto im = eng->park(false, 8, pio, err);
++        CHECK(im != nullptr);
++        if (!im) return;
++        const std::uint64_t uid0 = engine::Engine::parked_uid(*im);
++        // the clean runs on another thread while the engine prefills another sequence on this one
++        auto job = eng->spill_clean_prepare(*im, f1, 44, 8, eng->n_past() + 1000000, 2, err);
++        CHECK(job != nullptr);
++        if (!job) return;
++        std::atomic<bool> cancel{false};
++        engine::Engine::SpillIo cio;
++        std::string cerr;
++        bool cok = false;
++        std::int32_t am = -1;
++        std::thread th([&] { cok = engine::Engine::spill_clean_run(*job, &cancel, cio, cerr); });
++        CHECK(eng->prefill(pb.data(), static_cast<int>(pb.size()), &am) == static_cast<int>(pb.size()));
++        th.join();
++        job.reset();
++        std::printf("clean (background, engine prefilling meanwhile): %s, %d tokens, %.1f MiB, %d checkpoints, %.2f ms (io %.2f)\n", cok ? "ok" : cerr.c_str(), cio.n_past,
++                    cio.bytes / 1048576.0, cio.n_ckpt, cio.ms, cio.io_ms);
++        CHECK(cok && !cio.from_device && cio.n_past == static_cast<int>(h1.size()) && cio.n_ckpt == static_cast<int>(c1.size()));
++        // a cancelled clean: false, "cancelled", no file left
++        {
++            auto j2 = eng->spill_clean_prepare(*im, f2, 45, 8, eng->n_past() + 1000000, 2, err);
++            CHECK(j2 != nullptr);
++            std::atomic<bool> stop{true};
++            engine::Engine::SpillIo io2;
++            std::string e2;
++            CHECK(j2 && !engine::Engine::spill_clean_run(*j2, &stop, io2, e2));
++            CHECK(e2 == "cancelled");
++            CHECK(!platform::path_exists(f2));
++        }
++        // restore the clean file: the state is that of the parked sequence
++        engine::Engine::ParkedPtr img;
++        engine::Engine::SpillIo io;
++        {
++            auto rj = eng->spill_restore_begin(f1, 44, false, err);
++            CHECK(rj != nullptr);
++            CHECK(rj && eng->spill_restore_finish(std::move(rj), img, io, err));
++        }
++        CHECK(eng->sequence() == h1);
++        CHECK(eng->mtp_past() == mtp1);
++        CHECK(eng->prefix_info().positions == c1);
++        CHECK(same_state(s1, eng->state_snapshot()));
++        const auto s_file = eng->state_snapshot();
++        // the image itself, unparked: the same state (never evicted), and the clean file's restore equals it
++        CHECK(eng->prefill(pb.data(), static_cast<int>(pb.size()), &am) == static_cast<int>(pb.size()));
++        CHECK(eng->unpark(*im, false, pio, err, true));
++        CHECK(same_state(s_file, eng->state_snapshot()));
++        // the session goes on and parks incrementally into the same image: a new uid, so the clean file is stale
++        std::string tx;
++        for (int i = 0; i < 12; ++i) tx += "Follow-up question number " + std::to_string(i) + ": continue the list of rules.\n";
++        std::vector<std::int32_t> seq = eng->sequence();
++        const std::vector<std::int32_t> more = toks(tx);
++        seq.insert(seq.end(), more.begin(), more.end());
++        const int kept = eng->prefix_restore(seq.data(), static_cast<int>(seq.size()));
++        CHECK(kept > 0 && kept < static_cast<int>(seq.size()));
++        CHECK(eng->prefill(seq.data() + kept, static_cast<int>(seq.size()) - kept, &am) == static_cast<int>(seq.size()) - kept);
++        auto before = im.get();
++        auto im2 = eng->park(false, 8, pio, err, im);
++        im.reset();
++        CHECK(im2 != nullptr && im2.get() == before && pio.incremental);
++        CHECK(im2 && engine::Engine::parked_uid(*im2) != uid0);
++        im2.reset();
++        CHECK(eng->park_pool_info().images == 0);
++        platform::spill_remove(f1, err);
++    }
++
++    // (2) backend level
++    struct Turn { char agent; std::vector<std::int32_t> out; std::string route; };
++    auto run = [&](std::size_t park_mib, std::size_t spill_gib, int clean, const std::string& order, std::vector<Turn>& turns, std::map<std::string, double>& last) {
++        server::EngineBackendOptions bo;
++        bo.ctx = eo.max_ctx;
++        bo.speculative = true;
++        bo.spec_k = 3;
++        bo.spec_adaptive = true;
++        bo.prefix_reuse = true;
++        bo.max_sessions = 4;
++        bo.park_mib = park_mib;
++        bo.spill_gib = spill_gib;
++        bo.spill_dir = dir;
++        bo.spill_required = spill_gib > 0;
++        bo.clean_sessions = clean;
++        eng->reset();
++        auto be = server::EngineBackend::create(*eng, *tk, bo, err);
++        CHECK(be != nullptr);
++        if (!be) return;
++        server::GenOptions go;
++        go.max_tokens = 16;
++        std::vector<std::int32_t> prompt[3] = {pa, pb, pc};
++        int n[3] = {0, 0, 0};
++        for (const char c : order) {
++            const int a = c - 'A';
++            if (n[a] > 0) {
++                const std::vector<std::int32_t> mo = toks(std::string("\nFollow-up ") + std::to_string(n[a]) + " for agent " + c + ": continue the list.\n");
++                prompt[a].insert(prompt[a].end(), mo.begin(), mo.end());
++            }
++            Turn t;
++            t.agent = c;
++            const server::GenResult r = be->generate(prompt[a], go, [&](std::int32_t x) { t.out.push_back(x); return true; }, nullptr);
++            CHECK(r.stop == server::StopReason::MaxTokens || r.stop == server::StopReason::Eog);
++            std::string tags;
++            for (const auto& kv : r.tags) {
++                if (kv.first == "route") t.route = kv.second;
++                if (kv.first != "route" && kv.first != "session" && kv.first != "match" && kv.first != "parked") tags += " " + kv.first + "=" + kv.second;
++            }
++            last.clear();
++            for (const auto& kv : r.timing) last[kv.first] = kv.second;
++            std::printf("  pool %zu MiB clean %d, turn %c%d: prompt %zu route %s spill_ms %.2f clean_wait_ms %.2f%s\n", park_mib, clean, c, n[a] + 1, prompt[a].size(), t.route.c_str(),
++                        last.count("spill_ms") ? last["spill_ms"] : 0.0, last.count("clean_wait_ms") ? last["clean_wait_ms"] : 0.0, tags.c_str());
++            prompt[a].insert(prompt[a].end(), t.out.begin(), t.out.end());
++            ++n[a];
++            turns.push_back(std::move(t));
++        }
++    };
++    const std::string order = "ABCABCABC";
++    std::vector<Turn> ref, cln, off;
++    std::map<std::string, double> tref, tcln, toff;
++    run(1024, 0, 0, order, ref, tref);
++    run(256, 4, 1, order, cln, tcln);
++    run(256, 4, 0, order, off, toff);
++    CHECK(ref.size() == order.size() && cln.size() == order.size() && off.size() == order.size());
++    int restores = 0;
++    for (std::size_t i = 0; i < ref.size() && i < cln.size() && i < off.size(); ++i) {
++        CHECK(ref[i].out == cln[i].out);
++        CHECK(ref[i].out == off[i].out);
++        if (ref[i].out != cln[i].out || ref[i].out != off[i].out) std::printf("turn %zu (agent %c) differs: route %s / %s / %s\n", i, ref[i].agent, ref[i].route.c_str(), cln[i].route.c_str(), off[i].route.c_str());
++        restores += cln[i].route == "spill-restore";
++    }
++    std::printf("clean run: clean_n %.0f evict_clean_n %.0f clean_stale_n %.0f clean_fail_n %.0f clean_cancel_n %.0f spill_n %.0f spill_restore_n %.0f, restores %d; off run: spill_n %.0f\n",
++                tcln["clean_n"], tcln["evict_clean_n"], tcln["clean_stale_n"], tcln["clean_fail_n"], tcln["clean_cancel_n"], tcln["spill_n"], tcln["spill_restore_n"], restores, toff["spill_n"]);
++    CHECK(tcln["evict_clean_n"] >= 1);
++    CHECK(tcln["clean_fail_n"] == 0);
++    CHECK(restores >= 1);
++    std::vector<std::string> left;
++    platform::spill_list_dir(dir, left, err);
++    for (const auto& n : left) CHECK(n.rfind("run-", 0) != 0);   // each backend removed its run directory, clean files included
++}
