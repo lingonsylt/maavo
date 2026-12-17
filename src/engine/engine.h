@@ -337,6 +337,45 @@ public:
     void rollback(int to_pos);
     int window_start() const;            // first position of the last window (rollback limit)
 
+    // ---- multi-session window (M10.3, docs/design/m10_concurrency.md section 2; window mode, expert kinds of decode_window.co) ------------------------------------------
+    // Session 0 is the live sequence (the primary: its KV stays in the engine's per-layer regions). Sessions 1..S are secondaries: resident copies of a sequence, each with its own
+    // recurrent-state ring of R snapshots and its KV / indexer rows (all QSA layers, the MTP block's included) in pages of kMsPage positions of a page pool, plus its history, its
+    // MTP position count and kept MTP hidden state. eval_ms() evaluates tokens of up to four sessions in ONE pass of the decode_window_ms kernel (a separate code object; the C=1
+    // kernels are unchanged); every token's logits and argmax are bit-identical to that session's own eval_window passes.
+    // ms_configure: allocates the S rings (S x R x 63.1 MiB) and the page pool (pool_bytes, whole pages) from free VRAM with hipMalloc (in cache mode leave room with
+    // cache_reserve_mib or cache_slots: the expert arena takes the free VRAM at open). R = 2..kRing (a secondary takes at most R - 1 tokens per pass). Fails with a reason; repeated
+    // calls with the same S / R / pool keep everything, other values need every secondary dropped.
+    bool ms_configure(int sessions, int ring, std::size_t pool_bytes, std::string& error);
+    void ms_release();                                  // drops every secondary and frees the rings, the pool and the module's buffers (ms_configure again to use it)
+    struct MsInfo {
+        bool on = false;
+        int sessions = 0, ring = 0;
+        std::size_t page_bytes = 0, ring_bytes = 0, pool_bytes = 0;   // one page; all rings; the pool
+        int pages = 0, pages_free = 0;
+        bool int8 = false;
+        std::uint64_t passes = 0;
+        double copy_ms_last = 0;          // last ms_store / ms_load (host wall time)
+    };
+    MsInfo ms_info() const;
+    // ms_store(sid): copies the live sequence (history, recurrent state of its last position, KV rows [0, n_past) of the trunk QSA layers and [0, mtp_past) of the MTP block, the
+    // kept MTP hidden state) into secondary sid, replacing what it held. The live sequence is unchanged. ms_load(sid): reset(), then the live sequence becomes an exact copy of
+    // secondary sid (which keeps its copy). The rollback limit of the copy is its n_past. ms_drop(sid): gives its pages back.
+    bool ms_store(int sid, std::string& error);
+    bool ms_load(int sid, std::string& error);
+    void ms_drop(int sid);
+    int ms_n_past(int sid) const;                       // sid 0: n_past()
+    std::vector<std::int32_t> ms_sequence(int sid) const;
+    // One run per session: `n` tokens continuing session sid (its n_past is the start). At most 4 tokens in all, each session at most once, secondary runs at most ring - 1 tokens.
+    struct MsRun { int sid = 0; const std::int32_t* tokens = nullptr; int n = 0; };
+    // Writes the greedy token after every evaluated position to argmax[0..N) and, if logits != nullptr, n_vocab floats per position, in run order (pass rows). The window hidden
+    // states of the pass rows (mtp_keep_hidden / mtp_draft hsel) are the pass rows too. Throws on error.
+    void eval_ms(const MsRun* runs, int nruns, std::int32_t* argmax, float* logits = nullptr);
+    // As eval_window_keep: the logits of every pass row stay on the device; sample_row(row, ...) then samples any session's row (pass the session's own history and RNG
+    // index). spec_verify refuses after a multi-session pass (not implemented for pass rows); mtp_draft / mtp_keep_hidden concern the live sequence (its pass rows).
+    void eval_ms_keep(const MsRun* runs, int nruns, std::int32_t* argmax);
+    // As rollback(), for session sid (0: rollback()): positions >= to_pos are discarded; to_pos must lie in [first position of its last run, n_past].
+    void ms_rollback(int sid, int to_pos);
+
     void eval_debug_layer(std::int32_t token, int pos, int layer, float* h, int stop_kind = -1);
 
     // M3.8 attribution harness (window mode, resident experts): loops one phase of the window kernel `reps` times in its own cooperative launch

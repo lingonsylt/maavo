@@ -86,6 +86,40 @@ struct PTokenW {
     int pad[3];
 };
 
+// ---- M10.3: multi-session window (decode_window_ms.hip, docs/design/m10_concurrency.md section 2.2) ------------------------------------------------------------
+// One pass evaluates tokens of up to kWMax sessions. The tokens of a session form one contiguous run of the window at consecutive positions. Every per-token
+// computation is that of the single-sequence window kernel; only the addresses of the per-session state change: recurrent state (GDN S, conv, PLE history) in a
+// ring of R snapshots per session (the state after position p in slot p mod R), and the KV / indexer rows of the QSA layers either flat (the primary session: the
+// engine's per-layer regions, row = position) or paged (secondary sessions: pages of kMsPage positions of one layer in a page pool).
+constexpr int kMsSlots = 8;       // session descriptors per engine (slot 0: the primary)
+constexpr int kMsPage = 1024;     // positions per KV page
+// KV / indexer view of one (session, QSA layer). Row index ("vrow") of position p: flat p; paged pt[p >> 10] * mK + (p & 1023). K row at K + vrow * 512 * esz (esz 1 for int8,
+// 2 for F16), V row at V + vrow * 512 * esz, the F16 scales of (vrow, group g) at Ks / Vs [2 vrow + g] (int8 only). Indexer key of p at idx + (flat p, paged pt[p >> 10] * mI + (p & 1023)) * 128
+// halfs; pooled key of block b at pooled + (flat b, paged pt[b >> 8] * mP + (b & 255)) * 128 halfs. A page of the pool is [K 1024 rows | V 1024 rows | idx 1024 x 256 B | pooled 256 x 256 B],
+// so with the pool base as K, mK = page bytes / (512 esz), V = K + 1024 rows, idx = K + 2048 rows (mI = page bytes / 256), pooled = idx + 1024 x 256 B (mP = mI); the scales live
+// in two side arrays indexed by vrow.
+struct PSessKv {
+    const int PK_AS * pt;              // paged: pool page of every kMsPage positions; nullptr: flat
+    uint16_t PK_AS *K, *V, *Ks, *Vs, *idx, *pooled;
+    int mK, mI, mP, pad;
+};
+struct PSessLayer {                    // per (session, block): GDN blocks use the rings, QSA blocks the KV view
+    float PK_AS *gdn_S, *gdn_conv;     // [R][32][128][128], [R][8192 x 3]
+    PSessKv kv;
+};
+struct PSessDesc {
+    int R, pad0, pad1, pad2;           // ring slots
+    float PK_AS * ple_hist;            // [R][9][8192]
+    const PSessLayer PK_AS * L;        // [n_layer + 1] (the MTP block last)
+};
+struct PTokMs {                        // kernel argument of decode_window_ms<N> (beside PTokenW: ntok, want_head, want_logits, prof; its pos0 is max(pos + 1) - ntok)
+    int pos[kWMax];                    // position of token n in its session
+    int sid[kWMax];                    // session descriptor of token n
+    int nrun, pad0, pad1, pad2;        // runs (sessions) of the pass
+    int run_b[kWMax], run_w[kWMax];    // first token and length of run r
+    const PSessDesc PK_AS * sess;      // [kMsSlots]
+};
+
 // M3.8: parameters of the isolated-phase benchmark kernel (phase_bench.hip, launched by Engine::phase_bench). The kernel loops `reps` times over one phase of
 // the window kernel (same code, same buffers and weights as the real pass) with a grid barrier after every repetition.
 enum PhaseBenchMode {

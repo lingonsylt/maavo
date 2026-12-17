@@ -11,6 +11,7 @@
 //   --mode statecheck  prefill L tokens, save the state, decode 32 tokens and hash their logits; reset, load the state, decode again: the logits and tokens must be bit-identical
 //   --mode passes   M7.7: ms per window pass at fixed N (--ns 1,2,3,4) at depth --lens L, replaying the greedy continuation (all drafts "accepted"), with cache counters and, with --prof,
 //                   the per-phase profile; --fixk K (1..3) in depth mode runs fixed-k speculation and prints draft / verify ms per round
+//   --mode mspasses M10.3: ms per pass of the multi-session window (C=2 k=1, C=4 k=0) against the single-session window passes at depth --lens L (run_mspasses)
 //   --mode quick    M7.5: the quick benchmark in ONE engine process (scripts/bench/quick.sh): plain and adaptive-spec decode on short prompts, prefill, plain and spec decode at depth
 // Corpus: --text FILE (default bench/long/long_corpus.txt, multilingual text, specifications and technical reports).
 #include <algorithm>
@@ -44,7 +45,7 @@ double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock:
 
 struct Args {
     std::string model, mode = "depth", text = "bench/long/long_corpus.txt", cache_profile, mtp_file, mtp_list = "config/draft_vocab_corpus.i32";
-    std::string save_state, load_state, qprompts = "bench/prompts/chat_1.txt,bench/prompts/code_1.txt,bench/prompts/math_1.txt", summary_file;
+    std::string save_state, load_state, state_dir, qprompts = "bench/prompts/chat_1.txt,bench/prompts/code_1.txt,bench/prompts/math_1.txt", summary_file;
     std::string ns = "1,2,3,4", lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script;
     double halflife = 125.0;
     int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, cache_thread = 1, qprefill = 16384, qdepth = 32768;
@@ -65,6 +66,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--mtp-list") { if (!nx(a.mtp_list)) return false; }
         else if (s == "--save-state") { if (!nx(a.save_state)) return false; }
         else if (s == "--load-state") { if (!nx(a.load_state)) return false; }
+        else if (s == "--state-dir") { if (!nx(a.state_dir)) return false; }
         else if (s == "--qprompts") { if (!nx(a.qprompts)) return false; }
         else if (s == "--summary-file") { if (!nx(a.summary_file)) return false; }
         else if (s == "--qprefill") { if (!ni(a.qprefill)) return false; }
@@ -1212,6 +1214,167 @@ int run_spillcheck(Ctx& c) {
     return all_ok ? 0 : 3;
 }
 
+// ---- mspasses (M10.3) -----------------------------------------------------------------------------------------------------------------------------------
+// ms per pass of the multi-session window (Engine::eval_ms, decode_window_ms.co) against the single-session window passes, at depth --lens L, in ONE engine process.
+// Four sessions: chat prompts of exactly L tokens around different parts of the corpus (corpus offsets 0, 50000, 100000, 150000 + --text-off), each with its own
+// request (summary, review, program, explanation: different answers, so the cross-session expert union is not that of one formulaic opening). Each session decodes
+// kMsSkip greedy tokens after its prompt (the replay depth is L + kMsSkip), then its greedy continuation is generated once (N=1 passes); every measured block then restores all four sessions to their prompt state (save_state files under --state-dir,
+// secondaries 1..3 via ms_store) and replays the continuations (all tokens "accepted", as in --mode passes). Configurations, interleaved in a rotated order in
+// every round (--runs rounds, --warm warm-up and --n measured passes per block):
+//   W1 / W2 / W4  eval_window of session 0 alone, N = 1 / 2 / 4 (decode_window.co: T(1), the C=1 k=1 pass, T(4))
+//   M4            eval_ms of session 0 alone, N=4 (the multi-session code object without other sessions: its own overhead against W4)
+//   C2k1          eval_ms, sessions 0 and 1, 2 tokens each (N=4)
+//   C2k1s         eval_ms, secondaries 1 and 2, 2 tokens each (N=4, no live sequence)
+//   C4k0          eval_ms, sessions 0..3, 1 token each (N=4)
+// Timing is the host wall time around the call (as --mode passes and M7.8). Also printed: the mean expert union per MoE layer and the cache misses per pass.
+const char* const kMsQuestion[4] = {
+    kQuestion,
+    "\n\nWrite a critical review of the text above: what is unclear, what is missing, and which claims would need evidence?",
+    "\n\nWrite a C++ program that models the main process described in the text above, with comments explaining each step.",
+    "\n\nExplain the text above to a twelve-year-old, using everyday examples, then ask three quiz questions about it.",
+};
+constexpr int kMsSkip = 48;
+int run_mspasses(Ctx& c) {
+    const Args& a = c.a;
+    const std::vector<int> lens = split_ints(a.lens);
+    int maxlen = 0;
+    for (int l : lens) maxlen = std::max(maxlen, l);
+    const int adv = (a.warm + a.n) * 4 + 16;   // positions a block can add to a session (W4: 4 per pass)
+    const int ctx = a.ctx > 0 ? a.ctx : maxlen + kMsSkip + adv + 16;
+    std::string err;
+    if (!open_all(c, ctx, a.spec, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    engine::Engine& e = *c.eng;
+    const bool i8 = e.stats().kv_int8_resolved;
+    // pool: 3 secondaries x 11 QSA layers (10 trunk + the MTP block) x pages for maxlen + adv positions
+    const std::size_t page = i8 ? 1376256 : 2424832;
+    const int pages = 3 * 11 * ((maxlen + kMsSkip + adv + 1023) / 1024);
+    if (!e.ms_configure(3, 3, std::size_t(pages) * page, err)) { std::fprintf(stderr, "ms_configure: %s\n", err.c_str()); return 1; }
+    const engine::Engine::MsInfo mi = e.ms_info();
+    std::printf("mspasses: max_ctx %d, kv_int8 %d, cache %d slots/layer at open; ms: %d secondaries, ring %d, %d pages of %zu B (%.1f MiB), rings %.1f MiB\n", ctx, i8 ? 1 : 0,
+                e.stats().cache_slots, mi.sessions, mi.ring, mi.pages, mi.page_bytes, mi.pool_bytes / 1048576.0, mi.ring_bytes / 1048576.0);
+    const std::string dir = a.state_dir.empty() ? std::string("bench/results/m10.3") : a.state_dir;
+    e.reset();
+    e.prefill(c.corpus.data(), 512, nullptr);
+    struct Cfg { const char* name; int kind; std::vector<std::pair<int, int>> runs; };   // kind 0: eval_window of session 0 (runs[0].second tokens); 1: eval_ms
+    const std::vector<Cfg> cfgs = {
+        {"W1", 0, {{0, 1}}}, {"W2", 0, {{0, 2}}}, {"W4", 0, {{0, 4}}}, {"M4", 1, {{0, 4}}},
+        {"C2k1", 1, {{0, 2}, {1, 2}}}, {"C2k1s", 1, {{1, 2}, {2, 2}}}, {"C4k0", 1, {{0, 1}, {1, 1}, {2, 1}, {3, 1}}},
+    };
+    for (int L : lens) {
+        std::vector<std::string> sf(4);
+        std::vector<std::vector<std::int32_t>> seq(4);
+        const int total = adv;
+        for (int s = 0; s < 4; ++s) {
+            std::vector<std::int32_t> prompt = build_prompt(c, L, a.text_off + 50000 * s, kMsQuestion[s], err);
+            if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+            std::int32_t am = -1;
+            e.reset();
+            const double tp0 = now_s();
+            e.prefill(prompt.data(), L, &am);
+            const double tp = (now_s() - tp0) * 1000.0;
+            for (int i = 0; i < kMsSkip; ++i) {   // past the formulaic opening of the answer: the replay starts at depth L + kMsSkip
+                std::int32_t nx = -1;
+                e.eval_window(&am, 1, e.n_past(), &nx, nullptr);
+                am = nx;
+            }
+            sf[s] = dir + "/mspasses_s" + std::to_string(s) + "_L" + std::to_string(L) + ".state";
+            if (!e.save_state(sf[s], {am}, err)) { std::fprintf(stderr, "save-state %s: %s\n", sf[s].c_str(), err.c_str()); return 1; }
+            if (e.has_expert_cache()) e.cache_sync();
+            std::int32_t cur = am;
+            for (int i = 0; i < total + 8; ++i) {
+                seq[s].push_back(cur);
+                std::int32_t nx = -1;
+                e.eval_window(&cur, 1, e.n_past(), &nx, nullptr);
+                cur = nx;
+            }
+            std::printf("MSPASSES L=%d session %d: prefill %.1f ms, continuation of %zu tokens\n", L, s, tp, seq[s].size());
+        }
+        auto restore = [&]() {
+            std::vector<std::int32_t> note;
+            for (int s = 3; s >= 1; --s) {
+                if (!e.load_state(sf[s], note, err) || !e.ms_store(s, err)) { std::fprintf(stderr, "restore session %d: %s\n", s, err.c_str()); return false; }
+            }
+            if (!e.load_state(sf[0], note, err)) { std::fprintf(stderr, "restore session 0: %s\n", err.c_str()); return false; }
+            return true;
+        };
+        std::vector<std::vector<double>> means(cfgs.size()), unions(cfgs.size()), misses(cfgs.size());
+        for (int r = 0; r < a.runs; ++r) {
+            for (std::size_t q = 0; q < cfgs.size(); ++q) {
+                const std::size_t ci = (q + std::size_t(r) * 3) % cfgs.size();   // rotated order per round
+                const Cfg& cf = cfgs[ci];
+                if (!restore()) return 1;
+                if (e.has_expert_cache()) e.cache_sync();
+                int N = 0;
+                for (const auto& x : cf.runs) N += x.second;
+                std::vector<int> fed(4, 0);
+                std::vector<double> ms;
+                unsigned long long us0 = 0, uc0 = 0;
+                for (int p = 0; p < a.warm + a.n; ++p) {
+                    if (p == a.warm) {
+                        if (e.has_expert_cache()) { e.cache_sync(); e.cache_reset_stats(); }
+                        us0 = e.stats().moe_union_sum;
+                        uc0 = e.stats().moe_union_cnt;
+                    }
+                    std::int32_t am4[4] = {};
+                    double dt = 0;
+                    if (cf.kind == 0) {
+                        const double t0 = now_s();
+                        e.eval_window(seq[0].data() + fed[0], N, e.n_past(), am4, nullptr);
+                        dt = (now_s() - t0) * 1000.0;
+                        fed[0] += N;
+                    } else {
+                        engine::Engine::MsRun mr[4];
+                        for (std::size_t k = 0; k < cf.runs.size(); ++k) {
+                            const int sid = cf.runs[k].first;
+                            mr[k].sid = sid;
+                            mr[k].tokens = seq[sid].data() + fed[sid];
+                            mr[k].n = cf.runs[k].second;
+                        }
+                        const double t0 = now_s();
+                        e.eval_ms(mr, static_cast<int>(cf.runs.size()), am4, nullptr);
+                        dt = (now_s() - t0) * 1000.0;
+                        for (const auto& x : cf.runs) fed[x.first] += x.second;
+                    }
+                    if (p >= a.warm) ms.push_back(dt);
+                }
+                double mean = 0;
+                for (double x : ms) mean += x;
+                mean /= ms.empty() ? 1 : double(ms.size());
+                std::vector<double> sorted = ms;
+                std::sort(sorted.begin(), sorted.end());
+                const unsigned long long du = e.stats().moe_union_sum - us0, dc = e.stats().moe_union_cnt - uc0;
+                const double uni = dc ? double(du) / double(dc) : 0.0;
+                double mpp = 0;
+                if (e.has_expert_cache()) {
+                    e.cache_sync();
+                    const engine::ExpertCacheStats cs = e.cache_stats();
+                    mpp = cs.passes ? double(cs.trunk_misses) / double(cs.passes) : 0.0;
+                }
+                means[ci].push_back(mean);
+                unions[ci].push_back(uni);
+                misses[ci].push_back(mpp);
+                std::printf("  L=%d %-6s N=%d round %d: %zu passes, mean %.3f ms, median %.3f, p10 %.3f, p90 %.3f | union %.3f experts per MoE layer | %.2f trunk misses per pass, %d slots\n", L, cf.name, N, r + 1,
+                            ms.size(), mean, sorted.empty() ? 0.0 : sorted[sorted.size() / 2], sorted.empty() ? 0.0 : sorted[sorted.size() / 10], sorted.empty() ? 0.0 : sorted[sorted.size() * 9 / 10], uni, mpp,
+                            e.stats().cache_slots);
+                std::fflush(stdout);
+            }
+        }
+        std::printf("MSPASSES L=%d summary (median over %d rounds of the per-round mean ms; min..max):\n", L, a.runs);
+        for (std::size_t ci = 0; ci < cfgs.size(); ++ci) {
+            std::vector<double> m = means[ci];
+            std::sort(m.begin(), m.end());
+            double u = 0, mm = 0;
+            for (double x : unions[ci]) u += x;
+            for (double x : misses[ci]) mm += x;
+            std::printf("  L=%d %-6s %.3f ms (%.3f..%.3f)  union %.3f  misses/pass %.2f\n", L, cfgs[ci].name, m.empty() ? 0.0 : m[m.size() / 2], m.empty() ? 0.0 : m.front(), m.empty() ? 0.0 : m.back(),
+                        unions[ci].empty() ? 0.0 : u / unions[ci].size(), misses[ci].empty() ? 0.0 : mm / misses[ci].size());
+        }
+        for (int s = 1; s <= 3; ++s) e.ms_drop(s);
+        for (const std::string& f : sf) std::remove(f.c_str());
+    }
+    return 0;
+}
+
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -1228,6 +1391,7 @@ int main(int argc, char** argv) {
     if (c.a.mode == "kvstat") return run_kvstat(c);
     if (c.a.mode == "prof") return run_prof(c);
     if (c.a.mode == "passes") return run_passes(c);
+    if (c.a.mode == "mspasses") return run_mspasses(c);
     if (c.a.mode == "dump") return run_dump(c);
     if (c.a.mode == "cmp") return run_cmp(c);
     if (c.a.mode == "prefix") return run_prefix(c);

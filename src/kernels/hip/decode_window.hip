@@ -25,12 +25,24 @@
 // SPLITK = false (M7.6): the variant without the split-K attention code. The host launches it only when every token of the window has fewer than
 // M73_THR cells, i.e. when the split-K kernels would run the per-head path for all tokens (and no barrier): the same qsa_attn_head calls, so the
 // same bits, with the register budget of the kernel before M7.3.
+#if M103_MS
+#if M77_SCORE
+#error "M10.3: the multi-session window has no one-sweep score loop (M77_SCORE)"
+#endif
+template <int NT, bool SPLITK>
+__device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PTokenW tk, const PTokMs& ms) {
+#else
 template <int NT, bool SPLITK>
 __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PTokenW tk) {
+#endif
     const int wg = blockIdx.x, nwg = gridDim.x;
     int t = M76_T, w = (t >> 5), lane = t & 31;
     const int nl = G->n_layer;
     const int ntok = tk.ntok, pos0 = tk.pos0;
+#if M103_MS
+    if (t == 0) s_ms = ms;   // the token table of the pass (window_common.h: ms_pos, ms_desc, ms_lay); read after the barrier below
+    __syncthreads();
+#endif
     Sync S;
     S.c = G->ctl;
     S.G = nwg;
@@ -128,7 +140,19 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
             case W_G2: {
                 float* qs = reinterpret_cast<float*>(s_act);
                 float* ks = qs + 128;
+#if M103_MS
+                // M10.3: units (run, head): the register-resident step over the tokens of one session's run, its state in that session's ring (any NT: gdn_head_win
+                // gives the bits of gdn_head per token)
+                (void)qs; (void)ks;
+                for (int u = wg; u < s_ms.nrun * kNV; u += nwg) {
+                    const int r = u / kNV, j = u - r * kNV;
+                    gdn_head_win<NT>(G, *Ly, j, s_ms.run_w[r], s_ms.run_b[r], reinterpret_cast<float*>(s_act), s_red, nullptr);
+                }
+                break;
                 if constexpr (NT >= M36_GDN_MINN) {
+#else
+                if constexpr (NT >= M36_GDN_MINN) {
+#endif
                 for (int j = wg; j < kNV; j += nwg) gdn_head_win<NT>(G, *Ly, j, ntok, pos0, qs, s_red, (!M36_STAMP_A2 && !M37_STAMP && prof && wg == 0 && j == 0) ? G->prof + 2 * kProfPairs + (size_t)kProfBar * kProfWg * 2 : nullptr);
                 } else {
                 for (int j = wg; j < kNV; j += nwg)
@@ -143,12 +167,12 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
                 float* xq = reinterpret_cast<float*>(s_act);
                 for (int b = wg; b < 24 * ntok; b += nwg) {
                     const int n = b / 24, bb = b % 24;
-                    if (bb == 23 && ((pos0 + n + 1) & 3) != 0) continue;
+                    if (bb == 23 && ((WPOS_(pos0, n) + 1) & 3) != 0) continue;
                     qsa_prep_task(G, *Ly, bb, n, pos0, xq, s_red);
                 }
                 if (wg == nwg - 1) {   // tokens with at most idx_top_blocks pooled blocks select all of them; the others go through Q3 / Q4
                     for (int n = 0; n < ntok; ++n) {
-                        const int nvn = (pos0 + n + 1) >> 2;
+                        const int nvn = (WPOS_(pos0, n) + 1) >> 2;
                         if (nvn > G->idx_top_blocks) continue;
                         for (int i = t; i < nvn; i += 256) G->sel[(size_t)n * kSelStride + i] = i;
                         if (t == 0) G->nsel[n] = nvn;
@@ -164,7 +188,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
                 qsa_score_loop_multi(G, *Ly, ntok, pos0, qv);
 #else
                 for (int n = 0; n < ntok; ++n) {
-                    const int nvn = (pos0 + n + 1) >> 2;
+                    const int nvn = (WPOS_(pos0, n) + 1) >> 2;
                     if (nvn > G->idx_top_blocks) qsa_score_loop(G, *Ly, n, nvn, qv + n * 512);
                 }
 #endif
@@ -174,7 +198,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
             case W_Q4: {
                 if (M77_STAMP) { if (wg == 0 && t == 0) s_stp[0] = wall_clock64(); }   // slot 0: entry of the top-k phase (slots 1..6: inside the top-k; 7: barrier released)
                 if (wg < ntok) {
-                    const int nvn = (pos0 + wg + 1) >> 2;
+                    const int nvn = (WPOS_(pos0, wg) + 1) >> 2;
                     if (nvn > G->idx_top_blocks)
                         qsa_topk_sel(G->scores + (size_t)wg * G->score_stride, nvn, G->idx_top_blocks, G->sel + (size_t)wg * kSelStride, G->nsel + wg,
                                     reinterpret_cast<int*>(s_act), reinterpret_cast<int*>(s_red));
@@ -188,7 +212,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
                 float* sc = reinterpret_cast<float*>(s_act);
                 float* qh = sc + 2080;
                 int* cl = reinterpret_cast<int*>(qh + 256);   // cell list: 2051 ints at most (byte 9344 .. 17548 of s_x)
-                for (int job = wg; job < 16 * ntok; job += nwg) qsa_attn_head(G, *Ly, job & 15, job >> 4, pos0 + (job >> 4), kq_scale, sc, qh, cl, s_red);
+                for (int job = wg; job < 16 * ntok; job += nwg) qsa_attn_head(G, *Ly, job & 15, job >> 4, WPOS_(pos0, job >> 4), kq_scale, sc, qh, cl, s_red);
                 }
                 break;
             }
@@ -288,7 +312,11 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
             }
 
             ST78(0);
+#if M103_MS
+            run_jobs<NT>(G, Ly, kind, ntok, head ? 0 : il, wg0, nw, tk.want_logits, bv, bi);   // M10.3: the conv epilogue (EpConvN) takes the block index in place of pos0
+#else
             run_jobs<NT>(G, Ly, kind, ntok, pos0, wg0, nw, tk.want_logits, bv, bi);
+#endif
 
             if constexpr (M36_PREFETCH != 0) {
                 // workgroups without work in this phase warm the weights of the next one
@@ -375,6 +403,13 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
     }
 }
 
+#if M103_MS
+// M10.3: decode_window_ms.hip: the multi-session kernels only (split-K attention variant; its per-head path covers tokens below M73_THR cells with the same bits)
+extern "C" __global__ __launch_bounds__(256) void decode_window_ms1(const PGlobalW* __restrict__ G, PTokenW tk, PTokMs ms) { window_kernel<1, true>(G, tk, ms); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_ms2(const PGlobalW* __restrict__ G, PTokenW tk, PTokMs ms) { window_kernel<2, true>(G, tk, ms); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_ms3(const PGlobalW* __restrict__ G, PTokenW tk, PTokMs ms) { window_kernel<3, true>(G, tk, ms); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_ms4(const PGlobalW* __restrict__ G, PTokenW tk, PTokMs ms) { window_kernel<4, true>(G, tk, ms); }
+#else
 // M7.17: decode_window_spec.hip defines M717_SPEC_ONLY: its code object holds only the N = 2..4 kernels (plain decode keeps decode_window.co; LLVM compiles
 // the kernels of one module with module-wide state, so the N = 1 kernels must not share a module with changed N >= 2 code)
 #ifndef M717_SPEC_ONLY
@@ -390,3 +425,4 @@ extern "C" __global__ __launch_bounds__(256) void decode_window_ns1(const PGloba
 extern "C" __global__ __launch_bounds__(256) void decode_window_ns2(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<2, false>(G, tk); }
 extern "C" __global__ __launch_bounds__(256) void decode_window_ns3(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<3, false>(G, tk); }
 extern "C" __global__ __launch_bounds__(256) void decode_window_ns4(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<4, false>(G, tk); }
+#endif

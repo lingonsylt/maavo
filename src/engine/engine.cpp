@@ -418,6 +418,7 @@ struct Engine::Impl {
     std::unique_ptr<GpuSampler> smp;
     bool keep_dev_logits = false;                  // eval_window: store the logits of the window on the device (no host copy)
     bool win_logits_valid = false;                 // the last window pass stored its logits in wlogits
+    bool win_was_ms = false;                       // M10.3: the last window pass was an eval_ms pass (rows are pass rows of several sessions: spec_verify refuses)
     GpuSampler& sampler();
     void mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist,
                            std::uint64_t seed, std::uint64_t index0, std::int32_t* drafts);
@@ -435,6 +436,39 @@ struct Engine::Impl {
     void report_mtp_route(int steps, ExpertCache::PassGuard& pg);
     void check_bad_ptr(const maavo_pk::Ctl* c);
     void eval_persistent(std::int32_t token, int pos, float* host_logits, std::int32_t* argmax, int dbg_layer, float* dbg_h, int dbg_stop = -1);
+
+    // ---- M10.3 multi-session window (Engine::ms_configure, eval_ms; definitions at the end of this file) --------------------------------------------------------
+    struct MsSess {
+        bool used = false, pt_dirty = false;
+        int n_past = 0, win_start = 0, mtp_n = 0;
+        std::vector<std::int32_t> history;
+        std::vector<std::vector<int>> pages;      // [QSA layer index qi][page] pool page of positions [1024 page, 1024 page + 1024)
+    };
+    struct Ms {
+        bool on = false;
+        int S = 0, R = 0;                          // secondaries (descriptor slots 1..S), their ring slots
+        std::unique_ptr<gpu::Module> mod;
+        hipFunction_t fn[4] = {nullptr, nullptr, nullptr, nullptr};
+        DeviceBuffer rings, pool, scales, pt, desc, hprev;
+        std::size_t page_bytes = 0, ring_bytes = 0, rowb = 0;
+        int npages = 0, maxpg = 0, nq = 0;
+        std::vector<int> free_pages;
+        std::vector<int> pt_host;                  // [kMsSlots][nq][maxpg] mirror of pt
+        std::vector<MsSess> sess;                  // [kMsSlots]; slot 0 is the live sequence (its fields unused)
+        std::uint64_t passes = 0;
+        double copy_ms = 0;
+        maavo_pk::PSessDesc* desc_dev() const { return desc.as<maavo_pk::PSessDesc>(); }
+    } ms;
+    void ms_setup(int S, int R, std::size_t pool_bytes);
+    void ms_desc_upload();
+    float* ms_gdn_S(int sid, int g, int slot) const;     // g: index among the GDN blocks
+    float* ms_gdn_conv(int sid, int g, int slot) const;
+    float* ms_hist(int sid, int slot) const;
+    void ms_pages_ensure(int sid, int qi, int npos);
+    void ms_pt_upload(int sid);
+    void ms_copy_kv(int sid, int qi, int rows, bool to_sess);
+    void ms_free_pages(int sid);
+    void eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* argmax, float* host_logits);
 
     ~Impl() {
         prestage_stop();   // M9.3: the helper writes h_Hw / h_engw
@@ -2636,7 +2670,7 @@ void Engine::debug_row(int row, std::int32_t id[2], float val[2], std::uint64_t*
 }
 std::int32_t Engine::sample_row(int row, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index) {
     Impl& I = *impl_;
-    if (!I.win_logits_valid || row < 0 || row >= I.win_n) throw std::runtime_error("sample_row: window position " + std::to_string(row) + " has no stored logits (eval_window_keep first)");
+    if (!I.win_logits_valid || row < 0 || row >= I.win_n) throw std::runtime_error("sample_row: window position " + std::to_string(row) + " has no stored logits (eval_window_keep or eval_ms_keep first)");
     static const bool hash_on = [] { const char* hv = std::getenv("MAAVO_M95_HASH"); return hv && *hv == '1'; }();
     if (hash_on) {   // M9.5: FNV-1a of the logits row, one line per sampled token (off by default)
         std::vector<float> h(static_cast<std::size_t>(I.cfg.n_vocab));
@@ -2655,6 +2689,7 @@ void Engine::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* h
 Engine::VerifyResult Engine::spec_verify(int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0) {
     Impl& I = *impl_;
     if (!I.win_logits_valid || I.win_n != k + 1) throw std::runtime_error("spec_verify: the last window pass must be an eval_window_keep of " + std::to_string(k + 1) + " positions");
+    if (I.win_was_ms) throw std::runtime_error("spec_verify: the last window pass was a multi-session pass (eval_ms); verification of its rows is not implemented");
     const GpuSampler::Verify v = I.sampler().verify(k, I.wlogits, sp, hist, n_hist, drafts, seed, index0);
     return {v.accepted, v.token, v.residual_empty};
 }
@@ -2774,6 +2809,7 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     win_n = n;
     win_head_valid = tk.want_head != 0;
     win_logits_valid = tk.want_logits != 0;
+    win_was_ms = false;
     st.launches_last_eval = 1;
     st.barriers_last_eval = h_ctl->barriers;
     st.moe_union_sum = h_ctl->usum;
@@ -4277,6 +4313,536 @@ bool Engine::spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo
         io.ms = ms_since(t0);
         return false;
     }
+}
+
+// ---- M10.3: multi-session window ------------------------------------------------------------------------------------------------------------------------------------
+// Descriptor slot 0 is the live sequence: its rings are the engine's (kRing slots) and its KV view is flat (the per-layer regions, row = position). Slots 1..S are the
+// secondaries: rings of R slots in ms.rings, KV in pages of the pool. A page is [K 1024 rows | V 1024 rows | idx 1024 x 256 B | pooled 256 x 256 B] (rows of 512 x esz bytes;
+// the page size is a whole number of rows), the int8 scales of a K / V row live in two side arrays indexed by the row's pool-wide index (window_params.h, PSessKv).
+void Engine::Impl::ms_setup(int S, int R, std::size_t pool_bytes) {
+    using namespace maavo_pk;
+    const int n_bind = static_cast<int>(layers.size());
+    int n_gdn = 0;
+    for (const LayerW& L : layers) n_gdn += L.gdn ? 1 : 0;
+    const bool i8 = opt.kv_int8 != 0;
+    const std::size_t esz = i8 ? 1 : 2;
+    ms.rowb = 512 * esz;
+    ms.page_bytes = 2048 * ms.rowb + std::size_t(kMsPage) * 256 + std::size_t(kMsPage / 4) * 256;
+    ms.page_bytes = (ms.page_bytes + ms.rowb - 1) / ms.rowb * ms.rowb;
+    ms.npages = static_cast<int>(pool_bytes / ms.page_bytes);
+    if (ms.npages < 1) throw std::runtime_error("unavailable: ms_configure: the pool holds no page (" + std::to_string(ms.page_bytes) + " bytes per page)");
+    ms.nq = static_cast<int>(kv_layer.size());
+    ms.maxpg = (opt.max_ctx + kMsPage - 1) / kMsPage;
+    const std::size_t slot_f = std::size_t(n_gdn) * (std::size_t(kSSlot) + kCSlot) + kHistSlot;   // floats of one ring slot of one session
+    ms.ring_bytes = std::size_t(S) * R * slot_f * 4;
+    const std::size_t mK = ms.page_bytes / ms.rowb;
+    std::size_t free_b = 0, tot = 0;
+    gpu::vram_info(free_b, tot);
+    const std::size_t need = ms.ring_bytes + std::size_t(ms.npages) * ms.page_bytes + (i8 ? std::size_t(ms.npages) * mK * 8 : 0) + (64ull << 20);
+    if (need > free_b)
+        throw std::runtime_error("unavailable: ms_configure needs " + std::to_string(need >> 20) + " MiB of VRAM (rings " + std::to_string(ms.ring_bytes >> 20) + " MiB, pool " +
+                                 std::to_string((std::size_t(ms.npages) * ms.page_bytes) >> 20) + " MiB), " + std::to_string(free_b >> 20) + " MiB free");
+    if (!ms.mod) {
+        ms.mod = std::make_unique<gpu::Module>("decode_window_ms");
+        for (int k = 0; k < 4; ++k) { const std::string nm = "decode_window_ms" + std::to_string(k + 1); ms.fn[k] = ms.mod->function(nm.c_str()); }
+        int dev = 0, nmp = 0;
+        MAAVO_HIP(hipGetDevice(&dev));
+        MAAVO_HIP(hipDeviceGetAttribute(&nmp, hipDeviceAttributeMultiprocessorCount, dev));
+        for (int k = 0; k < 4; ++k) {
+            int o = 0;
+            MAAVO_HIP(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&o, ms.fn[k], 256, 0));
+            if (!opt.persistent_coop && (o < 1 || pwgs > o * nmp))
+                throw std::runtime_error("unavailable: multi-session window grid of " + std::to_string(pwgs) + " workgroups does not fit co-resident (" + std::to_string(o) + " per multiprocessor)");
+        }
+    }
+    ms.rings.alloc(ms.ring_bytes);
+    MAAVO_HIP(hipMemset(ms.rings.data(), 0, ms.ring_bytes));
+    ms.pool.alloc(std::size_t(ms.npages) * ms.page_bytes);
+    MAAVO_HIP(hipMemset(ms.pool.data(), 0, ms.pool.size()));
+    if (i8) {
+        ms.scales.alloc(std::size_t(ms.npages) * mK * 8);   // Ks then Vs: [rows][2] F16 each
+        MAAVO_HIP(hipMemset(ms.scales.data(), 0, ms.scales.size()));
+    } else {
+        ms.scales.release();
+    }
+    ms.pt_host.assign(std::size_t(kMsSlots) * ms.nq * ms.maxpg, 0);
+    ms.pt.alloc(ms.pt_host.size() * 4);
+    MAAVO_HIP(hipMemset(ms.pt.data(), 0, ms.pt.size()));
+    ms.hprev.alloc(std::size_t(kMsSlots) * HD * 4);
+    MAAVO_HIP(hipMemset(ms.hprev.data(), 0, ms.hprev.size()));
+    ms.desc.alloc(sizeof(PSessDesc) * kMsSlots + sizeof(PSessLayer) * std::size_t(kMsSlots) * n_bind);
+    ms.free_pages.clear();
+    for (int p = ms.npages - 1; p >= 0; --p) ms.free_pages.push_back(p);
+    ms.sess.assign(kMsSlots, MsSess{});
+    for (MsSess& m : ms.sess) m.pages.assign(ms.nq, {});
+    ms.S = S;
+    ms.R = R;
+    ms.on = true;
+    ms_desc_upload();
+    if (opt.verbose)
+        std::fprintf(stderr, "engine: multi-session window: %d secondaries, ring %d (%.1f MiB), page pool %d pages of %zu B (%.1f MiB, %s KV)\n", S, R, ms.ring_bytes / 1048576.0, ms.npages,
+                     ms.page_bytes, std::size_t(ms.npages) * ms.page_bytes / 1048576.0, i8 ? "int8" : "F16");
+}
+float* Engine::Impl::ms_gdn_S(int sid, int g, int slot) const {
+    int n_gdn = 0;
+    for (const LayerW& L : layers) n_gdn += L.gdn ? 1 : 0;
+    const std::size_t slot_f = std::size_t(n_gdn) * (std::size_t(maavo_pk::kSSlot) + maavo_pk::kCSlot) + maavo_pk::kHistSlot;
+    float* base = ms.rings.as<float>() + std::size_t(sid - 1) * ms.R * slot_f;   // session: [gdn_S: n_gdn][R][kSSlot] [conv: n_gdn][R][kCSlot] [hist: R][kHistSlot]
+    return base + (std::size_t(g) * ms.R + slot) * maavo_pk::kSSlot;
+}
+float* Engine::Impl::ms_gdn_conv(int sid, int g, int slot) const {
+    int n_gdn = 0;
+    for (const LayerW& L : layers) n_gdn += L.gdn ? 1 : 0;
+    const std::size_t slot_f = std::size_t(n_gdn) * (std::size_t(maavo_pk::kSSlot) + maavo_pk::kCSlot) + maavo_pk::kHistSlot;
+    float* base = ms.rings.as<float>() + std::size_t(sid - 1) * ms.R * slot_f + std::size_t(n_gdn) * ms.R * maavo_pk::kSSlot;
+    return base + (std::size_t(g) * ms.R + slot) * maavo_pk::kCSlot;
+}
+float* Engine::Impl::ms_hist(int sid, int slot) const {
+    int n_gdn = 0;
+    for (const LayerW& L : layers) n_gdn += L.gdn ? 1 : 0;
+    const std::size_t slot_f = std::size_t(n_gdn) * (std::size_t(maavo_pk::kSSlot) + maavo_pk::kCSlot) + maavo_pk::kHistSlot;
+    float* base = ms.rings.as<float>() + std::size_t(sid - 1) * ms.R * slot_f + std::size_t(n_gdn) * ms.R * (std::size_t(maavo_pk::kSSlot) + maavo_pk::kCSlot);
+    return base + std::size_t(slot) * maavo_pk::kHistSlot;
+}
+void Engine::Impl::ms_desc_upload() {
+    using namespace maavo_pk;
+    const int n_bind = static_cast<int>(layers.size());
+    std::vector<std::uint8_t> blob(ms.desc.size(), 0);
+    PSessDesc* d = reinterpret_cast<PSessDesc*>(blob.data());
+    PSessLayer* sl = reinterpret_cast<PSessLayer*>(blob.data() + sizeof(PSessDesc) * kMsSlots);
+    PSessLayer* sl_dev = reinterpret_cast<PSessLayer*>(ms.desc.as<std::uint8_t>() + sizeof(PSessDesc) * kMsSlots);
+    std::uint8_t* pool = ms.pool.as<std::uint8_t>();
+    const std::size_t mK = ms.page_bytes / ms.rowb, mI = ms.page_bytes / 256;
+    for (int s = 0; s <= ms.S; ++s) {
+        d[s].R = s == 0 ? kRing : ms.R;
+        d[s].ple_hist = s == 0 ? ple_hist : ms_hist(s, 0);
+        d[s].L = sl_dev + std::size_t(s) * n_bind;
+        int g = 0, qi = 0;
+        for (int il = 0; il < n_bind; ++il) {
+            const LayerW& Lw = layers[il];
+            PSessLayer& e = sl[std::size_t(s) * n_bind + il];
+            if (Lw.gdn) {
+                e.gdn_S = s == 0 ? Lw.gdn_S : ms_gdn_S(s, g, 0);
+                e.gdn_conv = s == 0 ? Lw.gdn_conv : ms_gdn_conv(s, g, 0);
+                ++g;
+                continue;
+            }
+            PSessKv& v = e.kv;
+            if (s == 0) {
+                v.pt = nullptr;
+                v.K = reinterpret_cast<std::uint16_t*>(Lw.Kc); v.V = reinterpret_cast<std::uint16_t*>(Lw.Vc);
+                v.Ks = reinterpret_cast<std::uint16_t*>(Lw.Ks); v.Vs = reinterpret_cast<std::uint16_t*>(Lw.Vs);
+                v.idx = reinterpret_cast<std::uint16_t*>(Lw.idxraw); v.pooled = reinterpret_cast<std::uint16_t*>(Lw.pooled);
+            } else {
+                v.pt = ms.pt.as<int>() + (std::size_t(s) * ms.nq + qi) * ms.maxpg;
+                v.K = reinterpret_cast<std::uint16_t*>(pool);
+                v.V = reinterpret_cast<std::uint16_t*>(pool + 1024 * ms.rowb);
+                v.idx = reinterpret_cast<std::uint16_t*>(pool + 2048 * ms.rowb);
+                v.pooled = reinterpret_cast<std::uint16_t*>(pool + 2048 * ms.rowb + std::size_t(kMsPage) * 256);
+                if (ms.scales.data()) {
+                    v.Ks = ms.scales.as<std::uint16_t>();
+                    v.Vs = ms.scales.as<std::uint16_t>() + std::size_t(ms.npages) * mK * 2;
+                }
+                v.mK = static_cast<int>(mK);
+                v.mI = static_cast<int>(mI);
+                v.mP = static_cast<int>(mI);
+            }
+            ++qi;
+        }
+    }
+    MAAVO_HIP(hipMemcpy(ms.desc.data(), blob.data(), blob.size(), hipMemcpyHostToDevice));
+}
+// pages of KV layer qi of session sid for positions [0, npos): taken from the free list and zeroed (the attention pads a tile with a written cell, but nothing reads stale bytes this way)
+void Engine::Impl::ms_pages_ensure(int sid, int qi, int npos) {
+    std::vector<int>& pg = ms.sess[sid].pages[qi];
+    const int want = (npos + maavo_pk::kMsPage - 1) / maavo_pk::kMsPage;
+    if (want > ms.maxpg) throw std::runtime_error("positions up to " + std::to_string(npos - 1) + " exceed max_ctx " + std::to_string(opt.max_ctx));
+    while (static_cast<int>(pg.size()) < want) {
+        if (ms.free_pages.empty())
+            throw std::runtime_error("unavailable: the multi-session page pool is full (" + std::to_string(ms.npages) + " pages of " + std::to_string(ms.page_bytes) + " bytes)");
+        const int p = ms.free_pages.back();
+        ms.free_pages.pop_back();
+        dev_zero(ms.pool.as<std::uint8_t>() + std::size_t(p) * ms.page_bytes, ms.page_bytes);
+        if (ms.scales.data()) {
+            const std::size_t mK = ms.page_bytes / ms.rowb;
+            MAAVO_HIP(hipMemsetAsync(ms.scales.as<std::uint16_t>() + std::size_t(p) * mK * 2, 0, mK * 4, stream));
+            MAAVO_HIP(hipMemsetAsync(ms.scales.as<std::uint16_t>() + (std::size_t(ms.npages) + std::size_t(p)) * mK * 2, 0, mK * 4, stream));
+        }
+        ms.pt_host[(std::size_t(sid) * ms.nq + qi) * ms.maxpg + pg.size()] = p;
+        pg.push_back(p);
+        ms.sess[sid].pt_dirty = true;
+    }
+}
+void Engine::Impl::ms_pt_upload(int sid) {
+    const std::size_t off = std::size_t(sid) * ms.nq * ms.maxpg;
+    MAAVO_HIP(hipMemcpy(ms.pt.as<int>() + off, ms.pt_host.data() + off, std::size_t(ms.nq) * ms.maxpg * 4, hipMemcpyHostToDevice));
+    ms.sess[sid].pt_dirty = false;
+}
+void Engine::Impl::ms_free_pages(int sid) {
+    MsSess& m = ms.sess[sid];
+    for (std::vector<int>& pg : m.pages) {
+        for (int p : pg) ms.free_pages.push_back(p);
+        pg.clear();
+    }
+    std::fill(ms.pt_host.begin() + std::ptrdiff_t(sid) * ms.nq * ms.maxpg, ms.pt_host.begin() + std::ptrdiff_t(sid + 1) * ms.nq * ms.maxpg, 0);
+}
+// rows [0, rows) of KV layer qi between the live sequence's flat regions and the pages of session sid (async on the stream; the caller syncs). Pooled keys: the complete blocks only.
+void Engine::Impl::ms_copy_kv(int sid, int qi, int rows, bool to_sess) {
+    using namespace maavo_pk;
+    const LayerW& Lw = layers[kv_layer[qi]];
+    const std::vector<int>& pg = ms.sess[sid].pages[qi];
+    const std::size_t mK = ms.page_bytes / ms.rowb;
+    auto cp = [&](void* flat, std::uint8_t* paged, std::size_t n) {
+        if (n == 0) return;
+        if (to_sess) MAAVO_HIP(hipMemcpyAsync(paged, flat, n, hipMemcpyDeviceToDevice, stream));
+        else MAAVO_HIP(hipMemcpyAsync(flat, paged, n, hipMemcpyDeviceToDevice, stream));
+    };
+    for (int k = 0; k * kMsPage < rows; ++k) {
+        if (k >= static_cast<int>(pg.size())) throw std::logic_error("ms_copy_kv: page missing");
+        const int r0 = k * kMsPage, nr = std::min(kMsPage, rows - r0);
+        std::uint8_t* P = ms.pool.as<std::uint8_t>() + std::size_t(pg[k]) * ms.page_bytes;
+        cp(reinterpret_cast<std::uint8_t*>(Lw.Kc) + std::size_t(r0) * ms.rowb, P, std::size_t(nr) * ms.rowb);
+        cp(reinterpret_cast<std::uint8_t*>(Lw.Vc) + std::size_t(r0) * ms.rowb, P + 1024 * ms.rowb, std::size_t(nr) * ms.rowb);
+        cp(reinterpret_cast<std::uint8_t*>(Lw.idxraw) + std::size_t(r0) * 256, P + 2048 * ms.rowb, std::size_t(nr) * 256);
+        const int b0 = r0 / 4, b1 = (r0 + nr) / 4;   // complete pooled blocks of this page
+        cp(reinterpret_cast<std::uint8_t*>(Lw.pooled) + std::size_t(b0) * 256, P + 2048 * ms.rowb + std::size_t(kMsPage) * 256, std::size_t(b1 - b0) * 256);
+        if (ms.scales.data()) {
+            std::uint8_t* ks = ms.scales.as<std::uint8_t>() + std::size_t(pg[k]) * mK * 4;
+            std::uint8_t* vs = ms.scales.as<std::uint8_t>() + (std::size_t(ms.npages) * mK + std::size_t(pg[k]) * mK) * 4;
+            cp(reinterpret_cast<std::uint8_t*>(Lw.Ks) + std::size_t(r0) * 4, ks, std::size_t(nr) * 4);
+            cp(reinterpret_cast<std::uint8_t*>(Lw.Vs) + std::size_t(r0) * 4, vs, std::size_t(nr) * 4);
+        }
+    }
+}
+
+bool Engine::ms_configure(int sessions, int ring, std::size_t pool_bytes, std::string& error) {
+    Impl& I = *impl_;
+    try {
+        if (I.opt.exec != ExecMode::Window) throw std::runtime_error("unavailable: the multi-session window needs the window exec mode");
+        if (!I.wmod) throw std::runtime_error("unavailable: no window kernel");
+        for (const LayerW& L : I.layers)
+            if (static_cast<int>(L.moe_kind) >= static_cast<int>(MoeKind::IQ3XXS_IQ3S)) throw std::runtime_error("unsupported: the multi-session window kernel has no UD-IQ3_XXS code object");
+        if (sessions < 1 || sessions >= maavo_pk::kMsSlots) throw std::runtime_error("ms_configure: sessions 1.." + std::to_string(maavo_pk::kMsSlots - 1));
+        if (ring < 2 || ring > maavo_pk::kRing) throw std::runtime_error("ms_configure: ring 2.." + std::to_string(maavo_pk::kRing));
+        if (I.ms.on && I.ms.S == sessions && I.ms.R == ring && std::size_t(I.ms.npages) * I.ms.page_bytes == pool_bytes / I.ms.page_bytes * I.ms.page_bytes) return true;
+        if (I.ms.on)
+            for (int s = 1; s <= I.ms.S; ++s)
+                if (I.ms.sess[s].used) throw std::runtime_error("ms_configure: secondary " + std::to_string(s) + " is in use (ms_drop it first)");
+        MAAVO_HIP(hipStreamSynchronize(I.stream));
+        I.ms.on = false;
+        I.ms.rings.release(); I.ms.pool.release(); I.ms.scales.release();
+        I.ms_setup(sessions, ring, pool_bytes);
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+
+void Engine::ms_release() {
+    Impl& I = *impl_;
+    if (!I.ms.on) return;
+    MAAVO_HIP(hipStreamSynchronize(I.stream));
+    for (int s = 1; s <= I.ms.S; ++s) I.ms.sess[s] = Impl::MsSess{};
+    I.ms.on = false;
+    I.ms.rings.release(); I.ms.pool.release(); I.ms.scales.release(); I.ms.pt.release(); I.ms.desc.release(); I.ms.hprev.release();
+    I.ms.free_pages.clear();
+    I.ms.npages = 0;
+    I.ms.S = 0;
+    I.ms.R = 0;
+}
+
+Engine::MsInfo Engine::ms_info() const {
+    const Impl& I = *impl_;
+    MsInfo r;
+    r.on = I.ms.on;
+    r.sessions = I.ms.S;
+    r.ring = I.ms.R;
+    r.page_bytes = I.ms.page_bytes;
+    r.ring_bytes = I.ms.ring_bytes;
+    r.pool_bytes = std::size_t(I.ms.npages) * I.ms.page_bytes;
+    r.pages = I.ms.npages;
+    r.pages_free = static_cast<int>(I.ms.free_pages.size());
+    r.int8 = I.opt.kv_int8 != 0;
+    r.passes = I.ms.passes;
+    r.copy_ms_last = I.ms.copy_ms;
+    return r;
+}
+
+bool Engine::ms_store(int sid, std::string& error) {
+    Impl& I = *impl_;
+    try {
+        if (!I.ms.on) throw std::runtime_error("ms_store: ms_configure first");
+        if (sid < 1 || sid > I.ms.S) throw std::runtime_error("ms_store: session " + std::to_string(sid) + " outside 1.." + std::to_string(I.ms.S));
+        const int np = I.n_past;
+        if (np < 1 || static_cast<int>(I.history.size()) != np) throw std::runtime_error("ms_store: no live sequence");
+        const auto t0 = std::chrono::steady_clock::now();
+        I.prestage_take(-1, -1, -1, -1);
+        Impl::MsSess& m = I.ms.sess[sid];
+        I.ms_free_pages(sid);
+        m.used = false;
+        const int mtp_n = I.mtp.on ? I.mtp.n : 0;
+        for (int qi = 0; qi < I.ms.nq; ++qi) {
+            const int rows = I.kv_layer[qi] == static_cast<int>(I.cfg.n_layer) ? mtp_n : np;
+            if (rows > 0) I.ms_pages_ensure(sid, qi, rows);
+            I.ms_copy_kv(sid, qi, rows, true);
+        }
+        I.ms_pt_upload(sid);
+        const std::size_t sp = I.slot_of(np - 1), ss = static_cast<std::size_t>((np - 1) % I.ms.R);
+        int g = 0;
+        for (const LayerW& L : I.layers) {
+            if (!L.gdn) continue;
+            MAAVO_HIP(hipMemcpyAsync(I.ms_gdn_S(sid, g, static_cast<int>(ss)), L.gdn_S + sp * maavo_pk::kSSlot, std::size_t(maavo_pk::kSSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
+            MAAVO_HIP(hipMemcpyAsync(I.ms_gdn_conv(sid, g, static_cast<int>(ss)), L.gdn_conv + sp * maavo_pk::kCSlot, std::size_t(maavo_pk::kCSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
+            ++g;
+        }
+        MAAVO_HIP(hipMemcpyAsync(I.ms_hist(sid, static_cast<int>(ss)), I.ple_hist + sp * maavo_pk::kHistSlot, std::size_t(maavo_pk::kHistSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
+        if (I.mtp.on) MAAVO_HIP(hipMemcpyAsync(I.ms.hprev.as<float>() + std::size_t(sid) * HD, I.mtp.hprev, std::size_t(HD) * 4, hipMemcpyDeviceToDevice, I.stream));
+        MAAVO_HIP(hipStreamSynchronize(I.stream));
+        m.used = true;
+        m.n_past = np;
+        m.win_start = np;
+        m.mtp_n = mtp_n;
+        m.history = I.history;
+        I.ms.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+
+bool Engine::ms_load(int sid, std::string& error) {
+    Impl& I = *impl_;
+    try {
+        if (!I.ms.on) throw std::runtime_error("ms_load: ms_configure first");
+        if (sid < 1 || sid > I.ms.S || !I.ms.sess[sid].used) throw std::runtime_error("ms_load: session " + std::to_string(sid) + " holds no sequence");
+        const auto t0 = std::chrono::steady_clock::now();
+        I.prestage_take(-1, -1, -1, -1);
+        const Impl::MsSess& m = I.ms.sess[sid];
+        const int np = m.n_past;
+        I.reset_state();
+        I.kv_ensure(np);
+        I.kv_check(0, np, "ms_load");
+        for (int qi = 0; qi < I.ms.nq; ++qi) I.ms_copy_kv(sid, qi, I.kv_layer[qi] == static_cast<int>(I.cfg.n_layer) ? m.mtp_n : np, false);
+        const std::size_t sp = I.slot_of(np - 1), ss = static_cast<std::size_t>((np - 1) % I.ms.R);
+        int g = 0;
+        for (const LayerW& L : I.layers) {
+            if (!L.gdn) continue;
+            MAAVO_HIP(hipMemcpyAsync(L.gdn_S + sp * maavo_pk::kSSlot, I.ms_gdn_S(sid, g, static_cast<int>(ss)), std::size_t(maavo_pk::kSSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
+            MAAVO_HIP(hipMemcpyAsync(L.gdn_conv + sp * maavo_pk::kCSlot, I.ms_gdn_conv(sid, g, static_cast<int>(ss)), std::size_t(maavo_pk::kCSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
+            ++g;
+        }
+        MAAVO_HIP(hipMemcpyAsync(I.ple_hist + sp * maavo_pk::kHistSlot, I.ms_hist(sid, static_cast<int>(ss)), std::size_t(maavo_pk::kHistSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
+        if (I.mtp.on) MAAVO_HIP(hipMemcpyAsync(I.mtp.hprev, I.ms.hprev.as<float>() + std::size_t(sid) * HD, std::size_t(HD) * 4, hipMemcpyDeviceToDevice, I.stream));
+        MAAVO_HIP(hipStreamSynchronize(I.stream));
+        I.history = m.history;
+        I.n_past = np;
+        I.win_start = np;
+        I.win_n = 0;
+        I.win_head_valid = false;
+        I.win_logits_valid = false;
+        I.mtp.n = I.mtp.on ? m.mtp_n : 0;
+        I.ms.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+
+void Engine::ms_drop(int sid) {
+    Impl& I = *impl_;
+    if (!I.ms.on || sid < 1 || sid > I.ms.S) return;
+    I.ms_free_pages(sid);
+    I.ms_pt_upload(sid);
+    Impl::MsSess& m = I.ms.sess[sid];
+    m.used = false;
+    m.n_past = m.win_start = m.mtp_n = 0;
+    m.history.clear();
+}
+
+int Engine::ms_n_past(int sid) const {
+    const Impl& I = *impl_;
+    if (sid == 0) return I.n_past;
+    if (!I.ms.on || sid < 1 || sid > I.ms.S) throw std::runtime_error("ms_n_past: no session " + std::to_string(sid));
+    return I.ms.sess[sid].n_past;
+}
+std::vector<std::int32_t> Engine::ms_sequence(int sid) const {
+    const Impl& I = *impl_;
+    if (sid == 0) return I.history;
+    if (!I.ms.on || sid < 1 || sid > I.ms.S) throw std::runtime_error("ms_sequence: no session " + std::to_string(sid));
+    return I.ms.sess[sid].history;
+}
+
+void Engine::ms_rollback(int sid, int to_pos) {
+    Impl& I = *impl_;
+    if (sid == 0) { rollback(to_pos); return; }
+    if (!I.ms.on || sid < 1 || sid > I.ms.S || !I.ms.sess[sid].used) throw std::runtime_error("ms_rollback: no session " + std::to_string(sid));
+    Impl::MsSess& m = I.ms.sess[sid];
+    if (to_pos < m.win_start || to_pos > m.n_past)
+        throw std::runtime_error("ms_rollback: position " + std::to_string(to_pos) + " is outside the last run [" + std::to_string(m.win_start) + ", " + std::to_string(m.n_past) +
+                                 "] of session " + std::to_string(sid) + "; older recurrent-state snapshots are gone");
+    m.n_past = to_pos;
+    m.history.resize(to_pos);
+}
+
+void Engine::eval_ms(const MsRun* runs, int nruns, std::int32_t* argmax, float* logits) {
+    if (impl_->opt.exec != ExecMode::Window) throw std::runtime_error("eval_ms needs the window exec mode");
+    impl_->eval_ms(runs, nruns, argmax, logits);
+}
+void Engine::eval_ms_keep(const MsRun* runs, int nruns, std::int32_t* argmax) {
+    Impl& I = *impl_;
+    if (I.opt.exec != ExecMode::Window) throw std::runtime_error("eval_ms_keep needs the window exec mode");
+    struct Reset { bool& f; ~Reset() { f = false; } } r{I.keep_dev_logits};
+    I.keep_dev_logits = true;
+    I.eval_ms(runs, nruns, argmax, nullptr);
+}
+
+void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* argmax, float* host_logits) {
+    using namespace maavo_pk;
+    if (!ms.on) throw std::runtime_error("eval_ms: ms_configure first");
+    if (nruns < 1 || nruns > kWMax) throw std::runtime_error("eval_ms: 1.." + std::to_string(kWMax) + " runs");
+    int N = 0;
+    bool seen[kMsSlots] = {};
+    for (int r = 0; r < nruns; ++r) {
+        const MsRun& x = runs[r];
+        if (x.sid < 0 || x.sid > ms.S) throw std::runtime_error("eval_ms: session " + std::to_string(x.sid) + " outside 0.." + std::to_string(ms.S));
+        if (seen[x.sid]) throw std::runtime_error("eval_ms: session " + std::to_string(x.sid) + " appears twice");
+        seen[x.sid] = true;
+        if (x.sid > 0 && !ms.sess[x.sid].used) throw std::runtime_error("eval_ms: session " + std::to_string(x.sid) + " holds no sequence");
+        if (x.n < 1 || !x.tokens) throw std::runtime_error("eval_ms: empty run");
+        if (x.sid > 0 && x.n > ms.R - 1) throw std::runtime_error("eval_ms: a secondary run takes at most ring - 1 = " + std::to_string(ms.R - 1) + " tokens");
+        for (int i = 0; i < x.n; ++i)
+            if (x.tokens[i] < 0 || static_cast<std::uint32_t>(x.tokens[i]) >= cfg.n_vocab) throw std::runtime_error("eval_ms: token id outside the vocabulary");
+        N += x.n;
+    }
+    if (N > kWMax) throw std::runtime_error("eval_ms: " + std::to_string(N) + " tokens (at most " + std::to_string(kWMax) + " per pass)");
+    const auto t0 = std::chrono::steady_clock::now();
+    // capacity: the live sequence through kv_ensure / kv_check, the secondaries through their pages (every trunk QSA layer; the MTP block's pages grow with its own positions)
+    PTokMs tm{};
+    int maxp1 = 0;
+    for (int r = 0, i = 0; r < nruns; ++r) {
+        const MsRun& x = runs[r];
+        const int start = x.sid == 0 ? n_past : ms.sess[x.sid].n_past;
+        if (x.sid == 0) {
+            try { kv_ensure(start + x.n); } catch (const std::runtime_error& e) { throw std::runtime_error("eval_ms: " + std::string(e.what())); }
+            kv_check(start, x.n, "eval_ms");
+        } else {
+            for (int qi = 0; qi < ms.nq; ++qi)
+                if (kv_layer[qi] != static_cast<int>(cfg.n_layer)) ms_pages_ensure(x.sid, qi, start + x.n);
+            if (ms.sess[x.sid].pt_dirty) ms_pt_upload(x.sid);
+        }
+        tm.run_b[r] = i;
+        tm.run_w[r] = x.n;
+        for (int j = 0; j < x.n; ++j, ++i) {
+            tm.pos[i] = start + j;
+            tm.sid[i] = x.sid;
+        }
+        maxp1 = std::max(maxp1, start + x.n);
+    }
+    tm.nrun = nruns;
+    tm.sess = ms.desc_dev();
+    // gathers: the predecessors of a token are those of its own session
+    prestage_take(-1, -1, -1, -1);   // the helper writes slot 0 of the staging buffers: wait for it and drop what it staged
+    {
+        const auto tg0 = std::chrono::steady_clock::now();
+        const platform::FaultCounts f0 = platform::thread_faults();
+        std::int32_t tok[kWMax], p1[kWMax], p2[kWMax];
+        for (int r = 0, i = 0; r < nruns; ++r) {
+            const MsRun& x = runs[r];
+            const std::vector<std::int32_t>& h = x.sid == 0 ? history : ms.sess[x.sid].history;
+            const int start = tm.pos[i];
+            for (int j = 0; j < x.n; ++j, ++i) {
+                auto prev = [&](int back) -> std::int32_t { const int q = j - back; return q >= 0 ? x.tokens[q] : (start + q >= 0 ? h[start + q] : -1); };
+                tok[i] = x.tokens[j];
+                p1[i] = prev(1);
+                p2[i] = prev(2);
+            }
+        }
+        if (opt.engram_prefetch) {
+            std::int64_t all[16 * kWMax];
+            int np = 0;
+            for (int i = 0; i < N; ++i) {
+                std::int64_t rows[16];
+                cpu::ref::ple_rows(cfg, tok[i], p1[i], p2[i], rows);
+                for (int hh = 0; hh < 16; ++hh)
+                    if (rows[hh] >= 0 && static_cast<std::uint64_t>(rows[hh]) < engram->ne[1]) all[np++] = rows[hh];
+            }
+            engram_prefetch_rows(all, np);
+        }
+        for (int i = 0; i < N; ++i) gather_token(tok[i], p1[i], p2[i], h_Hw + std::size_t(i) * HD, h_engw + std::size_t(i) * 16 * engram_row_bytes);
+        const platform::FaultCounts f1 = platform::thread_faults();
+        st.win_gather_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+        if (f0.ok && f1.ok) { st.win_gather_major += f1.major - f0.major; st.win_gather_minor += f1.minor - f0.minor; }
+        st.win_rows += static_cast<std::uint64_t>(N) * 16;
+        ++st.win_calls;
+    }
+    MAAVO_HIP(hipMemcpyAsync(pgw.Hb, h_Hw, std::size_t(N) * HD * 4, hipMemcpyHostToDevice, stream));
+    MAAVO_HIP(hipMemcpyAsync(const_cast<std::uint8_t*>(pgw.eng_dev), h_engw, std::size_t(N) * 16 * engram_row_bytes, hipMemcpyHostToDevice, stream));
+    if (cache) cache->check();
+    PTokenW tk{};
+    tk.pos0 = maxp1 - N;   // the kernel's top-k skip test reads (pos0 + ntok) >> 2: the largest position of the pass + 1
+    tk.ntok = N;
+    tk.want_head = (argmax || host_logits || keep_dev_logits) ? 1 : 0;
+    tk.want_logits = (host_logits != nullptr || keep_dev_logits) ? 1 : 0;
+    tk.prof = opt.persistent_prof;
+    const PGlobalW* gp = reinterpret_cast<const PGlobalW*>(pgw_dev.data());
+    void* argv[3] = {&gp, &tk, &tm};
+    hipFunction_t fn = ms.fn[N - 1];
+    ExpertCache::PassGuard pg(cache.get());
+    if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
+    else MAAVO_HIP(hipModuleLaunchKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
+    if (tk.want_head) {
+        if (host_logits) MAAVO_HIP(hipMemcpyAsync(host_logits, wlogits, std::size_t(N) * cfg.n_vocab * 4, hipMemcpyDeviceToHost, stream));
+        MAAVO_HIP(hipMemcpyAsync(h_tok_out, pgw.out_token, std::size_t(N) * 4, hipMemcpyDeviceToHost, stream));
+    }
+    win_logits_valid = false;
+    MAAVO_HIP(hipMemcpyAsync(h_ctl, pgw.ctl, sizeof(Ctl), hipMemcpyDeviceToHost, stream));
+    if (cache) MAAVO_HIP(hipMemcpyAsync(h_route, pgw.route_log, std::size_t(N) * kLogLayers * 8 * 4, hipMemcpyDeviceToHost, stream));
+    const auto tw0 = std::chrono::steady_clock::now();
+    MAAVO_HIP(hipStreamSynchronize(stream));
+    const auto tw1 = std::chrono::steady_clock::now();
+    if (cache) { report_window_route(N, tk.pos0, pg); check_bad_ptr(h_ctl); }
+    st.win_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+    st.win_post_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw1).count();
+    if (h_ctl->abort) {
+        MAAVO_HIP(hipMemset(pgw.ctl, 0, sizeof(Ctl)));
+        throw std::runtime_error("multi-session window kernel: grid barrier timed out (abort flag set); the grid was not co-resident or a workgroup hung");
+    }
+    if (tk.want_head && argmax)
+        for (int i = 0; i < N; ++i) argmax[i] = h_tok_out[i];
+    bool primary = false;
+    for (int r = 0; r < nruns; ++r) {
+        const MsRun& x = runs[r];
+        if (x.sid == 0) {
+            primary = true;
+            const int start = n_past;
+            history.resize(start);
+            history.insert(history.end(), x.tokens, x.tokens + x.n);
+            note_write(start);
+            n_past = start + x.n;
+            win_start = start;
+        } else {
+            MsSess& m = ms.sess[x.sid];
+            m.history.resize(m.n_past);
+            m.history.insert(m.history.end(), x.tokens, x.tokens + x.n);
+            m.win_start = m.n_past;
+            m.n_past += x.n;
+        }
+    }
+    // the hidden states and logits rows of the pass belong to the pass rows; the live sequence's MTP / sampler calls may use them only after a pass that contains it
+    win_n = N;
+    win_head_valid = primary && tk.want_head != 0;   // the MTP calls of the live sequence (hsel, mtp_keep_hidden) may read the hidden states of its pass rows
+    win_logits_valid = tk.want_logits != 0;           // every pass row's logits are stored: sample_row(row) samples any session's row
+    win_was_ms = true;
+    ++ms.passes;
+    st.launches_last_eval = 1;
+    st.barriers_last_eval = h_ctl->barriers;
+    st.moe_union_sum = h_ctl->usum;
+    st.moe_union_cnt = h_ctl->ucnt;
+    st.ms_last_eval = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    st.win_total_ms += st.ms_last_eval;
 }
 
 } // namespace maavo::engine

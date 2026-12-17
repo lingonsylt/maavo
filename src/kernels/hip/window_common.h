@@ -257,6 +257,31 @@ __shared__ __attribute__((aligned(16))) char s_x[kXStage];
 __shared__ float s_cv[kWMax * 8];
 __shared__ int s_ci[kWMax * 8];
 
+// ---------------------------------------------------------------------------------------------
+// M10.3 multi-session window (decode_window_ms.hip defines M103_MS = 1; every other code object compiles the code below #else, unchanged). The token table of
+// the pass (PTokMs, window_params.h) is copied into LDS at the start of the kernel; position, session state and KV rows of token n come from it.
+#ifndef M103_MS
+#define M103_MS 0
+#endif
+#if M103_MS
+__shared__ PTokMs s_ms;
+#ifndef MS_IL
+#define MS_IL(G, Ly) ((int)(&(Ly) - (const PLayer*)(G)->layers))   // block index of a layer of the window pass (the MTP variant defines its own)
+#endif
+__device__ __forceinline__ const PSessDesc* ms_desc(int n) { return (const PSessDesc*)(s_ms.sess + s_ms.sid[n]); }
+__device__ __forceinline__ const PSessLayer* ms_lay(const PGlobalW* G, const PLayer& Ly, int n) { return (const PSessLayer*)(ms_desc(n)->L + MS_IL(G, Ly)); }
+__device__ __forceinline__ int ms_pos(int n) { return s_ms.pos[n]; }
+// first window token of the run of token n (the tokens of a session are contiguous, at consecutive positions)
+__device__ __forceinline__ bool ms_first(int n) { return n == 0 || s_ms.sid[n] != s_ms.sid[n - 1]; }
+__device__ __forceinline__ int ms_runb(int n) { int b = n; while (b > 0 && s_ms.sid[b - 1] == s_ms.sid[n]) --b; return b; }
+__device__ __forceinline__ int ms_vr(const PSessKv& v, int p) { return v.pt ? v.pt[p >> 10] * v.mK + (p & 1023) : p; }
+__device__ __forceinline__ int ms_vi(const PSessKv& v, int p) { return v.pt ? v.pt[p >> 10] * v.mI + (p & 1023) : p; }
+__device__ __forceinline__ int ms_vb(const PSessKv& v, int b) { return v.pt ? v.pt[b >> 8] * v.mP + (b & 255) : b; }
+// the device KV guard compares positions with the primary's limit; the host checks the range of every session of a pass instead (Engine::eval_ms)
+#undef KVG
+#define KVG(kind, v) ((void)0)
+#endif
+
 #ifndef M78_A0SPLIT
 #define M78_A0SPLIT 1   // 1 (default): the A0 phase of the window kernel quantizes in parts over several workgroups per (token, stream) (a0_unit_split: 4 parts for N <= 3, 2 parts for N = 4); 0: one workgroup per unit (a0_unit)
 #endif
@@ -352,6 +377,73 @@ struct EpPlainN {
         if (row < rows && n < ntok) y[(size_t)n * ys + row] = v[0];
     }
 };
+#if M103_MS
+// M10.3: the conv state of token n is in the ring of its session (ring slot pos mod R of the session); the last field carries the block index instead of pos0 (the
+// window kernel passes il to run_jobs in this object). Same expressions in the same order as below, so the results are bit-identical.
+struct EpConvN {
+    float* y; int ys, rows, ntok; const float* cw; float* cs; float* u; int il;
+    __device__ __forceinline__ float* ring(int n, int back) const {
+        const PSessDesc* d = ms_desc(n);
+        const int R = d->R, p = ms_pos(n);
+        return d->L[il].gdn_conv + (size_t)((p + R - back) % R) * kCSlot;
+    }
+    __device__ __forceinline__ void store(int row, int n, const float (&v)[1]) const {
+        if (row >= rows || n >= ntok) return;
+        const float x = v[0];
+        if (row < 8192) {
+            const float* sin_ = ring(n, 1) + (size_t)row * 3;
+            float* sout = ring(n, 0) + (size_t)row * 3;
+            const float* wc = cw + (size_t)row * 4;
+            const float s0 = sin_[0], s1 = sin_[1], s2 = sin_[2];
+            float sum = 0.f;
+            sum += wc[0] * s0;
+            sum += wc[1] * s1;
+            sum += wc[2] * s2;
+            sum += wc[3] * x;
+            u[(size_t)n * 8192 + row] = silu_f(sum);
+            sout[0] = s1;
+            sout[1] = s2;
+            sout[2] = x;
+        } else {
+            y[(size_t)n * ys + row] = x;
+        }
+    }
+    // D1 (as below): the three-tap history stays in registers along the run of a session; the first token of every run reloads it from its session's slot of pos - 1
+    template <int NN>
+    __device__ __forceinline__ void store_all(int row, const float (&v)[NN]) const {
+        if (row >= rows) return;
+        if (row < 8192) {
+            const float* wc = cw + (size_t)row * 4;
+            const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+            float s0 = 0.f, s1 = 0.f, s2 = 0.f;
+#pragma unroll
+            for (int n = 0; n < NN; ++n) {
+                if (n >= ntok) break;
+                if (ms_first(n)) {
+                    const float* sin_ = ring(n, 1) + (size_t)row * 3;
+                    s0 = sin_[0]; s1 = sin_[1]; s2 = sin_[2];
+                }
+                const float x = v[n];
+                float sum = 0.f;
+                sum += w0 * s0;
+                sum += w1 * s1;
+                sum += w2 * s2;
+                sum += w3 * x;
+                u[(size_t)n * 8192 + row] = silu_f(sum);
+                float* sout = ring(n, 0) + (size_t)row * 3;
+                sout[0] = s1;
+                sout[1] = s2;
+                sout[2] = x;
+                s0 = s1; s1 = s2; s2 = x;
+            }
+        } else {
+#pragma unroll
+            for (int n = 0; n < NN; ++n)
+                if (n < ntok) y[(size_t)n * ys + row] = v[n];
+        }
+    }
+};
+#else
 struct EpConvN {   // gdn: rows < 8192 -> causal conv + silu into u (state ring: read the slot of position p - 1, write the slot of p), the rest plain
     float* y; int ys, rows, ntok; const float* cw; float* cs; float* u; int pos0;
     __device__ __forceinline__ void store(int row, int n, const float (&v)[1]) const {
@@ -409,6 +501,7 @@ struct EpConvN {   // gdn: rows < 8192 -> causal conv + silu into u (state ring:
         }
     }
 };
+#endif
 template <int NT>
 struct EpHdN {   // head: logits (optional) + running max per token (lowest row on ties, independent of the tile order); state in the caller's arrays
     float* logits; int vocab, rows, ntok;
@@ -1223,10 +1316,17 @@ __device__ GDN_FN void gdn_head_win(const PGlobalW* G, const PLayer& Ly, int j, 
 #define GSTAMP(i) do { if (stp && M76_T == 0) stp[i] = wall_clock64(); } while (0)
     GSTAMP(0);
     const int t = M76_T, c = t & 127, kh = j & 15;
+#if M103_MS
+    const int nb = pos0;   // M10.3: the pos0 argument is the first window token of the session's run (ntok = the run's length)
+#endif
     const bool act = t < 128;
     float4 S4[D / 4];
     if (act) {
+#if M103_MS
+        const float* rin = ms_lay(G, Ly, nb)->gdn_S + (size_t)((ms_pos(nb) + ms_desc(nb)->R - 1) % ms_desc(nb)->R) * kSSlot + ((size_t)j * D + c) * D;
+#else
         const float* rin = Ly.gdn_S + (size_t)((pos0 + kRing - 1) % kRing) * kSSlot + ((size_t)j * D + c) * D;
+#endif
 #pragma unroll
         for (int i = 0; i < D / 4; ++i) S4[i] = *reinterpret_cast<const float4*>(rin + 4 * i);
     }
@@ -1236,7 +1336,11 @@ __device__ GDN_FN void gdn_head_win(const PGlobalW* G, const PLayer& Ly, int j, 
     float qv[NT], kv[NT], vc[NT], red[2 * NT];
 #pragma unroll
     for (int n = 0; n < NT; ++n) {
+#if M103_MS
+        const float* u = G->u + (size_t)(nb + (n < ntok ? n : 0)) * 8192;
+#else
         const float* u = G->u + (size_t)(n < ntok ? n : 0) * 8192;
+#endif
         qv[n] = act ? u[kh * D + c] : 0.f;
         kv[n] = act ? u[2048 + kh * D + c] : 0.f;
         vc[n] = act ? u[4096 + j * D + c] : 0.f;
@@ -1259,7 +1363,11 @@ __device__ GDN_FN void gdn_head_win(const PGlobalW* G, const PLayer& Ly, int j, 
     for (int n = 0; n < NT; ++n) outv[n] = 0.f;
     if (act) {
         for (int n = 0; n < ntok; ++n) {
+#if M103_MS
+            const float* ba = G->ba + (size_t)(nb + n) * 64;
+#else
             const float* ba = G->ba + (size_t)n * 64;
+#endif
             const float beta = sigm(ba[j]);
             const float alpha = ba[kNV + j] + Ly.dt[j];
             const float sp = alpha > 20.f ? alpha : log1pf(expf(alpha));
@@ -1278,7 +1386,11 @@ __device__ GDN_FN void gdn_head_win(const PGlobalW* G, const PLayer& Ly, int j, 
             }
             const float delta = (vc[n] - sum) * beta;
             float out = 0.f;
+#if M103_MS
+            float* rout = ms_lay(G, Ly, nb)->gdn_S + (size_t)((ms_pos(nb) + n) % ms_desc(nb)->R) * kSSlot + ((size_t)j * D + c) * D;
+#else
             float* rout = Ly.gdn_S + (size_t)((pos0 + n) % kRing) * kSSlot + ((size_t)j * D + c) * D;
+#endif
 #pragma unroll
             for (int i = 0; i < D / 4; ++i) {
                 const float r0 = __builtin_fmaf(ks[4 * i], delta, S4[i].x * decay);
@@ -1310,10 +1422,17 @@ __device__ GDN_FN void gdn_head_win(const PGlobalW* G, const PLayer& Ly, int j, 
         for (int n = 0; n < NT; ++n) {
             if (n < ntok) {
                 const float nsc = 1.0f / sqrtf(so[n] / (float)D + eps);
+#if M103_MS
+                const float z = G->qkvz[(size_t)(nb + n) * 12288 + 8192 + j * D + c];
+                const float o = (outv[n] * nsc * Ly.ssm_norm[c]) * sigm(z);
+                const QW q = quant_wave(o);
+                put_q(G->xq_og + (size_t)(nb + n) * 2 * 4096, reinterpret_cast<XMeta*>(G->xm_og) + (size_t)(nb + n) * 2 * 128, 4096, j * D + c, j * 4 + (t >> 5), q);
+#else
                 const float z = G->qkvz[(size_t)n * 12288 + 8192 + j * D + c];
                 const float o = (outv[n] * nsc * Ly.ssm_norm[c]) * sigm(z);
                 const QW q = quant_wave(o);
                 put_q(G->xq_og + (size_t)n * 2 * 4096, reinterpret_cast<XMeta*>(G->xm_og) + (size_t)n * 2 * 128, 4096, j * D + c, j * 4 + (t >> 5), q);
+#endif
             }
         }
     }
@@ -1342,7 +1461,12 @@ __device__ __forceinline__ void rope_lds(float* xs_, int n_rot, int pos, float t
 // task b of 24 of token n (position pos0 + n): 0..15 q heads, 16..17 kv groups, 18..21 indexer q heads, 22 raw indexer key, 23 pooled key (when due)
 __device__ __forceinline__ void qsa_prep_task(const PGlobalW* G, const PLayer& Ly, int b, int n, int pos0, float* xs_, float* sh) {
     const int t = M76_T;
+#if M103_MS
+    const int pos = ms_pos(n);
+    const PSessKv& kv = ms_lay(G, Ly, n)->kv;
+#else
     const int pos = pos0 + n;
+#endif
     const float eps = G->rms_eps, ts = G->theta_scale;
     const int n_rot = G->n_rot;
     if (b < 16) {
@@ -1372,12 +1496,25 @@ __device__ __forceinline__ void qsa_prep_task(const PGlobalW* G, const PLayer& L
             for (int i = 1; i < 8; ++i) { ka = fmaxf(ka, sh[i]); va = fmaxf(va, sh[8 + i]); }
             const f16 ksf = (f16)(ka * (1.0f / 127.0f)), vsf = (f16)(va * (1.0f / 127.0f));
             const float ksc = (float)ksf, vsc = (float)vsf;
+#if M103_MS
+            const int vr = ms_vr(kv, pos);
+            reinterpret_cast<int8_t*>(kv.K)[(size_t)vr * 512 + g * 256 + t] = (int8_t)(ksc > 0.f ? fminf(127.f, fmaxf(-127.f, rintf(kx / ksc))) : 0.f);
+            reinterpret_cast<int8_t*>(kv.V)[(size_t)vr * 512 + g * 256 + t] = (int8_t)(vsc > 0.f ? fminf(127.f, fmaxf(-127.f, rintf(vx / vsc))) : 0.f);
+            if (t == 0) { kv.Ks[(size_t)vr * 2 + g] = __builtin_bit_cast(uint16_t, ksf); kv.Vs[(size_t)vr * 2 + g] = __builtin_bit_cast(uint16_t, vsf); }
+#else
             reinterpret_cast<int8_t*>(Ly.Kc)[(size_t)pos * 512 + g * 256 + t] = (int8_t)(ksc > 0.f ? fminf(127.f, fmaxf(-127.f, rintf(kx / ksc))) : 0.f);
             reinterpret_cast<int8_t*>(Ly.Vc)[(size_t)pos * 512 + g * 256 + t] = (int8_t)(vsc > 0.f ? fminf(127.f, fmaxf(-127.f, rintf(vx / vsc))) : 0.f);
             if (t == 0) { Ly.Ks[(size_t)pos * 2 + g] = __builtin_bit_cast(uint16_t, ksf); Ly.Vs[(size_t)pos * 2 + g] = __builtin_bit_cast(uint16_t, vsf); }
+#endif
         } else {
+#if M103_MS
+        const int vr = ms_vr(kv, pos);
+        kv.K[(size_t)vr * 512 + g * 256 + t] = __builtin_bit_cast(uint16_t, (f16)xs_[t]);
+        kv.V[(size_t)vr * 512 + g * 256 + t] = __builtin_bit_cast(uint16_t, (f16)G->Vp[(size_t)n * 512 + g * 256 + t]);
+#else
         Ly.Kc[(size_t)pos * 512 + g * 256 + t] = __builtin_bit_cast(uint16_t, (f16)xs_[t]);
         Ly.Vc[(size_t)pos * 512 + g * 256 + t] = __builtin_bit_cast(uint16_t, (f16)G->Vp[(size_t)n * 512 + g * 256 + t]);
+#endif
         }
     } else if (b < 22) {
         const int h = b - 18;
@@ -1390,18 +1527,31 @@ __device__ __forceinline__ void qsa_prep_task(const PGlobalW* G, const PLayer& L
         if (t < 128) G->IQn[(size_t)n * 512 + h * 128 + t] = xs_[t];
     } else if (b == 22) {
         if (t == 0) KVG(2, pos);
+#if M103_MS
+        if (t < 128) kv.idx[(size_t)ms_vi(kv, pos) * 128 + t] = __builtin_bit_cast(uint16_t, (f16)G->Ik[(size_t)n * 128 + t]);
+#else
         if (t < 128) Ly.idxraw[(size_t)pos * 128 + t] = __builtin_bit_cast(uint16_t, (f16)G->Ik[(size_t)n * 128 + t]);
+#endif
     } else {
         // pooled key of the block completed by token pos (pos % 4 == 3): the raw keys of the block come from the cache, except for
         // the positions of this window, which are read from Ik (rounded to F16 like the stored ones) because the same phase writes idxraw
         const int blk = pos >> 2;
         if (t == 0) { KVG(3, blk * 4 + 3); KVG(6, blk * 4); }
+#if M103_MS
+        const f16* r0 = reinterpret_cast<const f16*>(kv.idx);
+        const int run0 = pos - (n - ms_runb(n));   // first position of this session's run in the pass: positions from there on are read from Ik (token n - (pos - p))
+#else
         const f16* r0 = reinterpret_cast<const f16*>(Ly.idxraw);
+#endif
         float s = 0.f, m = 0.f;
         if (t < 128) {
             for (int j = 0; j < 4; ++j) {
                 const int p = blk * 4 + j;
+#if M103_MS
+                const float v = p >= run0 ? (float)(f16)G->Ik[(size_t)(n - (pos - p)) * 128 + t] : (float)r0[(size_t)ms_vi(kv, p) * 128 + t];
+#else
                 const float v = p >= pos0 ? (float)(f16)G->Ik[(size_t)(p - pos0) * 128 + t] : (float)r0[(size_t)p * 128 + t];
+#endif
                 s = j == 0 ? v : s + v;
             }
             m = s * 0.25f;
@@ -1410,7 +1560,11 @@ __device__ __forceinline__ void qsa_prep_task(const PGlobalW* G, const PLayer& L
         __syncthreads();
         rope_lds(xs_, n_rot, blk * 4, ts);
         __syncthreads();
+#if M103_MS
+        if (t < 128) reinterpret_cast<f16*>(kv.pooled)[(size_t)ms_vb(kv, blk) * 128 + t] = (f16)xs_[t];
+#else
         if (t < 128) reinterpret_cast<f16*>(Ly.pooled)[(size_t)blk * 128 + t] = (f16)xs_[t];
+#endif
     }
     __syncthreads();
 }
@@ -1709,7 +1863,12 @@ __device__ __forceinline__ void qsa_score_loop(const PGlobalW* G, const PLayer& 
     const int lane = M76_T & 31;
     if (M76_T == 0 && nv > 0) KVG(5, nv * 4 - 1);   // the highest pooled block read (the loop reads blocks 0..nv-1)
     const int gw = blockIdx.x * 8 + (M76_T >> 5), nW = gridDim.x * 8;
+#if M103_MS
+    const PSessKv& kv = ms_lay(G, Ly, n)->kv;
+    const f16* pooled = reinterpret_cast<const f16*>(kv.pooled);
+#else
     const f16* pooled = reinterpret_cast<const f16*>(Ly.pooled);
+#endif
     const float wgt = 1.0f / sqrtf(128.0f);
     float4 q4[4];
 #pragma unroll
@@ -1722,7 +1881,11 @@ __device__ __forceinline__ void qsa_score_loop(const PGlobalW* G, const PLayer& 
         for (int j = 0; j < 4; ++j) {
             const int b = b0 + j * nW;
             if (b < nv) {
+#if M103_MS
+                const f16* kp = pooled + (size_t)ms_vb(kv, b) * 128 + lane * 4;
+#else
                 const f16* kp = pooled + (size_t)b * 128 + lane * 4;
+#endif
                 k[j][0] = (float)kp[0]; k[j][1] = (float)kp[1]; k[j][2] = (float)kp[2]; k[j][3] = (float)kp[3];
             } else { k[j][0] = k[j][1] = k[j][2] = k[j][3] = 0.f; }
         }
@@ -1826,6 +1989,16 @@ __device__ __forceinline__ void qsa_attn_head(const PGlobalW* G, const PLayer& L
     const int nb = (int)sload_glc(G->nsel + n);   // coherent: a plain uniform load may be served stale by the scalar cache (written by another workgroup in an earlier phase)
     const int ntail = pos + 1 - nv * 4;
     const int ncell = nb * 4 + ntail;
+#if M103_MS
+    const PSessKv& kv = ms_lay(G, Ly, n)->kv;   // the cell list holds the rows (vrow) of the cells: same loads below, other base
+    const f16* Kc = reinterpret_cast<const f16*>(kv.K);
+    const f16* Vc = reinterpret_cast<const f16*>(kv.V);
+    const bool i8 = Ly.kv_i8 != 0;
+    const int8_t* Kq = reinterpret_cast<const int8_t*>(kv.K);
+    const int8_t* Vq = reinterpret_cast<const int8_t*>(kv.V);
+    const f16* Ksc = reinterpret_cast<const f16*>(kv.Ks);
+    const f16* Vsc = reinterpret_cast<const f16*>(kv.Vs);
+#else
     const f16* Kc = reinterpret_cast<const f16*>(Ly.Kc);
     const f16* Vc = reinterpret_cast<const f16*>(Ly.Vc);
     const bool i8 = Ly.kv_i8 != 0;
@@ -1833,9 +2006,14 @@ __device__ __forceinline__ void qsa_attn_head(const PGlobalW* G, const PLayer& L
     const int8_t* Vq = reinterpret_cast<const int8_t*>(Ly.Vc);
     const f16* Ksc = reinterpret_cast<const f16*>(Ly.Ks);
     const f16* Vsc = reinterpret_cast<const f16*>(Ly.Vs);
+#endif
     const int* sel = G->sel + (size_t)n * kSelStride;
     qh[t] = G->Qn[(size_t)n * 4096 + h * 256 + t];
+#if M103_MS
+    for (int c = t; c < ncell; c += 256) cl[c] = ms_vr(kv, c < nb * 4 ? sel[c >> 2] * 4 + (c & 3) : nv * 4 + (c - nb * 4));
+#else
     for (int c = t; c < ncell; c += 256) { cl[c] = c < nb * 4 ? sel[c >> 2] * 4 + (c & 3) : nv * 4 + (c - nb * 4); KVG(4, cl[c]); }
+#endif
     __syncthreads();
     float qr[8];
     for (int k = 0; k < 8; ++k) qr[k] = qh[lane * 8 + k];
@@ -2016,17 +2194,29 @@ __device__ __forceinline__ void qsa_attn_unit_t(const PGlobalW* G, const PLayer&
     for (int i = 0; i < 8; ++i) acc[i][0] = acc[i][1] = 0.f;
     // byte bases of this unit's rows: K / V element (cell, g * 256 + e) at cell * rowb + g * 256 * esz + e * esz
     constexpr unsigned esz = I8 ? 1u : 2u, rowb = 512u * esz;
+#if M103_MS
+    const PSessKv& kv = ms_lay(G, Ly, n)->kv;   // the cell list holds the rows (vrow) of the cells: same loads below, other base
+    const char* Kb = reinterpret_cast<const char*>(kv.K) + (size_t)g * 256 * esz + (size_t)lane * 8 * esz;
+    const char* Vb = reinterpret_cast<const char*>(kv.V) + (size_t)g * 256 * esz + (size_t)2 * dp * esz;
+    const f16* Ksc = reinterpret_cast<const f16*>(kv.Ks);
+    const f16* Vsc = reinterpret_cast<const f16*>(kv.Vs);
+#else
     const char* Kb = reinterpret_cast<const char*>(Ly.Kc) + (size_t)g * 256 * esz + (size_t)lane * 8 * esz;
     const char* Vb = reinterpret_cast<const char*>(Ly.Vc) + (size_t)g * 256 * esz + (size_t)2 * dp * esz;
     const f16* Ksc = reinterpret_cast<const f16*>(Ly.Ks);
     const f16* Vsc = reinterpret_cast<const f16*>(Ly.Vs);
+#endif
 #pragma unroll 1
     for (int cs = c0; cs < c1; cs += kAttnTile) {
         const int tn = min(kAttnTile, c1 - cs);
         lds_sync();   // q stored / previous tile done with sc, cl
         // padding cell: the tile's first real cell (written, finite K / V). Position 0 is not safe: a cell the token does not attend to may be
         // unwritten or stale (KV pages remapped without zero fill), and 0 x Inf / NaN in the P x V sum gives NaN (M7.3: 32K F16 drafts broke)
+#if M103_MS
+        const int cpad = ms_vr(kv, (M73_DIAG & 8) ? cs : cs < nb4 ? sel[cs >> 2] * 4 + (cs & 3) : nv * 4 + (cs - nb4));
+#else
         const int cpad = (M73_DIAG & 8) ? cs : cs < nb4 ? sel[cs >> 2] * 4 + (cs & 3) : nv * 4 + (cs - nb4);
+#endif
         for (int i = t; i < kAttnTile; i += 256) {
             const int c = cs + i;
             int cell = cpad;
@@ -2034,6 +2224,9 @@ __device__ __forceinline__ void qsa_attn_unit_t(const PGlobalW* G, const PLayer&
                 cell = (M73_DIAG & 8) ? c : c < nb4 ? sel[c >> 2] * 4 + (c & 3) : nv * 4 + (c - nb4);
                 if (M73_DIAG & 64) cell &= 63;
                 KVG(4, cell);
+#if M103_MS
+                cell = ms_vr(kv, cell);
+#endif
             }
             cl[i] = cell;
             vsc[i] = I8 ? (float)Vsc[(size_t)cell * 2 + g] : 1.0f;
@@ -2282,6 +2475,12 @@ __device__ __forceinline__ void qsa_attn_merge(const float* apart, int8_t* xq_O,
 // the whole attention phase of ntok tokens (positions pos0 ..): units, in-phase grid barrier, merge. Returns false when the barrier aborted.
 // Units of token n: [ub[n], ub[n] + 2 * S_n), group g's chunk j is unit ub[n] + g * S_n + j.
 // Split plan of the window (a function of the positions only): chunks per (token, group) sn[n] (0: the token uses the per-head path), first unit ub[n]
+// M10.3: position of window token n (M103_MS: from the token table of the pass)
+#if M103_MS
+#define WPOS_(p0, n) ms_pos(n)
+#else
+#define WPOS_(p0, n) ((p0) + (n))
+#endif
 struct AttnPlan {
     int ub[kWMax + 1], sn[kWMax], nc[kWMax];
 };
@@ -2289,7 +2488,7 @@ __device__ __forceinline__ void qsa_attn_plan(const PGlobalW* G, int ntok, int p
     P.ub[0] = 0;
 #pragma unroll
     for (int n = 0; n < kWMax; ++n) {
-        P.nc[n] = n < ntok ? qsa_ncell_max(G, pos0 + n) : 0;   // plan: positions only
+        P.nc[n] = n < ntok ? qsa_ncell_max(G, WPOS_(pos0, n)) : 0;   // plan: positions only
         P.sn[n] = n < ntok && P.nc[n] >= M73_THR ? qsa_split_count(P.nc[n], nwg) : 0;   // 0: this token runs the per-head path
         P.ub[n + 1] = P.ub[n] + 2 * P.sn[n];
     }
@@ -2323,7 +2522,7 @@ __device__ __forceinline__ void qsa_attn_units_b(const PGlobalW* G, const PLayer
             // LDS: qh / cl lie above the 8 KB a previous unit's last readers (hx) may still use; sc is written after the first __syncthreads
             float* sc = reinterpret_cast<float*>(s_act);
             float* qh = sc + 2080;
-            qsa_attn_head(G, Ly, h, n, pos0 + n, kq_scale, sc, qh, reinterpret_cast<int*>(qh + 256), s_red);
+            qsa_attn_head(G, Ly, h, n, WPOS_(pos0, n), kq_scale, sc, qh, reinterpret_cast<int*>(qh + 256), s_red);
             continue;
         }
         int n = 0, Sn = P.sn[0], b = 0, ncn = P.nc[0], nsel4 = ns4[0];   // selects with constant indices (no dynamically indexed private arrays)
@@ -2333,17 +2532,17 @@ __device__ __forceinline__ void qsa_attn_units_b(const PGlobalW* G, const PLayer
         const int r = u - b;
         const int g = r >= Sn ? 1 : 0, j = r - g * Sn;
         const int chunk = (ncn + Sn - 1) / Sn;   // plan from the position (ncn = qsa_ncell_max)
-        const int nv = (pos0 + n + 1) >> 2;
+        const int nv = (WPOS_(pos0, n) + 1) >> 2;
         const int nb4 = nsel4;
-        const int nact = nb4 + (pos0 + n + 1 - nv * 4);   // cells actually selected (<= ncn): later chunks may be empty
+        const int nact = nb4 + (WPOS_(pos0, n) + 1 - nv * 4);   // cells actually selected (<= ncn): later chunks may be empty
         const int c0 = j * chunk, c1 = min(nact, c0 + chunk);
         if (c0 >= c1) {
             if (M76_T < 8) apart[u * 16 + M76_T] = -INFINITY;
             continue;
         }
         if (!(M73_DIAG & 16)) {
-            if (i8) qsa_attn_unit_t<true>(G, Ly, n, g, pos0 + n, c0, c1, kq_scale, u, s_act, nb4);
-            else qsa_attn_unit_t<false>(G, Ly, n, g, pos0 + n, c0, c1, kq_scale, u, s_act, nb4);
+            if (i8) qsa_attn_unit_t<true>(G, Ly, n, g, WPOS_(pos0, n), c0, c1, kq_scale, u, s_act, nb4);
+            else qsa_attn_unit_t<false>(G, Ly, n, g, WPOS_(pos0, n), c0, c1, kq_scale, u, s_act, nb4);
         }
     }
 }
@@ -2383,7 +2582,7 @@ __device__ __forceinline__ bool qsa_attn_split(const PGlobalW* G, const PLayer& 
     else qsa_attn_units_b(G, &Ly, ntok, pos0, kq_scale);
     bool any = false;   // a split token in the window (uniform over the grid): partials to merge after an in-phase barrier
 #pragma unroll
-    for (int n = 0; n < kWMax; ++n) any |= n < ntok && qsa_ncell_max(G, pos0 + n) >= M73_THR;
+    for (int n = 0; n < kWMax; ++n) any |= n < ntok && qsa_ncell_max(G, WPOS_(pos0, n)) >= M73_THR;
     if (!any) return true;
     if (!gsync(S)) return false;
     if constexpr (NOINL) qsa_attn_merges(G, ntok, pos0);
@@ -2448,8 +2647,14 @@ __device__ __forceinline__ void ple_inject_stream(const PGlobalW* G, const PLaye
     }
     sg2 = block_sum(sg2, sh);
     const float gs = 1.0f / sqrtf(sg2 / (float)kE + eps);
+#if M103_MS
+    const PSessDesc* sd = ms_desc(n);
+    const float* hin = sd->ple_hist + (size_t)((ms_pos(n) + sd->R - 1) % sd->R) * kHistSlot;
+    float* hout = sd->ple_hist + (size_t)(ms_pos(n) % sd->R) * kHistSlot;
+#else
     const float* hin = G->ple_hist + (size_t)((pos0 + n + kRing - 1) % kRing) * kHistSlot;
     float* hout = G->ple_hist + (size_t)((pos0 + n) % kRing) * kHistSlot;
+#endif
     for (int m = 0; m < PER; ++m) {
         const int i = t + 256 * m, ch = s * kE + i;
         const float Nn = g[m] * gs * Ly.ple_nc[ch];
