@@ -656,7 +656,7 @@ int run_kvstat(Ctx& c) {
     for (const auto& t : e.state_snapshot()) {
         if (t.name != "K" && t.name != "V") continue;
         const std::size_t rows = t.data.size() / 256;   // (position, group) rows of 256 values
-        double e2 = 0, r2 = 0, ratio_sum = 0, e32 = 0, e64 = 0;
+        double e2 = 0, r2 = 0, e32 = 0, e64 = 0;
         std::vector<double> ratio;
         for (std::size_t r = 0; r < rows; ++r) {
             const float* x = t.data.data() + r * 256;
