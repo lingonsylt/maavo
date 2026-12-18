@@ -126,6 +126,12 @@ struct Prefiller::Impl {
     bool g2g = true;    // MoE gate/up on mainloop2 (pf_moe_gu_<type>2; MAAVO_PF_G2G=0: pf_moe_gu_<type>d)
     bool g2n = true;    // MoE down on mainloop2 (pf_moe_dn_<type>2; MAAVO_PF_G2N=0: pf_moe_dn_<type>d). Slower than _d in prefill_perf_moe (2048 tokens,
                         // synthetic routing) but faster in the engine at 4K..32K (M6.7 report)
+    // M6.8 switches (same rules; MAAVO_PF_M68=0 turns all of them off)
+    bool router = true;                       // pf_router_topk<TM> (router GEMM + softmax / top-8 / shared gate in one kernel) or pf_router_lg16 + pf_route_w, bit-identical (MAAVO_PF_ROUTER=0: pf_sgemm_f32v + pf_route)
+    int router_tm = 0;                        // MAAVO_PF_RTM=32|16: fused kernel with that token tile, 1: pf_router_lg16 + pf_route_w (0: by chunk size: 32 from 1536 tokens, 16 from 900, else 1)
+    bool sort2 = true;                        // pf_sort_hist + pf_sort_prefix2 + pf_sort_scatter2: bucketed stable sort, identical outputs (MAAVO_PF_SORT2=0: count + prefix + scatter)
+    bool convn = true;                        // pf_gdn_convn: GDN conv with the q / k L2 norm fused, bit-identical (MAAVO_PF_CONVN=0: pf_gdn_conv + pf_gdn_norm)
+    bool attnp = true;                        // pf_qsa_attn_q2p / q2p8: q2s with pipelined K loads and less LDS, bit-identical (MAAVO_PF_ATTNP=0: pf_qsa_attn_q2s); needs attns
     std::string env_note;
     float* rs = nullptr;                      // RMS scale of every (token, stream) row of H [T][4]
     int attn_qt = 2;                          // M6.3: tokens per attention block (union of selections): 4, 2, or 1 = per-token pf_qsa_attn_w (MAAVO_PF_ATTN=q4|q2|w|fma)
@@ -168,6 +174,7 @@ struct Prefiller::Impl {
     float *rlog, *wts, *sgate, *shg, *shu, *shout;
     std::uint16_t* ypair;   // F16, y / 8, one column pass (M6.3)
     int dn_split = 4;       // column passes of the down projection + combine (env MAAVO_PF_DNSPLIT, 1 / 2 / 4 / 8 / 16)
+    int *sort_bh = nullptr, *sort_boff = nullptr;   // M6.8 sort2: per block of 1024 pairs, the expert counts and their exclusive prefix over the blocks
     int *ids, *counts, *offsets, *tile_e, *tile_r0, *tile_cnt, *ntiles, *pair_tok, *slot_pos;
     // M6.6a route-aware staging: tile lists of the experts that are not staged (A) and staged (B), their counts, the staging list of the layer and its length
     int *tA_e, *tA_r0, *tA_cnt, *tB_e, *tB_r0, *tB_cnt, *ntAB, *rs_list, *rs_n;
@@ -336,10 +343,19 @@ struct Prefiller::Impl {
         g2g = flag("MAAVO_PF_G2G", m67);
         g2n = flag("MAAVO_PF_G2N", m67);
         g2x = flag("MAAVO_PF_G2X", false);
+        const bool m68 = flag("MAAVO_PF_M68", true);
+        router = flag("MAAVO_PF_ROUTER", m68);
+        sort2 = flag("MAAVO_PF_SORT2", m68);
+        convn = flag("MAAVO_PF_CONVN", m68);
+        attnp = flag("MAAVO_PF_ATTNP", m68);
+        router_tm = 0;
+        if (const char* e = std::getenv("MAAVO_PF_RTM")) router_tm = std::atoi(e);
+        if (router_tm != 0 && router_tm != 1 && router_tm != 16 && router_tm != 32) throw std::runtime_error("prefill: MAAVO_PF_RTM must be 1 (sliced + tail kernel), 16 or 32");
         char note[520];
         std::snprintf(note, sizeof note, "prefill M6.4 modes: scan2 %d upmix %d sgemmv %d defer %d nskip %d; M6.5 modes: attns %d hcx %d scan3 %d; M6.6a rstage %d (chunks %d..%d tokens) stage_sdma %d; M6.6b gdnc %d", int(scan2), int(upmix), int(sgemmv), int(defer),
                       int(nskip), int(attns), int(hcx), int(scan3), rstage, rstage_min, rstage_max, int(stage_sdma), int(gdnc));
         std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note), "; M6.7 g2d %d g2h %d g2g %d g2n %d g2x %d", int(g2d), int(g2h), int(g2g), int(g2n), int(g2x));
+        std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note), "; M6.8 router %d rtm %d sort2 %d convn %d attnp %d", int(router), router_tm, int(sort2), int(convn), int(attnp && attns));
         if (env_note != note) { std::fprintf(stderr, "%s\n", note); env_note = note; }
     }
 
@@ -420,6 +436,8 @@ struct Prefiller::Impl {
             sgate = m.take<float>(T);
             counts = m.take<int>(256);
             offsets = m.take<int>(257);
+            sort_bh = m.take<int>(std::size_t((T * 8 + 1023) / 1024) * 256);
+            sort_boff = m.take<int>(std::size_t((T * 8 + 1023) / 1024) * 256);
             tile_e = m.take<int>(max_tiles);
             tile_r0 = m.take<int>(max_tiles);
             tile_cnt = m.take<int>(max_tiles);
@@ -553,10 +571,14 @@ struct Prefiller::Impl {
         gemm(L.beta_alpha, a16, E, T, ba, 64);
         tick("gdn gemm in");
         MAAVO_HIP(hipMemcpyAsync(conv_tmp, c_in, sC * 4, hipMemcpyDeviceToDevice, st));
-        lo("pf_gdn_conv", dim3(CD / 256, T), 256, static_cast<const float*>(qkvz), L.conv1d, static_cast<const float*>(conv_tmp), c_out, u, static_cast<const float*>(ba), L.dt, L.A,
-           beta, gdec, T);
+        if (convn)
+            lo("pf_gdn_convn", dim3(CD / 256, T), 256, static_cast<const float*>(qkvz), L.conv1d, static_cast<const float*>(conv_tmp), c_out, u, static_cast<const float*>(ba), L.dt, L.A,
+               beta, gdec, T, eps);
+        else
+            lo("pf_gdn_conv", dim3(CD / 256, T), 256, static_cast<const float*>(qkvz), L.conv1d, static_cast<const float*>(conv_tmp), c_out, u, static_cast<const float*>(ba), L.dt, L.A,
+               beta, gdec, T);
         if (mid_rows > 0) lo("pf_gdn_convstate", dim3(CD / 256), 256, static_cast<const float*>(qkvz), static_cast<const float*>(conv_tmp), L.gdn_conv + std::size_t(mid_slot) * sC, mid_rows);
-        lo("pf_gdn_norm", dim3(T * 32), 128, u, eps);
+        if (!convn) lo("pf_gdn_norm", dim3(T * 32), 128, u, eps);
         tick("gdn conv+norm");
         if (gdnc) {   // M6.6b: sub-chunk c covers the positions pos0 - a0 + 64 c .. + 63 (a0 = pos0 mod 64: padding rows in front of the first)
             const int a0 = pos0 & 63, nch = (a0 + T + 63) >> 6;
@@ -632,7 +654,7 @@ struct Prefiller::Impl {
         if (attn_qt > 1) {
             const int ntile = (T + attn_qt - 1) / attn_qt, ubs = attn_qt * 513;
             const char* ku = attn_qt == 2 ? "pf_qsa_union_q2" : "pf_qsa_union_q4";
-            const char* ka = attn_qt == 2 ? (attns ? "pf_qsa_attn_q2s" : "pf_qsa_attn_q2") : "pf_qsa_attn_q4";
+            const char* ka = attn_qt == 2 ? (attns ? (attnp ? (b.kv_i8 ? "pf_qsa_attn_q2p8" : "pf_qsa_attn_q2p") : "pf_qsa_attn_q2s") : "pf_qsa_attn_q2") : "pf_qsa_attn_q4";
             lo(ku, dim3(ntile), 256, static_cast<const int*>(sel), kSelStride, static_cast<const int*>(nsel), T, pos0, ub, ubs, nub);
             lo(ka, dim3(ntile, 2), 256, static_cast<const float*>(Qn), static_cast<const float*>(Qf), static_cast<const void*>(L.Kc), static_cast<const void*>(L.Vc), static_cast<const unsigned*>(ub), ubs,
                static_cast<const int*>(nub), O16, T, pos0, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), static_cast<const void*>(L.Ks), static_cast<const void*>(L.Vs), static_cast<int>(b.kv_i8));
@@ -707,9 +729,23 @@ struct Prefiller::Impl {
 
     void moe_layer(const PfLayer& L, int il, int T, int pos0, bool last_chunk) {
         const int NP = T * 8;
-        gemm(L.router, a32, E, T, rlog, 256);
-        tick("moe router gemm");
-        lo("pf_route", dim3(T), 256, static_cast<const float*>(rlog), L.shexp_gate, static_cast<const float*>(a32), ids, wts, sgate);
+        const bool rt = router && L.router.kind == PfLin::F32 && L.router.rows == 256 && L.router.cols == E;
+        if (rt) {   // M6.8 (bit-identical): long chunks: router GEMM and tail in one kernel; short chunks: 4 expert slices per token tile, then the tail per wave
+            const int tm = router_tm ? router_tm : (T >= 1536 ? 32 : T >= 900 ? 16 : 1);
+            if (tm == 1) {
+                lo("pf_router_lg16", dim3((T + 15) / 16, 4), 256, static_cast<const float*>(a32), static_cast<const float*>(L.router.w), T, rlog);
+                tick("moe router gemm");
+                lo("pf_route_w", dim3((T + 7) / 8), 256, static_cast<const float*>(rlog), L.shexp_gate, static_cast<const float*>(a32), T, ids, wts, sgate);
+            } else {
+                lo(tm == 32 ? "pf_router_topk32" : "pf_router_topk16", dim3((T + tm - 1) / tm), 256, static_cast<const float*>(a32), static_cast<const float*>(L.router.w), L.shexp_gate, T, ids, wts,
+                   sgate, static_cast<float*>(nullptr));
+                tick("moe router gemm");
+            }
+        } else {
+            gemm(L.router, a32, E, T, rlog, 256);
+            tick("moe router gemm");
+            lo("pf_route", dim3(T), 256, static_cast<const float*>(rlog), L.shexp_gate, static_cast<const float*>(a32), ids, wts, sgate);
+        }
         {   // routing records: ids of the last <= 128 tokens of this chunk, ring-indexed by absolute position
             const int m = std::min(T, kRouteKeep);
             for (int p = pos0 + T - m; p < pos0 + T;) {
@@ -720,10 +756,17 @@ struct Prefiller::Impl {
         }
         (void)last_chunk;
         tick("moe route");
-        MAAVO_HIP(hipMemsetAsync(counts, 0, 256 * 4, st));
-        lo("pf_sort_count", dim3((NP + 255) / 256), 256, static_cast<const int*>(ids), NP, counts);
-        lo("pf_sort_prefix", dim3(1), 256, static_cast<const int*>(counts), offsets, tile_e, tile_r0, tile_cnt, ntiles);
-        lo("pf_sort_scatter", dim3(256), 256, static_cast<const int*>(ids), NP, static_cast<const int*>(offsets), pair_tok, slot_pos);
+        if (sort2) {   // M6.8: bucketed stable sort (same outputs)
+            const int nb = (NP + 1023) / 1024;
+            lo("pf_sort_hist", dim3(nb), 256, static_cast<const int*>(ids), NP, sort_bh);
+            lo("pf_sort_prefix2", dim3(1), 256, static_cast<const int*>(sort_bh), nb, counts, sort_boff, offsets, tile_e, tile_r0, tile_cnt, ntiles);
+            lo("pf_sort_scatter2", dim3(nb), 256, static_cast<const int*>(ids), NP, static_cast<const int*>(offsets), static_cast<const int*>(sort_boff), pair_tok, slot_pos);
+        } else {
+            MAAVO_HIP(hipMemsetAsync(counts, 0, 256 * 4, st));
+            lo("pf_sort_count", dim3((NP + 255) / 256), 256, static_cast<const int*>(ids), NP, counts);
+            lo("pf_sort_prefix", dim3(1), 256, static_cast<const int*>(counts), offsets, tile_e, tile_r0, tile_cnt, ntiles);
+            lo("pf_sort_scatter", dim3(256), 256, static_cast<const int*>(ids), NP, static_cast<const int*>(offsets), pair_tok, slot_pos);
+        }
         if (touch_f && b.cache) touch_stat(il, T, pos0);
         const bool staged = staging_for(T), rs = route_for(T);
         if (staged) MAAVO_HIP(hipStreamWaitEvent(st, ev_copy[il & 1], 0));

@@ -44,3 +44,4 @@ else:
     print("clock: no busy samples")
 EOF
 tail -3 $LOG
+exit "$RC"
