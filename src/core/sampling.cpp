@@ -1,6 +1,7 @@
 #include "core/sampling.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 
@@ -20,6 +21,27 @@ void build_entries(const std::int32_t* hist, int end, int last_n, int n_limit, s
     out.clear();
     if (last_n == 0 || end <= 0) return;
     const int start = last_n < 0 ? 0 : std::max(0, end - last_n);
+    // Long histories can contain many repeats. Count directly and enumerate
+    // occupied bits in token order. Bound scratch space for sparse windows.
+    if (n_limit <= 0) return;
+    if (end - start >= 4096 && n_limit <= 16LL * (end - start)) {
+        const auto size = static_cast<std::size_t>(n_limit);
+        std::vector<std::int32_t> counts(size);
+        std::vector<std::uint64_t> seen((size + 63) / 64);
+        for (int i = start; i < end; ++i) {
+            const auto t = hist[i];
+            if (t < 0 || t >= n_limit) continue;
+            ++counts[t];
+            seen[t / 64] |= std::uint64_t{1} << (t % 64);
+        }
+        for (std::size_t word = 0; word < seen.size(); ++word) {
+            for (auto bits = seen[word]; bits; bits &= bits - 1) {
+                const auto t = word * 64 + std::countr_zero(bits);
+                out.push_back({static_cast<std::int32_t>(t), counts[t]});
+            }
+        }
+        return;
+    }
     std::vector<std::int32_t> t;
     t.reserve(static_cast<std::size_t>(end - start));
     for (int i = start; i < end; ++i)

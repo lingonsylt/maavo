@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
+#include <map>
 #include <numeric>
 #include <random>
 
@@ -64,6 +66,53 @@ std::vector<double> naive_dist(std::vector<float> z, const Params& p, const std:
 }
 
 } // namespace
+
+MAAVO_TEST(samp_build_entries_long_windows) {
+    std::vector<Entry> got = {{42, 17}};   // reuse output across different windows and vocabulary sizes
+    auto check = [&](const std::vector<std::int32_t>& history, int end, int window, int limit) {
+        // Count backwards by position. Invalid IDs still consume a slot in the window.
+        std::map<std::int32_t, int> expected;
+        for (int age = 0; age < end && (window < 0 || age < window); ++age) {
+            const auto token = history[end - 1 - age];
+            if (0 <= token && token < limit) ++expected[token];
+        }
+        maavo::sampling::build_entries(history.data(), end, window, limit, got);
+        CHECK(got.size() == expected.size());
+        std::size_t i = 0;
+        for (const auto& [id, count] : expected) {
+            CHECK(got[i].idx == id);
+            CHECK(got[i].count == count);
+            ++i;
+        }
+    };
+
+    constexpr int n = 131072, vocab = 262144;
+    std::vector<std::int32_t> history(n, 7);   // full-window count exceeds 16 bits
+    for (int i = 0; i < n; i += 4) history[i] = (i / 4 * 7919) % vocab;
+    history[n - 5] = vocab - 1;
+    history[n - 4] = vocab;
+    history[n - 3] = 0;
+    history[n - 2] = -1;
+    history[n - 1] = vocab - 1;
+    for (int window : {-1, n + 1, n - 1, 65537, 4096, 5, 4, 1, 0})
+        check(history, n, window, vocab);
+    for (int limit : {0, 1, 7, 8, 32768, vocab})
+        check(history, n - 1, 65536, limit);   // do not include the trailing valid ID
+    check(history, n, -1, vocab);              // restore all counts after shrinking the range
+    check(history, 0, -1, vocab);
+
+    history[n - 1] = 63;
+    history[n - 2] = 64;
+    history[n - 3] = 65;
+    history[n - 4] = 65534;
+    for (int window : {4095, 4096}) check(history, n, window, 65535);
+    for (int window : {15519, 15520}) check(history, n, window, 248320);
+
+    constexpr int huge = std::numeric_limits<int>::max();
+    const std::vector<std::int32_t> tiny = {huge - 1, 0, -1, huge, huge - 1};
+    for (int window : {-1, 4, 2, 0})
+        check(tiny, 5, window, huge);
+}
 
 MAAVO_TEST(samp_draft_penalty_history) {
     Params p;
