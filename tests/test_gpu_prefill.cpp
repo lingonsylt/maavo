@@ -1690,3 +1690,38 @@ MAAVO_TEST(prefill_m68_identity) {
         }
     }
 }
+
+MAAVO_TEST(prefill_topk_packed) {
+    PfLauncher ops("prefill_ops");
+    constexpr int top = 512, stride = 32768, rows = 8;
+    auto scores = rnd(rows * stride, 69);
+    for (int i = 0; i < stride; ++i) {
+        scores[i] = 1.f;
+        scores[stride + i] = float(i % 7);
+        scores[2 * stride + i] = i % 17 ? 0.f : 1.f;
+        scores[3 * stride + i] = float(i);
+        scores[4 * stride + i] = float(-i);
+        // A tie spans tiles, with strictly better scores after the tie cutoff.
+        scores[5 * stride + i] = i >= 30000 && i < 30100 ? 2.f : i % 5 == 0 ? 1.f : 0.f;
+    }
+    auto input = up(scores);
+    DeviceBuffer ids(rows * top * sizeof(int)), counts(rows * sizeof(int));
+    for (int n : {511, 513, 1023, 1025, 12288, 32766}) {
+        for (auto kernel : {"pf_qsa_topk2", "pf_qsa_topk3"}) {
+            ops.launch(kernel, dim3(rows), 1024, nullptr, input.as<float>(), stride, n * 4, top, ids.as<int>(), top, counts.as<int>());
+            sync();
+            const auto selected = down<int>(ids, rows * top), sizes = down<int>(counts, rows);
+            for (int r = 0; r < rows; ++r) {
+                const int nv = n + (r + 1) / 4;
+                std::vector<int> expected(nv);
+                for (int i = 0; i < nv; ++i) expected[i] = i;
+                const auto* row = scores.data() + r * stride;
+                std::stable_sort(expected.begin(), expected.end(), [&](int a, int b) { return row[a] > row[b]; });
+                expected.resize(std::min(nv, top));
+                std::sort(expected.begin(), expected.end());
+                CHECK(sizes[r] == static_cast<int>(expected.size()));
+                CHECK(std::equal(expected.begin(), expected.end(), selected.begin() + r * top));
+            }
+        }
+    }
+}

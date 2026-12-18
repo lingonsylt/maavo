@@ -6,7 +6,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 B=$1; P=$2; shift 2
-export M65_OUT=bench/results/m6.8
+export M65_OUT=${M65_OUT:-bench/results/m6.8}
 AB=${M68_AB:-MAAVO_PF_M68:0:1}
 waitload() {
   for i in $(seq 12); do

@@ -1130,10 +1130,22 @@ extern "C" __global__ __launch_bounds__(1024) void pf_qsa_topk(const float* scor
     if (t == 0) nsel_all[tk] = base;
 }
 
-// Faster selection (M6.2), same result as pf_qsa_topk (the same threshold key: the top-th largest score key, then every larger key and the lowest-index ties; ids ascending).
-// The threshold comes from three radix passes of 11 / 11 / 10 bits over an LDS histogram instead of 32 single-bit block reductions; the compaction uses wave ballots (two
-// exchanges per 1024 scores instead of two block scans). grid = T, block 1024.
-extern "C" __global__ __launch_bounds__(1024) void pf_qsa_topk2(const float* scores_all, int stride, int pos0, int top, int* sel_all, int sel_stride, int* nsel_all) {
+// Each of the 32 waves scans the same 32 counts and reads its own prefix.
+// A packed count uses two 16-bit fields. Neither can overflow in a 1024-score tile.
+__device__ __forceinline__ int qsa_wave_scan(int value, int lane) {
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int prev = __shfl_up(value, d);
+        if (lane >= d) value += prev;
+    }
+    return value;
+}
+
+// Three radix passes (11/11/10 bits) select the threshold. Keep larger scores
+// and the lowest-index ties in ascending index order. grid = T, block = 1024.
+// M6.9 packs strict and equal counts into one scan. M6.2 uses separate scans.
+template<bool Packed>
+__device__ __forceinline__ void qsa_topk_hist(const float* scores_all, int stride, int pos0, int top, int* sel_all, int sel_stride, int* nsel_all) {
     __shared__ int hist[2048];
     __shared__ int ws[32], ws2[32];
     __shared__ int s_bin, s_above;
@@ -1168,7 +1180,12 @@ extern "C" __global__ __launch_bounds__(1024) void pf_qsa_topk2(const float* sco
         if (l == 31) ws[w] = inc;
         __syncthreads();
         int wpre = 0;
-        for (int i = 0; i < w; ++i) wpre += ws[i];
+        if constexpr (Packed) {
+            const int scan = qsa_wave_scan(ws[l], l);
+            wpre = __shfl(scan, w) - ws[w];
+        } else {
+            for (int i = 0; i < w; ++i) wpre += ws[i];
+        }
         const int cum_incl = wpre + inc, cum_excl = cum_incl - sv;
         if (cum_incl >= need && cum_excl < need) {
             if (cum_excl + a1 >= need) { s_bin = 2 * r + 1; s_above = cum_excl; }
@@ -1189,6 +1206,25 @@ extern "C" __global__ __launch_bounds__(1024) void pf_qsa_topk2(const float* sco
         const bool gt = valid && k > thr, eq = valid && k == thr;
         const unsigned lm = (1u << l) - 1u;
         const unsigned meq = (unsigned)__ballot(eq);
+        if constexpr (Packed) {
+            // Each half counts at most 1024 entries per tile. The first ties_needed
+            // equal scores survive, even when the cutoff falls in an earlier tile.
+            const unsigned mgt = (unsigned)__ballot(gt);
+            if (l == 0) ws[w] = (__popc(mgt) << 16) | __popc(meq);
+            __syncthreads();
+            const int scan = qsa_wave_scan(ws[l], l);
+            const int total = __shfl(scan, 31);
+            const int pre = __shfl(scan, w) - ws[w];
+            const int tie_rank = tie_base + (pre & 65535) + __popc(meq & lm);
+            if (gt || (eq && tie_rank < ties_needed)) {
+                const int greater = base + (pre >> 16) + __popc(mgt & lm);
+                sel[greater + min(tie_rank, ties_needed)] = b;
+            }
+            base += total >> 16;
+            tie_base += total & 65535;
+            __syncthreads();
+            continue;
+        }
         if (l == 0) ws[w] = __popc(meq);
         __syncthreads();
         int wpre = 0, tot = 0;
@@ -1205,7 +1241,15 @@ extern "C" __global__ __launch_bounds__(1024) void pf_qsa_topk2(const float* sco
         tie_base += tot;
         __syncthreads();
     }
-    if (t == 0) nsel_all[tk] = base;
+    if (t == 0) nsel_all[tk] = Packed ? base + min(tie_base, ties_needed) : base;
+}
+
+extern "C" __global__ __launch_bounds__(1024) void pf_qsa_topk2(const float* scores_all, int stride, int pos0, int top, int* sel_all, int sel_stride, int* nsel_all) {
+    qsa_topk_hist<false>(scores_all, stride, pos0, top, sel_all, sel_stride, nsel_all);
+}
+
+extern "C" __global__ __launch_bounds__(1024) void pf_qsa_topk3(const float* scores_all, int stride, int pos0, int top, int* sel_all, int sel_stride, int* nsel_all) {
+    qsa_topk_hist<true>(scores_all, stride, pos0, top, sel_all, sel_stride, nsel_all);
 }
 
 // Sparse attention of token t for the 8 query heads of KV group g over the selected blocks + tail (cells <= 2051), online softmax in tiles of 64 cells.
