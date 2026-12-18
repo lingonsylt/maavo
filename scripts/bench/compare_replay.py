@@ -63,6 +63,7 @@ def read_arm(root, label, sessions, turns, reference):
             for key in ("prompt_hash", "generated_hash"):
                 require(re.fullmatch(r"u[0-9]+", t[key]), f"{where}: invalid {key}")
             identity = {k: s[k] for k in ("prompt", "gen", "reused")}
+            identity["sampling"] = r.get("sampling")
             identity.update({k: t[k] for k in ("prompt_hash", "generated_hash", "dec_rounds")}, finish=r["finish"])
             first = reference.setdefault((session, turn), identity)
             for key, value in identity.items():

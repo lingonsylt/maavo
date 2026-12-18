@@ -26,7 +26,7 @@ class ReplayTest(unittest.TestCase):
                 lines.append(f"[0] {label} session {s}: client exit 0")
                 name = f"{label}_s{s}"
                 row = {"label": name, "turn": 0, "agent": 0, "finish": "tool_calls",
-                       "usage": {"prompt_tokens": 4000, "completion_tokens": s + 1,
+                       "sampling": {"seed": 9300}, "usage": {"prompt_tokens": 4000, "completion_tokens": s + 1,
                                  "prompt_tokens_details": {"cached_tokens": 0}},
                        "server": {"gen": s + 1, "prompt": 4000, "reused": 0, "prefill_ms": 2000},
                        "timing": {"prompt_hash": f"u{s}", "generated_hash": "u100", "dec_rounds": 1.0,
@@ -70,6 +70,7 @@ class ReplayTest(unittest.TestCase):
                                ("batch.log", "b2 (warm)", "a2 (warm)"),
                                ("a2.arm.json", "a" * 64, "c" * 64),
                                ("b1_s2.jsonl", "b1_s2", "b1_s1"),
+                               ("b1_s2.jsonl", "9300", "9301"),
                                ("b1_s2.jsonl", '"turn": 0', '"turn": 1'),
                                ("b1_s2.jsonl", "tool_calls", "length"),
                                ("b1_s2.jsonl", "u100", "u101"),

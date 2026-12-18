@@ -219,6 +219,8 @@ def main():
     ap.add_argument("--tool-max", type=int, default=8000)
     ap.add_argument("--max-tokens", type=int, default=512, help="max_tokens per assistant turn")
     ap.add_argument("--temperature", type=float, default=None, help="M9.5: send this temperature (0 = greedy); default: send nothing (server default sampling)")
+    ap.add_argument("--presence-penalty", type=float, help="send an explicit presence penalty")
+    ap.add_argument("--penalty-last-n", type=int, help="penalty history window (-1 for full history, 0 to disable)")
     ap.add_argument("--thinking", choices=["on", "off", "server"], default="server", help="server: send nothing (the server default)")
     ap.add_argument("--min-final-tokens", type=int, default=60000)
     ap.add_argument("--server-log", help="server stderr log to join per-turn timing from")
@@ -233,6 +235,8 @@ def main():
     ap.add_argument("--salt", default="", help="text put at the very start of the system prompt: a session with another salt shares no prefix with this one "
                                                  "(same token sequence otherwise, so the same engram rows: a warm page cache without prefix reuse)")
     a = ap.parse_args()
+    if a.penalty_last_n is not None and a.penalty_last_n < -1:
+        ap.error("--penalty-last-n must be >= -1")
 
     if a.drop_cache:
         drop_cache(a.drop_cache)
@@ -327,15 +331,16 @@ class Agent:
         t = self.t
         body = {"model": "maavo", "messages": self.messages, "tools": TOOLS, "stream": True, "stream_options": {"include_usage": True},
                 "max_tokens": a.max_tokens, "seed": a.seed + t + 100000 * self.idx}
-        if a.temperature is not None:
-            body["temperature"] = a.temperature
+        sampling = {key: getattr(a, key) for key in ("temperature", "presence_penalty", "penalty_last_n")
+                    if getattr(a, key) is not None}
+        body.update(sampling)
         if a.thinking != "server":
             body["chat_template_kwargs"] = {"enable_thinking": a.thinking == "on"}
         t_send = time.monotonic()
         r = stream_chat(a.url, body, a.timeout, self.idx if a.session_header else None)
         rec = {"label": a.label, "agent": self.idx, "turn": t, "t_send": t_send, "ttft_s": r["ttft_s"], "wall_s": r["wall_s"], "finish": r["finish"], "usage": r["usage"],
                "n_tool_calls": len(r["tool_calls"]), "content": r["content"], "reasoning": r["reasoning"],
-               "tool_calls": r["tool_calls"]}
+               "tool_calls": r["tool_calls"], "sampling": {**sampling, "seed": body["seed"]}}
         u = r["usage"] or {}
         tag = f"agent {self.idx} " if a.agents > 1 else ""
         print(f"{tag}turn {t:2d}: prompt {u.get('prompt_tokens')} cached {(u.get('prompt_tokens_details') or {}).get('cached_tokens')} "
