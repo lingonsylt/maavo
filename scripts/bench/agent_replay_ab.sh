@@ -18,6 +18,7 @@ for rep in $(seq 1 "$REPS"); do
         IFS='|' read -r label extra <<< "$spec"
         log="$OUT/${label}_r$rep.server.log"
         # shellcheck disable=SC2086
+        python3 scripts/bench/arm_hashes.py "$B/maavo-server" > "$OUT/${label}_r$rep.arm.json" || exit 1
         "$B/maavo-server" --model "$MODEL" --model-id qwen4-35b-a3b \
             --exec window --coop --experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin \
             --ctx 131344 --spec 3 --spec-adaptive --mtp-vocab 32768 --mtp-list config/draft_vocab_corpus.i32 \

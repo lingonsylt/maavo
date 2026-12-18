@@ -186,11 +186,36 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         if (cancelled()) { o.stop = GenStop::Cancelled; settle(e.n_past()); return finish(); }
         if (yielded()) { o.stop = GenStop::Yield; o.pending = pend; settle(e.n_past()); return finish(); }
         const int P = e.n_past();
+        if (gp.ctx_limit > 0 && P >= gp.ctx_limit) {
+            o.stop = GenStop::MaxTokens;
+            o.context_limited = true;
+            settle(P);
+            return finish();
+        }
         int k = ctl.choose();
+        if (gp.ctx_limit > 0) k = std::min(k, gp.ctx_limit - P - 1);
+        if (k == 0) {
+            // Only pend fits. Catch up before replacing the previous window's hidden rows.
+            e.mtp_draft(cpos0, ctoks, hsel, nc, 0, nullptr);
+            std::int32_t next;
+            if (sampled) {
+                e.eval_window_keep(&pend, 1, P, &next);
+                next = e.sample_row(0, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated));
+            } else {
+                e.eval_window(&pend, 1, P, &next);
+            }
+            e.mtp_keep_hidden(0);
+            if (!is_eog(next)) ++st.committed;
+            if (!emit(next)) {
+                if (cancelled()) o.stop = GenStop::Cancelled;
+                else if (yielded()) { o.stop = GenStop::Yield; o.pending = next; }
+                else { o.stop = GenStop::MaxTokens; o.context_limited = true; }
+            }
+            return finish();
+        }
         static const bool k_trace = [] { const char* tv = std::getenv("MAAVO_M95_HASH"); return tv && *tv == '1'; }();
         if (k_trace && spec->adaptive)   // M9.5: draft length per round (off by default)
             std::fprintf(stderr, "M95 k n_gen=%d k=%d\n", o.n_generated, k);
-        if (gp.ctx_limit > 0 && P + k + 1 > gp.ctx_limit) { o.stop = GenStop::MaxTokens; o.context_limited = true; settle(P); return finish(); }
         std::int32_t drafts[4] = {};
         const double t0 = now_ms();
         e.prestage_window(pend, P);   // M9.3: the verify window starts with pend at P: its rows are gathered on a host thread while the MTP draft runs

@@ -2,6 +2,7 @@
 // (bench/prompts) plus 3 multilingual prompts of the M5.1 study, chat template with thinking on, fixed k = 1, 2, 3 and adaptive k.
 // A second case runs the full-vocabulary draft head (one launch per draft step). Skips with a reason when the model file is missing.
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -239,6 +240,29 @@ MAAVO_TEST(quick_spec_end_state) {
                 ++bad;
                 std::printf("MISMATCH max_new=%d k=%d: n_past %d (plain %d), mtp_past %d, tokens %s\n", mn, k, f.eng->n_past(), np_plain, f.eng->mtp_past(), out == ref ? "equal" : "differ");
             }
+        }
+    }
+    for (int space = 0; space <= 4; ++space) {
+        engine::GenParams gp;
+        gp.max_new = 10;
+        gp.ctx_limit = static_cast<int>(ids.size()) + space;
+        std::vector<std::int32_t> ref;
+        const auto plain = engine::generate(*f.eng, ids, gp, eog, nullptr, nullptr, {}, &ref);
+        CHECK(plain.context_limited && plain.stop == engine::GenStop::MaxTokens);
+        const auto history = f.eng->sequence();
+        const auto snapshot = f.eng->state_snapshot();
+        for (int k : {1, 2, 3, 0}) {
+            engine::SpecConfig sc;
+            if (k) sc.k = k; else sc.adaptive = true;
+            std::vector<std::int32_t> out;
+            const auto o = engine::generate(*f.eng, ids, gp, eog, &sc, nullptr, {}, &out);
+            CHECK(o.stop == plain.stop && o.context_limited && out == ref);
+            CHECK(f.eng->sequence() == history && f.eng->n_past() == gp.ctx_limit && f.eng->mtp_past() == gp.ctx_limit);
+            const auto actual = f.eng->state_snapshot();
+            CHECK(actual.size() == snapshot.size());
+            for (std::size_t i = 0; i < snapshot.size(); ++i)
+                CHECK(actual[i].data.size() == snapshot[i].data.size() &&
+                      (actual[i].data.empty() || !std::memcmp(actual[i].data.data(), snapshot[i].data.data(), actual[i].data.size() * sizeof(float))));
         }
     }
     std::printf("quick spec end state: %d runs, %d mismatching\n", runs, bad);

@@ -21,7 +21,7 @@ for r in $(seq 0 $((RN - 1))); do
       EV=(); [ -n "$ENVS" ] && EV=(env ${ENVS//+/ })
       echo "@ round $r variant $v co $CO N=$N $(date +%T) load $(cut -d' ' -f1 /proc/loadavg) env '${ENVS}'" >> "$OUT"
       timeout -k 5 300 "${EV[@]}" scripts/bench/m73_wait_vram.sh $B/maavo-run --model "$IQ4" --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin --no-cache-thread \
-        --prompt "$(cat bench/prompts/chat_1.txt)" --n 40 --quiet --exec window --coop --bench-window $N --phase-bench "$SPEC" 2>&1 | grep -E "^phase_bench|rror|abort|unavailable" >> "$OUT"
+        --prompt "$(cat bench/prompts/chat_1.txt)" --n 40 --quiet --exec window --coop --bench-window $N --phase-bench "$SPEC" 2>&1 | grep -E "^phase_bench|sha256|rror|abort|unavailable" >> "$OUT"
     done
   done
   echo "# after round $r $(date +%T) load $(cut -d' ' -f1-3 /proc/loadavg) MemAvailable $(awk '/MemAvailable/{print $2}' /proc/meminfo) kB" >> "$OUT"

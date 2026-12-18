@@ -236,6 +236,20 @@ void EngineBackend::park_active(GenResult& r, bool keep_live, const std::string&
         if (!keep_live) e_.reset();
         return;
     }
+    // A fork must leave the live state usable by the new session. No pool eviction can
+    // help when even an otherwise empty pool cannot hold the outgoing image.
+    const auto budget = e_.park_pool_info().budget;
+    const auto total = need + (prev && e_.park_is_incremental(prev.get()) ? engine::Engine::parked_pinned_bytes(*prev) : 0);
+    if (total > budget) {
+        if (!spill_on_ || !spill_session(r, it->second, nullptr, protect)) {
+            r.tags.emplace_back("park_error", "\"park image needs " + std::to_string(total) + " bytes, pool budget " + std::to_string(budget) + "\"");
+            r.tags.emplace_back("dropped", active_ + "(oversized park)");
+            sessions_.erase(it);
+        }
+        active_.clear();
+        if (!keep_live) e_.reset();
+        return;
+    }
     // a full park gives the old image back first, so its pages count as free
     const std::size_t returned = (prev && !e_.park_is_incremental(prev.get())) ? engine::Engine::parked_pinned_bytes(*prev) : 0;
     it->second.park = prev;   // while sessions are compared and evicted the image stays attached to its session

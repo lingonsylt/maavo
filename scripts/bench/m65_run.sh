@@ -20,6 +20,7 @@ LOG=$OUT/$TAG.log
   echo "start: uptime $(uptime)"
   echo "start: $(grep MemAvailable /proc/meminfo)  swap used $(free -m | awk '/Swap/{print $3}') MiB"
   echo "power cap $(cat $H/power1_cap) uW, perf level $(cat /sys/class/drm/card1/device/power_dpm_force_performance_level 2>/dev/null)"
+  python3 scripts/bench/arm_hashes.py "$B/maavo-run" || exit 1
   echo "cmd: $B/maavo-run --model <IQ4_XS> --exec window --experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin --prefill batched $*"
 } > $LOG
 ( while true; do echo "$(date +%s.%N) $(cat $H/freq1_input) $(cat $H/power1_average)"; sleep 0.05; done > $OUT/$TAG.clk ) &

@@ -190,6 +190,7 @@ public:
     // prefill_chunk tokens takes about 0.8 s at 16K context). After a cancelled call the engine state is that of the returned count of tokens (n_past advanced by it), *argmax_last
     // and `want` are incomplete, and the caller is expected to discard or rewind the sequence.
     int prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr);
+    void debug_fail_prefill_gather();
     void set_prefill_cancel(std::function<bool()> f);
     struct PrefillInfo {
         int chunks = 0;

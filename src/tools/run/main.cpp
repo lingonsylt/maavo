@@ -500,13 +500,19 @@ int main(int argc, char** argv) {
             }
             for (int v = 0; v < nvar; ++v) {
                 std::vector<double> s = ms[v];
+                if (s.empty()) { std::fprintf(stderr, "unavailable: no runs\n"); return 1; }
                 std::sort(s.begin(), s.end());
                 std::printf("%6d tokens%s%s: median %.1f ms = %.1f tok/s (min %.1f ms = %.1f tok/s, max %.1f ms, %d runs)\n", len, P > 0 ? (" at " + std::to_string(P)).c_str() : "",
                             nvar == 2 ? (v == 0 ? " [A]" : " [B]") : "", s[s.size() / 2], len / (s[s.size() / 2] / 1000.0), s.front(), len / (s.front() / 1000.0), s.back(), static_cast<int>(s.size()));
             }
+            std::printf("median convention: upper middle for even counts\n");
             (void)last_prep;
             if (nvar == 2) {
                 const int n = static_cast<int>(ms[0].size());
+                if (n < 2) {
+                    std::printf("AB %d tokens: unavailable: paired CI and verdict require at least 2 pairs (got %d)\n", len, n);
+                    continue;
+                }
                 double mean = 0, m2 = 0;
                 for (int i = 0; i < n; ++i) mean += ms[1][i] - ms[0][i];
                 mean /= n;

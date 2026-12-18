@@ -143,6 +143,7 @@ struct Prefiller::Impl {
     std::size_t total = 0, stage_bytes = 0;
     std::uint8_t* ext_mem = nullptr;           // defer_mem: the attached memory (scratch, then staging)
     bool lending = false;
+    bool fail_gather = false;
     // common
     float *H, *gate32, *z, *inj, *a32, *y, *hist_tmp, *conv_tmp, *emb_dev, *hprev_mid;
     int mid_rows = 0, mid_slot = 0;   // M6.6c: rows of the running chunk before the aligned checkpoint position that lies inside it (0: none) and the ring slot that receives the recurrent state there
@@ -739,6 +740,10 @@ struct Prefiller::Impl {
                 MAAVO_HIP(hipStreamWaitEvent(cst, ev_plan, 0));
                 O.launch("pf_stage_gather_n", dim3(stage_blocks), 256, cst, stage_buf + std::size_t(il & 1) * b.stage_cap * stage_stride, b.host_dev[il], static_cast<const int*>(rs_list),
                          static_cast<unsigned long long>(stage_stride), static_cast<unsigned long long>(gm->off[2] + gm->len[2]), static_cast<const int*>(rs_n));
+                if (fail_gather) {
+                    fail_gather = false;
+                    throw std::runtime_error("injected failure after prefill gather");
+                }
                 MAAVO_HIP(hipEventRecord(ev_copy[il & 1], cst));
             }
             rs_used = true;
@@ -798,6 +803,10 @@ struct Prefiller::Impl {
                     MAAVO_HIP(hipMemcpyAsync(stage_buf + (std::size_t(il & 1) * b.stage_cap + i) * stage_stride, b.host_store[il] + std::size_t(list[i]) * stage_stride,
                                              std::size_t(j - i) * stage_stride, hipMemcpyHostToDevice, cst));
                     i = j;
+                }
+                if (fail_gather) {
+                    fail_gather = false;
+                    throw std::runtime_error("injected failure after prefill gather");
                 }
                 MAAVO_HIP(hipEventRecord(ev_copy[il & 1], cst));
             }
@@ -1078,6 +1087,7 @@ int Prefiller::cut_grid() const {
     p_->read_env();
     return p_->gdnc ? p_->cut_grid_() : 0;
 }
+void Prefiller::debug_fail_gather() { p_->fail_gather = true; }
 bool Prefiller::poll_cancel() const { return p_->cancel && p_->cancel(); }
 void Prefiller::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 void Prefiller::set_chunk_hook(std::function<void(int, const float*, int)> f) { p_->chunk_hook = std::move(f); }
@@ -1108,77 +1118,101 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
     if (I.b.defer_mem && !I.lending) throw std::logic_error("prefill: memory not attached");
     using Clock = std::chrono::steady_clock;
     auto since = [](Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); };
-    struct LendGuard {   // returns the lent slots on every exit path (also an exception inside a chunk)
-        ExpertCache* c = nullptr;
-        double* ms = nullptr;
-        ~LendGuard() {
-            if (!c) return;
-            const auto t = Clock::now();
-            try { c->unlend(); } catch (...) {}
-            *ms = std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+    bool lent = false;
+    auto work = [&] {
+        if (I.lending) {   // M6.2: the scratch lives in lent expert cache slots
+            if (!I.b.cache) throw std::logic_error("prefill: lent memory needs the expert cache");
+            auto t = Clock::now();
+            I.b.cache->lend();
+            st.lend_ms = since(t);
+            st.lend_sync_ms = I.b.cache->last_lend_sync_ms();
+            lent = true;
+            t = Clock::now();
+            MAAVO_HIP(hipMemsetAsync(I.ext_mem, 0, I.total, I.st));
+            st.zero_ms = since(t);
         }
-    } guard;
-    if (I.lending) {   // M6.2: the scratch lives in lent expert cache slots
-        if (!I.b.cache) throw std::logic_error("prefill: lent memory needs the expert cache");
-        auto t = Clock::now();
-        I.b.cache->lend();
-        st.lend_ms = since(t);
-        st.lend_sync_ms = I.b.cache->last_lend_sync_ms();
-        guard.c = I.b.cache;
-        guard.ms = &st.unlend_ms;
-        t = Clock::now();
-        MAAVO_HIP(hipMemsetAsync(I.ext_mem, 0, I.total, I.st));
-        st.zero_ms = since(t);
-    }
-    // M6.3: the attention kernels evaluate tokens in pairs (2k, 2k + 1 of the chunk) that share their K/V tiles, so the rounding of a token depends on its partner. With the
-    // prefix cache on, a run that ends on an odd position evaluates its last token as a chunk of its own: the chunk hook (the engine's checkpoint) then sees the even position
-    // n - 1, and a later run resumed from that checkpoint pairs the tokens exactly as one uninterrupted run does.
-    if (I.stage_on) MAAVO_HIP(hipMemsetAsync(I.rs_acc, 0, 4 * sizeof(int), I.st));   // (after lend(): in lending mode rs_acc lives in lent slots)
-    const int G = I.gdnc ? I.cut_grid_() : 0;   // M6.6c: chunk ends on the absolute grid (multiples of G, G a multiple of 64)
-    const int pos_end = pos0 + n;
-    // The aligned checkpoint position A = the last multiple of 64 of an unaligned run end: when it lies inside the last chunk (p = its start) the chunk records the recurrent state there
-    // on the way (mid_M, into a spare ring slot) instead of splitting off a tail chunk; without ring slots to spare (ring 1) the tail chunk is split off (split, tail_cut = A).
-    int mid_M = -1, tail_cut = pos_end;
-    if (G > 0 && final_piece && I.chunk_hook && (pos_end & 63) != 0 && (pos_end & ~63) > pos0) {
-        const int A = pos_end & ~63, p = std::max(pos0, ((pos_end - 1) / G) * G);
-        if (A > p) { if (I.b.ring > 1) mid_M = A; else tail_cut = A; }
-    }
-    auto grid_end = [&](int p) { return std::min(pos_end, p < tail_cut ? std::min(tail_cut, (p / G + 1) * G) : pos_end); };
-    const bool lone_last = G == 0 && final_piece && I.chunk_hook && ((pos0 + n) & 1) != 0 && n > 1;   // M10.4: not for a piece that a later call continues
-    for (int c0 = 0, T = 0; c0 < n; c0 += T) {
-        if (c0 > 0 && poll_cancel()) { st.cancelled = true; break; }
-        T = G > 0 ? grid_end(pos0 + c0) - (pos0 + c0) : std::min(I.C, n - c0);
-        if (lone_last && c0 + T == n && T > 1) --T;
-        I.hist_ref = &history;
-        I.mid_rows = mid_M > 0 && c0 + T >= n ? mid_M - (pos0 + c0) : 0;
-        I.mid_slot = I.b.ring > 1 ? static_cast<int>((((pos_end - 2) % I.b.ring) + I.b.ring) % I.b.ring) : 0;
-        I.nxt_T = G > 0 && c0 + T < n ? grid_end(pos0 + c0 + T) - (pos0 + c0 + T) : std::min(I.C, n - c0 - T);
-        I.nxt_tokens = I.nxt_T > 0 ? tokens + c0 + T : nullptr;
-        I.nxt_pos0 = pos0 + c0 + T;
-        I.chunk(tokens + c0, T, pos0 + c0, history, c0 + T >= n, argmax_last, want, n, pos0);
-        ++st.chunks;
-        st.tokens_done = c0 + T;
-        if (I.mid_rows > 0) {   // M6.6c: the aligned checkpoint inside this last chunk: its state is in the spare ring slot, the hidden state of its last row in hprev_mid
-            const auto tk = Clock::now();
-            I.chunk_hook(mid_M, I.hprev_mid, I.mid_slot);
-            st.hook_ms += since(tk);
+        // M6.3: the attention kernels evaluate tokens in pairs (2k, 2k + 1 of the chunk) that share their K/V tiles, so the rounding of a token depends on its partner. With the
+        // prefix cache on, a run that ends on an odd position evaluates its last token as a chunk of its own: the chunk hook (the engine's checkpoint) then sees the even position
+        // n - 1, and a later run resumed from that checkpoint pairs the tokens exactly as one uninterrupted run does.
+        if (I.stage_on) MAAVO_HIP(hipMemsetAsync(I.rs_acc, 0, 4 * sizeof(int), I.st));   // (after lend(): in lending mode rs_acc lives in lent slots)
+        const int G = I.gdnc ? I.cut_grid_() : 0;   // M6.6c: chunk ends on the absolute grid (multiples of G, G a multiple of 64)
+        const int pos_end = pos0 + n;
+        // The aligned checkpoint position A = the last multiple of 64 of an unaligned run end: when it lies inside the last chunk (p = its start) the chunk records the recurrent state there
+        // on the way (mid_M, into a spare ring slot) instead of splitting off a tail chunk; without ring slots to spare (ring 1) the tail chunk is split off (split, tail_cut = A).
+        int mid_M = -1, tail_cut = pos_end;
+        if (G > 0 && final_piece && I.chunk_hook && (pos_end & 63) != 0 && (pos_end & ~63) > pos0) {
+            const int A = pos_end & ~63, p = std::max(pos0, ((pos_end - 1) / G) * G);
+            if (A > p) { if (I.b.ring > 1) mid_M = A; else tail_cut = A; }
         }
-        I.mid_rows = 0;
-        if (I.chunk_hook && c0 + T < n) {   // the end of the run is handled by the caller
-            const auto tk = Clock::now();
-            I.chunk_hook(pos0 + c0 + T, nullptr, -1);
-            st.hook_ms += since(tk);
+        auto grid_end = [&](int p) { return std::min(pos_end, p < tail_cut ? std::min(tail_cut, (p / G + 1) * G) : pos_end); };
+        const bool lone_last = G == 0 && final_piece && I.chunk_hook && ((pos0 + n) & 1) != 0 && n > 1;   // M10.4: not for a piece that a later call continues
+        for (int c0 = 0, T = 0; c0 < n; c0 += T) {
+            if (c0 > 0 && poll_cancel()) { st.cancelled = true; break; }
+            T = G > 0 ? grid_end(pos0 + c0) - (pos0 + c0) : std::min(I.C, n - c0);
+            if (lone_last && c0 + T == n && T > 1) --T;
+            I.hist_ref = &history;
+            I.mid_rows = mid_M > 0 && c0 + T >= n ? mid_M - (pos0 + c0) : 0;
+            I.mid_slot = I.b.ring > 1 ? static_cast<int>((((pos_end - 2) % I.b.ring) + I.b.ring) % I.b.ring) : 0;
+            I.nxt_T = G > 0 && c0 + T < n ? grid_end(pos0 + c0 + T) - (pos0 + c0 + T) : std::min(I.C, n - c0 - T);
+            I.nxt_tokens = I.nxt_T > 0 ? tokens + c0 + T : nullptr;
+            I.nxt_pos0 = pos0 + c0 + T;
+            I.chunk(tokens + c0, T, pos0 + c0, history, c0 + T >= n, argmax_last, want, n, pos0);
+            ++st.chunks;
+            st.tokens_done = c0 + T;
+            if (I.mid_rows > 0) {   // M6.6c: the aligned checkpoint inside this last chunk: its state is in the spare ring slot, the hidden state of its last row in hprev_mid
+                const auto tk = Clock::now();
+                I.chunk_hook(mid_M, I.hprev_mid, I.mid_slot);
+                st.hook_ms += since(tk);
+            }
+            I.mid_rows = 0;
+            if (I.chunk_hook && c0 + T < n) {   // the end of the run is handled by the caller
+                const auto tk = Clock::now();
+                I.chunk_hook(pos0 + c0 + T, nullptr, -1);
+                st.hook_ms += since(tk);
+            }
         }
+        if (I.rs_used) {   // M6.6a: device counters of the route-aware path (one extra stream sync at the end of the call)
+            int acc[2] = {0, 0};
+            MAAVO_HIP(hipMemcpyAsync(acc, I.rs_acc, sizeof acc, hipMemcpyDeviceToHost, I.st));
+            MAAVO_HIP(hipStreamSynchronize(I.st));
+            I.n_staged += static_cast<std::uint64_t>(acc[0]);
+            I.n_zero_copy += static_cast<std::uint64_t>(acc[1]);
+        }
+        if (I.touch_f) std::fflush(I.touch_f);
+    };
+    std::exception_ptr failure;
+    try { work(); } catch (...) { failure = std::current_exception(); }
+    if (lent) {
+        const auto t = Clock::now();
+        // Completed chunks already drain both streams. On abort a copy can precede
+        // its event record, so neither the main stream nor the policy fence suffices.
+        try {
+            if (failure || st.cancelled) {
+                const auto main_rc = hipStreamSynchronize(I.st);
+                const auto copy_rc = I.cst ? hipStreamSynchronize(I.cst) : hipSuccess;
+                MAAVO_HIP(main_rc);
+                MAAVO_HIP(copy_rc);
+                // A failed HIP call may have reported an asynchronous device error.
+                if (failure) {
+                    try { std::rethrow_exception(failure); }
+                    catch (const gpu::HipError& ex) { I.b.cache->poison(ex.what()); }
+                    catch (...) {}  // the original exception is propagated below
+                }
+            }
+            I.b.cache->unlend();
+        } catch (const std::exception& ex) {
+            std::string why = std::string("prefill scratch recovery failed: ") + ex.what();
+            if (failure) {
+                try { std::rethrow_exception(failure); }
+                catch (const std::exception& original) { why += std::string(" after ") + original.what(); }
+                catch (...) { why += " after unknown exception"; }
+            }
+            I.b.cache->poison(why);
+            throw std::runtime_error(why);
+        }
+        st.unlend_ms = since(t);
     }
-    if (I.rs_used) {   // M6.6a: device counters of the route-aware path (one extra stream sync at the end of the call)
-        int acc[2] = {0, 0};
-        MAAVO_HIP(hipMemcpyAsync(acc, I.rs_acc, sizeof acc, hipMemcpyDeviceToHost, I.st));
-        MAAVO_HIP(hipStreamSynchronize(I.st));
-        I.n_staged += static_cast<std::uint64_t>(acc[0]);
-        I.n_zero_copy += static_cast<std::uint64_t>(acc[1]);
-    }
-    if (I.touch_f) std::fflush(I.touch_f);
-    if (guard.c) { guard.c = nullptr; const auto t = Clock::now(); I.b.cache->unlend(); st.unlend_ms = since(t); }
+    if (failure) std::rethrow_exception(failure);
     st.launches = I.O.launches + I.G.launches;
     st.staged_experts = I.n_staged;
     st.zero_copy_experts = I.n_zero_copy;

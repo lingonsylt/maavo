@@ -280,6 +280,18 @@ MAAVO_TEST(cache_prefill_route_stage_exact) {
         CHECK(e->prefill(ids.data() + 100, 60, nullptr, &w2) == 60);
         o.staged += e->prefill_info().staged_experts;
         o.zc += e->prefill_info().zero_copy_experts;
+        if (chunk == 2048 && std::string(mode) == "1") {
+            e->reset();
+            e->debug_fail_prefill_gather();
+            std::string failure;
+            try { e->prefill(ids.data(), 100); } catch (const std::exception& ex) { failure = ex.what(); }
+            CHECK(failure.find("injected failure after prefill gather") != std::string::npos);
+            CHECK(failure.find("scratch recovery failed") != std::string::npos);
+            bool poisoned = false;
+            try { e->reset(); e->prefill(ids.data(), 100); }
+            catch (const std::exception& ex) { poisoned = std::string(ex.what()).find("expert cache") != std::string::npos; }
+            CHECK(poisoned);
+        }
         unsetenv("MAAVO_PF_RSTAGE");
         return o;
     };

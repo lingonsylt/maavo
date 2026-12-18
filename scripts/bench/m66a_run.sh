@@ -16,6 +16,7 @@ LOG=$OUT/$TAG.log
   echo "start: uptime $(uptime)"
   echo "start: $(grep MemAvailable /proc/meminfo)"
   echo "env: ${ENVS[*]:-}"
+  env "${ENVS[@]}" python3 scripts/bench/arm_hashes.py "$B/maavo-run" || exit 1
   echo "cmd: $B/maavo-run --model <IQ4_XS> --exec window --experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin --prefill batched $*"
 } > $LOG
 env "${ENVS[@]}" $B/maavo-run --model "$IQ4" --exec window --experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin --prefill batched "$@" >> $LOG 2>&1

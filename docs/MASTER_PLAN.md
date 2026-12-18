@@ -1244,3 +1244,7 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - **Fix:** the replay script's disk arm used a 256 MiB pool, which is smaller than one image (400–500 MiB). Every switch then dropped the session with "park failed", and nothing was spilled (`replay_planner`, 4 of 33 identical, all re-prefills). It now uses a 1024 MiB pool.
   - **Found, for M6.11:** a live session whose park image is larger than the whole park pool is dropped (`park_error="park pool budget..."`, then `dropped=...(park failed)`) instead of being spilled directly from VRAM. Production's 4096 MiB pool makes this rare, but it is a silent loss of exactness under a small `--park-mib`.
   - **\[DECISION\]** Accepted. Sessions are now exact across RAM and disk restores. Only a reported drop (capacity or I/O failure) re-prefills.
+- **2026-12-18: M6.11 accepted** (see `docs/reports/task_m6.11_report.md`, evidence in `bench/results/m6.11/`).
+  - Oversized live images spill directly before pool eviction, including forks. Spec decode handles the final pending token at the context limit (I2). Prefill drains both streams on abort before returning lent slots (I4). M10.6c already covered the first cancellation poll.
+  - Paired verdicts require at least two pairs. The timing drivers record artifact hashes and ab.py records load and competing processes.
+  - Reviewed 20 distinct passing CTest entries, all four build manifests and 5/5 prefix replay turns. Validation repeated backend_session_spill_exact successfully and checked six CPU driver tests. No timing claim.

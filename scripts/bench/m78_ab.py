@@ -2,6 +2,7 @@
 """M7.8 interleaved A/B of window code objects on UD-IQ4_XS (expert cache, 4K depth prompt by default): ms per pass at fixed N from maavo-long --mode passes.
 usage (hold the GPU lock for the whole call): scripts/gpu_run.sh scripts/bench/m78_ab.py --bin build_m78/maavo-long --ns 1,3 --reps 3 [--lens 4096] label=path.co|default ...
 Variants alternate run by run (one engine process per run and variant); prints the per-run means and the median over runs per (variant, N), and the paired difference to the first variant."""
+from arm_hashes import hashes
 import argparse, glob, os, re, statistics, subprocess, sys, json
 ap = argparse.ArgumentParser()
 ap.add_argument("--bin", default="build_m78/maavo-long")
@@ -22,6 +23,7 @@ for rep in range(a.reps):
         label, _, path = v.partition("=")
         env = dict(os.environ); env.pop("MAAVO_CODE_decode_window", None)
         if path and path != "default": env["MAAVO_CODE_decode_window"] = path
+        print(f"rep {rep} {v} SHA256", json.dumps(hashes(a.bin, env)), flush=True)
         cmd = ["scripts/bench/m73_wait_vram.sh", a.bin, "--model", model, "--cache-profile", "bench/results/m2.3/expert_profile_iq4xs.bin", "--mtp-file", mtp,
                "--vram-file", "/sys/class/drm/card1/device/mem_info_vram_used", "--mode", "passes", "--lens", a.lens, "--ns", a.ns, "--runs", str(a.runs),
                "--n", str(a.n), "--warm", "32", "--ctx", "40000"]

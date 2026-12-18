@@ -6,6 +6,7 @@ LABEL=$1; RUNS=${2:-5}; N=${3:-64}; P=${4:-chat_1}; shift 4 2>/dev/null || shift
 M=${MAAVO_MODEL:-$HOME/ai/models/gguf/unsloth-qwen4/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf}
 vals=()
 for r in $(seq 1 "$RUNS"); do
+  python3 scripts/bench/arm_hashes.py build_gpu/maavo-run || exit 1
   out=$(build_gpu/maavo-run --model "$M" --prompt "$(cat bench/prompts/$P.txt)" --n "$N" --ids --quiet --exec persistent --coop "$@" 2>&1)
   v=$(echo "$out" | grep -oE 'decode: [0-9]+ tokens in [0-9.]+ s = [0-9.]+' | grep -oE '[0-9.]+$')
   ids=$(echo "$out" | grep '^ids:' | md5sum | cut -c1-8)

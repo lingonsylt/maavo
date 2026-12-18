@@ -3,6 +3,7 @@
 variants run by run (so slow drift hits all of them), and prints the median of the run medians per (variant, N).
 usage: m3_6_ab.py --n 1,2,3,4 --prompts chat_1,code_1,math_1 --reps 3 [--gen 96] label=path.co|default ...
 Each run's own median ms/pass line is parsed from the tool output; the loadavg after each run is recorded."""
+from arm_hashes import hashes
 import argparse, os, re, statistics, subprocess, sys, json
 
 ap = argparse.ArgumentParser()
@@ -29,6 +30,7 @@ for rep in range(a.reps):
                 env.pop("MAAVO_CODE_decode_window", None)
                 if path and path != "default":
                     env["MAAVO_CODE_decode_window"] = path
+                print(f"rep {rep} {v} SHA256", json.dumps(hashes("build_gpu/maavo-run", env)), flush=True)
                 out = subprocess.run(["build_gpu/maavo-run", "--model", a.model, "--prompt", text, "--n", str(a.gen), "--quiet", "--exec", "window", "--coop",
                                       "--bench-window", str(n)], env=env, capture_output=True, text=True).stdout
                 m = re.search(r"window N=\d+ ms per pass .*median ([0-9.]+)", out)

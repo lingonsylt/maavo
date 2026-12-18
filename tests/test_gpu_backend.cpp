@@ -373,7 +373,7 @@ MAAVO_TEST(backend_session_spill_exact) {
     auto tk = tok::Tokenizer::from_gguf(*file, err);
     CHECK(tk != nullptr);
     engine::EngineOptions eo = gputest::iq2w_options(8192);
-    eo.max_ctx = 4096;
+    eo.max_ctx = 12288;
     eo.prefill_chunk = 256;
     eo.prefix_cache_mib = 640;
     eo.prefix_interval = 512;
@@ -603,6 +603,49 @@ MAAVO_TEST(backend_session_spill_exact) {
                             int(pf_only), end, int(edit), route, kept, (unsigned long long)hash, ids[0], ids[1], ids[2], ids[3]);
             }
         }
+    }
+
+    // Oversized live fork: preserve the old session on disk without resetting the new fork.
+    {
+        server::EngineBackendOptions bo;
+        bo.ctx = eo.max_ctx;
+        bo.speculative = bo.prefix_reuse = bo.spill_required = true;
+        bo.max_sessions = 4;
+        bo.park_mib = 256;
+        bo.spill_gib = 4;
+        bo.spill_dir = dir;
+        eng->reset();
+        auto be = server::EngineBackend::create(*eng, *tk, bo, err);
+        CHECK(be != nullptr);
+        auto has = [](const server::GenResult& r, const std::string& k, const std::string& value) {
+            for (const auto& t : r.tags) if (t.first == k && t.second.find(value) != std::string::npos) return true;
+            return false;
+        };
+        std::vector<std::int32_t> big;
+        while (big.size() < 8704) big.insert(big.end(), pa.begin(), pa.end());
+        big.resize(8704);
+        server::GenOptions go;
+        go.session = "large";
+        go.max_tokens = 6;
+        auto accept = [](std::int32_t) { return true; };
+        CHECK(be->generate(big, go, accept, nullptr).stop == server::StopReason::MaxTokens);
+        CHECK(eng->park_need(nullptr) > eng->park_pool_info().budget);
+        auto next = eng->sequence();
+        next.insert(next.end(), pb.begin(), pb.begin() + 8);
+        std::vector<std::int32_t> ref, out;
+        const auto live = be->generate(next, go, [&](auto id) { ref.push_back(id); return true; }, nullptr);
+        // Recreate the same source, then fork through a shared prefix.
+        eng->reset();
+        CHECK(be->generate(big, go, accept, nullptr).stop == server::StopReason::MaxTokens);
+        go.session = "fork";
+        const auto fork = be->generate(big, go, accept, nullptr);
+        CHECK(has(fork, "route", "fork-live") && has(fork, "spilled", ",vram)") && !has(fork, "dropped", ""));
+        go.session = "large";
+        be->debug_spill_fault(1);
+        const auto restored = be->generate(next, go, [&](auto id) { out.push_back(id); return true; }, nullptr);
+        CHECK(has(restored, "park_error", "pool budget") && has(restored, "spill_error", "No space left") && has(restored, "dropped", "fork"));
+        CHECK(has(restored, "route", "spill-restore") && !has(restored, "spill_restore_error", ""));
+        CHECK(!ref.empty() && out == ref && live.stop == restored.stop && live.n_prompt_reused == restored.n_prompt_reused);
     }
 
     // (3) backend level: ABCABC with spills against the same order without evictions

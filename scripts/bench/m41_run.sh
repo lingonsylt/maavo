@@ -28,16 +28,18 @@ free -m | tee -a "$out/info.txt"
 # free RAM while the engine holds its pinned store: one sample every 5 s (the minimum of the "available" column is reported)
 ( while :; do echo "$(date +%T) $(free -m | sed -n 2p)" >> "$out/free_samples.txt"; sleep 5; done ) &
 sampler=$!
+trap 'kill "$sampler" 2>/dev/null || true' EXIT
 for f in bench/prompts/{chat,code,math}_{1,2,3}.txt bench/mtp_study/prompts/ml_{de,zh,sv}.txt; do
     name=$(basename "$f" .txt)
     echo "== $name"
+    python3 scripts/bench/arm_hashes.py "$BIN" > "$out/$name.arm.json" || exit 1
     $BIN --model "$MODEL" --prompt "$(cat "$f")" --exec window --coop --experts cache "${prof[@]}" --spec 1,2,3,a --n 256 --runs 3 --quiet "${mtpf[@]}" "$@" > "$out/$name.txt" 2> "$out/$name.err" || echo "FAILED $name"
 done
 for name in chat_1 code_1 math_1; do
     [ -n "${MTP_FILE:-}" ] && break
     echo "== latency $name"
+    python3 scripts/bench/arm_hashes.py "$BIN" > "$out/lat_$name.arm.json" || exit 1
     $BIN --model "$MODEL" --prompt "$(cat bench/prompts/$name.txt)" --exec window --coop --experts cache "${prof[@]}" --n 512 --quiet "$@" > "$out/lat_$name.txt" 2> "$out/lat_$name.err" || echo "FAILED lat_$name"
 done
-kill $sampler 2>/dev/null
 free -m | tee -a "$out/info.txt"
 echo done

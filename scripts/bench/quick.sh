@@ -10,6 +10,9 @@ set -u
 cd "$(dirname "$0")/../.."
 B=${1:?usage: scripts/bench/quick.sh <build dir> [tag]}
 TAG=${2:-$(date +%Y%m%d_%H%M%S)}
+if [ "${MAAVO_GPU_LOCKED:-0}" != 1 ]; then
+    exec scripts/gpu_run.sh env MAAVO_GPU_LOCKED=1 bash scripts/bench/quick.sh "$B" "$TAG"
+fi
 OUT=bench/results/quick/$TAG
 mkdir -p "$OUT"
 MODEL=${MODEL:-$(ls $HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf | head -1)}
@@ -18,11 +21,11 @@ PROFILE=bench/results/m2.3/expert_profile_iq4xs.bin
 [ -x "$B/maavo-long" ] || { echo "quick.sh: $B/maavo-long not found (build it first)"; exit 2; }
 # M7.11: MemAvailable and swap use at the start, with a warning when too little memory is available for an engine open (never refuses; scripts/memcheck.sh)
 source scripts/memcheck.sh; maavo_memcheck "quick.sh start" 2>&1 | tee -a "$OUT/info.txt"
-LOCK=()
-[ "${MAAVO_GPU_LOCKED:-0}" = 1 ] || LOCK=(scripts/gpu_run.sh)
+
 { echo "build $B  commit $(git rev-parse --short HEAD 2>/dev/null)  tag $TAG  $(date)"; echo "model $MODEL"; free -m | sed -n 2p; } > "$OUT/info.txt"
 t0=$(date +%s)
-MAAVO_OPEN_PROFILE=1 "${LOCK[@]}" "$B/maavo-long" --model "$MODEL" --mode quick --cache-profile "$PROFILE" --mtp-file "$MTP" \
+python3 scripts/bench/arm_hashes.py "$B/maavo-long" > "$OUT/arm.json" || exit 1
+MAAVO_OPEN_PROFILE=1 "$B/maavo-long" --model "$MODEL" --mode quick --cache-profile "$PROFILE" --mtp-file "$MTP" \
   --runs "${RUNS:-2}" --n "${N:-256}" --qprefill "${QPREFILL:-16384}" --qdepth "${QDEPTH:-32768}" --summary-file "$OUT/summary.txt" ${EXTRA:-} > "$OUT/run.log" 2> "$OUT/stderr.log"
 rc=$?
 grep -E "^engine:" "$OUT/stderr.log" > "$OUT/open_profile.txt"
