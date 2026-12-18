@@ -22,6 +22,7 @@
 #include "cpu/ref/layers.h"
 #include "engine/prefill.h"
 #include "engine/sampler.h"
+#include "engine/sampler_history.h"
 #include "gpu/device.h"
 #include "platform/platform.h"
 #include "platform/platform_spill.h"
@@ -2632,8 +2633,9 @@ void Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const 
     tk.emb_cat = M.emb_cat;
     for (int i = 0; i < ncatch; ++i) tk.hsrc[i] = hsel[i] < 0 ? M.hprev : win_hidden(hsel[i]);
     launch(tk);
-    std::vector<std::int32_t> h(hist, hist + n_hist);
-    S.draft_step(0, M.lg.as<float>(), sp, h.data(), n_hist, seed, index0);
+    S.draft_step(0, M.lg.as<float>(), sp, hist, n_hist, seed, index0);
+    std::vector<std::int32_t> h;
+    if (nd > 1) prepare_penalty_history(h, sp, hist, n_hist, nd - 1);
     PTokenM chain[3] = {};
     for (int j = 1; j < nd; ++j) {
         if (sp.has_penalties()) {   // the history of draft j contains draft j - 1: one host round trip per step
@@ -2652,7 +2654,7 @@ void Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const 
         t2.chain_row = M.d_row + (j - 1);
         t2.hsrc[0] = M.pg.Hb + (std::size_t(1) * kWMax + 0) * HD;   // a launch with a head leaves its own residual in buffer 1 (as the full-head chain of mtp_draft)
         launch(t2);
-        S.draft_step(j, M.lg.as<float>(), sp, h.data(), sp.has_penalties() ? n_hist + j : n_hist, seed, index0 + static_cast<std::uint64_t>(j));
+        S.draft_step(j, M.lg.as<float>(), sp, h.data(), static_cast<int>(h.size()), seed, index0 + static_cast<std::uint64_t>(j));
     }
     MAAVO_HIP(hipMemcpyAsync(M.h_d, M.d_tok, kMaxDraft * 4, hipMemcpyDeviceToHost, stream));
     MAAVO_HIP(hipMemcpyAsync(M.h_ctl, M.pg.ctl, sizeof(Ctl), hipMemcpyDeviceToHost, stream));

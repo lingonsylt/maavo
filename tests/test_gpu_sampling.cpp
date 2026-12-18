@@ -262,6 +262,35 @@ MAAVO_TEST(smpgpu_verify_matches_cpu_reference) {
                 hist_m[2], hist_m[3]);
     CHECK(bad == 0);
     CHECK(accepted_total > 0 && accepted_total < kk_total);
+
+    // Make each window boundary affect the winning token. The draft and
+    // target heads share the same four candidates, so every draft must pass.
+    const std::int32_t hist[] = {idmap[0], idmap[0], idmap[1]};
+    std::vector<float> q(kDraftRows), target(std::size_t(4) * kNV);
+    for (int i = 0; i < 4; ++i) {
+        q[i] = 9.f - i;
+        for (int j = 0; j < 4; ++j) target[std::size_t(j) * kNV + idmap[i]] = q[i];
+    }
+    struct Case { int last; int winners[4]; };
+    const Case cases[] = {{2, {2, 0, 1, 2}}, {1, {0, 1, 0, 1}}, {-1, {2, 3, 0, 0}}, {0, {0, 0, 0, 0}}};
+    for (const auto& test : cases) {
+        Params p;
+        p.presence_penalty = 5.f;
+        p.penalty_last_n = test.last;
+        std::vector<std::int32_t> ext(hist, hist + 3);
+        for (int j = 0; j < 3; ++j) {
+            d.qz.upload(q.data(), q.size() * sizeof(float));
+            smp.draft_step(j, d.qz.as<float>(), p, ext.data(), static_cast<int>(ext.size()), 7, j);
+            MAAVO_HIP(hipStreamSynchronize(d.stream));
+            ext.push_back(idmap[test.winners[j]]);
+        }
+        std::int32_t drafts[3];
+        d.dtok.download(drafts, sizeof drafts);
+        CHECK(std::equal(drafts, drafts + 3, ext.begin() + 3));
+        d.z.upload(target.data(), target.size() * sizeof(float));
+        const auto v = smp.verify(3, d.z.as<float>(), p, hist, 3, drafts, 7, 0);
+        CHECK(v.accepted == 3 && v.token == idmap[test.winners[3]]);
+    }
 }
 
 // Cost of the sampler kernels (host wall time of a synchronous call, 200 repetitions, median): plain draw, draft step, verify round.

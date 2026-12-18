@@ -7,6 +7,7 @@
 #include <random>
 
 #include "core/sampling.h"
+#include "engine/sampler_history.h"
 #include "test_framework.h"
 
 using namespace maavo::sampling;
@@ -63,6 +64,35 @@ std::vector<double> naive_dist(std::vector<float> z, const Params& p, const std:
 }
 
 } // namespace
+
+MAAVO_TEST(samp_draft_penalty_history) {
+    Params p;
+    std::vector<std::int32_t> hist(131072, 1), scratch;
+    hist.back() = 2;
+    maavo::engine::prepare_penalty_history(scratch, p, hist.data(), static_cast<int>(hist.size()), 3);
+    CHECK(scratch.empty());
+    p.frequency_penalty = 0.5f;
+    for (int window : {-1, 0, 1, 2, 64, 131073}) {
+        p.penalty_last_n = window;
+        const int n = static_cast<int>(hist.size());
+        maavo::engine::prepare_penalty_history(scratch, p, hist.data(), n, 3);
+        CHECK(static_cast<int>(scratch.size()) == (window < 0 ? n : std::min(n, window)));
+        if (!p.has_penalties()) continue;
+        auto full = hist;
+        for (int draft : {2, 1, 3}) {
+            full.push_back(draft);
+            scratch.push_back(draft);
+            std::vector<Entry> expected, got;
+            build_entries(full.data(), static_cast<int>(full.size()), window, 4, expected);
+            build_entries(scratch.data(), static_cast<int>(scratch.size()), window, 4, got);
+            CHECK(got.size() == expected.size());
+            for (std::size_t i = 0; i < got.size(); ++i)
+                CHECK(got[i].idx == expected[i].idx && got[i].count == expected[i].count);
+        }
+    }
+    maavo::engine::prepare_penalty_history(scratch, p, nullptr, 0, 3);
+    CHECK(scratch.empty());
+}
 
 MAAVO_TEST(samp_filters_match_naive_reference) {
     std::mt19937_64 g(12345);

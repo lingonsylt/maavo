@@ -1,4 +1,5 @@
 #include "engine/sampler.h"
+#include "engine/sampler_history.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -214,11 +215,15 @@ GpuSampler::Verify GpuSampler::verify(int k, float* z, const sampling::Params& p
     a.mode = 1;
     a.nrows = k + 1;
     a.prm = Impl::make_prm(p);
-    I.hist_ext.assign(hist, hist + n_hist);
-    for (int j = 0; j < k; ++j) I.hist_ext.push_back(drafts[j]);
     int cnt[kMaxRows] = {};
-    for (int j = 0; j <= k; ++j) cnt[j] = I.build(j, I.hist_ext.data(), n_hist + j, p, false, I.c.n_vocab);
-    I.upload_entries(cnt, k + 1);
+    if (p.has_penalties()) {
+        prepare_penalty_history(I.hist_ext, p, hist, n_hist, k);
+        for (int j = 0; j <= k; ++j) {
+            if (j) I.hist_ext.push_back(drafts[j - 1]);
+            cnt[j] = I.build(j, I.hist_ext.data(), static_cast<int>(I.hist_ext.size()), p, false, I.c.n_vocab);
+        }
+        I.upload_entries(cnt, k + 1);
+    }
     for (int j = 0; j <= k; ++j) {
         RowDesc& r = a.rows[j];
         r.z = z + std::size_t(j) * I.c.n_vocab;
