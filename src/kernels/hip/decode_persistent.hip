@@ -1400,7 +1400,7 @@ extern "C" __global__ __launch_bounds__(256) void decode_persistent(const PGloba
             if (M34_EXP >= 4 && M34_EXP <= 6 && (kind == K_G3 || kind == K_R)) {
                 __syncthreads();
                 if (M34_EXP == 5) ICACHE_INV();
-                if (M34_EXP == 6) { for (volatile int sp = 0; sp < 1; ++sp) {} }
+                if (M34_EXP == 6) { for (volatile int sp = 0; sp < 1; sp = sp + 1) {} }
                 run_jobs(G, Ly, kind, tk.want_logits, bv, bi);
             }
 

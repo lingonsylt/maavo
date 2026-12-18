@@ -215,7 +215,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         }
         static const bool k_trace = [] { const char* tv = std::getenv("MAAVO_M95_HASH"); return tv && *tv == '1'; }();
         if (k_trace && spec->adaptive)   // M9.5: draft length per round (off by default)
-            std::fprintf(stderr, "M95 k n_gen=%d k=%d\n", o.n_generated, k);
+            std::fprintf(stderr, "M95 k n_gen=%ld k=%d\n", o.n_generated, k);
         std::int32_t drafts[4] = {};
         const double t0 = now_ms();
         e.prestage_window(pend, P);   // M9.3: the verify window starts with pend at P: its rows are gathered on a host thread while the MTP draft runs

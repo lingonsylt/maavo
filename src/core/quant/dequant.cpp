@@ -233,7 +233,7 @@ void deq_iq2_xs(const void* src, float* y, std::uint64_t n) {
     const std::uint64_t nb = n / QK_K;
     for (std::uint64_t i = 0; i < nb; ++i) {
         const float d = h2f(x[i].d);
-        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+        for (std::uint64_t ib32 = 0; ib32 < QK_K / 32; ++ib32) {
             const float db[2] = {d * (0.5f + (x[i].scales[ib32] & 0xf)) * 0.25f, d * (0.5f + (x[i].scales[ib32] >> 4)) * 0.25f};
             for (int l = 0; l < 4; ++l) {
                 const std::uint16_t q = x[i].qs[4 * ib32 + l];
@@ -255,7 +255,7 @@ void deq_iq2_s(const void* src, float* y, std::uint64_t n) {
         const std::uint8_t* qs = x[i].qs;
         const std::uint8_t* qh = x[i].qh;
         const std::uint8_t* signs = qs + QK_K / 8;
-        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+        for (std::uint64_t ib32 = 0; ib32 < QK_K / 32; ++ib32) {
             const float db[2] = {d * (0.5f + (x[i].scales[ib32] & 0xf)) * 0.25f, d * (0.5f + (x[i].scales[ib32] >> 4)) * 0.25f};
             for (int l = 0; l < 4; ++l) {
                 const float dl = db[l / 2];
@@ -305,7 +305,7 @@ void deq_iq3_s(const void* src, float* y, std::uint64_t n) {
         const std::uint8_t* qs = x[i].qs;
         const std::uint8_t* qh = x[i].qh;
         const std::uint8_t* signs = x[i].signs;
-        for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
+        for (std::uint64_t ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
             const float db1 = d * (1 + 2 * (x[i].scales[ib32 / 2] & 0xf));
             const float db2 = d * (1 + 2 * (x[i].scales[ib32 / 2] >> 4));
             for (int l = 0; l < 4; ++l) {

@@ -127,7 +127,8 @@ constexpr int LANES = 16;
 
 // 16-lane vector. With GCC/Clang a native vector type keeps the 4x4 tile of accumulators in
 // registers; elsewhere a plain array (same lane arithmetic, left to the compiler).
-#if defined(__GNUC__) || defined(__clang__)
+// Passing a 64-byte native vector by value requires the AVX-512 ABI.
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__))
 typedef float V16 __attribute__((vector_size(64)));
 inline V16 v16_zero() { return V16{}; }
 inline V16 v16_load(const float* p) { V16 v; std::memcpy(&v, p, sizeof(v)); return v; }

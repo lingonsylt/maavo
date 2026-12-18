@@ -1272,7 +1272,8 @@ int main(int argc, char** argv) {
         launches = eng->stats().launches_last_eval;
         if (a.prof && (eng->exec_mode() == engine::ExecMode::Persistent || eng->exec_mode() == engine::ExecMode::Window)) {
             const auto& st = eng->stats();
-            const int mk0 = wmode ? maavo_pk::W_MARK0 : maavo_pk::K_MARK0, mk3 = wmode ? maavo_pk::W_MARK3 : maavo_pk::K_MARK3;
+            const int mk0 = wmode ? static_cast<int>(maavo_pk::W_MARK0) : static_cast<int>(maavo_pk::K_MARK0);
+            const int mk3 = wmode ? static_cast<int>(maavo_pk::W_MARK3) : static_cast<int>(maavo_pk::K_MARK3);
             // entries: [K_MARKn ...] kind. A K_MARK3 entry is "WG 0 finished its work"; the kind entry after it is the barrier wait.
             double held = 0;
             for (const auto& pr : st.phase_us_last_eval) {
