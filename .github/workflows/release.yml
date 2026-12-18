@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event.deleted != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      artifact: ${{ steps.version.outputs.artifact }}
+    env:
+      CXX: g++-14
+    steps:
+      - name: Select version
+        id: version
+        shell: bash
+        run: |
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            version=preview-${GITHUB_SHA:0:12}
+          else
+            version=$GITHUB_REF_NAME
+            n='(0|[1-9][0-9]*)'
+            if [[ ! $version =~ ^v$n\.$n\.$n(-(alpha|beta|rc)\.$n)?$ ]]; then
+              echo "::error::Expected v1.2.3 or v1.2.3-rc.1 (alpha, beta or rc)"
+              exit 1
+            fi
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "artifact=maavo-linux-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test CPU code on the runner's instruction set
+        run: |
+          cmake -S . -B build/cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAAVO_GPU=OFF -DMAAVO_REF_MARCH=
+          nice -n 19 ionice -c 3 scripts/bench/build_guard.sh cmake --build build/cpu -j4 --target maavo_tests doctor
+          nice -n 19 ionice -c 3 ctest --test-dir build/cpu --output-on-failure --no-tests=error
+
+      - name: Install pinned user-level tools
+        run: |
+          scripts/release/install-rocm.sh
+          python3 -m pip install --target "$RUNNER_TEMP/tools" --no-deps patchelf==0.17.2.4
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+
+      - name: Compile the Zen 4 programs and embedded gfx1101 kernels offline
+        env:
+          HIP_PLATFORM: amd
+        run: |
+          cmake -S . -B build/gpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAAVO_GPU=ON -DMAAVO_REF_MARCH=znver4
+          nice -n 19 ionice -c 3 scripts/bench/build_guard.sh cmake --build build/gpu -j2 \
+            --target maavo-server maavo-run maavo-inspect maavo-pack maavo-tokenize doctor
+
+      - name: Package and check the extracted download
+        run: |
+          nice -n 19 ionice -c 3 scripts/release/package.sh build/gpu "$VERSION" dist
+          (cd dist && sha256sum -c SHA256SUMS)
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"/maavo-"$VERSION"-*
+          test -x serve.sh
+          test -x scripts/gpu_run.sh
+          test -s config/draft_vocab_corpus.i32
+          export LD_LIBRARY_PATH="$HOME/.local/opt/rocm-sdk-7.13/lib"
+          for tool in maavo-server maavo-run; do
+            ldd "./$tool" | tee dependencies
+            if grep -F 'not found' dependencies; then exit 1; fi
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.version.outputs.artifact }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+      - name: Publish only after all assets upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          tag=$GITHUB_REF_NAME
+          if [[ $(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha) != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag no longer points at the built commit"
+            exit 1
+          fi
+          flags=()
+          if [[ $tag == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$tag" --verify-tag --title "maavo $tag" --generate-notes "${flags[@]}" \
+            --notes 'Linux x86-64 • Zen 4 • Radeon RX 7800 XT (gfx1101). Download the .tar.gz and SHA256SUMS, run `sha256sum -c SHA256SUMS`, then extract and follow README.md. Includes a user-level ROCm 7.13 installer. Model weights are separate. CI checks CPU tests and offline GPU compilation. Inference requires the target hardware.' \
+            ./*.tar.gz SHA256SUMS
