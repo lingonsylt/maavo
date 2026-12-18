@@ -102,7 +102,7 @@ struct Prefiller::Impl {
     std::size_t stage_stride = 0;
     bool stage_on = false;
     int stage_blocks = 24;                    // grid of the staging copy kernel (MAAVO_PF_STAGE_BLOCKS)
-    bool packed_topk = true;
+    bool packed_topk = true, score2 = true;
     bool score_w = true, topk2 = true;        // WMMA indexer scores, histogram top-k (MAAVO_PF_SCORE=fma, MAAVO_PF_TOPK=bit select the M6.1 kernels for A/B tests)
     bool small_tiles = true;                  // 64-row GEMM tiles when 128-row tiles would fill fewer than 200 blocks (MAAVO_PF_SMALLTILE=0: off)
     bool attn_w = true;                       // WMMA attention (MAAVO_PF_ATTN=fma selects the FMA kernel for A/B tests)
@@ -344,6 +344,7 @@ struct Prefiller::Impl {
         g2g = flag("MAAVO_PF_G2G", m67);
         g2n = flag("MAAVO_PF_G2N", m67);
         g2x = flag("MAAVO_PF_G2X", false);
+        score2 = flag("MAAVO_PF_SCORE2", true);
         packed_topk = flag("MAAVO_PF_PACKED_TOPK", true);
         const bool m68 = flag("MAAVO_PF_M68", true);
         router = flag("MAAVO_PF_ROUTER", m68);
@@ -358,7 +359,7 @@ struct Prefiller::Impl {
                       int(nskip), int(attns), int(hcx), int(scan3), rstage, rstage_min, rstage_max, int(stage_sdma), int(gdnc));
         std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note), "; M6.7 g2d %d g2h %d g2g %d g2n %d g2x %d", int(g2d), int(g2h), int(g2g), int(g2n), int(g2x));
         std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note), "; M6.8 router %d rtm %d sort2 %d convn %d attnp %d", int(router), router_tm, int(sort2), int(convn), int(attnp && attns));
-        std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note), "; packed_topk %d", int(topk2 && packed_topk));
+        std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note), "; packed_topk %d score2 %d", int(topk2 && packed_topk), int(score_w && score2));
         if (env_note != note) { std::fprintf(stderr, "%s\n", note); env_note = note; }
     }
 
@@ -614,8 +615,11 @@ struct Prefiller::Impl {
         tick("qsa prep+pool");
         if ((pos0 + T) / 4 > kTop) {
             const int nbmax = (pos0 + T) / 4;
-            if (score_w) lo("pf_qsa_score_w", dim3((nbmax + 127) / 128, (T + 15) / 16), 256, static_cast<const float*>(IQn), static_cast<const void*>(L.pooled), scores, score_stride, pos0, kTop, T);
-            else lo("pf_qsa_score", dim3((nbmax + 7) / 8, T), 256, static_cast<const float*>(IQn), static_cast<const void*>(L.pooled), scores, score_stride, pos0, kTop);
+            if (score_w) {
+                const int tile = score2 ? 256 : 128;
+                lo(score2 ? "pf_qsa_score_w2" : "pf_qsa_score_w", dim3((nbmax + tile - 1) / tile, (T + 15) / 16), 256,
+                   static_cast<const float*>(IQn), static_cast<const void*>(L.pooled), scores, score_stride, pos0, kTop, T);
+            } else lo("pf_qsa_score", dim3((nbmax + 7) / 8, T), 256, static_cast<const float*>(IQn), static_cast<const void*>(L.pooled), scores, score_stride, pos0, kTop);
         }
         tick("qsa score");
         lo(!topk2 ? "pf_qsa_topk" : packed_topk ? "pf_qsa_topk3" : "pf_qsa_topk2", dim3(T), 1024, static_cast<const float*>(scores), score_stride, pos0, kTop, sel, kSelStride, nsel);

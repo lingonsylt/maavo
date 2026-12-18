@@ -1725,3 +1725,27 @@ MAAVO_TEST(prefill_topk_packed) {
         }
     }
 }
+
+MAAVO_TEST(prefill_score_tiles) {
+    PfLauncher ops("prefill_ops");
+    constexpr int top = 512;
+    for (auto [pos, rows] : {std::pair{2044, 17}, {2051, 1}, {3023, 32}, {4092, 19}, {49152, 33}, {131040, 32}}) {
+        const int blocks = (pos + rows) / 4, stride = blocks + 7;
+        auto q = up(rnd(rows * 512, 610));
+        auto keys = rnd(blocks * 128, 611);
+        std::vector<std::uint16_t> half(keys.size());
+        std::transform(keys.begin(), keys.end(), half.begin(), f2h);
+        auto k = up(half);
+        std::vector<float> expected;
+        for (int tile : {128, 256}) {
+            // Compare untouched columns and skipped rows as well as visible scores.
+            auto scores = up(std::vector<float>(rows * stride, -1.f));
+            ops.launch(tile == 128 ? "pf_qsa_score_w" : "pf_qsa_score_w2", dim3((blocks + tile - 1) / tile, (rows + 15) / 16),
+                       256, nullptr, q.as<float>(), k.as<std::uint16_t>(), scores.as<float>(), stride, pos, top, rows);
+            sync();
+            auto actual = down<float>(scores, rows * stride);
+            if (tile == 128) expected = std::move(actual);
+            else CHECK(std::memcmp(actual.data(), expected.data(), expected.size() * sizeof(float)) == 0);
+        }
+    }
+}

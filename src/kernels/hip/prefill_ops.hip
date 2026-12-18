@@ -1067,6 +1067,60 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_score_w(const float* IQ
     }
 }
 
+// M6.10: each wave evaluates two 16-column key tiles with the same query
+// fragments. Convert eight adjacent components at once and store both halves
+// with aligned LDS writes. Keep the high/low accumulation order of score_w.
+extern "C" __global__ __launch_bounds__(256) void pf_qsa_score_w2(const float* IQn, const f16* pooled, float* scores, int stride, int pos0, int top, int T) {
+    // Permute whole 16-half fragments across rows to fit two 32 KiB tiles per WGP.
+    constexpr int QP = 128;
+    using h8 = f16 __attribute__((ext_vector_type(8)));
+    __shared__ __attribute__((aligned(16))) f16 q[4][2][16 * QP];
+    const int t0 = blockIdx.y * 16, w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    const int nv = (pos0 + min(t0 + 16, T)) >> 2;
+    const int base = blockIdx.x * 256;
+    if (nv <= top || base >= nv) return;
+#pragma unroll
+    for (int i = threadIdx.x; i < 16 * 512 / 8; i += 256) {
+        const int row = i / 64, h = (i / 16) & 3, d = (i & 15) * 8;
+        float8 x = {};
+        if (t0 + row < T) __builtin_memcpy(&x, IQn + (size_t)t0 * 512 + i * 8, sizeof x);
+        const h8 hi = __builtin_convertvector(x, h8);
+        const h8 lo = __builtin_convertvector(x - __builtin_convertvector(hi, float8), h8);
+        *reinterpret_cast<h8*>(&q[h][0][row * QP + (d ^ ((row & 7) * 16))]) = hi;
+        *reinterpret_cast<h8*>(&q[h][1][row * QP + (d ^ ((row & 7) * 16))]) = lo;
+    }
+    __syncthreads();
+    const int b0 = base + w * 32;
+    if (b0 >= nv) return;
+    const int b = b0 + (l & 15);
+    float8 acc[2][4] = {};
+#pragma unroll
+    for (int k = 0; k < 128; k += 16) {
+        const half16 k0 = ld_frag(pooled + (size_t)min(b, nv - 1) * 128 + k);
+        const half16 k1 = ld_frag(pooled + (size_t)min(b + 16, nv - 1) * 128 + k);
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+#pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const half16 a = ld_frag(q[h][part] + (l & 15) * QP + (k ^ ((l & 7) * 16)));
+                acc[0][h] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, k0, acc[0][h]);
+                acc[1][h] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, k1, acc[1][h]);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int t = t0 + 2 * i + (l >> 4), visible = (pos0 + t + 1) >> 2;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float sc = 0.f;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) sc += fmaxf(acc[j][h][i], 0.f) * (1.f / sqrtf(128.f));
+            if (t < T && visible > top && b + j * 16 < visible) scores[(size_t)t * stride + b + j * 16] = sc;
+        }
+    }
+}
+
 __device__ __forceinline__ unsigned fkey(float f) {
     const unsigned u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
