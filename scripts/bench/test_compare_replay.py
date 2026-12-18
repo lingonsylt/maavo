@@ -1,0 +1,94 @@
+"""CPU checks for compare_replay.py using synthetic agent_replay.sh logs."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+if __package__:
+    from .compare_replay import compare
+else:
+    from compare_replay import compare
+
+
+class ReplayTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def batch(self, labels=("a1", "b1", "b2", "a2")):
+        lines = ["[0] batch start: load 3 2 1, MemAvailable 42 kB"]
+        for label in labels:
+            lines.append(f"[0] {label} (warm) before server start: load 4 3 2")
+            manifest = {k: {"path": k, "sha256": label[0] * 64} for k in ("exe", "window.co")}
+            (self.root / f"{label}.arm.json").write_text(json.dumps(manifest))
+            for s in (1, 2):
+                lines.append(f"[0] {label} session {s}: client exit 0")
+                name = f"{label}_s{s}"
+                row = {"label": name, "turn": 0, "agent": 0, "finish": "tool_calls",
+                       "usage": {"prompt_tokens": 4000, "completion_tokens": s + 1,
+                                 "prompt_tokens_details": {"cached_tokens": 0}},
+                       "server": {"gen": s + 1, "prompt": 4000, "reused": 0, "prefill_ms": 2000},
+                       "timing": {"prompt_hash": f"u{s}", "generated_hash": "u100", "dec_rounds": 1.0,
+                                  "decode": 10 if label.startswith("a") else 7}}
+                (self.root / f"{name}.jsonl").write_text(json.dumps(row) + "\n")
+        (self.root / "batch.log").write_text("\n".join(lines + ["[0] batch end: load 4 3 2"]))
+
+    def test_paired_process_totals(self):
+        self.batch()
+        result = compare(self.root, 2)
+        self.assertEqual(result["arms"]["a1"]["decode_tokens"], 3)
+        self.assertEqual(result["arms"]["a1"]["ms_per_token"], 20 / 3)
+        self.assertEqual(result["paired_B_minus_A_ms_per_token"], [-2, -2])
+        self.assertEqual(result["verdict"], "B faster")
+        self.assertEqual(result["peak_logged_load"], 4)
+
+    def test_multiple_turns(self):
+        self.batch(("a1", "b1"))
+        for path in self.root.glob("*.jsonl"):
+            first = path.read_text()
+            path.write_text(first + first.replace('"turn": 0', '"turn": 1'))
+        result = compare(self.root, 2, turns=2, pairs=1)
+        self.assertEqual(result["arms"]["a1"]["decode_tokens"], 6)
+        self.assertEqual(result["paired_B_minus_A_ms_per_token"], [-2])
+        with self.assertRaises(ValueError):
+            compare(self.root, 2, turns=1, pairs=1)
+
+    def test_one_pair(self):
+        self.batch(("a1", "b1"))
+        result = compare(self.root, 2, pairs=1)
+        self.assertNotIn("verdict", result)
+        self.assertNotIn("t_ci95", result)
+        with self.assertRaises(ValueError):
+            compare(self.root, 2)
+
+    def test_bad_batch(self):
+        self.batch()
+        for file, old, new in [("batch.log", "load 3 ", "load 3.01 "),
+                               ("batch.log", "batch end", "unfinished"),
+                               ("batch.log", "client exit 0", "client exit 1"),
+                               ("batch.log", "b2 (warm)", "a2 (warm)"),
+                               ("a2.arm.json", "a" * 64, "c" * 64),
+                               ("b1_s2.jsonl", "b1_s2", "b1_s1"),
+                               ("b1_s2.jsonl", '"turn": 0', '"turn": 1'),
+                               ("b1_s2.jsonl", "tool_calls", "length"),
+                               ("b1_s2.jsonl", "u100", "u101"),
+                               ("b1_s2.jsonl", "u2", "u9"),
+                               ("b1_s2.jsonl", "4000", "4001"),
+                               ("b1_s2.jsonl", '"gen": 3', '"gen": 2'),
+                               ("b1_s2.jsonl", "1.0", "2.0"),
+                               ("b1_s2.jsonl", '"decode": 7', '"decode": NaN')]:
+            with self.subTest(file=file, field=old):
+                path = self.root / file
+                data = path.read_text()
+                path.write_text(data.replace(old, new))
+                with self.assertRaises(ValueError):
+                    compare(self.root, 2)
+                path.write_text(data)
+        (self.root / "a2_s2.jsonl").unlink()
+        with self.assertRaises(ValueError):
+            compare(self.root, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
