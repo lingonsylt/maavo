@@ -504,3 +504,145 @@ MAAVO_TEST(sched_agents4_full) {
     }
     std::printf("       sched_agents4_full: %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
+
+MAAVO_TEST(sched_resource_boundaries) {
+    Env v;
+    if (!open_env(v)) return;
+    auto& e = *v.e;
+    std::string err;
+    std::vector<std::vector<std::int32_t>> prompts;
+    for (int i = 0; i < 3; ++i) {
+        auto p = v.tk->encode(text_of(81 + i, 100), false, false);
+        CHECK(p.size() >= 1024);
+        p.resize(1024);
+        prompts.push_back(std::move(p));
+    }
+    // Two stored sequences, 11 free pages. The two trunk appends need 20.
+    e.reset();
+    CHECK(e.ms_configure(2, 2, std::size_t(33) * 2424832, err));
+    std::int32_t t = -1;
+    CHECK(e.prefill(prompts[0].data(), 1024, &t) == 1024);
+    CHECK(e.ms_store(1, err) && e.ms_store(2, err));
+    CHECK(e.ms_info().pages_free == 11);
+    engine::Engine::MsRun runs[] = {{1, &t, 1}, {2, &t, 1}};
+    bool refused = false;
+    try { e.eval_ms(runs, 2, nullptr); }
+    catch (const std::runtime_error& ex) { refused = std::string(ex.what()).find("insufficient") != std::string::npos; }
+    CHECK(refused && e.ms_info().pages_free == 11);
+    CHECK(e.ms_n_past(1) == 1024 && e.ms_n_past(2) == 1024);
+    e.eval_ms(runs, 1, nullptr);
+    CHECK(e.ms_info().pages_free == 1);
+    e.ms_drop(1);
+    e.eval_ms(runs + 1, 1, nullptr);
+    e.ms_drop(2);
+    CHECK(e.ms_info().pages_free == 33);
+    e.ms_release();
+
+    server::EngineBackendOptions bo;
+    bo.ctx = 4096;
+    bo.speculative = true;
+    bo.spec_k = 3;
+    bo.prefix_reuse = true;
+    bo.max_sessions = 4;
+    bo.park_mib = 1024;
+    bo.spill_gib = 0;
+    std::vector<std::vector<std::int32_t>> reference(3);
+    for (int i = 0; i < 3; ++i) {
+        e.reset();
+        auto be = server::EngineBackend::create(e, *v.tk, bo, err);
+        CHECK(be);
+        server::GenOptions go;
+        go.max_tokens = 5;
+        auto r = be->generate(prompts[i], go, [&](auto x) { reference[i].push_back(x); return true; }, nullptr);
+        CHECK(r.stop == server::StopReason::MaxTokens);
+    }
+    for (int limit : {1, 2, 5}) {
+        e.reset();
+        auto be = server::EngineBackend::create(e, *v.tk, bo, err);
+        CHECK(be);
+        server::ConcurrencyOptions co;
+        co.max_active = 3;
+        co.prefill_wait_ms = 0;
+        co.chunk = 1024;
+        co.hidden_log_max = 1;
+        co.pool_mib = 0;
+        CHECK(!server::ConcurrentBackend::create(*be, co, err));
+        CHECK(err.find("no page") != std::string::npos);
+        co.pool_mib = 77;   // 33 F16 pages
+        auto cb = server::ConcurrentBackend::create(*be, co, err);
+        CHECK(cb);
+        if (limit == 2) cb->debug_fail_catchup();
+        // Hold the first cancellation poll until the two other requests are
+        // queued. Each prefill fits one piece, so both vacated jobs reach
+        // their first shared pass at exactly position 1024.
+        std::atomic<bool> polling{false}, timeout{false};
+        std::vector<server::GenResult> results(3);
+        std::vector<std::vector<std::int32_t>> got(3);
+        auto submit = [&](int i) {
+            server::GenOptions go;
+            go.max_tokens = limit;
+            go.session = "boundary-" + std::to_string(i);
+            results[i] = cb->generate(prompts[i], go, [&](auto x) { got[i].push_back(x); return true; }, [&] {
+                if (i == 0 && !polling.exchange(true)) {
+                    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    while (cb->debug_arrivals() < 2) {
+                        if (std::chrono::steady_clock::now() >= end) { timeout = true; break; }
+                        std::this_thread::yield();
+                    }
+                }
+                return false;
+            });
+        };
+        std::thread a(submit, 0);
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!polling && std::chrono::steady_clock::now() < end) std::this_thread::yield();
+        std::thread b(submit, 1), c(submit, 2);
+        a.join(); b.join(); c.join();
+        CHECK(polling && !timeout);
+        auto counts = cb->counters();
+        CHECK(counts.finished == 3 && counts.vacates == 2);
+        if (limit == 1) CHECK(counts.passes == 0);
+        if (limit == 5) CHECK(counts.stalls > 0 && counts.hidden_log_overflow == 0 && counts.catchup_rows > 1);
+        int errors = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (results[i].stop == server::StopReason::Error) {
+                CHECK(results[i].error == "injected MTP catch-up failure");
+                ++errors;
+            } else {
+                CHECK(results[i].stop == server::StopReason::MaxTokens);
+                CHECK(static_cast<int>(got[i].size()) == limit);
+                CHECK(std::equal(got[i].begin(), got[i].end(), reference[i].begin(), reference[i].begin() + limit));
+            }
+        }
+        CHECK(limit == 2 ? errors > 0 : errors == 0);
+        cb.reset();
+        be.reset();
+        e.ms_release();
+    }
+    e.reset();
+}
+
+MAAVO_TEST(sched_logical_context) {
+    const auto path = gputest::find_iq2_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
+    auto eo = sched_options();
+    eo.max_ctx = 1025;
+    std::string err;
+    auto* e = gputest::pool_engine(path, eo, err);
+    CHECK(e);
+    CHECK(e->ms_configure(2, 2, std::size_t(64) * 2424832, err));
+    std::vector<std::int32_t> p(1025, 42);
+    CHECK(e->prefill(p.data(), 1024, nullptr) == 1024);
+    CHECK(e->ms_store(1, err));
+    CHECK(e->prefill(p.data() + 1024, 1, nullptr) == 1);
+    CHECK(e->ms_store(2, err));
+    const auto before = e->ms_info().pages_free;
+    engine::Engine::MsRun runs[] = {{1, p.data(), 1}, {2, p.data(), 1}};
+    bool refused = false;
+    try { e->eval_ms(runs, 2, nullptr); }
+    catch (const std::runtime_error& ex) { refused = std::string(ex.what()).find("max_ctx") != std::string::npos; }
+    CHECK(refused && e->ms_info().pages_free == before);
+    CHECK(e->ms_n_past(1) == 1024 && e->ms_n_past(2) == 1025);
+    e->ms_release();
+    e->reset();
+}

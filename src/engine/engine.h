@@ -368,6 +368,7 @@ public:
         double copy_ms_last = 0;          // last ms_store / ms_load (host wall time)
     };
     MsInfo ms_info() const;
+    int ms_append_pages(int sid, int n) const;  // additional pool pages for an eval_ms run, including retained pages after rollback
     // ms_store(sid): copies the live sequence (history, recurrent state of its last position, KV rows [0, n_past) of the trunk QSA layers and [0, mtp_past) of the MTP block, the
     // kept MTP hidden state) into secondary sid, replacing what it held. The live sequence is unchanged. ms_load(sid): reset(), then the live sequence becomes an exact copy of
     // secondary sid (which keeps its copy). The rollback limit of the copy is its n_past. ms_drop(sid): gives its pages back.

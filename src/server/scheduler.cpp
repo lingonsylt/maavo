@@ -49,7 +49,6 @@ struct ConcurrentBackend::Job {
     int slot = 0;                             // 0: the live sequence (primary), else the secondary slot
     std::vector<std::vector<float>> hlog;     // hidden states h_q of q = hlog_pos0 .. (the MTP catch-up)
     int hlog_pos0 = -1;
-    bool hlog_full = false;
     bool context_limited = false;
     // accounting
     double t_arrive = 0, t_admit = 0, t_admitted = 0, t_first = 0, t_end_pf = 0, t_last_piece_end = 0;
@@ -59,7 +58,7 @@ struct ConcurrentBackend::Job {
     engine::SpecStats ss;
     std::unique_ptr<engine::DraftController> ctl;
     bool client_cancel = false;
-    bool finished = false;
+    Job* next_done = nullptr;
 };
 
 struct ConcurrentBackend::Resident {
@@ -80,9 +79,11 @@ std::unique_ptr<ConcurrentBackend> ConcurrentBackend::create(EngineBackend& be, 
     if (opt.chunk < 2 || (opt.chunk & 1)) { error = "concurrency: the prefill piece must be an even number >= 2"; return nullptr; }
     if (!(opt.phi > 0 && opt.phi <= 1)) { error = "concurrency: phi must be in (0, 1]"; return nullptr; }
     std::unique_ptr<ConcurrentBackend> cb(new ConcurrentBackend(be, opt));
+    if (!opt.hidden_log_max) { error = "concurrency: hidden_log_max must be positive"; return nullptr; }
+    cb->slot_used_.assign(static_cast<std::size_t>(opt.max_active) + 1, false);
     cb->slots_ = opt.max_active;   // at most max_active - 1 decoders sit in slots while one prompt owns the live sequence; one spare for a finished session (resident)
     if (!be.e_.ms_configure(cb->slots_, 2, opt.pool_mib << 20, error)) { error = "concurrency: " + error; return nullptr; }
-    cb->slot_used_.assign(static_cast<std::size_t>(cb->slots_) + 1, false);
+    cb->capacity_ = be.e_.ms_info();
     cb->th_ = std::thread([p = cb.get()] { p->loop(); });
     return cb;
 }
@@ -98,7 +99,7 @@ ConcurrentBackend::~ConcurrentBackend() {
 }
 
 std::string ConcurrentBackend::describe() const {
-    const engine::Engine::MsInfo mi = e_.ms_info();
+    const auto& mi = capacity_;
     char b[256];
     std::snprintf(b, sizeof b, ", concurrent: up to %d requests (shared passes k=0, %d secondary slots, page pool %.0f MiB = %d pages, rings %.0f MiB, prefill pieces %d while decoding, phi %.2f)",
                   opt_.max_active, slots_, mib(mi.pool_bytes), mi.pages, mib(mi.ring_bytes), opt_.chunk, opt_.phi);
@@ -133,7 +134,7 @@ void ConcurrentBackend::status(std::vector<std::pair<std::string, double>>& out)
     out.emplace_back("hidden_log_overflow", static_cast<double>(c.hidden_log_overflow));
     out.emplace_back("ckpts_lost", static_cast<double>(c.ckpts_lost));
     out.emplace_back("pages_peak", static_cast<double>(c.pages_peak));
-    out.emplace_back("pages", static_cast<double>(e_.ms_info().pages));
+    out.emplace_back("pages", static_cast<double>(capacity_.pages));
 }
 
 // ---- request side -------------------------------------------------------------------------------------------------------------------------------------------
@@ -182,22 +183,24 @@ void ConcurrentBackend::loop() {
         } catch (const std::exception& ex) {
             // the engine state is unknown: every request in flight fails, every session that was decoding or resident loses its state (its park image is older than its history)
             std::fprintf(stderr, "concurrent scheduler: %s; failing %zu request(s), resetting the engine\n", ex.what(), jobs_.size());
-            std::vector<Job*> all = jobs_;
-            for (Job* j : all) {
-                if (j->phase == Job::Phase::Decode || j->phase == Job::Phase::Prefill) be_.sessions_.erase(j->session);
-                if (be_.active_ == j->session) be_.active_.clear();
-                j->r.error = ex.what();
-                j->slot = -1;   // finish() must not touch the engine
-                finish(*j, StopReason::Error);
+            live_job_ = nullptr;
+            while (!jobs_.empty()) {
+                Job& j = *jobs_.back();
+                if (j.phase != Job::Phase::Queued) be_.sessions_.erase(j.session);
+                j.r.stop = StopReason::Error;
+                j.r.n_generated = static_cast<int>(j.n_done);
+                j.r.error = ex.what();
+                retire(j);   // never retry catch-up, checkpointing or accounting
             }
+            publish();
             for (auto& rs : residents_) { be_.sessions_.erase(rs->session); if (be_.active_ == rs->session) be_.active_.clear(); }
             residents_.clear();
             n_residents_ = 0;
             for (int s = 1; s <= slots_; ++s) if (slot_used_[static_cast<std::size_t>(s)]) { e_.ms_drop(s); slot_used_[static_cast<std::size_t>(s)] = false; }
-            live_job_ = nullptr;
             be_.active_.clear();
-            try { e_.reset(); } catch (...) {}
+            try { e_.reset(); } catch (const std::exception& reset) { std::fprintf(stderr, "concurrent scheduler reset unavailable: %s\n", reset.what()); }
         }
+        publish();
     }
     // shutdown: requests still waiting get an error
     std::vector<Job*> all = jobs_;
@@ -206,19 +209,13 @@ void ConcurrentBackend::loop() {
         for (Job* j : arrivals_) all.push_back(j);
         arrivals_.clear();
     }
-    for (Job* j : all) { j->r.error = "server shutting down"; j->slot = -1; finish(*j, StopReason::Error); }
+    for (Job* j : all) { j->r.error = "server shutting down"; j->r.stop = StopReason::Error; retire(*j); }
+    publish();
 }
 
 int ConcurrentBackend::free_slot() const {
     for (int s = 1; s <= slots_; ++s) if (!slot_used_[static_cast<std::size_t>(s)]) return s;
     return 0;
-}
-
-bool ConcurrentBackend::pages_ok(const Job& j) const {
-    if (j.slot <= 0) return true;
-    const int np = e_.ms_n_past(j.slot);
-    if (np % 1024 != 0) return true;
-    return e_.ms_info().pages_free >= kQsaPages;
 }
 
 void ConcurrentBackend::step() {
@@ -252,8 +249,35 @@ void ConcurrentBackend::step() {
     const double t = now_ms();
     bool wait = false;            // a queued prompt is inside its bounded wait (decode first)
     double wait_deadline = 0;
+    // A waiting decoder must be able to release its pages or flush its
+    // hidden log even under a steady stream of new admissions.
+    if (!live_job_) {
+        const int free = e_.ms_info().pages_free;
+        for (Job* d : dec) {
+            if (d->hlog.size() >= opt_.hidden_log_max ||
+                (e_.ms_n_past(d->slot) < be_.opt_.ctx && e_.ms_append_pages(d->slot, 1) > free)) {
+                make_live(*d);
+                return;
+            }
+        }
+    }
     // ---- admission: the shortest remaining prompt first (SRPT), by its longest prefix match against the sessions' histories (an estimate of what routing reuses) ----
-    if (!pf && !queued.empty()) {
+    // A session must have only one writer. Wait for its current turn before
+    // routing a continuation, including an implicit match on the last anchor.
+    if (!pf) std::erase_if(queued, [&](const Job* q) {
+        for (const Job* d : dec) {
+            if (!q->opt.session.empty()) {
+                if (q->opt.session == d->session) return true;
+                continue;
+            }
+            auto it = be_.sessions_.find(d->session);
+            const int anchor = it == be_.sessions_.end() ? 0 : it->second.anchor;
+            const int match = lcp_of(*q->prompt, d->hist);
+            if (match >= d->n_prompt || (anchor > 0 && match >= anchor)) return true;
+        }
+        return false;
+    });
+    if (!pf && !queued.empty() && static_cast<int>(dec.size()) < opt_.max_active) {
         auto remaining = [&](const Job* j) {
             int best = 0;
             for (const auto& [id, s] : be_.sessions_) {
@@ -337,8 +361,8 @@ void ConcurrentBackend::step() {
         if (shared_pass(shared) > 0) return;
         // no row could run (pages): a decoder in a secondary slot becomes the live sequence when it is free (its pages go back to the pool)
         if (!live_job_)
-            for (Job* j : shared)
-                if (!j->finished && j->phase == Job::Phase::Decode && j->slot > 0) { make_live(*j); return; }
+            for (Job* j : jobs_)
+                if (j->phase == Job::Phase::Decode && j->slot > 0) { make_live(*j); return; }
     }
     // queued work that cannot start yet (no secondary slot or pages for the decoding primary): move a finished session out of its slot if the live sequence allows it
     if (!residents_.empty() && !live_job_) { materialize_resident(0); return; }
@@ -358,7 +382,6 @@ void ConcurrentBackend::make_live(Job& j) {
     j.catchup_rows += static_cast<long>(j.hlog.size());
     j.hlog.clear();
     j.hlog_pos0 = -1;
-    j.hlog_full = false;
     j.slot = 0;
     live_job_ = &j;
     j.materialize_ms += now_ms() - t0;
@@ -513,22 +536,9 @@ bool ConcurrentBackend::emit(Job& j, std::int32_t x) {
 
 void ConcurrentBackend::solo_decode(Job& j, bool one_round, double deadline_ms) {
     // the live sequence decodes alone: engine::decode with the backend's speculation (EngineBackend::generate's decode), until it ends or another request arrives
-    if (track_mtp() && e_.mtp_past() < e_.n_past()) {   // it decoded in shared passes before: catch the MTP cache up from the logged hidden states
-        const int p0 = e_.mtp_past(), n = e_.n_past() - p0;
-        if (j.hlog_pos0 < 0 || j.hlog.empty() || p0 < j.hlog_pos0) throw std::runtime_error("concurrent scheduler: MTP catch-up without logged hidden states");
-        std::vector<const float*> rows(static_cast<std::size_t>(n));
-        for (int i = 0; i < n; ++i) {
-            const int k = p0 + i - j.hlog_pos0;
-            rows[static_cast<std::size_t>(i)] = j.hlog[static_cast<std::size_t>(std::clamp(k, 0, static_cast<int>(j.hlog.size()) - 1))].data();
-        }
-        e_.mtp_catchup(rows.data(), n);
-        j.catchup_rows += n;
-        std::lock_guard<std::mutex> lk(cmu_);
-        cnt_.catchup_rows += n;
-    }
+    j.catchup_rows += catch_up(j.hlog, j.hlog_pos0);
     j.hlog.clear();
     j.hlog_pos0 = -1;
-    j.hlog_full = false;
     const EngineBackendOptions& bo = be_.opt_;
     engine::GenParams gp;
     gp.max_new = j.opt.max_tokens;
@@ -581,13 +591,19 @@ void ConcurrentBackend::solo_decode(Job& j, bool one_round, double deadline_ms) 
     }
 }
 
+long ConcurrentBackend::catch_up(const std::vector<std::vector<float>>& log, int start) {
+    if (!track_mtp() || e_.mtp_past() >= e_.n_past()) return 0;
+    auto rows = scheduler_detail::catchup_rows(log, start, e_.mtp_past(), e_.n_past());
+    const int n = static_cast<int>(rows.size());
+    if (fail_catchup_.exchange(false)) throw std::runtime_error("injected MTP catch-up failure");
+    e_.mtp_catchup(rows.data(), n);
+    std::lock_guard<std::mutex> lk(cmu_);
+    cnt_.catchup_rows += n;
+    return n;
+}
+
 void ConcurrentBackend::log_hidden(Job& j, int row) {
     if (!track_mtp()) return;
-    if (j.hlog.size() >= opt_.hidden_log_max) {
-        if (!j.hlog_full) { j.hlog_full = true; std::lock_guard<std::mutex> lk(cmu_); ++cnt_.hidden_log_overflow; }
-        e_.window_hidden_to_host(row, j.hlog.back().data());   // the last row stays the newest state (the kept hidden state after a catch-up is exact)
-        return;
-    }
     j.hlog.emplace_back(static_cast<std::size_t>(e_.hidden_size()));
     e_.window_hidden_to_host(row, j.hlog.back().data());
 }
@@ -595,8 +611,8 @@ void ConcurrentBackend::log_hidden(Job& j, int row) {
 int ConcurrentBackend::shared_pass(std::vector<Job*>& ds) {
     // first tokens from the prefill not delivered yet, cancellations, the context limit
     std::vector<Job*> part;
+    int available = e_.ms_info().pages_free;
     for (Job* j : ds) {
-        if (j->finished) continue;
         if (!j->pending_emitted) {
             j->pending_emitted = true;
             if (emit(*j, j->pending)) continue;
@@ -604,7 +620,19 @@ int ConcurrentBackend::shared_pass(std::vector<Job*>& ds) {
         if (*j->cancel && (*j->cancel)()) { j->client_cancel = true; finish(*j, StopReason::Cancelled); continue; }
         const int np = j->slot > 0 ? e_.ms_n_past(j->slot) : e_.n_past();
         if (np >= be_.opt_.ctx) { j->context_limited = true; finish(*j, StopReason::MaxTokens); continue; }
-        if (!pages_ok(*j)) { ++j->stalls; std::lock_guard<std::mutex> lk(cmu_); ++cnt_.stalls; continue; }
+        // Only the live sequence can catch up. A full secondary waits for
+        // promotion just like a decoder that cannot grow its KV allocation.
+        if (j->hlog.size() >= opt_.hidden_log_max && !j->slot) {
+            j->catchup_rows += catch_up(j->hlog, j->hlog_pos0);
+            j->hlog.clear();
+            j->hlog_pos0 = -1;
+        }
+        if (j->hlog.size() >= opt_.hidden_log_max || !scheduler_detail::reserve_pages(available, e_.ms_append_pages(j->slot, 1))) {
+            ++j->stalls;
+            std::lock_guard<std::mutex> lk(cmu_);
+            ++cnt_.stalls;
+            continue;
+        }
         part.push_back(j);
         if (part.size() == 4) break;
     }
@@ -682,8 +710,6 @@ void ConcurrentBackend::note_pages() {
 }
 
 void ConcurrentBackend::finish(Job& j, StopReason why) {
-    if (j.finished) return;
-    j.finished = true;
     GenResult& r = j.r;
     auto T = [&r](const char* k, double v) { add_t(r, k, v); };
     r.stop = why;
@@ -696,15 +722,7 @@ void ConcurrentBackend::finish(Job& j, StopReason why) {
         // the live sequence: what EngineBackend::generate does after its decode (MTP in step first: the end-of-turn checkpoint needs it)
         live_job_ = nullptr;
         if (j.phase == Job::Phase::Decode) {
-            if (track_mtp() && e_.mtp_past() < e_.n_past() && j.hlog_pos0 >= 0 && !j.hlog.empty()) {
-                const int p0 = e_.mtp_past(), n = e_.n_past() - p0;
-                std::vector<const float*> rows(static_cast<std::size_t>(n));
-                for (int i = 0; i < n; ++i) rows[static_cast<std::size_t>(i)] = j.hlog[static_cast<std::size_t>(std::clamp(p0 + i - j.hlog_pos0, 0, static_cast<int>(j.hlog.size()) - 1))].data();
-                e_.mtp_catchup(rows.data(), n);
-                j.catchup_rows += n;
-                std::lock_guard<std::mutex> lk(cmu_);
-                cnt_.catchup_rows += n;
-            }
+            j.catchup_rows += catch_up(j.hlog, j.hlog_pos0);
             const double t2 = now_ms();
             const bool took = e_.prefix_checkpoint();
             T("end_ckpt", took ? 1 : 0);
@@ -743,14 +761,23 @@ void ConcurrentBackend::finish(Job& j, StopReason why) {
     T("dec_verify_ms", j.ss.verify_ms);
     if (j.t_first > 0) T("conc_ttft_ms", j.t_first - j.t_arrive);
     r.tags.emplace_back("conc", j.passes > 0 ? (j.solo_calls > 0 ? "mixed" : "shared") : "solo");
+    retire(j);
+}
+
+void ConcurrentBackend::retire(Job& j) {
     jobs_.erase(std::remove(jobs_.begin(), jobs_.end(), &j), jobs_.end());
     n_jobs_ = static_cast<int>(jobs_.size());
     {
         std::lock_guard<std::mutex> lk(cmu_);
         ++cnt_.finished;
     }
+    completed_.retire(j);
+}
+
+void ConcurrentBackend::publish() {
+    if (completed_.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
-    j.done = true;
+    completed_.publish();
     cv_.notify_all();
 }
 
@@ -758,7 +785,7 @@ void ConcurrentBackend::finish(Job& j, StopReason why) {
 
 bool ConcurrentBackend::vacate_primary(const char* why) {
     Job* j = live_job_;
-    if (!j || j->phase != Job::Phase::Decode) return false;
+    if (!j || j->phase != Job::Phase::Decode || j->hlog.size() >= opt_.hidden_log_max) return false;
     const int s = free_slot();
     if (s == 0) return false;
     const int np = e_.n_past();
@@ -838,15 +865,7 @@ bool ConcurrentBackend::materialize(const std::string& session, int slot, std::v
     }
     e_.ms_drop(slot);
     slot_used_[static_cast<std::size_t>(slot)] = false;
-    if (track_mtp() && e_.mtp_past() < e_.n_past()) {
-        const int p0 = e_.mtp_past(), n = e_.n_past() - p0;
-        if (hlog_pos0 < 0 || hlog.empty() || p0 < hlog_pos0) throw std::runtime_error("concurrent scheduler: MTP catch-up of " + session + " without logged hidden states");
-        std::vector<const float*> rows(static_cast<std::size_t>(n));
-        for (int i = 0; i < n; ++i) rows[static_cast<std::size_t>(i)] = hlog[static_cast<std::size_t>(std::clamp(p0 + i - hlog_pos0, 0, static_cast<int>(hlog.size()) - 1))].data();
-        e_.mtp_catchup(rows.data(), n);
-        std::lock_guard<std::mutex> lk(cmu_);
-        cnt_.catchup_rows += n;
-    }
+    catch_up(hlog, hlog_pos0);
     std::lock_guard<std::mutex> lk(cmu_);
     ++cnt_.materializations;
     cnt_.materialize_ms += now_ms() - t0;

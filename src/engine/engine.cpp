@@ -464,6 +464,7 @@ struct Engine::Impl {
     float* ms_gdn_S(int sid, int g, int slot) const;     // g: index among the GDN blocks
     float* ms_gdn_conv(int sid, int g, int slot) const;
     float* ms_hist(int sid, int slot) const;
+    int ms_append_pages(int sid, int n) const;
     void ms_pages_ensure(int sid, int qi, int npos);
     void ms_pt_upload(int sid);
     void ms_copy_kv(int sid, int qi, int rows, bool to_sess);
@@ -4620,6 +4621,24 @@ void Engine::Impl::ms_desc_upload() {
     }
     MAAVO_HIP(hipMemcpy(ms.desc.data(), blob.data(), blob.size(), hipMemcpyHostToDevice));
 }
+int Engine::ms_append_pages(int sid, int n) const {
+    return impl_->ms_append_pages(sid, n);
+}
+
+int Engine::Impl::ms_append_pages(int sid, int n) const {
+    if (!ms.on || sid < 0 || sid > ms.S || (sid && !ms.sess[sid].used))
+        throw std::runtime_error("eval_ms: invalid session");
+    const int start = sid ? ms.sess[sid].n_past : n_past;
+    if (n < 1 || n > opt.max_ctx - start) throw std::runtime_error("eval_ms: run exceeds max_ctx " + std::to_string(opt.max_ctx));
+    if (!sid) return 0;
+    const int want = (start + n + maavo_pk::kMsPage - 1) / maavo_pk::kMsPage;
+    int pages = 0;
+    for (int qi = 0; qi < ms.nq; ++qi)
+        if (kv_layer[qi] != static_cast<int>(cfg.n_layer))
+            pages += std::max(0, want - static_cast<int>(ms.sess[sid].pages[qi].size()));
+    return pages;
+}
+
 // pages of KV layer qi of session sid for positions [0, npos): taken from the free list and zeroed (the attention pads a tile with a written cell, but nothing reads stale bytes this way)
 void Engine::Impl::ms_pages_ensure(int sid, int qi, int npos) {
     std::vector<int>& pg = ms.sess[sid].pages[qi];
@@ -4629,15 +4648,15 @@ void Engine::Impl::ms_pages_ensure(int sid, int qi, int npos) {
         if (ms.free_pages.empty())
             throw std::runtime_error("unavailable: the multi-session page pool is full (" + std::to_string(ms.npages) + " pages of " + std::to_string(ms.page_bytes) + " bytes)");
         const int p = ms.free_pages.back();
-        ms.free_pages.pop_back();
         dev_zero(ms.pool.as<std::uint8_t>() + std::size_t(p) * ms.page_bytes, ms.page_bytes);
         if (ms.scales.data()) {
             const std::size_t mK = ms.page_bytes / ms.rowb;
             MAAVO_HIP(hipMemsetAsync(ms.scales.as<std::uint16_t>() + std::size_t(p) * mK * 2, 0, mK * 4, stream));
             MAAVO_HIP(hipMemsetAsync(ms.scales.as<std::uint16_t>() + (std::size_t(ms.npages) + std::size_t(p)) * mK * 2, 0, mK * 4, stream));
         }
-        ms.pt_host[(std::size_t(sid) * ms.nq + qi) * ms.maxpg + pg.size()] = p;
         pg.push_back(p);
+        ms.free_pages.pop_back();
+        ms.pt_host[(std::size_t(sid) * ms.nq + qi) * ms.maxpg + pg.size() - 1] = p;
         ms.sess[sid].pt_dirty = true;
     }
 }
@@ -4739,6 +4758,7 @@ Engine::MsInfo Engine::ms_info() const {
 
 bool Engine::ms_store(int sid, std::string& error) {
     Impl& I = *impl_;
+    bool replacing = false;
     try {
         if (!I.ms.on) throw std::runtime_error("ms_store: ms_configure first");
         if (sid < 1 || sid > I.ms.S) throw std::runtime_error("ms_store: session " + std::to_string(sid) + " outside 1.." + std::to_string(I.ms.S));
@@ -4747,9 +4767,16 @@ bool Engine::ms_store(int sid, std::string& error) {
         const auto t0 = std::chrono::steady_clock::now();
         I.prestage_take(-1, -1, -1, -1);
         Impl::MsSess& m = I.ms.sess[sid];
+        const int mtp_n = I.mtp.on ? I.mtp.n : 0;
+        int available = static_cast<int>(I.ms.free_pages.size());
+        for (int qi = 0; qi < I.ms.nq; ++qi) {
+            const int rows = I.kv_layer[qi] == static_cast<int>(I.cfg.n_layer) ? mtp_n : np;
+            available += static_cast<int>(m.pages[qi].size()) - (rows + maavo_pk::kMsPage - 1) / maavo_pk::kMsPage;
+        }
+        if (available < 0) throw std::runtime_error("unavailable: ms_store: insufficient multi-session pages");
+        replacing = true;
         I.ms_free_pages(sid);
         m.used = false;
-        const int mtp_n = I.mtp.on ? I.mtp.n : 0;
         for (int qi = 0; qi < I.ms.nq; ++qi) {
             const int rows = I.kv_layer[qi] == static_cast<int>(I.cfg.n_layer) ? mtp_n : np;
             if (rows > 0) I.ms_pages_ensure(sid, qi, rows);
@@ -4775,6 +4802,10 @@ bool Engine::ms_store(int sid, std::string& error) {
         I.ms.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return true;
     } catch (const std::exception& e) {
+        if (replacing) {
+            I.ms_free_pages(sid);
+            I.ms.sess[sid].used = false;
+        }
         error = e.what();
         return false;
     }
@@ -4872,6 +4903,7 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
     if (!ms.on) throw std::runtime_error("eval_ms: ms_configure first");
     if (nruns < 1 || nruns > kWMax) throw std::runtime_error("eval_ms: 1.." + std::to_string(kWMax) + " runs");
     int N = 0;
+    int needed = 0;
     bool seen[kMsSlots] = {};
     for (int r = 0; r < nruns; ++r) {
         const MsRun& x = runs[r];
@@ -4880,34 +4912,60 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
         seen[x.sid] = true;
         if (x.sid > 0 && !ms.sess[x.sid].used) throw std::runtime_error("eval_ms: session " + std::to_string(x.sid) + " holds no sequence");
         if (x.n < 1 || !x.tokens) throw std::runtime_error("eval_ms: empty run");
+        needed += ms_append_pages(x.sid, x.n);
         if (x.sid > 0 && x.n > ms.R - 1) throw std::runtime_error("eval_ms: a secondary run takes at most ring - 1 = " + std::to_string(ms.R - 1) + " tokens");
         for (int i = 0; i < x.n; ++i)
             if (x.tokens[i] < 0 || static_cast<std::uint32_t>(x.tokens[i]) >= cfg.n_vocab) throw std::runtime_error("eval_ms: token id outside the vocabulary");
         N += x.n;
     }
     if (N > kWMax) throw std::runtime_error("eval_ms: " + std::to_string(N) + " tokens (at most " + std::to_string(kWMax) + " per pass)");
+    if (needed > static_cast<int>(ms.free_pages.size()))
+        throw std::runtime_error("unavailable: eval_ms: insufficient multi-session pages");
+    // Reserve the entire pass before uploading any new page table. A failed
+    // zero or upload returns every new page and forces a refresh on retry.
+    struct Growth { int sid, qi; std::size_t old; };
+    std::vector<Growth> growth;
+    growth.reserve(static_cast<std::size_t>(needed));
     const auto t0 = std::chrono::steady_clock::now();
     // capacity: the live sequence through kv_ensure / kv_check, the secondaries through their pages (every trunk QSA layer; the MTP block's pages grow with its own positions)
     PTokMs tm{};
     int maxp1 = 0;
-    for (int r = 0, i = 0; r < nruns; ++r) {
-        const MsRun& x = runs[r];
-        const int start = x.sid == 0 ? n_past : ms.sess[x.sid].n_past;
-        if (x.sid == 0) {
-            try { kv_ensure(start + x.n); } catch (const std::runtime_error& e) { throw std::runtime_error("eval_ms: " + std::string(e.what())); }
-            kv_check(start, x.n, "eval_ms");
-        } else {
-            for (int qi = 0; qi < ms.nq; ++qi)
-                if (kv_layer[qi] != static_cast<int>(cfg.n_layer)) ms_pages_ensure(x.sid, qi, start + x.n);
-            if (ms.sess[x.sid].pt_dirty) ms_pt_upload(x.sid);
+    try {
+        for (int r = 0, i = 0; r < nruns; ++r) {
+            const MsRun& x = runs[r];
+            const int start = x.sid == 0 ? n_past : ms.sess[x.sid].n_past;
+            if (x.sid == 0) {
+                try { kv_ensure(start + x.n); } catch (const std::runtime_error& e) { throw std::runtime_error("eval_ms: " + std::string(e.what())); }
+                kv_check(start, x.n, "eval_ms");
+            } else {
+                for (int qi = 0; qi < ms.nq; ++qi) {
+                    if (kv_layer[qi] == static_cast<int>(cfg.n_layer)) continue;
+                    const auto old = ms.sess[x.sid].pages[qi].size();
+                    if (start + x.n <= static_cast<int>(old) * kMsPage) continue;
+                    growth.push_back({x.sid, qi, old});
+                    ms_pages_ensure(x.sid, qi, start + x.n);
+                }
+                if (ms.sess[x.sid].pt_dirty) ms_pt_upload(x.sid);
+            }
+            tm.run_b[r] = i;
+            tm.run_w[r] = x.n;
+            for (int j = 0; j < x.n; ++j, ++i) {
+                tm.pos[i] = start + j;
+                tm.sid[i] = x.sid;
+            }
+            maxp1 = std::max(maxp1, start + x.n);
         }
-        tm.run_b[r] = i;
-        tm.run_w[r] = x.n;
-        for (int j = 0; j < x.n; ++j, ++i) {
-            tm.pos[i] = start + j;
-            tm.sid[i] = x.sid;
+    } catch (...) {
+        for (const auto& g : growth) {
+            auto& pg = ms.sess[g.sid].pages[g.qi];
+            while (pg.size() > g.old) {
+                ms.free_pages.push_back(pg.back());
+                pg.pop_back();
+                ms.pt_host[(std::size_t(g.sid) * ms.nq + g.qi) * ms.maxpg + pg.size()] = 0;
+            }
+            ms.sess[g.sid].pt_dirty = true;
         }
-        maxp1 = std::max(maxp1, start + x.n);
+        throw;
     }
     tm.nrun = nruns;
     tm.sess = ms.desc_dev();

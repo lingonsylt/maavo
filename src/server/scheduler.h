@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "server/backend.h"
+#include "server/scheduler_detail.h"
 #include "server/engine_backend.h"
 
 namespace maavo::server {
@@ -42,7 +43,7 @@ struct ConcurrencyOptions {
     double prefill_wait_ms = 1000;  // bounded wait W_max (design 3.3): a new prompt waits up to this long while sessions decode (a lone decoder keeps its speculative solo decode); 0: at once
     double srpt_aging = 3.0;        // SRPT key = remaining prompt tokens - srpt_aging x wait ms (wait-time credit against starvation)
     bool batched_sampler = true;    // sampled rows of a shared pass: one sampler launch for all rows (false: one launch per row)
-    std::size_t hidden_log_max = 16384;   // hidden-state rows logged per session for the MTP catch-up (32 KiB each); beyond it the MTP cache is caught up with the last row (logged)
+    std::size_t hidden_log_max = 16384;   // hidden-state rows logged per session for the MTP catch-up (32 KiB each); full logs require catch-up before another shared row
 };
 
 class ConcurrentBackend final : public GenerateBackend {
@@ -71,6 +72,8 @@ public:
         double pass_ms = 0, piece_ms = 0, materialize_ms = 0;
     };
     Counters counters() const;
+    std::size_t debug_arrivals() const { std::lock_guard<std::mutex> lk(mu_); return arrivals_.size(); }
+    void debug_fail_catchup() { fail_catchup_ = true; }
 
 private:
     struct Job;
@@ -95,7 +98,11 @@ private:
     bool materialize_resident(std::size_t i);
     int free_slot() const;
     void log_hidden(Job& j, int row);
-    bool pages_ok(const Job& j) const;
+    long catch_up(const std::vector<std::vector<float>>& log, int start);
+    void retire(Job& j);
+    void publish();
+    scheduler_detail::Completions<Job> completed_;
+    engine::Engine::MsInfo capacity_;
     void note_pages();
     // the MTP cache is kept in step as a solo turn keeps it: only with speculation (plain decode does not advance it, and its end-of-turn checkpoint is then declined)
     bool track_mtp() const { return be_.opt_.speculative && e_.mtp_enabled(); }
@@ -118,6 +125,7 @@ private:
     Job* live_job_ = nullptr;                     // the job that owns the live sequence (prefilling, or decoding as the primary); null: free
     double decode_credit_ms_ = 0;
     bool bound_turn_ = true;                      // alternation of a bound primary's rounds with the shared passes                 // time share: decode time owed to the decoders after the last prefill piece
+    std::atomic<bool> fail_catchup_{false};
     std::atomic<bool> arrival_flag_{false};
 
     mutable std::mutex cmu_;

@@ -15,6 +15,7 @@
 #include "server/http.h"
 #include "server/output_parser.h"
 #include "server/prefix_plan.h"
+#include "server/scheduler_detail.h"
 #include "test_framework.h"
 
 using namespace maavo;
@@ -941,4 +942,35 @@ MAAVO_TEST(srv_m93_platform_faults_and_mapping) {
     maavo::platform::unmap_file(mr.file);
     std::string derr;
     maavo::platform::delete_file(path, derr);
+}
+
+MAAVO_TEST(srv_scheduler_completion_and_catchup_failure) {
+    struct Job { Job* next_done = nullptr; bool done = false; };
+    scheduler_detail::Completions<Job> pending;
+    Job first, second;
+    pending.retire(first);
+    const std::vector<std::vector<float>> log{{1}, {2}};
+    const auto rows = scheduler_detail::catchup_rows(log, 5, 6, 7);
+    CHECK(rows.size() == 1 && rows[0] == log[1].data());
+    bool failed = false;
+    try {
+        (void)scheduler_detail::catchup_rows(log, 5, 5, 8);
+    } catch (const std::runtime_error&) {
+        failed = true;
+        pending.retire(second);
+    }
+    CHECK(failed && !first.done && !second.done);
+    pending.publish();
+    CHECK(first.done && second.done);
+    pending.publish();
+}
+
+MAAVO_TEST(srv_scheduler_shared_page_budget) {
+    int available = 11;
+    CHECK(scheduler_detail::reserve_pages(available, 10));
+    CHECK(!scheduler_detail::reserve_pages(available, 10));
+    CHECK(available == 1);
+    CHECK(scheduler_detail::reserve_pages(available, 0));
+    CHECK(scheduler_detail::reserve_pages(available, 1));
+    CHECK(available == 0);
 }
