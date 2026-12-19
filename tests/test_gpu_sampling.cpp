@@ -162,6 +162,23 @@ MAAVO_TEST(smpgpu_sample_rows_batched) {
                 cases, mism_row, mism_cpu, t_batch, t_rows);
     CHECK(mism_row == 0);
     CHECK(mism_cpu == 0);
+
+    // Empty rows in the middle must not shift the final row's penalty list.
+    Params penalized, plain;
+    penalized.presence_penalty = 5.f;
+    const std::int32_t history[] = {0, 0, 1};
+    std::vector<float> logits(std::size_t(4) * kNV);
+    engine::GpuSampler::Row batch[4];
+    const int lengths[] = {1, 3, 0, 3};
+    for (int i = 0; i < 4; ++i) {
+        const auto offset = std::size_t(i) * kNV;
+        for (int j = 0; j < 3; ++j) logits[offset + j] = 9.f - j;
+        batch[i] = {d.z.as<float>() + offset, i == 1 ? &plain : &penalized, history, lengths[i]};
+    }
+    d.z.upload(logits.data(), logits.size() * sizeof(float));
+    std::int32_t result[4];
+    smp.sample_rows(batch, 4, result);
+    CHECK(result[0] == 1 && result[1] == 0 && result[2] == 0 && result[3] == 2);
 }
 
 MAAVO_TEST(smpgpu_verify_matches_cpu_reference) {

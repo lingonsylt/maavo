@@ -72,11 +72,11 @@ struct GpuSampler::Impl {
         return q;
     }
 
-    // Builds the penalty entries of one row into slot `slot` of the pinned staging area; draft rows map tokens to head rows. Returns the entry count.
-    int build(int slot, const std::int32_t* hist, int end, const sampling::Params& p, bool draft_row, int n_row) {
+    // Pack synchronous rows consecutively. Asynchronous drafts keep a private range per step.
+    int build(std::size_t offset, const std::int32_t* hist, int end, const sampling::Params& p, bool draft_row, int n_row) {
         if (!p.has_penalties()) return 0;
         sampling::build_entries(hist, end, p.penalty_last_n, c.n_vocab, tmp);
-        Ent* dst = ent_h + std::size_t(slot) * ent_cap;
+        Ent* dst = ent_h + offset;
         int n = 0;
         for (const sampling::Entry& e : tmp) {
             int idx = e.idx;
@@ -87,10 +87,9 @@ struct GpuSampler::Impl {
         }
         return n;
     }
-    void upload_entries(const int* counts, int nslots) {
-        for (int s = 0; s < nslots; ++s)
-            if (counts[s] > 0)
-                MAAVO_HIP(hipMemcpyAsync(ent_d.as<Ent>() + std::size_t(s) * ent_cap, ent_h + std::size_t(s) * ent_cap, std::size_t(counts[s]) * sizeof(Ent), hipMemcpyHostToDevice, c.stream));
+    void upload_entries(std::size_t offset, std::size_t count) {
+        if (count)
+            MAAVO_HIP(hipMemcpyAsync(ent_d.as<Ent>() + offset, ent_h + offset, count * sizeof(Ent), hipMemcpyHostToDevice, c.stream));
     }
     void launch(SmpArgs& a) {
         void* argv[1] = {&a};
@@ -117,14 +116,13 @@ std::int32_t GpuSampler::sample_row(float* z, const sampling::Params& p, const s
     a.mode = 0;
     a.nrows = 1;
     a.prm = Impl::make_prm(p);
-    int cnt[1];
-    cnt[0] = I.build(0, hist, n_hist, p, false, I.c.n_vocab);
-    I.upload_entries(cnt, 1);
+    const int count = I.build(0, hist, n_hist, p, false, I.c.n_vocab);
+    I.upload_entries(0, count);
     RowDesc& r = a.rows[0];
     r.z = z;
     r.zcopy = nullptr;
     r.n = I.c.n_vocab;
-    r.n_ent = cnt[0];
+    r.n_ent = count;
     r.ent = I.ent_d.as<Ent>();
     r.st = nullptr;
     r.sample = 1;
@@ -148,16 +146,15 @@ void GpuSampler::sample_rows(const Row* rows, int n, std::int32_t* out) {
     a.nrows = n;
     a.per_row = 1;
     a.prm = Impl::make_prm(*rows[0].p);   // unused with per_row
-    int cnt[kMaxRows] = {};
-    for (int i = 0; i < n; ++i) cnt[i] = I.build(i, rows[i].hist, rows[i].n_hist, *rows[i].p, false, I.c.n_vocab);
-    I.upload_entries(cnt, n);
+    std::size_t total = 0;
     for (int i = 0; i < n; ++i) {
         RowDesc& r = a.rows[i];
         r.z = rows[i].z;
         r.zcopy = nullptr;
         r.n = I.c.n_vocab;
-        r.n_ent = cnt[i];
-        r.ent = I.ent_d.as<Ent>() + std::size_t(i) * I.ent_cap;
+        r.ent = I.ent_d.as<Ent>() + total;
+        r.n_ent = I.build(total, rows[i].hist, rows[i].n_hist, *rows[i].p, false, I.c.n_vocab);
+        total += r.n_ent;
         r.st = nullptr;
         r.sample = 1;
         r.rng_index = rows[i].index;
@@ -168,6 +165,7 @@ void GpuSampler::sample_rows(const Row* rows, int n, std::int32_t* out) {
         r.prm = Impl::make_prm(*rows[i].p);
         r.seed = rows[i].seed;
     }
+    I.upload_entries(0, total);
     a.seed = rows[0].seed;
     a.scr = reinterpret_cast<Scr*>(I.scr.data());
     I.launch(a);
@@ -183,15 +181,15 @@ void GpuSampler::draft_step(int di, float* z, const sampling::Params& p, const s
     a.mode = 0;
     a.nrows = 1;
     a.prm = Impl::make_prm(p);
-    int cnt[kMaxRows] = {};
-    cnt[di] = I.build(di, hist, n_hist, p, true, I.c.draft_rows);
-    I.upload_entries(cnt, di + 1);
+    const auto offset = std::size_t(di) * I.ent_cap;
+    const int count = I.build(offset, hist, n_hist, p, true, I.c.draft_rows);
+    I.upload_entries(offset, count);
     RowDesc& r = a.rows[0];
     r.z = z;
     r.zcopy = I.qbuf.as<float>() + std::size_t(di) * I.c.draft_rows;
     r.n = I.c.draft_rows;
-    r.n_ent = cnt[di];
-    r.ent = I.ent_d.as<Ent>() + std::size_t(di) * I.ent_cap;
+    r.n_ent = count;
+    r.ent = I.ent_d.as<Ent>() + offset;
     r.st = I.qst.as<State>() + di;
     r.sample = 1;
     r.rng_index = index;
@@ -211,22 +209,23 @@ GpuSampler::Verify GpuSampler::verify(int k, float* z, const sampling::Params& p
     a.mode = 1;
     a.nrows = k + 1;
     a.prm = Impl::make_prm(p);
-    int cnt[kMaxRows] = {};
     if (p.has_penalties()) {
+        std::size_t total = 0;
         prepare_penalty_history(I.hist_ext, p, hist, n_hist, k);
         for (int j = 0; j <= k; ++j) {
             if (j) I.hist_ext.push_back(drafts[j - 1]);
-            cnt[j] = I.build(j, I.hist_ext.data(), static_cast<int>(I.hist_ext.size()), p, false, I.c.n_vocab);
+            RowDesc& r = a.rows[j];
+            r.ent = I.ent_d.as<Ent>() + total;
+            r.n_ent = I.build(total, I.hist_ext.data(), static_cast<int>(I.hist_ext.size()), p, false, I.c.n_vocab);
+            total += r.n_ent;
         }
-        I.upload_entries(cnt, k + 1);
+        I.upload_entries(0, total);
     }
     for (int j = 0; j <= k; ++j) {
         RowDesc& r = a.rows[j];
         r.z = z + std::size_t(j) * I.c.n_vocab;
         r.zcopy = nullptr;
         r.n = I.c.n_vocab;
-        r.n_ent = cnt[j];
-        r.ent = I.ent_d.as<Ent>() + std::size_t(j) * I.ent_cap;
         r.st = nullptr;
         r.sample = 0;
     }
