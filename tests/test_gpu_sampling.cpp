@@ -251,6 +251,8 @@ MAAVO_TEST(smpgpu_verify_matches_cpu_reference) {
         ++rounds;
         accepted_total += v.accepted;
         kk_total += k;
+        CHECK(v.residual_empty == ref.residual_empty);
+        CHECK(v.accepted >= 0 && v.accepted <= k);
         ++hist_m[v.accepted];
         if (!ok || v.accepted != ref.accepted || v.token != ref.token) {
             ++bad;

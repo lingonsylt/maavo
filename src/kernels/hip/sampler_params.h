@@ -45,10 +45,16 @@ struct RowDesc {
     unsigned long long seed;      // M10.4, mode 0 with SmpArgs::per_row: this row's RNG seed
 };
 
+// Single pinned readback for all synchronous draws, including the barrier status.
+struct Reply {
+    unsigned abort;
+    int values[kMaxRows];
+};
+
 struct Scr {                      // global scratch of the sampler; zero at allocation, the kernel resets its barrier counters itself
     unsigned bar_cnt; unsigned _p0[63];
     unsigned bar_exit; unsigned _p1[63];
-    unsigned abort; unsigned _p2[63];
+    Reply reply; unsigned _p2[63 - kMaxRows];
     float pmax[kMaxRows][kMaxWg];
     int pidx[kMaxRows][kMaxWg];
     unsigned long long psum[kMaxRows][kMaxWg];

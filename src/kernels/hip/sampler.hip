@@ -62,8 +62,8 @@ __device__ __forceinline__ bool gbar(Bar& b) {
         const u64 t0 = wall_clock64();
         while (__hip_atomic_load(&b.s->bar_cnt, __ATOMIC_RELAXED, SMP_AGENT) < b.target) {
             if (((++spins) & 255u) == 0) {
-                if (__hip_atomic_load(&b.s->abort, __ATOMIC_RELAXED, SMP_AGENT) || wall_clock64() - t0 > 3000000000ull) {   // 30 s at 100 MHz (see M37_BAR_TIMEOUT)
-                    __hip_atomic_store(&b.s->abort, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                if (__hip_atomic_load(&b.s->reply.abort, __ATOMIC_RELAXED, SMP_AGENT) || wall_clock64() - t0 > 3000000000ull) {   // 30 s at 100 MHz (see M37_BAR_TIMEOUT)
+                    __hip_atomic_store(&b.s->reply.abort, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                     ok = 0;
                     break;
                 }

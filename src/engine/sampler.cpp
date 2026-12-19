@@ -17,9 +17,9 @@ struct GpuSampler::Impl {
     Config c;
     gpu::Module mod{"sampler"};
     hipFunction_t fn = nullptr;
-    gpu::DeviceBuffer scr, qst, qbuf, ent_d, inv_d, out_d;
+    gpu::DeviceBuffer scr, qst, qbuf, ent_d, inv_d;
     Ent* ent_h = nullptr;            // pinned [kMaxRows][ent_cap]
-    int* out_h = nullptr;            // pinned [8]: out[0..2], [3] abort flag
+    Reply* reply_h = nullptr;       // pinned
     int ent_cap = 0;
     std::vector<std::int32_t> inv;   // token -> draft row or -1
     std::vector<std::int32_t> hist_ext;
@@ -50,13 +50,11 @@ struct GpuSampler::Impl {
         ent_cap = c.max_ctx + 16;
         ent_d.alloc(std::size_t(kMaxRows) * ent_cap * sizeof(Ent));
         MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&ent_h), std::size_t(kMaxRows) * ent_cap * sizeof(Ent), hipHostMallocDefault));
-        MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&out_h), 8 * sizeof(int), hipHostMallocDefault));
-        out_d.alloc(8 * sizeof(int));
-        out_d.zero();
+        MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&reply_h), sizeof(Reply), hipHostMallocDefault));
     }
     ~Impl() {
         if (ent_h) (void)hipHostFree(ent_h);
-        if (out_h) (void)hipHostFree(out_h);
+        if (reply_h) (void)hipHostFree(reply_h);
     }
 
     static Prm make_prm(const sampling::Params& p) {
@@ -99,11 +97,11 @@ struct GpuSampler::Impl {
         if (c.coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn, wgs, 1, 1, 256, 1, 1, 0, c.stream, argv));
         else MAAVO_HIP(hipModuleLaunchKernel(fn, wgs, 1, 1, 256, 1, 1, 0, c.stream, argv, nullptr));
     }
-    void check_abort() {
-        unsigned ab = 0;
-        MAAVO_HIP(hipMemcpyAsync(&ab, static_cast<char*>(scr.data()) + offsetof(Scr, abort), 4, hipMemcpyDeviceToHost, c.stream));
+    Reply* reply_d() { return &scr.as<Scr>()->reply; }
+    void read_reply() {
+        MAAVO_HIP(hipMemcpyAsync(reply_h, reply_d(), sizeof(Reply), hipMemcpyDeviceToHost, c.stream));
         MAAVO_HIP(hipStreamSynchronize(c.stream));
-        if (ab) {
+        if (reply_h->abort) {
             MAAVO_HIP(hipMemset(scr.data(), 0, sizeof(Scr)));
             throw std::runtime_error("sampler kernel: grid barrier timed out (abort flag set)");
         }
@@ -132,15 +130,14 @@ std::int32_t GpuSampler::sample_row(float* z, const sampling::Params& p, const s
     r.sample = 1;
     r.rng_index = index;
     r.rng_role = 0;
-    r.out_tok = I.out_d.as<int>();
+    r.out_tok = I.reply_d()->values;
     r.out_row = nullptr;
     r.idmap = nullptr;
     a.seed = seed;
     a.scr = reinterpret_cast<Scr*>(I.scr.data());
     I.launch(a);
-    MAAVO_HIP(hipMemcpyAsync(I.out_h, I.out_d.data(), 4, hipMemcpyDeviceToHost, I.c.stream));
-    I.check_abort();
-    return I.out_h[0];
+    I.read_reply();
+    return I.reply_h->values[0];
 }
 
 void GpuSampler::sample_rows(const Row* rows, int n, std::int32_t* out) {
@@ -165,7 +162,7 @@ void GpuSampler::sample_rows(const Row* rows, int n, std::int32_t* out) {
         r.sample = 1;
         r.rng_index = rows[i].index;
         r.rng_role = 0;
-        r.out_tok = I.out_d.as<int>() + i;
+        r.out_tok = I.reply_d()->values + i;
         r.out_row = nullptr;
         r.idmap = nullptr;
         r.prm = Impl::make_prm(*rows[i].p);
@@ -174,9 +171,8 @@ void GpuSampler::sample_rows(const Row* rows, int n, std::int32_t* out) {
     a.seed = rows[0].seed;
     a.scr = reinterpret_cast<Scr*>(I.scr.data());
     I.launch(a);
-    MAAVO_HIP(hipMemcpyAsync(I.out_h, I.out_d.data(), std::size_t(n) * 4, hipMemcpyDeviceToHost, I.c.stream));
-    I.check_abort();
-    for (int i = 0; i < n; ++i) out[i] = I.out_h[i];
+    I.read_reply();
+    for (int i = 0; i < n; ++i) out[i] = I.reply_h->values[i];
 }
 
 void GpuSampler::draft_step(int di, float* z, const sampling::Params& p, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index) {
@@ -241,15 +237,14 @@ GpuSampler::Verify GpuSampler::verify(int k, float* z, const sampling::Params& p
     a.inv_map = I.inv_d.as<int>();
     a.seed = seed;
     a.index0 = index0;
-    a.out = I.out_d.as<int>();
+    a.out = I.reply_d()->values;
     a.scr = reinterpret_cast<Scr*>(I.scr.data());
     I.launch(a);
-    MAAVO_HIP(hipMemcpyAsync(I.out_h, I.out_d.data(), 12, hipMemcpyDeviceToHost, I.c.stream));
-    I.check_abort();
+    I.read_reply();
     Verify v;
-    v.accepted = I.out_h[0];
-    v.token = I.out_h[1];
-    v.residual_empty = I.out_h[2] != 0;
+    v.accepted = I.reply_h->values[0];
+    v.token = I.reply_h->values[1];
+    v.residual_empty = I.reply_h->values[2] != 0;
     if (v.residual_empty) ++resid_empty_;
     return v;
 }
