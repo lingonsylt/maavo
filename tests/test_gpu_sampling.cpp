@@ -371,6 +371,54 @@ MAAVO_TEST(smpgpu_scan_boundaries) {
     cutoff(768);
 }
 
+MAAVO_TEST(smpgpu_slice_intervals) {
+    // Two rows get three groups each. The seventh group participates in
+    // barriers and can own a residual draw, but never a regular row.
+    constexpr int n = 256;
+    Dev d;
+    engine::GpuSampler::Config c;
+    c.n_vocab = c.draft_rows = n;
+    c.max_ctx = 16;
+    c.wgs = 7;
+    c.coop = true;
+    c.stream = d.stream;
+    c.d_tok = d.dtok.as<std::int32_t>();
+    c.d_row = d.drow.as<std::int32_t>();
+    engine::GpuSampler smp(c);
+    Params p;
+    p.temperature = 1.f;
+    std::vector<float> z(2 * n, -100.f);
+    for (int i : {0, 87, 176, 255}) z[n + i] = 0.f;   // empty middle slice
+    for (int i = 240; i < n; ++i) z[i] = 0.f;          // residual entirely in group 6
+    d.z.upload(z.data(), z.size() * sizeof(float));
+    const Dist target = process(z.data(), n, p, nullptr, 0);
+    const Dist bonus = process(z.data() + n, n, p, nullptr, 0);
+    engine::GpuSampler::Row rows[2] = {{d.z.as<float>(), &p}, {d.z.as<float>() + n, &p}};
+    bool seen[n] = {};
+    for (int seed = 0; seed < 64; ++seed) {
+        rows[0].seed = rows[1].seed = seed;
+        std::int32_t got[2];
+        smp.sample_rows(rows, 2, got);
+        CHECK(got[0] == target.sample(rng64(seed, 0, 0)));
+        CHECK(got[1] == bonus.sample(rng64(seed, 0, 0)));
+        seen[got[1]] = true;
+    }
+    for (int i : {0, 87, 176, 255}) CHECK(seen[i]);
+
+    for (bool reject : {false, true}) {
+        std::vector<float> q(z.begin(), z.begin() + n);
+        if (reject) std::reverse(q.begin(), q.end());
+        d.qz.upload(q.data(), q.size() * sizeof(float));
+        const auto draft = process(q.data(), n, p, nullptr, 0);
+        const int id = draft.sample(rng64(42, 0, 1));
+        const auto ref = verify_round({target, bonus}, {draft}, {id}, {id}, nullptr, 42, 0);
+        smp.draft_step(0, d.qz.as<float>(), p, nullptr, 0, 42, 0);
+        const auto got = smp.verify(1, d.z.as<float>(), p, nullptr, 0, &id, 42, 0);
+        CHECK(got.accepted == (reject ? 0 : 1));
+        CHECK(got.token == ref.token && !got.residual_empty);
+    }
+}
+
 // Cost of the sampler kernels (host wall time of a synchronous call, 200 repetitions, median): plain draw, draft step, verify round.
 MAAVO_TEST(smpgpu_timing) {
     Dev d;

@@ -104,7 +104,7 @@ __shared__ float s_fv[8];
 __shared__ int s_fi[8];
 __shared__ u64 s_wp[kMaxRows], s_wq[kMaxRows], s_Wq[kMaxRows];
 __shared__ int s_m, s_res, s_owner;
-__shared__ u64 s_u64[kMaxRows * kMaxWg];
+__shared__ u64 s_begin, s_end;
 __shared__ u64 s_val;
 
 // Each of the eight wave32s publishes one partial sum. Integer weights
@@ -134,6 +134,32 @@ __device__ __forceinline__ u64 block_sum_u64(u64 v) {
     block_scan<false>(v, total);
     __syncthreads();
     return total;
+}
+
+// One wave scans at most 64 workgroup masses in vocabulary order. Lane
+// floor(group/2) owns the requested slice and its half-open draw interval.
+struct SliceMass { u64 total, begin, end; };
+__device__ __forceinline__ SliceMass slice_mass(const u64* parts, int count, int group) {
+    static_assert(kMaxWg <= 64);
+    const int lane = threadIdx.x & 31, i = 2 * lane;
+    const u64 a = i < count ? parts[i] : 0;
+    const u64 b = i + 1 < count ? parts[i + 1] : 0;
+    u64 sum = a + b;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const u64 prev = __shfl_up(sum, off);
+        if (lane >= off) sum += prev;
+    }
+    const u64 end = (group & 1) ? sum : sum - b;
+    return {__shfl(sum, 31), end - ((group & 1) ? b : a), end};
+}
+
+// Each workgroup needs only its own interval. Preserve the last group's
+// argmax fallback if the row has no mass.
+__device__ __forceinline__ void choose_slice(u64 rng, u64 total, int g, int G) {
+    const u64 rr = mulhi64(rng, total);
+    s_owner = total == 0 ? G - 1 : (s_begin <= rr && rr < s_end ? g : -1);
+    s_val = rr - s_begin;
 }
 
 // Radix select over the monotone float keys of one row slice. Returns the largest key kappa with F(kappa) >= target, where F counts the elements with
@@ -359,16 +385,14 @@ extern "C" __global__ __launch_bounds__(256) void smp_run(SmpArgs A) {
             block_sum_u64(0);
         }
         if (!gbar(B)) return;
-        for (int i = t; i < nr * kMaxWg; i += 256) {
-            const int q = i / kMaxWg, c = i % kMaxWg;
-            s_u64[i] = c < G ? S->psum[q][c] : 0;
-        }
-        __syncthreads();
-        if (t < nr) {
-            u64 w = 0;
-            for (int c = 0; c < G; ++c) w += s_u64[t * kMaxWg + c];
-            s_row[t].W = w;
-            s_row[t].kappa = S->kap[t];
+        const int q = t >> 5;
+        if (q < nr) {
+            const SliceMass part = slice_mass(S->psum[q], G, g);
+            if ((t & 31) == g / 2) {
+                s_row[q].W = part.total;
+                s_row[q].kappa = S->kap[q];
+                if (q == r) { s_begin = part.begin; s_end = part.end; }
+            }
         }
         __syncthreads();
         // mode 1: the weights of the draft tokens under the target rows (each with its own cutoff) and under the draft distributions
@@ -399,19 +423,7 @@ extern "C" __global__ __launch_bounds__(256) void smp_run(SmpArgs A) {
                     }
                 } else {
                     // owner of the draw
-                    if (t == 0) {
-                        const u64 rr = mulhi64(rng64(per_row ? R.seed : A.seed, R.rng_index, R.rng_role), s_row[q].W);
-                        u64 cum = 0;
-                        int own = G - 1;
-                        u64 rem = rr;
-                        for (int c = 0; c < G; ++c) {
-                            const u64 sv = s_u64[q * kMaxWg + c];
-                            if (cum + sv > rr) { own = c; rem = rr - cum; break; }
-                            cum += sv;
-                        }
-                        s_owner = own;
-                        s_val = rem;
-                    }
+                    if (t == 0) choose_slice(rng64(per_row ? R.seed : A.seed, R.rng_index, R.rng_role), s_row[q].W, g, G);
                     __syncthreads();
                     if (g == s_owner) {
                         int lo, hi;
@@ -464,19 +476,7 @@ extern "C" __global__ __launch_bounds__(256) void smp_run(SmpArgs A) {
                 if (greedy) {
                     if (g == 0 && t == 0) { A.out[0] = m; A.out[1] = s_row[q].zarg; A.out[2] = 0; }
                 } else {
-                    if (t == 0) {
-                        const u64 rr = mulhi64(rng64(A.seed, A.index0 + (u64)k, 0), s_row[q].W);
-                        u64 cum = 0;
-                        int own = G - 1;
-                        u64 rem = rr;
-                        for (int c = 0; c < G; ++c) {
-                            const u64 sv = s_u64[q * kMaxWg + c];
-                            if (cum + sv > rr) { own = c; rem = rr - cum; break; }
-                            cum += sv;
-                        }
-                        s_owner = own;
-                        s_val = rem;
-                    }
+                    if (t == 0) choose_slice(rng64(A.seed, A.index0 + (u64)k, 0), s_row[q].W, g, G);
                     __syncthreads();
                     if (g == s_owner) {
                         int lo, hi;
@@ -515,40 +515,26 @@ extern "C" __global__ __launch_bounds__(256) void smp_run(SmpArgs A) {
             const u64 tot = block_sum_u64(acc);
             if (t == 0) S->rpart[wg] = tot;
             if (!gbar(B)) return;
-            if (t == 0) {
-                u64 R = 0;
-                for (int c = 0; c < nwg; ++c) R += S->rpart[c];
-                s_val = R;
+            if (t < 32) {
+                const SliceMass part = slice_mass(S->rpart, nwg, wg);
+                if (t == wg / 2) {
+                    const u64 rr = mulhi64(rng64(A.seed, A.index0 + (u64)m, 3), part.total);
+                    s_owner = !part.total ? -2 : (part.begin <= rr && rr < part.end ? wg : -1);
+                    s_val = rr - part.begin;
+                }
             }
             __syncthreads();
-            const u64 R = s_val;
-            if (R == 0) {
+            if (s_owner == -2) {
                 // not expected (the row was rejected although p and q agree to 2^-52): drawn from p, counted
                 if (wg == 0 && t == 0) {
                     atomicAdd(&S->resid_empty, 1u);
                     A.out[0] = m; A.out[1] = zarg; A.out[2] = 1;
                 }
-            } else {
-                if (t == 0) {
-                    const u64 rr = mulhi64(rng64(A.seed, A.index0 + (u64)m, 3), R);
-                    u64 cum = 0;
-                    int own = nwg - 1;
-                    u64 rem = rr;
-                    for (int c = 0; c < nwg; ++c) {
-                        const u64 sv = S->rpart[c];
-                        if (cum + sv > rr) { own = c; rem = rr - cum; break; }
-                        cum += sv;
-                    }
-                    s_owner = own;
-                    s_val = rem;
-                }
-                __syncthreads();
-                if (wg == s_owner) {
-                    int lo2, hi2;
-                    slice_of(A.rows[m].n, wg, nwg, lo2, hi2);
-                    const int idx = walk_slice(lo2, hi2, s_val, rw);
-                    if (t == 0) { A.out[0] = m; A.out[1] = idx >= 0 ? idx : zarg; A.out[2] = 0; }
-                }
+            } else if (wg == s_owner) {
+                int lo2, hi2;
+                slice_of(A.rows[m].n, wg, nwg, lo2, hi2);
+                const int idx = walk_slice(lo2, hi2, s_val, rw);
+                if (t == 0) { A.out[0] = m; A.out[1] = idx >= 0 ? idx : zarg; A.out[2] = 0; }
             }
         }
     }
