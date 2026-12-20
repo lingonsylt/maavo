@@ -312,6 +312,65 @@ MAAVO_TEST(smpgpu_verify_matches_cpu_reference) {
     }
 }
 
+MAAVO_TEST(smpgpu_scan_boundaries) {
+    // One workgroup, four adjacent tokens per lane in walk_slice. Four equal
+    // logits per low-byte radix bin. Scaling by 2^-20 makes all expf weights
+    // exactly 1, so top-p fractions below land on exact integer mass cutoffs.
+    constexpr int n = 1024;
+    Dev d;
+    engine::GpuSampler::Config c;
+    c.n_vocab = n;
+    c.max_ctx = 16;
+    c.wgs = 1;
+    c.coop = true;
+    c.stream = d.stream;
+    engine::GpuSampler smp(c);
+    std::vector<float> z(n);
+    for (int i = 0; i < n; ++i) z[i] = 1.f + (i / 4) * 0x1p-23f;
+    d.z.upload(z.data(), z.size() * sizeof(float));
+    Params p;
+    p.temperature = 0x1p20f;
+
+    // Pick seeds on the CPU, then ask for just the targeted GPU draws.
+    auto draw = [&](const Dist& ref, int first, int want) {
+        CHECK(ref.W == (std::uint64_t(n - first) << 44));
+        std::uint64_t seed = 0;
+        while (seed < 100000 && mulhi64(rng64(seed, 0, 0), n - first) != std::uint64_t(want - first)) ++seed;
+        CHECK(seed < 100000);
+        CHECK(ref.sample(rng64(seed, 0, 0)) == want);
+        const auto got = smp.sample_row(d.z.as<float>(), p, nullptr, 0, seed, 0);
+        if (got != want) std::printf("scan k=%d p=%.9g first=%d GPU=%d CPU=%d\n", p.top_k, p.top_p, first, got, want);
+        CHECK(got == want);
+    };
+    const Dist all = process(z.data(), n, p, nullptr, 0);
+    for (int wave = 0; wave < 8; ++wave) {
+        draw(all, 0, wave * 128);
+        draw(all, 0, wave * 128 + 127);
+    }
+
+    auto cutoff = [&](int first) {
+        const Dist ref = process(z.data(), n, p, nullptr, 0);
+        CHECK(ref.kappa == fkey(z[first]));
+        draw(ref, first, first);   // rejects both a missing bin and an extra lower bin
+    };
+    for (int bin : {1, 31, 32, 63, 64, 95, 96, 127, 128, 159, 160, 191, 192, 223, 224, 255}) {
+        const int first = 4 * bin, keep = n - first;
+        p.top_p = 1.f;
+        p.top_k = keep;
+        cutoff(first);
+        p.top_k = keep - 3;   // only one of four tied tokens needed, all four must survive
+        cutoff(first);
+        p.top_k = 0;
+        p.top_p = float(keep) / n;
+        cutoff(first);
+        p.top_p = std::nextafter(p.top_p, 1.f);
+        cutoff(first - 4);
+    }
+    p.top_k = 511;   // 512 survivors, then exactly half their mass
+    p.top_p = 0.5f;
+    cutoff(768);
+}
+
 // Cost of the sampler kernels (host wall time of a synchronous call, 200 repetitions, median): plain draw, draft step, verify round.
 MAAVO_TEST(smpgpu_timing) {
     Dev d;

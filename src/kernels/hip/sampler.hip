@@ -97,7 +97,7 @@ struct SRow { float zmax; int zarg; unsigned kappa; u64 W; };
 __shared__ SRow s_row[kMaxRows];
 __shared__ unsigned l_cnt[kBins];
 __shared__ u64 l_mass[kBins];
-__shared__ u64 l_scan[kBins];
+__shared__ u64 wave_sum[8];
 __shared__ int s_dig;
 __shared__ u64 s_above;
 __shared__ float s_fv[8];
@@ -107,16 +107,33 @@ __shared__ int s_m, s_res, s_owner;
 __shared__ u64 s_u64[kMaxRows * kMaxWg];
 __shared__ u64 s_val;
 
-__device__ __forceinline__ u64 block_sum_u64(u64 v) {
-    l_scan[threadIdx.x] = v;
-    __syncthreads();
-    for (int off = 128; off > 0; off >>= 1) {
-        if ((int)threadIdx.x < off) l_scan[threadIdx.x] += l_scan[threadIdx.x + off];
-        __syncthreads();
+// Each of the eight wave32s publishes one partial sum. Integer weights
+// make the regrouping exact. Callers synchronize before reusing wave_sum.
+template <bool suffix>
+__device__ __forceinline__ u64 block_scan(u64 v, u64& total) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const u64 other = suffix ? __shfl_down(v, off) : __shfl_up(v, off);
+        if (suffix ? lane + off < 32 : lane >= off) v += other;
     }
-    const u64 r = l_scan[0];
+    if (lane == (suffix ? 0 : 31)) wave_sum[wave] = v;
     __syncthreads();
-    return r;
+    total = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        const u64 sum = wave_sum[w];
+        total += sum;
+        if (suffix ? w > wave : w < wave) v += sum;
+    }
+    return v;
+}
+
+__device__ __forceinline__ u64 block_sum_u64(u64 v) {
+    u64 total;
+    block_scan<false>(v, total);
+    __syncthreads();
+    return total;
 }
 
 // Radix select over the monotone float keys of one row slice. Returns the largest key kappa with F(kappa) >= target, where F counts the elements with
@@ -162,20 +179,12 @@ __device__ unsigned descent(const SmpArgs& A, Scr* S, Bar& B, bool& ok, int r, i
         if (!gbar(B)) { ok = false; return 0; }
         if (r >= 0) {
             const u64 gv = mass ? __hip_atomic_load(&S->mass_hist[r][p][t], __ATOMIC_RELAXED, SMP_AGENT) : (u64)__hip_atomic_load(&S->cnt_hist[r][p][t], __ATOMIC_RELAXED, SMP_AGENT);
-            l_scan[t] = gv;
-            __syncthreads();
-            for (int off = 1; off < 256; off <<= 1) {   // inclusive suffix scan: l_scan[t] = sum of bins >= t
-                const u64 v = t + off < 256 ? l_scan[t + off] : 0;
-                __syncthreads();
-                l_scan[t] += v;
-                __syncthreads();
-            }
+            u64 total;
+            const u64 sx = block_scan<true>(gv, total), sn = sx - gv;
             if (mass && p == 0) {
-                const u64 total = l_scan[0];
                 const double tg = ceil((double)top_p * (double)total);
                 tgt = tg < 1.0 ? 1ull : (tg >= (double)total ? total : (u64)tg);
             }
-            const u64 sx = l_scan[t], sn = t < 255 ? l_scan[t + 1] : 0;
             if (sx >= tgt && sn < tgt) { s_dig = t; s_above = sn; }
             __syncthreads();
             pfx = (pfx << 8) | (unsigned)s_dig;
@@ -194,15 +203,8 @@ __device__ __forceinline__ int walk_slice(int lo, int hi, u64 rem, WF wf) {
     const int a = min(hi, lo + t * sub), b = min(hi, a + sub);
     u64 s = 0;
     for (int i = a; i < b; ++i) s += wf(i);
-    l_scan[t] = s;
-    __syncthreads();
-    for (int off = 1; off < 256; off <<= 1) {
-        const u64 v = t >= off ? l_scan[t - off] : 0;
-        __syncthreads();
-        l_scan[t] += v;
-        __syncthreads();
-    }
-    const u64 incl = l_scan[t], excl = incl - s;
+    u64 total;
+    const u64 incl = block_scan<false>(s, total), excl = incl - s;
     if (t == 0) s_res = -1;
     __syncthreads();
     if (excl <= rem && rem < incl) {
