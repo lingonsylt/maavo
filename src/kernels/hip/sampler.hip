@@ -304,13 +304,18 @@ extern "C" __global__ __launch_bounds__(256) void smp_run(SmpArgs A) {
         }
         if ((t & 31) == 0) { s_fv[t >> 5] = bv; s_fi[t >> 5] = bi; }
         __syncthreads();
-        if (t == 0) {
-            float v = s_fv[0];
-            int ix = s_fi[0];
-            for (int w = 1; w < 8; ++w)
-                if (s_fv[w] > v || (s_fv[w] == v && s_fi[w] < ix)) { v = s_fv[w]; ix = s_fi[w]; }
-            S->pmax[r][g] = v;
-            S->pidx[r][g] = ix;
+        if (t < 32) {
+            // Reduce the eight wave winners in the first wave. Repeat the
+            // values in all four subgroups so all lanes enter the shuffle.
+            float v = s_fv[t & 7];
+            int ix = s_fi[t & 7];
+#pragma unroll
+            for (int m = 4; m > 0; m >>= 1) {
+                const float ov = __shfl_xor(v, m);
+                const int oi = __shfl_xor(ix, m);
+                if (ov > v || (ov == v && oi < ix)) { v = ov; ix = oi; }
+            }
+            if (t == 0) { S->pmax[r][g] = v; S->pidx[r][g] = ix; }
         }
     }
     if (!gbar(B)) return;

@@ -369,6 +369,15 @@ MAAVO_TEST(smpgpu_scan_boundaries) {
     p.top_k = 511;   // 512 survivors, then exactly half their mass
     p.top_p = 0.5f;
     cutoff(768);
+
+    // Greedy ties between the last token of one wave and the first token
+    // of the next must always select the lower vocabulary index.
+    for (int boundary = 128; boundary < n; boundary += 128) {
+        std::fill(z.begin(), z.end(), -1.f);
+        z[boundary - 1] = z[boundary] = 1.f;
+        d.z.upload(z.data(), z.size() * sizeof(float));
+        CHECK(smp.sample_row(d.z.as<float>(), Params{}, nullptr, 0, 0, 0) == boundary - 1);
+    }
 }
 
 MAAVO_TEST(smpgpu_slice_intervals) {
