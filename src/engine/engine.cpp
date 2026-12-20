@@ -2646,10 +2646,9 @@ void Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const 
     PTokenM chain[3] = {};
     for (int j = 1; j < nd; ++j) {
         if (sp.has_penalties()) {   // the history of draft j contains draft j - 1: one host round trip per step
+            MAAVO_HIP(hipMemcpyAsync(M.reply->tokens + (j - 1), M.d_tok + (j - 1), sizeof(*M.d_tok), hipMemcpyDeviceToHost, stream));
             MAAVO_HIP(hipStreamSynchronize(stream));
-            std::int32_t prev = 0;
-            MAAVO_HIP(hipMemcpy(&prev, M.d_tok + (j - 1), 4, hipMemcpyDeviceToHost));
-            h.push_back(prev);
+            h.push_back(M.reply->tokens[j - 1]);
         }
         PTokenM& t2 = chain[j];
         t2.pos0 = pos0 + ncatch + j - 1;
