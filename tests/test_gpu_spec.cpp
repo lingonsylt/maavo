@@ -124,6 +124,25 @@ int exact_case(Fx& f, int n_new, const std::vector<int>& ks, bool adaptive, std:
 }
 } // namespace
 
+// Replay the same position with every supported draft count. Check the
+// caller's tail as well as the tokens, including catch-up without a result.
+static void check_draft_counts(Fx& f) {
+    auto& e = *f.eng;
+    e.reset();
+    const auto ids = prompt_ids(f, kPrompts[0]);
+    const auto next = engine::prefill_window(e, ids, true);
+    const int pos = e.mtp_past(), hs = -1;
+    std::int32_t expected[4] = {-1, -1, -1, -1};
+    e.mtp_draft(pos, &next, &hs, 1, 4, expected);
+    for (auto t : expected) CHECK(t >= 0 && t < static_cast<int>(e.config().n_vocab));
+    for (int n = 0; n <= 4; ++n) {
+        std::int32_t out[5] = {-1, -1, -1, -1, -1};
+        e.mtp_draft(pos, &next, &hs, 1, n, n ? out : nullptr);
+        CHECK(e.mtp_past() == pos + 1);
+        for (int i = 0; i < 5; ++i) CHECK(out[i] == (i < n ? expected[i] : -1));
+    }
+}
+
 MAAVO_TEST(spec_exact_reduced_head) {
     Fx f;
     std::string err;
@@ -133,6 +152,7 @@ MAAVO_TEST(spec_exact_reduced_head) {
         return;
     }
     CHECK(f.eng->mtp_enabled());
+    check_draft_counts(f);
     long rounds = 0;
     const int bad = exact_case(f, 192, {1, 2, 3}, true, 0, sizeof(kPrompts) / sizeof(kPrompts[0]), &rounds);
     std::printf("reduced head (V = %d): %ld speculative rounds, %d mismatching runs\n", f.eng->mtp_head_rows(), rounds, bad);
@@ -149,6 +169,7 @@ MAAVO_TEST(spec_exact_full_head) {
         return;
     }
     CHECK(f.eng->mtp_head_rows() == static_cast<int>(f.eng->config().n_vocab));
+    check_draft_counts(f);
     long rounds = 0;
     const int bad = exact_case(f, 96, {3}, true, 0, 12, &rounds);
     std::printf("full head: %ld speculative rounds, %d mismatching runs\n", rounds, bad);

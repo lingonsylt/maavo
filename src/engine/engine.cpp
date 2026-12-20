@@ -403,7 +403,7 @@ struct Engine::Impl {
         float* hprev = nullptr;                    // device [8192]: kept hidden state
         int *d_tok = nullptr, *d_row = nullptr;    // device [kMaxDraft]
         float* h_emb = nullptr;                    // pinned staging of emb_cat
-        int* h_d = nullptr;                        // pinned [2 * kMaxDraft]
+        int* h_d = nullptr;                        // pinned token ids [kMaxDraft]
         maavo_pk::Ctl* h_ctl = nullptr;
         unsigned long long* h_prof = nullptr;
         int n = 0;                                 // MTP positions evaluated with true hidden states
@@ -2327,7 +2327,7 @@ void Engine::Impl::setup_mtp(const maavo_pk::PLayer& pl40, const maavo_pk::PLin&
     M.pm_dev.alloc(sizeof(PMtp));
     M.pm_dev.upload(&M.pm, sizeof(PMtp));
     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_emb), kMaxCatch * E * 4, hipHostMallocDefault));
-    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_d), 2 * kMaxDraft * 4, hipHostMallocDefault));
+    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_d), kMaxDraft * sizeof(*M.h_d), hipHostMallocDefault));
     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_ctl), sizeof(Ctl), hipHostMallocDefault));
     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_prof), std::size_t(kProfWords) * 8, hipHostMallocDefault));
     st.vram_mtp_bytes = M.dense_bytes + vram_extra + M.ps.size() + (mode == ExpertMode::Vram ? [&] {
@@ -2373,8 +2373,8 @@ void Engine::Impl::mtp_draft(int pos0, const std::int32_t* ctoks, const int* hse
         ExpertCache::PassGuard pg(cache.get());
         if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(M.fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
         else MAAVO_HIP(hipModuleLaunchKernel(M.fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
-        MAAVO_HIP(hipMemcpyAsync(M.h_d, M.d_tok, kMaxDraft * 4, hipMemcpyDeviceToHost, stream));
-        MAAVO_HIP(hipMemcpyAsync(M.h_d + kMaxDraft, M.d_row, kMaxDraft * 4, hipMemcpyDeviceToHost, stream));
+        // Row indices only feed device-side chaining. Catch-up produces no tokens.
+        if (tk.nd) MAAVO_HIP(hipMemcpyAsync(M.h_d, M.d_tok, tk.nd * sizeof(*M.h_d), hipMemcpyDeviceToHost, stream));
         MAAVO_HIP(hipMemcpyAsync(M.h_ctl, M.pg.ctl, sizeof(Ctl), hipMemcpyDeviceToHost, stream));
         if (tk.prof) MAAVO_HIP(hipMemcpyAsync(M.h_prof, M.pg.prof, std::size_t(kProfWords) * 8, hipMemcpyDeviceToHost, stream));
         const int nsteps_logged = tk.ncatch + (tk.nd > 1 ? tk.nd - 1 : 0);

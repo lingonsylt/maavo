@@ -1,0 +1,161 @@
+--- a/src/engine/engine.cpp
++++ b/src/engine/engine.cpp
+@@ -1,3 +1,4 @@
++bool use_new = false;
+ #include "engine/engine.h"
+
+ #include <algorithm>
+@@ -403,7 +404,7 @@
+         float* hprev = nullptr;                    // device [8192]: kept hidden state
+         int *d_tok = nullptr, *d_row = nullptr;    // device [kMaxDraft]
+         float* h_emb = nullptr;                    // pinned staging of emb_cat
+-        int* h_d = nullptr;                        // pinned token ids [kMaxDraft]
++        int* h_d = nullptr;                        // pinned [2 * kMaxDraft]
+         maavo_pk::Ctl* h_ctl = nullptr;
+         unsigned long long* h_prof = nullptr;
+         int n = 0;                                 // MTP positions evaluated with true hidden states
+@@ -2327,7 +2328,7 @@
+     M.pm_dev.alloc(sizeof(PMtp));
+     M.pm_dev.upload(&M.pm, sizeof(PMtp));
+     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_emb), kMaxCatch * E * 4, hipHostMallocDefault));
+-    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_d), kMaxDraft * sizeof(*M.h_d), hipHostMallocDefault));
++    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_d), 2 * kMaxDraft * 4, hipHostMallocDefault));
+     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_ctl), sizeof(Ctl), hipHostMallocDefault));
+     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_prof), std::size_t(kProfWords) * 8, hipHostMallocDefault));
+     st.vram_mtp_bytes = M.dense_bytes + vram_extra + M.ps.size() + (mode == ExpertMode::Vram ? [&] {
+@@ -2373,8 +2374,13 @@
+         ExpertCache::PassGuard pg(cache.get());
+         if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(M.fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
+         else MAAVO_HIP(hipModuleLaunchKernel(M.fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
+-        // Row indices only feed device-side chaining. Catch-up produces no tokens.
+-        if (tk.nd) MAAVO_HIP(hipMemcpyAsync(M.h_d, M.d_tok, tk.nd * sizeof(*M.h_d), hipMemcpyDeviceToHost, stream));
++        if (::use_new) {
++            // Row indices only feed device-side chaining. Catch-up produces no tokens.
++            if (tk.nd) MAAVO_HIP(hipMemcpyAsync(M.h_d, M.d_tok, tk.nd * sizeof(*M.h_d), hipMemcpyDeviceToHost, stream));
++        } else {
++            MAAVO_HIP(hipMemcpyAsync(M.h_d, M.d_tok, kMaxDraft * 4, hipMemcpyDeviceToHost, stream));
++            MAAVO_HIP(hipMemcpyAsync(M.h_d + kMaxDraft, M.d_row, kMaxDraft * 4, hipMemcpyDeviceToHost, stream));
++        }
+         MAAVO_HIP(hipMemcpyAsync(M.h_ctl, M.pg.ctl, sizeof(Ctl), hipMemcpyDeviceToHost, stream));
+         if (tk.prof) MAAVO_HIP(hipMemcpyAsync(M.h_prof, M.pg.prof, std::size_t(kProfWords) * 8, hipMemcpyDeviceToHost, stream));
+         const int nsteps_logged = tk.ncatch + (tk.nd > 1 ? tk.nd - 1 : 0);
+--- a/bench/mtp_study/readback.cpp
++++ b/bench/mtp_study/readback.cpp
+@@ -1,16 +1,23 @@
+-// Fixed-position MTP replay. Run from the repository root under the GPU lock.
+ #include <algorithm>
+ #include <cstdio>
++#include <fstream>
+ #include <stdexcept>
+ #include <vector>
+ #include "engine/spec.h"
+-
++#include "core/tokenizer/chat_template.h"
++#include "core/tokenizer/tokenizer.h"
+ using namespace maavo;
+-int main(int argc, char** argv) try {
+-    if (argc != 3) throw std::runtime_error("expected model and MTP paths");
++extern bool use_new;
++int main(int argc, char **argv) try {
++    if (argc != 3)
++        throw std::runtime_error("expected model and MTP paths");
+     std::string err;
+     auto file = gguf::GgufFile::open(argv[1], err);
+-    if (!file) throw std::runtime_error(err);
++    if (!file)
++        throw std::runtime_error(err);
++    auto tk = tok::Tokenizer::from_gguf(*file, err);
++    if (!tk)
++        throw std::runtime_error(err);
+     engine::EngineOptions o;
+     o.exec = engine::ExecMode::Window;
+     o.persistent_coop = o.mtp = true;
+@@ -20,33 +27,65 @@
+     o.cache_profile = "bench/results/m2.3/expert_profile_iq4xs.bin";
+     o.max_ctx = 131344;
+     auto e = engine::Engine::open(*file, o, err);
+-    if (!e) throw std::runtime_error(err);
+-    const std::vector<std::int32_t> prompt{100, 200, 300, 400};
+-    auto never_stop = [](std::int32_t) { return false; };
+-    const auto plain = engine::generate_plain(*e, prompt, 32, never_stop);
++    if (!e)
++        throw std::runtime_error(err);
++    auto eog = [&](int t) { return tk->is_eog(t); };
+     engine::SpecConfig cfg;
+     cfg.k = 3;
+-    engine::SpecStats stats;
+-    auto tokens = engine::generate_spec(*e, prompt, 32, never_stop, cfg, stats);
+-    if (tokens.size() != 32 || tokens != plain) throw std::runtime_error("greedy mismatch");
+-    std::printf("tokens");
+-    for (int id : tokens) std::printf(" %d", id);
+-    std::puts("");
+-    const int pos = e->mtp_past() - 1, hs = -1;
+-    for (int n : {0, 1, 2, 3, 4}) {
+-        std::int32_t first[4]{};
+-        std::vector<double> times;
+-        for (int i = 0; i < 550; ++i) {
+-            std::int32_t ids[4]{};
+-            e->mtp_draft(pos, &tokens.back(), &hs, 1, n, n ? ids : nullptr);
+-            if (!i) std::copy_n(ids, n, first);
+-            if (!std::equal(ids, ids + n, first)) throw std::runtime_error("draft mismatch");
+-            if (i >= 49) times.push_back(e->stats().mtp_ms_last * 1000);
++    for (std::string task : {"chat", "code", "math"}) {
++        std::ifstream in("bench/prompts/" + task + "_1.txt");
++        tok::ChatRequest req;
++        tok::ChatMessage msg;
++        msg.role = "user";
++        msg.content.assign(std::istreambuf_iterator<char>(in), {});
++        if (msg.content.empty())
++            throw std::runtime_error("missing prompt");
++        req.messages.push_back(msg);
++        req.add_generation_prompt = true;
++        std::string text;
++        if (!tok::render_chat(req, text, err))
++            throw std::runtime_error(err);
++        auto prompt = tk->encode(text, true, false);
++        auto ref = engine::generate_plain(*e, prompt, 96, eog);
++        if (ref.size() < 16)
++            throw std::runtime_error("short output");
++        std::vector<std::int32_t> expected[5];
++        for (int i = -1; i < 12; ++i)
++            for (int j = 0; j < 2; ++j) {
++                use_new = (i & 1) ^ j;
++                engine::SpecStats stats;
++                double seconds = 0;
++                auto got = engine::generate_spec(*e, prompt, 96, eog, cfg, stats, &seconds);
++                if (got != ref)
++                    throw std::runtime_error("greedy mismatch");
++                int pos = e->mtp_past() - 1, hs = -1;
++                std::printf("pair %s %d %d %zu %ld %.17g %.17g", task.c_str(), i, int(use_new), ref.size(), stats.rounds, seconds, stats.draft_ms);
++                for (int n = 0; n <= 4; n++) {
++                    std::vector<double> times;
++                    for (int r = 0; r < 111; r++) {
++                        std::vector<std::int32_t> ids(n, -1);
++                        e->mtp_draft(pos, &got.back(), &hs, 1, n, n ? ids.data() : nullptr);
++                        if (expected[n].empty())
++                            expected[n] = ids;
++                        if (ids != expected[n])
++                            throw std::runtime_error("draft mismatch");
++                        if (r >= 10)
++                            times.push_back(e->stats().mtp_ms_last * 1000);
++                    }
++                    std::sort(times.begin(), times.end());
++                    std::printf(" %.17g", times[50]);
++                }
++                std::puts("");
++                std::fflush(stdout);
++            }
++        for (auto &row : expected) {
++            std::printf("ids %s", task.c_str());
++            for (int id : row)
++                std::printf(" %d", id);
++            std::puts("");
+         }
+-        std::sort(times.begin(), times.end());
+-        std::printf("nd %d ids %d %d %d %d us %.17g\n", n, first[0], first[1], first[2], first[3], times[times.size()/2]);
+     }
+-} catch (const std::exception& ex) {
++} catch (const std::exception &ex) {
+     std::fprintf(stderr, "unavailable: %s\n", ex.what());
+     return 1;
+ }
