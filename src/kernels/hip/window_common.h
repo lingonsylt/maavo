@@ -2897,6 +2897,45 @@ __device__ __forceinline__ void moe_dn_run(const PGlobalW* G, const PLayer& Ly, 
             __syncthreads();
         }
     } else
+#ifdef M717_SPEC_ONLY
+    if constexpr (NT == 4) {
+        // M7.19: 256 tiles on the default 60 workgroups give four or five tiles
+        // per workgroup. All five fit in the activation buffer, even for NT=4.
+        constexpr int tiles = 5;
+        constexpr int stride = kMaxU * NT * 8;
+        static_assert(tiles * stride * sizeof(float) <= kXStage);
+        const int gx = gridDim.x;
+        for (int base = blockIdx.x; base < ROWS / rpt; base += tiles * gx) {
+            int count = 1;
+#pragma unroll
+            for (int j = 1; j < tiles; ++j) count += base + j * gx < ROWS / rpt;
+
+            // Interleave (tile, expert) pairs across waves. Carry the expert
+            // index into the next tile so waves can proceed without waiting.
+            // A short union uses only its first U waves.
+            for (int j = 0, u = w; j < count && u < U; ) {
+                const int row0 = (base + j * gx) * rpt;
+                const PExpert ep = s_eptr[u];
+                const uint8_t* wb[1] = {(const uint8_t*)ep.down};
+                DnEpN e{pr + j * stride + u * NT * 8, row0, ntok, NT};
+                WGEMV(TD, NT, RPW, 1, (wb, rb, G->xq_hq + (size_t)u * kWMax * 2 * 512, (const XMeta*)G->xm_hq + (size_t)u * kWMax * 2 * 16, COLS, ntok, ROWS, ll, 2, row0,
+                                       tab, e, IdentityRemap(), 0, umask_of<NT>(u)));
+                u += min(U, 8);
+                if (u >= U) { u -= U; ++j; }
+            }
+            __syncthreads();
+            // One wave combines each tile in the original router order.
+            const int j = M76_TM >> 5, n = (M76_TM >> 3) & 3, r = M76_TM & 7;
+            if (j < count && n < ntok && r < rpt) {
+                float acc = 0.f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc += G->wts[n * 8 + k] * pr[j * stride + (s_umap[n * 8 + k] * NT + n) * 8 + r];
+                G->routed[(size_t)n * kE + (base + j * gx) * rpt + r] = acc;
+            }
+            __syncthreads();
+        }
+    } else
+#endif
     for (int tile = blockIdx.x; tile < ROWS / rpt; tile += gridDim.x) {
         const int row0 = tile * rpt;
         for (int u = w; u < U; u += 8) {
