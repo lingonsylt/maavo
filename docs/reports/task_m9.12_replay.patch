@@ -1,0 +1,133 @@
+--- a/src/engine/engine.cpp
++++ b/src/engine/engine.cpp
+@@ -1,3 +1,4 @@
++bool use_new = false;
+ #include "engine/engine.h"
+
+ #include <algorithm>
+@@ -390,6 +391,12 @@
+     static_assert(maavo_pk::kMaxCatch + maavo_pk::kMaxDraft - 1 <= maavo_pk::kWMax * maavo_pk::kLogLayers);
+     WindowReply* h_win = nullptr;
+     void read_reply(WindowReply* host, const maavo_pk::PGlobalW& g, int tokens, int route_rows) {
++        if (!::use_new) {
++            if (tokens) MAAVO_HIP(hipMemcpyAsync(host->tokens, g.out_token, std::size_t(tokens) * 4, hipMemcpyDeviceToHost, stream));
++            MAAVO_HIP(hipMemcpyAsync(&host->ctl, g.ctl, sizeof(host->ctl), hipMemcpyDeviceToHost, stream));
++            if (route_rows) MAAVO_HIP(hipMemcpyAsync(host->routes, g.route_log, std::size_t(route_rows) * 8 * 4, hipMemcpyDeviceToHost, stream));
++            return;
++        }
+         const auto bytes = route_rows ? offsetof(WindowReply, routes) + std::size_t(route_rows) * 8 * sizeof(int)
+                                       : offsetof(WindowReply, tokens) + std::size_t(tokens) * sizeof(int);
+         MAAVO_HIP(hipMemcpyAsync(host, g.ctl, bytes, hipMemcpyDeviceToHost, stream));
+--- a/bench/mtp_study/readback.cpp
++++ b/bench/mtp_study/readback.cpp
+@@ -1,16 +1,24 @@
+-// Fixed-position MTP replay. Run from the repository root under the GPU lock.
+ #include <algorithm>
+ #include <cstdio>
++#include <cstdlib>
++#include <fstream>
+ #include <stdexcept>
+ #include <vector>
+ #include "engine/spec.h"
+-
++#include "core/tokenizer/chat_template.h"
++#include "core/tokenizer/tokenizer.h"
+ using namespace maavo;
+-int main(int argc, char** argv) try {
+-    if (argc != 3) throw std::runtime_error("expected model and MTP paths");
++extern bool use_new;
++int main(int argc, char **argv) try {
++    if (argc != 3)
++        throw std::runtime_error("expected model and MTP paths");
+     std::string err;
+     auto file = gguf::GgufFile::open(argv[1], err);
+-    if (!file) throw std::runtime_error(err);
++    if (!file)
++        throw std::runtime_error(err);
++    auto tk = tok::Tokenizer::from_gguf(*file, err);
++    if (!tk)
++        throw std::runtime_error(err);
+     engine::EngineOptions o;
+     o.exec = engine::ExecMode::Window;
+     o.persistent_coop = o.mtp = true;
+@@ -20,33 +28,56 @@
+     o.cache_profile = "bench/results/m2.3/expert_profile_iq4xs.bin";
+     o.max_ctx = 131344;
+     auto e = engine::Engine::open(*file, o, err);
+-    if (!e) throw std::runtime_error(err);
+-    const std::vector<std::int32_t> prompt{100, 200, 300, 400};
+-    auto never_stop = [](std::int32_t) { return false; };
+-    const auto plain = engine::generate_plain(*e, prompt, 32, never_stop);
++    if (!e)
++        throw std::runtime_error(err);
++    auto eog = [&](int t) { return tk->is_eog(t); };
+     engine::SpecConfig cfg;
+     cfg.k = 3;
+-    engine::SpecStats stats;
+-    auto tokens = engine::generate_spec(*e, prompt, 32, never_stop, cfg, stats);
+-    if (tokens.size() != 32 || tokens != plain) throw std::runtime_error("greedy mismatch");
+-    std::printf("tokens");
+-    for (int id : tokens) std::printf(" %d", id);
+-    std::puts("");
+-    const int pos = e->mtp_past() - 1, hs = -1;
+-    for (int n : {0, 1, 2, 3, 4}) {
+-        std::int32_t first[4]{};
+-        std::vector<double> times;
+-        for (int i = 0; i < 550; ++i) {
+-            std::int32_t ids[4]{};
+-            e->mtp_draft(pos, &tokens.back(), &hs, 1, n, n ? ids : nullptr);
+-            if (!i) std::copy_n(ids, n, first);
+-            if (!std::equal(ids, ids + n, first)) throw std::runtime_error("draft mismatch");
+-            if (i >= 49) times.push_back(e->stats().mtp_ms_last * 1000);
+-        }
+-        std::sort(times.begin(), times.end());
+-        std::printf("nd %d ids %d %d %d %d us %.17g\n", n, first[0], first[1], first[2], first[3], times[times.size()/2]);
++    for (std::string task : {"chat", "code", "math"}) {
++        std::ifstream in("bench/prompts/" + task + "_1.txt");
++        tok::ChatRequest req;
++        tok::ChatMessage msg;
++        msg.role = "user";
++        msg.content.assign(std::istreambuf_iterator<char>(in), {});
++        if (msg.content.empty())
++            throw std::runtime_error("missing prompt");
++        req.messages.push_back(msg);
++        req.add_generation_prompt = true;
++        std::string text;
++        if (!tok::render_chat(req, text, err))
++            throw std::runtime_error(err);
++        auto prompt = tk->encode(text, true, false);
++        engine::GenParams gp;
++        gp.max_new = 96;
++        const bool sampled = std::getenv("MAAVO_BENCH_SAMPLE") != nullptr;
++        std::vector<std::int32_t> ref;
++        if (sampled) {
++            gp.sampling.temperature = 1.f;
++            gp.sampling.top_k = 20;
++            gp.sampling.top_p = 0.95f;
++            gp.seed = 9300;
++            use_new = false;
++            engine::SpecStats baseline;
++            engine::generate(*e, prompt, gp, eog, &cfg, &baseline, {}, &ref);
++        } else
++            ref = engine::generate_plain(*e, prompt, 96, eog);
++        if (ref.size() < 16)
++            throw std::runtime_error("short output");
++        for (int i = -1; i < 24; ++i)
++            for (int j = 0; j < 2; ++j) {
++                use_new = (i & 1) ^ j;
++                engine::SpecStats stats;
++                double seconds = 0;
++                std::vector<std::int32_t> got;
++                seconds = engine::generate(*e, prompt, gp, eog, &cfg, &stats, {}, &got).decode_s;
++                if (got != ref)
++                    throw std::runtime_error("output mismatch");
++                std::printf("pair %s %d %d %zu %ld %.17g %.17g %.17g\n", task.c_str(), i, int(use_new), ref.size(), stats.rounds, seconds, stats.draft_ms,
++                            stats.verify_ms);
++                std::fflush(stdout);
++            }
+     }
+-} catch (const std::exception& ex) {
++} catch (const std::exception &ex) {
+     std::fprintf(stderr, "unavailable: %s\n", ex.what());
+     return 1;
+ }

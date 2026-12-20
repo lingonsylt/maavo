@@ -178,6 +178,28 @@ MAAVO_TEST(cache_spec_exact) {
                 (unsigned long long)cs.misses, (unsigned long long)cs.refills);
     CHECK(rounds > 50);
     CHECK(bad == 0);
+
+    // At zero temperature, three sampler launches must agree with one chained
+    // greedy launch. Compare the routing feedback too: the final token readback
+    // must not overwrite the routes saved after each sampled step.
+    e->reset();
+    const auto next = engine::prefill_window(*e, kPrompt, true);
+    auto history = kPrompt;
+    history.push_back(next);
+    const int pos = e->mtp_past(), hs = -1;
+    std::int32_t sampled[3], greedy[3];
+    e->cache_sync();
+    e->cache_reset_stats();
+    e->mtp_draft_sampled(pos, &next, &hs, 1, 3, sampling::Params{}, history.data(), static_cast<int>(history.size()), 42, 0, sampled);
+    e->cache_sync();
+    const auto a = e->cache_stats();
+    e->cache_reset_stats();
+    e->mtp_draft(pos, &next, &hs, 1, 3, greedy);
+    e->cache_sync();
+    const auto b = e->cache_stats();
+    for (int i = 0; i < 3; ++i) CHECK(sampled[i] == greedy[i]);
+    CHECK(a.records == 3 && a.selections == 24);
+    CHECK(a.union_hits + a.union_misses == b.union_hits + b.union_misses);
 }
 
 // M9.3: batched prefill stages the non-resident experts of a chunk into VRAM when the chunk has at least prefill_stage_min tokens (default lowered from 128 to 48);
