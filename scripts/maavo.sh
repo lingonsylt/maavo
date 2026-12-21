@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Start, stop and inspect the production maavo-server with the settings measured for this PC (Linux target only).
+#   maavo start              pick the mode from the monitors plugged into the RX 7800 XT
+#   maavo start monitors     desktop in use: 52 workgroups, 5120 MiB reserve or more (at least 3072 MiB really free at start)
+#   maavo start headless     no monitors: 60 workgroups, 512 MiB reserve or more. Refused while a monitor is connected, unless --force
+#   maavo stop | status | logs
+# --dry-run prints the choice and changes nothing. Install: ln -s "$PWD/scripts/maavo.sh" ~/.local/bin/maavo
+# The engine sizes its cache from hipMemGetInfo, which does not see VRAM held by other programs (measured 2026-12-21). So the VRAM others hold
+# is read from sysfs here, with our server stopped, and added to the reserve.
+set -euo pipefail
+root=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
+unit=maavo-server
+health=http://127.0.0.1:8081/health
+drm=${MAAVO_DRM_ROOT:-/sys/class/drm}   # override for tests
+
+die() { echo "maavo: $*" >&2; exit 1; }
+
+find_gpu() {   # the DRM card with the most VRAM (the iGPU also reports some)
+    local c v best=0
+    card=
+    for c in "$drm"/card*; do
+        [[ $(basename "$c") =~ ^card[0-9]+$ && -r $c/device/mem_info_vram_total ]] || continue
+        v=$(<"$c/device/mem_info_vram_total")
+        if (( v > best )); then best=$v card=$c; fi
+    done
+    [[ $card ]] || die "unavailable: no amdgpu VRAM information in $drm"
+}
+monitors() {   # connected outputs of that card
+    local s
+    for s in "$card"-*/status; do
+        [[ -r $s && $(<"$s") == connected ]] && basename "$(dirname "$s")" | sed 's/^card[0-9]*-//'
+    done
+    return 0
+}
+vram_used() { echo $(( $(<"$card/device/mem_info_vram_used") >> 20 )); }
+vram_total() { echo $(( $(<"$card/device/mem_info_vram_total") >> 20 )); }
+running() { case $(systemctl --user show "$unit" -p ActiveState --value) in active|activating|deactivating|reloading) return 0 ;; esac; return 1; }
+healthy() { curl -sf -m 2 "$health" >/dev/null; }
+running_mode() {   # from the workgroup count of the running unit
+    local cmd; cmd=$(systemctl --user show "$unit" -p ExecStart --value)
+    if [[ $cmd =~ --wgs[[:space:]]+([0-9]+) ]]; then
+        case ${BASH_REMATCH[1]} in 52) echo monitors; return ;; 60) echo headless; return ;; esac
+    fi
+    echo custom
+}
+settle_vram() {   # wait until the stopped server's VRAM is returned
+    local a b i
+    a=$(vram_used)
+    for i in {1..20}; do sleep 0.5; b=$(vram_used); (( a - b < 16 )) && (( i > 2 )) && return; a=$b; done
+}
+
+start() {
+    local mode=auto force=0 dry=0 a mons
+    for a in "$@"; do
+        case $a in
+            auto|monitors|headless) mode=$a ;;
+            --force) force=1 ;;
+            --dry-run) dry=1 ;;
+            *) die "unknown option '$a' (use: maavo start [monitors|headless] [--force] [--dry-run])" ;;
+        esac
+    done
+    find_gpu
+    mons=$(monitors | paste -sd' ')
+    [[ $mode != auto ]] || { [[ $mons ]] && mode=monitors || mode=headless; }
+    if [[ $mode == headless && $mons && $force == 0 ]]; then
+        die "$mons is connected to the graphics card. Headless mode leaves almost no VRAM for a desktop. Unplug it, use 'maavo start monitors', or add --force."
+    fi
+    echo "Monitors on the graphics card: ${mons:-none}. Mode: $mode."
+
+    local wgs floor room park
+    if [[ $mode == monitors ]]; then wgs=52 floor=5120 room=3072 park=2048; else wgs=60 floor=512 room=320 park=4096; fi
+
+    if running; then
+        if [[ $(running_mode) == "$mode" ]] && healthy; then echo "Already running in $mode mode: ${health%/health}/v1"; return; fi
+        if [[ $dry == 1 ]]; then echo "Dry run: would restart the server that is running in $(running_mode) mode."; return; fi
+        echo "Stopping the server running in $(running_mode) mode..."
+        systemctl --user stop "$unit"
+        settle_vram
+    fi
+    local others reserve
+    others=$(vram_used)
+    reserve=$(( others + room > floor ? others + room : floor ))
+    echo "Other programs hold $others MiB of VRAM. Workgroups $wgs, reserve $reserve MiB."
+    [[ $dry == 0 ]] || { echo "Dry run: nothing started."; return; }
+
+    systemctl --user reset-failed "$unit" 2>/dev/null || true
+    systemd-run --user --quiet --unit="$unit" --collect --working-directory="$root" \
+        "$root/scripts/serve.sh" build_release --cache-reserve "$reserve" --wgs "$wgs" --park-mib "$park"
+    local i
+    for i in {1..120}; do
+        if healthy; then
+            echo "Ready: ${health%/health}/v1  ($(( $(vram_total) - $(vram_used) )) MiB of VRAM free)"
+            return
+        fi
+        running || { journalctl --user -u "$unit" -n 15 --no-pager -o cat >&2; die "the server stopped while starting (log above)"; }
+        sleep 0.5
+    done
+    die "not ready after 60 s, still starting or waiting for another GPU job. See: maavo logs"
+}
+
+status() {
+    find_gpu
+    local mons mode
+    mons=$(monitors | paste -sd' ')
+    echo "Monitors on the graphics card: ${mons:-none}"
+    echo "VRAM free: $(( $(vram_total) - $(vram_used) )) of $(vram_total) MiB"
+    if ! running; then echo "Server: stopped"; return; fi
+    mode=$(running_mode)
+    if healthy; then echo "Server: running in $mode mode, ${health%/health}/v1"; else echo "Server: $mode mode, not answering (starting?)"; fi
+    if [[ $mode == headless && $mons ]]; then echo "WARNING: a monitor is connected but the server runs in headless mode. Run: maavo start"; fi
+    if [[ $mode == monitors && ! $mons ]]; then echo "No monitors connected: 'maavo start' would switch to the faster headless mode."; fi
+}
+
+cmd=${1:-}; shift || true
+case $cmd in
+    start) start "$@" ;;
+    stop) if running; then systemctl --user stop "$unit"; echo "Stopped."; else echo "Not running."; fi ;;
+    status) status ;;
+    logs) exec journalctl --user -u "$unit" -f -n 40 -o cat ;;
+    *) sed -n '2,7p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; [[ $cmd == "" || $cmd == help || $cmd == --help ]] || exit 2 ;;
+esac
