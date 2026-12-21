@@ -2769,6 +2769,46 @@ __device__ __forceinline__ void build_union(const PGlobalW* G, int ntok, const P
     ST78(3);
 }
 
+// M7.20: the first wave constructs the union and snapshots its expert pointers
+// in one pass. Publish the same map, masks and count as build_union.
+__device__ __forceinline__ void build_union_ballot(const PGlobalW* G, int ntok, const PLayer* Ly) {
+    static_assert(kMaxU <= 32, "one wave must cover every route");
+    if (M76_TM < 32) {
+        const int l = M76_TM;
+        const bool act = l < ntok * 8;
+        const int id = act ? G->ids[l] : -1 - l;
+        // Intersect the lanes that agree on each bit of the 256-way router ID.
+        // Each live lane includes itself. Only live lanes use the first index.
+        unsigned peers = (unsigned)__ballot(act);
+#pragma unroll
+        for (int bit = 0; bit < 8; ++bit) {
+            const bool set = (id >> bit) & 1;
+            const unsigned ones = (unsigned)__ballot(set);
+            peers &= set ? ones : ~ones;
+        }
+        const int f = __ffs(peers) - 1;
+        const bool first = f == l && act;
+        // Rank first occurrences in route order, as in build_union.
+        const unsigned m = (unsigned)__ballot(first);
+        if (act) {
+            const int idx = __popc(m & ((1u << f) - 1u));
+            s_umap[l] = idx;
+            if (first) {
+                s_uid[idx] = id;
+                // Each byte represents the eight routes of one token.
+                unsigned mk = 0;
+#pragma unroll
+                for (int n = 0; n < kWMax; ++n) if (peers & (255u << (8 * n))) mk |= 1u << n;
+                s_umask[idx] = mk;
+                if (Ly) s_eptr[idx] = ld_expert(G, Ly, id);
+            }
+        }
+        if (l == 0) s_U = __popc(m);
+    }
+    __syncthreads();
+    ST78(3);
+}
+
 struct GuTF {
     const PExpert* ex; float* h; int tpp, rpt, ntok;
     __device__ __forceinline__ void desc(int t, const uint8_t* (&wb)[2], int& row0) const {

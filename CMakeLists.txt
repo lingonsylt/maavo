@@ -218,6 +218,8 @@ if(MAAVO_GPU)
     target_compile_options(maavo-run PRIVATE -O2 -Wall -Wextra)
     add_executable(maavo-mtp-readback EXCLUDE_FROM_ALL bench/mtp_study/readback.cpp)
     target_link_libraries(maavo-mtp-readback PRIVATE maavo_engine maavo_tokenizer)
+    add_executable(maavo-window-replay EXCLUDE_FROM_ALL bench/mtp_study/window_replay.cpp)
+    target_link_libraries(maavo-window-replay PRIVATE maavo_engine maavo_tokenizer)
     add_executable(maavo-long src/tools/long/main.cpp)   # M7.1: long-context / prefix-cache measurements
     target_link_libraries(maavo-long PRIVATE maavo_engine maavo_tokenizer)
     target_compile_options(maavo-long PRIVATE -O2 -Wall -Wextra)

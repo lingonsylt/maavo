@@ -38,7 +38,13 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
     const int wg = blockIdx.x, nwg = gridDim.x;
     int t = M76_T, w = (t >> 5), lane = t & 31;
     const int nl = G->n_layer;
-    const int ntok = tk.ntok, pos0 = tk.pos0;
+    const int pos0 = tk.pos0;
+#ifdef M717_SPEC_ONLY
+    // M7.20: the host selects the speculative entry point by the exact number of tokens.
+    constexpr int ntok = NT;
+#else
+    const int ntok = tk.ntok;
+#endif
 #if M103_MS
     if (t == 0) s_ms = ms;   // the token table of the pass (window_common.h: ms_pos, ms_desc, ms_lay); read after the barrier below
     __syncthreads();
@@ -236,7 +242,11 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
             }
             case W_GU: {
                 if (M37_STAMP == 1) ST(0);
+#ifdef M717_SPEC_ONLY
+                build_union_ballot(G, ntok, Ly);
+#else
                 build_union(G, ntok, Ly);
+#endif
                 const int U = s_U;
                 if (M37_STAMP == 1) ST(1);
                 if (wg == 0 && t == 0) { atomicAdd(&G->ctl->usum, (unsigned)U); atomicAdd(&G->ctl->ucnt, 1u); }
