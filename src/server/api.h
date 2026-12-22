@@ -17,7 +17,7 @@ namespace maavo::server {
 
 struct ServerOptions {
     std::string api_key;                    // non-empty: required as "Authorization: Bearer <key>" or "x-api-key: <key>"
-    std::string model_id;                   // id reported by /v1/models; empty: the backend's model_name()
+    std::string model_id;                   // name of the loaded model: in replies, /health, /metrics; requests give it or "auto"; empty: the backend's model_name()
     bool default_thinking = true;           // OpenAI-style requests that say nothing about thinking (the template's own default is on)
     // Sampling (temperature > 0, penalties) is passed to the backend. When the backend cannot sample (GenerateBackend::supports_sampling() is
     // false, e.g. the engine is not in window mode), such a request is refused with 400 unless this is set; when set, it runs greedy and the

@@ -63,6 +63,8 @@ struct ApiError {
     std::string message;
 };
 
+constexpr const char* kAnyModel = "auto";   // the model name that means "the loaded one"
+
 [[noreturn]] void fail(int status, std::string message, std::string code = "", std::string type = "invalid_request_error") {
     throw ApiError{status, std::move(type), std::move(code), std::move(message)};
 }
@@ -372,8 +374,6 @@ void finish_chat_request(const Value& oa, Prepared& p) {
 
 void prepare_openai_chat(const Value& body, const ServerOptions& o, Prepared& p) {
     p.api = Api::OpenAIChat;
-    const Value* model = get_nonnull(body, "model");
-    if (model && model->is_string()) p.model = model->as_string();
     if (const Value* s = get_nonnull(body, "stream")) { if (!s->is_bool()) fail(400, "'stream' must be a boolean", "invalid_type"); p.stream = s->as_bool(); }
     if (const Value* so = get_nonnull(body, "stream_options"))
         if (const Value* iu = get(*so, "include_usage")) p.include_usage = iu->is_bool() && iu->as_bool();
@@ -417,7 +417,6 @@ void prepare_openai_chat(const Value& body, const ServerOptions& o, Prepared& p)
 void prepare_completion(const Value& body, const ServerOptions& o, Prepared& p) {
     p.api = Api::OpenAICompletion;
     p.plain = true;
-    if (const Value* model = get_nonnull(body, "model"); model && model->is_string()) p.model = model->as_string();
     if (const Value* s = get_nonnull(body, "stream")) { if (!s->is_bool()) fail(400, "'stream' must be a boolean", "invalid_type"); p.stream = s->as_bool(); }
     if (const Value* so = get_nonnull(body, "stream_options"))
         if (const Value* iu = get(*so, "include_usage")) p.include_usage = iu->is_bool() && iu->as_bool();
@@ -478,7 +477,6 @@ Value anthropic_content_of(const Value& content, const char* what, bool images_o
 
 void prepare_anthropic(const Value& body, const ServerOptions& o, Prepared& p, bool need_max_tokens) {
     p.api = Api::Anthropic;
-    if (const Value* model = get_nonnull(body, "model"); model && model->is_string()) p.model = model->as_string();
     if (const Value* s = get_nonnull(body, "stream")) { if (!s->is_bool()) fail(400, "'stream' must be a boolean", "invalid_type"); p.stream = s->as_bool(); }
     Value oa = O();
     Value msgs = A();
@@ -1355,10 +1353,11 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             r.set("object", S("list"));
             Value data = A();
             Value m = O();
-            m.set("id", S(model_id));
+            m.set("id", S(kAnyModel));   // one entry that stays valid when another model is loaded; clients keep it in their settings
             m.set("object", S("model"));
             m.set("created", I(0));
             m.set("owned_by", S("maavo"));
+            m.set("loaded_model", S(model_id));
             m.set("context_length", I(be_.context_length()));
             data.push_back(m);
             r.set("data", data);
@@ -1378,12 +1377,20 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
         const std::uint64_t t_parse = platform::now_ns();
         if (!body.is_object()) fail(400, "the request body must be a JSON object", "invalid_json");
 
+        // Another model is never loaded or stood in for on a request: loading takes seconds and drops every session.
+        if (const Value* m = get_nonnull(body, "model")) {
+            if (!m->is_string()) fail(400, "'model' must be a string", "invalid_type");
+            if (const std::string& name = m->as_string(); !name.empty() && name != kAnyModel && name != model_id)
+                fail(404, "model '" + name + "' is not loaded, '" + model_id + "' is. Use \"" + kAnyModel + "\" for whichever model is loaded, or load the other one first",
+                     "model_not_found", anth || count ? "not_found_error" : "invalid_request_error");
+        }
+
         Prepared p;
         p.images_ok = be_.supports_images();
         if (chat) prepare_openai_chat(body, opt_, p);
         else if (comp) prepare_completion(body, opt_, p);
         else prepare_anthropic(body, opt_, p, !count);   // /v1/messages and count_tokens share the translation
-        if (p.model.empty()) p.model = model_id;
+        p.model = model_id;   // replies name the model that answers, whatever the request called it
         p.session = req.header("x-maavo-session");
         if (p.sampling.needs_sampler() && !be_.supports_sampling()) {
             if (!opt_.allow_greedy_fallback)

@@ -329,7 +329,7 @@ class Agent:
 
     def step(self, a):
         t = self.t
-        body = {"model": "maavo", "messages": self.messages, "tools": TOOLS, "stream": True, "stream_options": {"include_usage": True},
+        body = {"model": "auto", "messages": self.messages, "tools": TOOLS, "stream": True, "stream_options": {"include_usage": True},
                 "max_tokens": a.max_tokens, "seed": a.seed + t + 100000 * self.idx}
         sampling = {key: getattr(a, key) for key in ("temperature", "presence_penalty", "penalty_last_n")
                     if getattr(a, key) is not None}

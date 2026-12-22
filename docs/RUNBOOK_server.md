@@ -15,7 +15,7 @@ The "Limits" section below predates M6 and M7: window mode now runs to 131344 po
 
 ## Two models
 
-`scripts/maavo.sh models` lists the tested models (`config/setups.tsv`). `maavo start --model abliterated` starts the second one, `maavo start` the regular one; `maavo restart` keeps the one that runs. Only one fits in RAM at a time. The model name in requests is not checked, so clients need no change.
+`scripts/maavo.sh models` lists the tested models (`config/setups.tsv`). `maavo start --model abliterated` starts the second one, `maavo start` the regular one; `maavo restart` keeps the one that runs. Only one fits in RAM at a time. Clients use the model name `auto` and need no change when you switch, see "Model name".
 
 ## Build
 
@@ -88,11 +88,23 @@ curl -s localhost:8081/v1/chat/completions -d '{"messages":[{"role":"user","cont
 - **Prefix reuse is off by default.** `--prefix-reuse` is experimental, plain decode only. See "Prefix reuse".
 - **Text and images.** Images need `--mmproj`, see "Images". Audio and video content parts are refused with 400.
 
+## Model name
+
+`/v1/models` lists one model, **`auto`**: the one that is loaded (its real name is in `loaded_model`). Put `auto` in the settings of a client and it keeps working after a switch.
+
+| `model` in the request | Result |
+|---|---|
+| `auto`, empty or absent | the loaded model answers |
+| the name of the loaded model (`qwen4-35b-a3b`, `qwen4-35b-a3b-uncensored`) | the same; use it when a job must not run on another model |
+| anything else | 404 `model_not_found` with both names; nothing runs |
+
+Replies always give the real name of the model that answered. A request never switches models: that restarts the engine and drops every session. Switch with `maavo restart --model NAME` or on the dashboard. Clients that use a second model name for small jobs (titles, summaries) need `auto` there too.
+
 ## Pointing clients at it
 
 OpenAI SDK / curl: base URL `http://127.0.0.1:8081/v1`, any API key (or the `--api-key` value).
 ```
-python -c "from openai import OpenAI; c=OpenAI(base_url='http://127.0.0.1:8081/v1',api_key='x'); print(c.chat.completions.create(model='maavo',messages=[{'role':'user','content':'hi'}],temperature=0).choices[0].message)"
+python -c "from openai import OpenAI; c=OpenAI(base_url='http://127.0.0.1:8081/v1',api_key='x'); print(c.chat.completions.create(model='auto',messages=[{'role':'user','content':'hi'}],temperature=0).choices[0].message)"
 ```
 Anthropic SDK: base URL `http://127.0.0.1:8081` (the SDK appends `/v1/messages`), any key; `max_tokens` is required by the API. Thinking is **off** unless the request sends `thinking: {type: "enabled"}`.
 
@@ -105,15 +117,15 @@ Add this entry under `providers` in `~/.pi/agent/models.json`. Preserve any exis
   "api": "openai-completions",
   "apiKey": "none",
   "compat": { "supportsDeveloperRole": false, "supportsReasoningEffort": false },
-  "models": [ { "id": "qwen4-35b-a3b-ud-iq4_xs", "name": "Qwen4-35B-A3B (maavo)", "reasoning": true,
-                "input": ["text"], "contextWindow": 4096, "maxTokens": 1024,
+  "models": [ { "id": "auto", "name": "auto (maavo, the loaded model)", "reasoning": true,
+                "input": ["text", "image"], "contextWindow": 131072, "maxTokens": 16384,
                 "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 } } ]
 }
 ```
-Set `contextWindow` to the server's `--ctx` (a window larger than the engine's context only produces 400s). Start the server with `--model-id qwen4-35b-a3b-ud-iq4_xs` if pi must see that id (the server ignores the `model` field of a request and always answers with its own model; it echoes the request's `model` back).
+Set `contextWindow` to the server's `--ctx` (a window larger than the engine's context only produces 400s).
 
 Things to check on the first pi session, because they depend on what pi sends and I could not run it:
-1. Sampling (M5.3/M9.2): a request that sends no `temperature` / `top_p` / `top_k` gets the GGUF's recommended values (see above). The `maavo` provider entry (port 8081, `contextWindow` 20480) was added to `~/.pi/agent/models.json` in M9.2; `pi --provider maavo --model qwen4-35b-a3b-ud-iq4_xs -p "..."` ran a tool-using task against it.
+1. Omit `temperature`, `top_p` and `top_k` to use the GGUF defaults. Test with `pi --provider maavo --model auto -p "..."`.
 2. pi reads thinking from `reasoning_content` (what the server sends); if it expects another field name it will show no thinking. The server's `--thinking on|off` sets the default for requests that do not say.
 3. Tool calls: the model's `<tool_call>` text is turned into `tool_calls` (non-streaming and streaming). A call that cannot be parsed comes back as content text and the log line ends with `MALFORMED-TOOL-CALL`.
 

@@ -234,13 +234,49 @@ MAAVO_TEST(srv_models_health_cors) {
     CHECK_EQ(r.status, 200);
     mj::Value v = parse_json(r.body);
     CHECK_EQ(at(v, "object").as_string(), std::string("list"));
-    CHECK_EQ(at(at(v, "data").items()[0], "id").as_string(), std::string("maavo-fake"));
+    CHECK_EQ(at(v, "data").items().size(), std::size_t(1));
+    CHECK_EQ(at(at(v, "data").items()[0], "id").as_string(), std::string("auto"));
+    CHECK_EQ(at(at(v, "data").items()[0], "loaded_model").as_string(), std::string("maavo-fake"));
     CHECK_EQ(s.call("GET", "/health").status, 200);
     CHECK_EQ(s.call("GET", "/nope").status, 404);
     r = s.call("OPTIONS", "/v1/chat/completions");
     CHECK_EQ(r.status, 204);
     CHECK(r.headers.count("access-control-allow-methods"));
     CHECK(r.headers.count("access-control-allow-origin"));
+}
+
+MAAVO_TEST(srv_model_names) {
+    TestServer s([](const std::string&) { return std::string("hi"); });
+    auto body = [](const std::string& model, const std::string& more) {
+        return "{" + (model.empty() ? "" : "\"model\":" + model + ",") + R"("max_tokens":20,"messages":[{"role":"user","content":"x"}])" + more + "}";
+    };
+    for (const char* path : {"/v1/chat/completions", "/v1/messages"})
+        for (const char* name : {"", "null", R"("")", R"("auto")", R"("maavo-fake")"}) {
+            const Response r = s.post(path, body(name, ""));
+            CHECK_EQ(r.status, 200);
+            const mj::Value v = parse_json(r.body);
+            CHECK_EQ(at(v, "model").as_string(), std::string("maavo-fake"));
+        }
+    const Response st = s.post("/v1/chat/completions", body(R"("auto")", R"(,"stream":true)"));
+    CHECK(st.body.find(R"("model":"maavo-fake")") != std::string::npos && st.body.find(R"("model":"auto")") == std::string::npos);
+    CHECK_EQ(s.post("/v1/completions", R"({"model":"auto","prompt":"x","max_tokens":4})").status, 200);
+    // another model: refused before anything runs, also for a stream, with both names in the message
+    for (const char* more : {"", R"(,"stream":true)"}) {
+        const Response r = s.post("/v1/chat/completions", body(R"("other")", more));
+        CHECK_EQ(r.status, 404);
+        const mj::Value v = parse_json(r.body);
+        CHECK_EQ(at(at(v, "error"), "code").as_string(), std::string("model_not_found"));
+        const std::string m = at(at(v, "error"), "message").as_string();
+        CHECK(m.find("'other'") != std::string::npos && m.find("'maavo-fake'") != std::string::npos && m.find("\"auto\"") != std::string::npos);
+    }
+    CHECK_EQ(s.post("/v1/completions", R"({"model":"other","prompt":"x"})").status, 404);
+    for (const char* path : {"/v1/messages", "/v1/messages/count_tokens"}) {
+        const Response r = s.post(path, body(R"("claude-x")", ""));
+        CHECK_EQ(r.status, 404);
+        const mj::Value v = parse_json(r.body);
+        CHECK_EQ(at(at(v, "error"), "type").as_string(), std::string("not_found_error"));
+    }
+    CHECK_EQ(s.post("/v1/chat/completions", body("7", "")).status, 400);
 }
 
 MAAVO_TEST(srv_http_keepalive_chunked_expect) {
@@ -283,7 +319,7 @@ MAAVO_TEST(srv_http_keepalive_chunked_expect) {
 
 MAAVO_TEST(srv_chat_nonstream_reasoning_split_and_usage) {
     TestServer s([](const std::string&) { return std::string("Let me see.</think>\n\nThe answer is 4."); });
-    Response r = s.post("/v1/chat/completions", R"({"model":"m","messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"2+2?"}],"max_tokens":200})");
+    Response r = s.post("/v1/chat/completions", R"({"model":"auto","messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"2+2?"}],"max_tokens":200})");
     CHECK_EQ(r.status, 200);
     mj::Value v = parse_json(r.body);
     const mj::Value& msg = at(at(v, "choices").items()[0], "message");
@@ -296,7 +332,7 @@ MAAVO_TEST(srv_chat_nonstream_reasoning_split_and_usage) {
     const std::string pr = s.backend.last_prompt_text();
     CHECK(pr.find("<|im_start|>system\nReasoning effort is set to high.") == 0 || pr.find("<|im_start|>system") == 0);
     CHECK(pr.size() >= 29 && pr.substr(pr.size() - 29) == "<|im_start|>assistant\n<think>");
-    CHECK_EQ(at(v, "model").as_string(), std::string("m"));
+    CHECK_EQ(at(v, "model").as_string(), std::string("maavo-fake"));   // the model that answered, not the name asked for
 }
 
 MAAVO_TEST(srv_thinking_control) {
@@ -437,7 +473,7 @@ MAAVO_TEST(srv_anthropic_nonstream) {
     std::string reply = std::string("Need a tool.</think>Let me look.\n") + kToolCallText;
     TestServer s([&](const std::string&) { return reply; });
     const std::string body =
-        std::string(R"({"model":"claude-x","max_tokens":500,"system":[{"type":"text","text":"Sys."}],"thinking":{"type":"enabled","budget_tokens":1000},)") +
+        std::string(R"({"model":"maavo-fake","max_tokens":500,"system":[{"type":"text","text":"Sys."}],"thinking":{"type":"enabled","budget_tokens":1000},)") +
         R"("messages":[{"role":"user","content":[{"type":"text","text":"Weather in Paris?"}]}],)" +
         R"("tools":[{"name":"get_weather","description":"Weather","input_schema":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"metric":{"type":"boolean"}}}}]})";
     Response r = s.post("/v1/messages", body);
