@@ -131,7 +131,7 @@ public:
     // M13.1: called after every finished chunk (its streams are drained) with the position after it. Display only.
     void set_progress(std::function<void(int pos_end)> f);
     // M7.1: called after every chunk with the position after it (the chunk's kernels are enqueued, not necessarily finished); the engine takes prefix checkpoints there.
-    // M6.6c: with the chunked GDN scan, chunk ends sit at multiples of the returned grid (absolute positions, a multiple of 64) and a run ends with a tail chunk that starts at the
+    // M6.6c: with the chunked GDN scan, chunk ends sit at cut_base + multiples of the returned grid (a multiple of 64; before M9.17 at absolute multiples) and a run ends with a tail chunk that starts at the
     // last multiple of 64: the GDN state at an aligned position is then the same whatever the call cuts. 0: per-token scan (MAAVO_PF_GDNC=0), no alignment rule.
     int cut_grid() const;
     bool run_grid() const;          // M9.17: MAAVO_PF_RUNGRID: chunk ends counted from the run's start (rounded down to 64) instead of from position 0

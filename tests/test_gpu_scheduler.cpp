@@ -94,27 +94,44 @@ MAAVO_TEST(sched_prefill_part_exact) {
     const std::vector<std::int32_t> p = v.tk->encode(text_of(1, 120), false, false);
     std::printf("       prompt %zu tokens\n", p.size());
     CHECK(p.size() > 1400 && p.size() < 2600);
-    struct Case { int pre; int piece; const char* what; };
+    struct Case { int pre; int piece; const char* what; int dec = 0; };
+    // dec: tokens decoded one by one after the earlier prefill: the run then starts at pre + dec without the rollback to a multiple of 64 (M6.6c), so an odd start stays odd.
+    // M9.17: starts 361 and 364 have their chunk ends at 320 + k * 256, not at multiples of 256.
     // pre: tokens evaluated by an earlier prefill() call (the run starts there); piece: piece length (the last one takes the rest)
     const Case cases[] = {{0, 128, "run start 0, pieces 128"}, {0, 1024, "run start 0, pieces 1024"}, {301, 200, "run start 301 (odd), pieces 200"},
-                          {300, 366, "run start 300, pieces 366"}, {0, 2, "run start 0, first piece 2 then 1024"}};
+                          {300, 366, "run start 300, pieces 366"}, {0, 2, "run start 0, first piece 2 then 1024"},
+                          {364, 200, "run start 364 (rolled back to 320), pieces 200"}, {300, 200, "run start 361 (odd, after decoding), pieces 200", 61}, {301, 200, "run start 364 (after decoding), pieces 200", 63}};
+    auto lead_in = [&](const Case& c) {
+        if (c.pre > 0) CHECK(e.prefill(p.data(), c.pre, nullptr) == c.pre);
+        for (int i = 0; i < c.dec; ++i) {
+            const std::int32_t t = p[static_cast<std::size_t>(c.pre + i)];
+            std::int32_t am = -1;
+            const int pos = e.n_past(), hs = -1;
+            e.eval_window(&t, 1, pos, &am, nullptr);
+            e.mtp_draft(pos, &t, &hs, 1, 0, nullptr);
+            e.mtp_keep_hidden(0);
+        }
+        CHECK(e.n_past() == c.pre + c.dec);
+        CHECK(e.mtp_past() == e.n_past());
+    };
     for (const Case& c : cases) {
         const int n = static_cast<int>(p.size());
         // reference: prefill(pre), prefill(rest)
         e.reset();
         std::int32_t a_ref = -1, a = -1;
-        if (c.pre > 0) CHECK(e.prefill(p.data(), c.pre, nullptr) == c.pre);
-        CHECK(e.prefill(p.data() + c.pre, n - c.pre, &a_ref) == n - c.pre);
+        lead_in(c);
+        const int start = c.pre + c.dec;
+        CHECK(e.prefill(p.data() + start, n - start, &a_ref) == n - start);
         const auto s_ref = e.state_snapshot();
         const auto ck_ref = e.prefix_info().positions;
         const int mtp_ref = e.mtp_past();
         // pieces
         e.reset();
-        if (c.pre > 0) CHECK(e.prefill(p.data(), c.pre, nullptr) == c.pre);
+        lead_in(c);
         engine::Engine::PrefillRun run;
-        run.pos0 = c.pre;
+        run.pos0 = start;
         run.end = n;
-        int pos = c.pre, pieces = 0;
+        int pos = start, pieces = 0;
         while (pos < n) {
             int m = std::min(n - pos, (c.piece == 2 && pieces > 0) ? 1024 : c.piece);
             m = e.prefill_piece_len(pos, m, n - pos, run.pos0);   // M6.6c: non-final pieces end on multiples of 64 with the chunked GDN scan

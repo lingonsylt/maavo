@@ -27,11 +27,11 @@ This is the position where the old grid cuts. A follow-up that does not cross a 
 |---|---:|---:|
 | Prefill of a follow-up, lowest / median / highest | 199.764 / 251.072 / 369.9435 ms | 78.868 / 91.93425 / 121.886 ms |
 
-- Mean difference -168.34 ms [-184.41, -152.27] (2 standard errors, 16 turns).
+- Mean difference -168.34 ms, 2 standard errors 16.07 ms, 16 turns.
 - With 160 slots (`stage_min` 48 against 1, same build): -98.35 ms, standard error 6.54.
 - Repeating the same text hides this gain, because the cache has learned it after the first run: that is why the earlier A/B in this task was inconclusive at 28 and 40 tokens.
 
-**Decode and long prompts**, old build against new, 24 greedy requests: decode -0.01 % [-0.64, +0.62], prefill -58.00 ms per request [-112.14, -3.86]. All replies identical to the old build's.
+**Decode and long prompts**, old build against new, 24 greedy requests: decode -0.01 % [-0.64, +0.62], interval 2 standard errors, repeats counted separately. The only prompts whose prefill changed are the two below 48 tokens (39 and 44 tokens: about 563 to 181 ms and 513 to 166 ms). All replies identical to the old build's.
 
 ## Several agents on the desktop, and reserving the park pool at start
 
@@ -43,9 +43,14 @@ Replay of 3 agents x 5 turns in desktop mode (`bench/results/m9.17/desktop/`), p
 
 ## Exactness
 
-- `sched_prefill_part_exact` cuts runs that start at 300 and 301 with chunks of 256: state, checkpoints and last token identical to the uncut run.
-- `prefill` tests (25), `cache_prefill` (2) and the full ctest pass; see the plan entry for the final build.
+- `sched_prefill_part_exact` compares runs cut into pieces with the uncut run (state, checkpoints, last token). Its first starts, 300 and 301, both round down to a multiple of the test's chunk of 256, so they did not exercise the new grid. Starts at 364, at 361 after decoding (really odd) and at 364 after decoding were added after the review.
+- The full test suite passes on the final build (21 of 21 ctest entries, run one by one, `bench/results/m9.17/ctest13.log`).
 - A run that starts on an **odd** position pairs its tokens from there to its first chunk end. That end moved, so such a follow-up can round differently in the last bits from the build before. This is the same kind of difference as between any two odd starts. The replies in the tests above did not change.
+
+## Side effects
+
+- A follow-up of at most one chunk no longer leaves a checkpoint at a multiple of 4096 inside it, only the one at its end. If a later prompt differs in the middle of it, more is read again.
+- With `--concurrent` (not used by `maavo start`), a follow-up that starts on an odd position is not cut inside its first chunk. That chunk now usually reaches a full 4096 tokens, so another request that is writing waits longer; before, it ended at the next multiple of 4096. The longest possible wait is unchanged. Not measured.
 
 ## Not tested
 

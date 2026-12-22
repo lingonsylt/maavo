@@ -85,9 +85,10 @@ MAAVO_TEST(backend_prefill_cancel) {
 // DraftController (M5.5): synthetic rounds with the measured per-pass costs of M5.4 (draft 0.7/1.2/1.8 ms for k = 1/2/3, verify 12.4/15.4/18.0 ms for N = 2/3/4)
 // and a fixed per-position acceptance: the controller must settle on the best length (counts of the last 300 of 400 rounds).
 namespace {
-void run_controller(double a1, double a2, double a3, int counts[4]) {
+void run_controller(double a1, double a2, double a3, int counts[4], bool table = false) {
     engine::SpecConfig sc;
     sc.adaptive = true;
+    sc.static_cost = table;
     engine::DraftController ctl(sc);
     unsigned long long rng = 12345;
     auto u = [&] { rng = rng * 6364136223846793005ULL + 1442695040888963407ULL; return double((rng >> 33) & 0xFFFFFF) / double(0x1000000); };
@@ -99,7 +100,8 @@ void run_controller(double a1, double a2, double a3, int counts[4]) {
         CHECK(k >= 1 && k <= 3);
         int m = 0;
         while (m < k && u() < a[m + 1]) ++m;
-        ctl.update(k, m, td[k], tv[k + 1]);
+        const double slow = table && r < 25 ? 5 : 1;   // M7.21b: the rounds after a prefill are slow; the table must not care
+        ctl.update(k, m, slow * td[k], slow * tv[k + 1]);
         if (r >= 100) ++counts[k];
     }
 }
@@ -112,6 +114,13 @@ MAAVO_TEST(backend_draft_controller_settles) {
     CHECK(c[3] > 200);
     run_controller(0.55, 0.6, 0.6, c);    // low acceptance (ml_zh-like): k = 1 pays
     std::printf("low acceptance: rounds per k 1/2/3 = %d/%d/%d\n", c[1], c[2], c[3]);
+    CHECK(c[1] > 200);
+    // M7.21b: the server's default, the fixed cost table
+    run_controller(0.95, 0.92, 0.9, c, true);
+    std::printf("cost table, high acceptance: rounds per k 1/2/3 = %d/%d/%d\n", c[1], c[2], c[3]);
+    CHECK(c[3] > 200);
+    run_controller(0.55, 0.6, 0.6, c, true);
+    std::printf("cost table, low acceptance: rounds per k 1/2/3 = %d/%d/%d\n", c[1], c[2], c[3]);
     CHECK(c[1] > 200);
     engine::SpecConfig fixed;
     fixed.k = 2;

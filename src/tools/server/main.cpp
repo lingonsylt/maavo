@@ -102,7 +102,7 @@ void usage() {
         "                    speculative rejection sampling (needs the reduced draft head, --mtp-vocab 32768)\n"
         "  --spec-static-cost  reproducible sampled output: a sampled request never shares its passes with other requests\n"
         "  --spec-clock-cost  adaptive draft length from measured round times instead of the static cost table (the default before M7.21b)\n"
-        "  --spec-sampled-k N  sampled requests use a fixed draft length N (1..K) instead of the adaptive one; makes sampled output reproducible (the adaptive controller reads the clock). Greedy requests are unaffected\n"
+        "  --spec-sampled-k N  sampled requests use a fixed draft length N (1..K) instead of the adaptive one; makes sampled output reproducible (a sampled request then never shares its passes). Greedy requests are unaffected\n"
         "  --spec-adaptive   choose the draft length per round, 1..K (engine::DraftController)\n"
         "  --mtp-vocab V (32768)  --mtp-list FILE  --mtp-file GGUF (block 40 from this file instead of the model)\n"
         "  --no-mtp-file     with --spec and no --mtp-file: do not use ~/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf (the updated MTP block, M5.4) even\n"
@@ -221,6 +221,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "engine options (--spec, --prefix-reuse, --coop, --experts, --exec, --mtp-list, --mtp-file) do nothing with --fake: refusing to ignore them\n");
         return 2;
     }
+    if (a.spec_clock_cost && a.spec_static_cost) { std::fprintf(stderr, "--spec-clock-cost contradicts --spec-static-cost\n"); return 2; }
+    if (a.spec_clock_cost && (a.fake || a.no_spec || (a.spec_set && !a.spec_adaptive))) { std::fprintf(stderr, "--spec-clock-cost needs the adaptive draft length (--spec-adaptive): refusing to ignore it\n"); return 2; }
     if (a.fake && a.no_spec) { std::fprintf(stderr, "--no-spec does nothing with --fake: refusing to ignore it\n"); return 2; }
     if (!a.fake && a.no_spec && a.spec_set && a.spec > 0) { std::fprintf(stderr, "--no-spec contradicts --spec %d\n", a.spec); return 2; }
     if (!a.fake && !a.spec_set && !a.no_spec && a.exec == "window") {
