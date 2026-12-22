@@ -1296,4 +1296,5 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
 - **2026-12-22: M7.21 accepted, the draft length uses a fixed cost table** (`docs/reports/task_m7.21a_report.md` analysis, `task_m7.21b_report.md` change). The clock-driven controller timed k=3 once, in the slow first round after prefill, and rarely corrected it. This replaces the M9.5b decision to keep the clock as the default; `--spec-clock-cost` brings it back.
   - **\[MEASURED\]** Desktop: greedy +1.31 % [+0.19, +2.42] over 12 prompts, T=1 +1.30 % [-0.51, +3.11], agent replay +1.49 % (interval includes zero). Headless not measured.
   - Rejected: more refills at once (almost none are dropped while decoding), and refilling the borrowed slots by current score (long prompts -3.81 %).
-  - **maintainer's decision, open:** UD-IQ3_XXS as a faster setup for the desktop (about 147 instead of 119 slots, estimated), at lower quality.
+  - UD-IQ3_XXS on the desktop: **\[MEASURED\]** 143 instead of 119 slots, decode +7.03 % [+4.91, +9.16], below the preset 10 %. Not proposed: the gain is small for a lower quality.
+  - Copying missing experts during the hit compute: not built. The expert phases grow by 562.2 us per N=3 pass from 160 to 119 slots, below the preset 2 ms.

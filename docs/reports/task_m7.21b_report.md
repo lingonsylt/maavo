@@ -26,6 +26,22 @@ Today's controller times each draft length once, in the slow first rounds after 
 | After prefill, refill the borrowed slots by current score instead of restoring the old contents | Short prompts +0.37 % [-0.05, +0.80], long prompts -3.81 % [-5.23, -2.39] (table controller in both arms). Removed |
 | The same, with the last 512 prompt tokens instead of 128 | Long prompts were slower still (up to -8.9 % on one), with the old controller. Removed |
 
+| Copy missing experts to VRAM while the hits compute (M7.21a item 4) | Not built. The two expert phases take 4552.2 us per N=3 pass at 119 slots and 3990.0 at 160, a difference of 562.2 us; the preset limit was 2 ms (`bench/results/m7.21c/phase_*.log`). This replay misses 5.5 experts per token, real desktop use about 27 selections (M7.21a), so the limit may be too strict here. The change is risky either way: it touches the persistent kernel |
+| UD-IQ3_XXS as a faster desktop setup | See below |
+
 The first 25 rounds after a prompt did become faster on most short prompts, but not enough to show in the whole reply.
+
+## UD-IQ3_XXS on the desktop
+
+Same 12 prompts twice, two servers each, order IQ4, IQ3, IQ3, IQ4 (`bench/results/m7.21c/`), same VRAM reserve:
+
+| | UD-IQ4_XS | UD-IQ3_XXS |
+|---|---:|---:|
+| Expert slots per layer | 119 | 143 |
+| Decode, difference over 24 requests | | +7.03 % [+4.91, +9.16] |
+| Prefill of a 28,331-token prompt | 8017 to 8064 ms | 20254 to 20516 ms |
+
+- The preset limit was 10 %, so it is **not proposed**. It would also cost quality, which was not measured here.
+- The slow prefill is a limit of today's code: batch copying needs one expert record size for every layer, and this file has several, so it ran with `--prefill-stage 0`. Without that option the server refuses the file. M12.1 lifts the limit.
 
 Data: `bench/results/m7.21/`, `bench/results/m7.21b/` (`an.py`, `an2.py`).
