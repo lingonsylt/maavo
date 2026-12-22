@@ -976,6 +976,7 @@ struct Engine::Impl {
     // uninterrupted prefill() of the run would take them: at its chunk ends (multiples of prefill_chunk from the run start) that are multiples of prefix_interval, and one
     // token before an odd run end.
     int pf_run0 = -1;
+    int pf_base = 0;   // M9.17: Prefiller::cut_base of the running run
     bool pf_part_on = false;
     int pf_part_run0 = 0, pf_part_end = 0;
     // M6.6c (chunked GDN scan, pf_G > 0): checkpoints only at multiples of 64: at the grid chunk ends that are multiples of prefix_interval, and at the tail cut of the run (the last multiple
@@ -990,7 +991,9 @@ struct Engine::Impl {
         if (pf_G > 0) {
             if ((pos_end & 63) != 0) return false;
             if ((pf_end & 63) != 0 && pos_end == (pf_end & ~63)) return true;
-            return pos_end % opt.prefix_interval == 0 && pos_end % pf_G == 0;
+            if (pf_base == 0) return pos_end % opt.prefix_interval == 0 && pos_end % pf_G == 0;
+            if ((pos_end - pf_base) % pf_G != 0) return false;
+            return pos_end / opt.prefix_interval > (pos_end - pf_G) / opt.prefix_interval;   // the first chunk end at or after each multiple of the interval
         }
         if (pos_end + 1 == pf_end) return true;
         if (pos_end % opt.prefix_interval != 0) return false;
@@ -3212,10 +3215,12 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     const int run_end = part ? I.pf_part_end : I.n_past + n;
     const bool final_piece = I.n_past + n >= run_end;
     I.pf_run0 = part ? I.pf_part_run0 : -1;
+    const int run0 = part ? I.pf_part_run0 : I.n_past;
+    I.pf_base = I.pf->cut_base(run0);
     I.pf_end = run_end;
     I.note_write(I.n_past);
     if (n > 0) I.kv_check(I.n_past, n, "prefill");
-    I.pf->run(tokens, n, I.n_past, I.history, argmax_last, want ? &w : nullptr, ps, final_piece);
+    I.pf->run(tokens, n, I.n_past, I.history, argmax_last, want ? &w : nullptr, ps, final_piece, run0);
     I.kvg_poll("prefill");
     const int done = ps.tokens_done;
     I.n_past += done;
@@ -3273,7 +3278,7 @@ int Engine::prefill_piece_len(int pos, int n, int rem, int run_pos0) const {
     const int G = prefill_cut_grid();
     if (G == 0 || n >= rem) return n;
     // a run that starts on an odd position pairs its first chunk (up to the next multiple of G) from that position: no piece may end inside it
-    const int g1 = (run_pos0 / G + 1) * G;
+    const int g1 = impl_->pf->cut_base(run_pos0) + ((run_pos0 - impl_->pf->cut_base(run_pos0)) / G + 1) * G;
     if ((run_pos0 & 1) != 0 && pos < g1 && pos + n < g1) return std::min(rem, g1 - pos);
     const int e = (pos + n) & ~63;
     if (e > pos) return e - pos;
@@ -5082,7 +5087,8 @@ int Engine::prefill_part(const std::int32_t* tokens, int n, const PrefillRun& ru
         throw std::runtime_error("prefill_part: piece [" + std::to_string(I.n_past) + ", " + std::to_string(I.n_past + n) + ") is not inside the run [" + std::to_string(run.pos0) + ", " +
                                  std::to_string(run.end) + ")");
     const int G0 = I.pf ? I.pf->cut_grid() : 0;   // M6.6c: with the absolute chunk grid the pairing restarts at every multiple of G
-    if (((I.n_past - (G0 > 0 ? std::max(run.pos0, (I.n_past / G0) * G0) : run.pos0)) & 1) != 0) throw std::runtime_error("prefill_part: a piece must start an even number of positions after the run start (paired attention)");
+    const int base = I.pf ? I.pf->cut_base(run.pos0) : 0;   // M9.17: ... at every base + k * G
+    if (((I.n_past - (G0 > 0 ? std::max(run.pos0, base + ((I.n_past - base) / G0) * G0) : run.pos0)) & 1) != 0) throw std::runtime_error("prefill_part: a piece must start an even number of positions after the run start (paired attention)");
     // The uninterrupted call cuts the run into chunks of prefill_chunk positions from run.pos0, and its checkpoints sit at chunk ends: a piece that crosses a chunk end of that
     // grid is evaluated as sub-pieces split there, so that its own chunks end where the run's do (the state does not depend on the cuts, the checkpoint positions do).
     const int C = I.opt.prefill_chunk;
@@ -5090,7 +5096,7 @@ int Engine::prefill_part(const std::int32_t* tokens, int n, const PrefillRun& ru
     while (done < n) {
         const int off = I.n_past - run.pos0;
         const int G = I.pf ? I.pf->cut_grid() : 0;   // M6.6c: the chunk grid is absolute
-        const int m = G > 0 ? (I.n_past % G != 0 ? std::min(n - done, G - I.n_past % G) : n - done) : C > 0 && off % C != 0 ? std::min(n - done, C - off % C) : n - done;   // a call starting on the grid cuts its chunks on it (separate calls cost a setup each)
+        const int m = G > 0 ? ((I.n_past - base) % G != 0 && !I.pf->run_grid() ? std::min(n - done, G - (I.n_past - base) % G) : n - done) : C > 0 && off % C != 0 ? std::min(n - done, C - off % C) : n - done;   // a call starting on the grid cuts its chunks on it (separate calls cost a setup each)
         const bool last = done + m == n;
         I.pf_part_on = true;
         I.pf_part_run0 = run.pos0;

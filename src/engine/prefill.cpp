@@ -118,6 +118,7 @@ struct Prefiller::Impl {
     bool hcx = true;                          // pf_gemm_<type>n_skx: hc down split-K GEMM with the column tiles fastest in the grid, bit-identical (MAAVO_PF_HCX=0: n_sk)
     bool scan3 = true;                        // pf_gdn_scan3_k4: GDN scan with the keys of a state row split over 4 lanes, other summation order (MAAVO_PF_SCAN3=0: pf_gdn_scan2)
     bool attns = true;                        // pf_qsa_attn_q2s: wave-split pair attention, no workgroup barrier in the main loop (MAAVO_PF_ATTNS=0: pf_qsa_attn_q2)
+    bool run_grid = true;                     // M9.17: MAAVO_PF_RUNGRID: chunk ends at base + k * G with base = the run's start rounded down to 64 (0: at absolute multiples of G)
     bool gdnc = false;                        // M6.6b: chunked GDN scan pf_gdn_c1 + pf_gdn_c2 (WMMA, 64-position sub-chunks aligned to absolute positions), opt-in with MAAVO_PF_GDNC=1:
                                               // bit-identical only across cuts at multiples of 64, so prefix resumes and prefill() splits elsewhere round differently (M6.6b report)
     // M6.7 switches (MAAVO_PF_M67=0 turns g2d, g2h, g2g, g2n off: the M6.6c kernels; g2x is opt-in on its own). All are bit-identical to the kernels they replace (unit tests).
@@ -338,6 +339,7 @@ struct Prefiller::Impl {
                 if (!touch_f) throw std::runtime_error(std::string("prefill: cannot open MAAVO_PF_TOUCHSTAT file ") + e);
             }
         }
+        run_grid = flag("MAAVO_PF_RUNGRID", true);   // M9.17
         gdnc = flag("MAAVO_PF_GDNC", true);   // M6.6c: default on; MAAVO_PF_GDNC=0 selects the per-token scan
         const bool m67 = flag("MAAVO_PF_M67", true);
         g2d = flag("MAAVO_PF_G2D", m67);
@@ -1142,6 +1144,9 @@ int Prefiller::cut_grid() const {
     p_->read_env();
     return p_->gdnc ? p_->cut_grid_() : 0;
 }
+
+bool Prefiller::run_grid() const { return p_->gdnc && p_->run_grid; }
+int Prefiller::cut_base(int run0) const { return run_grid() ? run0 & ~63 : 0; }
 void Prefiller::debug_fail_gather() { p_->fail_gather = true; }
 bool Prefiller::poll_cancel() const { return p_->cancel && p_->cancel(); }
 void Prefiller::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
@@ -1151,7 +1156,7 @@ void Prefiller::set_tap(std::function<void(int, int, int, const float*)> f) { p_
 void Prefiller::kv_guard_set_limit(int positions) { gpu::kv_guard_set_limit(p_->O.module(), positions); }
 gpu::KvGuardHit Prefiller::kv_guard_take() { return gpu::kv_guard_take(p_->O.module()); }
 
-void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std::int32_t>& history, std::int32_t* argmax_last, const PrefillLogits* want, PrefillStats& st, bool final_piece) {
+void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std::int32_t>& history, std::int32_t* argmax_last, const PrefillLogits* want, PrefillStats& st, bool final_piece, int run0) {
     Impl& I = *p_;
     if (n < 1) throw std::runtime_error("prefill: no tokens");
     if (pos0 + n > I.b.max_ctx) throw std::runtime_error("prefill: positions up to " + std::to_string(pos0 + n - 1) + " exceed max_ctx " + std::to_string(I.b.max_ctx));
@@ -1191,16 +1196,17 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
         // prefix cache on, a run that ends on an odd position evaluates its last token as a chunk of its own: the chunk hook (the engine's checkpoint) then sees the even position
         // n - 1, and a later run resumed from that checkpoint pairs the tokens exactly as one uninterrupted run does.
         if (I.stage_on) MAAVO_HIP(hipMemsetAsync(I.rs_acc, 0, 4 * sizeof(int), I.st));   // (after lend(): in lending mode rs_acc lives in lent slots)
-        const int G = I.gdnc ? I.cut_grid_() : 0;   // M6.6c: chunk ends on the absolute grid (multiples of G, G a multiple of 64)
+        const int G = I.gdnc ? I.cut_grid_() : 0;   // M6.6c: chunk ends on a grid (base + multiples of G, G a multiple of 64)
+        const int base = cut_base(run0 < 0 ? pos0 : run0);   // M9.17: a follow-up is not cut where it happens to cross an absolute multiple of G (each chunk copies its missing experts again)
         const int pos_end = pos0 + n;
         // The aligned checkpoint position A = the last multiple of 64 of an unaligned run end: when it lies inside the last chunk (p = its start) the chunk records the recurrent state there
         // on the way (mid_M, into a spare ring slot) instead of splitting off a tail chunk; without ring slots to spare (ring 1) the tail chunk is split off (split, tail_cut = A).
         int mid_M = -1, tail_cut = pos_end;
         if (G > 0 && final_piece && I.chunk_hook && (pos_end & 63) != 0 && (pos_end & ~63) > pos0) {
-            const int A = pos_end & ~63, p = std::max(pos0, ((pos_end - 1) / G) * G);
+            const int A = pos_end & ~63, p = std::max(pos0, base + ((pos_end - 1 - base) / G) * G);
             if (A > p) { if (I.b.ring > 1) mid_M = A; else tail_cut = A; }
         }
-        auto grid_end = [&](int p) { return std::min(pos_end, p < tail_cut ? std::min(tail_cut, (p / G + 1) * G) : pos_end); };
+        auto grid_end = [&](int p) { return std::min(pos_end, p < tail_cut ? std::min(tail_cut, base + ((p - base) / G + 1) * G) : pos_end); };
         const bool lone_last = G == 0 && final_piece && I.chunk_hook && ((pos0 + n) & 1) != 0 && n > 1;   // M10.4: not for a piece that a later call continues
         for (int c0 = 0, T = 0; c0 < n; c0 += T) {
             if (c0 > 0 && poll_cancel()) { st.cancelled = true; break; }

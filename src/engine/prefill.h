@@ -82,7 +82,7 @@ struct PrefillBinding {
     const float *mtp_enorm = nullptr, *mtp_hnorm = nullptr;
     float* mtp_hprev = nullptr;              // device [8192]: hidden state of the last position of the previous call (the prefill leaves h_{n-1} here)
     int stage_cap = 0;
-    int stage_min = 48;   // M9.3: chunks of fewer tokens read their non-resident experts zero-copy instead of staging them
+    int stage_min = 1;    // M9.17 (48 before), M9.3: chunks of fewer tokens read their non-resident experts zero-copy instead of staging them
     // M6.2: true (cache mode): the scratch and the staging area are not allocated by the Prefiller; Engine::open gives it memory with attach() (the lendable top slots of the expert
     // cache). run() then brackets the whole call with ExpertCache::lend() / unlend().
     bool defer_mem = false;
@@ -134,6 +134,8 @@ public:
     // M6.6c: with the chunked GDN scan, chunk ends sit at multiples of the returned grid (absolute positions, a multiple of 64) and a run ends with a tail chunk that starts at the
     // last multiple of 64: the GDN state at an aligned position is then the same whatever the call cuts. 0: per-token scan (MAAVO_PF_GDNC=0), no alignment rule.
     int cut_grid() const;
+    bool run_grid() const;          // M9.17: MAAVO_PF_RUNGRID: chunk ends counted from the run's start (rounded down to 64) instead of from position 0
+    int cut_base(int run0) const;   // M9.17: the chunk ends of a run that starts at run0 are cut_base + k * cut_grid
     void set_chunk_hook(std::function<void(int pos_end, const float* hprev, int ring_slot)> f);   // M6.6c: hprev / ring_slot are set (non-null / >= 0) for a checkpoint inside the last chunk of a run: its state is in that ring slot and the hidden state of the position before it is *hprev (device)
     // M7.11: KV overrun guard of the prefill code object (a no-op when it was built without MAAVO_KV_GUARD=1): the limit is the number of addressable KV positions.
     void kv_guard_set_limit(int positions);
@@ -144,7 +146,7 @@ public:
     // the last position goes to *argmax_last (if non-null). Throws on error.
     // M10.4: final_piece = false: the call is a piece of a longer run that continues at pos0 + n (Engine::prefill_part); the odd-end rule (a lone last token) is not applied.
     void run(const std::int32_t* tokens, int n, int pos0, std::vector<std::int32_t>& history, std::int32_t* argmax_last, const PrefillLogits* want, PrefillStats& st,
-             bool final_piece = true);
+             bool final_piece = true, int run0 = -1);   // run0: start of the run the call is a piece of (-1: the call is the run)
 
 private:
     struct Impl;

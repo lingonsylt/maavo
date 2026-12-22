@@ -55,7 +55,7 @@ struct EngineOptions {
     // call and returned afterwards (ExpertCache::lend / unlend), so decode keeps every slot; otherwise they are allocated in open() before the cache arena is sized.
     int prefill_chunk = 4096;
     bool prefill_lend = true;           // cache mode: lend cache slots for the scratch (false: allocate it separately, costing slots for good: A/B)
-    int prefill_stage_min = 48;         // M9.3: smallest batched-prefill chunk (tokens) that stages its non-resident experts; smaller chunks read them zero-copy (was fixed at 128; 55..131-token chunks measured about 2x faster staged, below 55 not measured)
+    int prefill_stage_min = 1;          // M9.17 (48 before), M9.3: smallest batched-prefill chunk (tokens) that stages its non-resident experts; smaller chunks read them zero-copy (was fixed at 128; 55..131-token chunks measured about 2x faster staged, below 55 not measured)
     int prefill_stage_experts = 96;     // cache mode: half the size, in experts, of the VRAM staging area that batched prefill copies the non-resident experts of a layer into. M6.13b: the route-aware path uses both halves as one buffer (192 experts); 0: read misses zero-copy over PCIe
     bool prefill_prof = false;          // GPU time per phase (hipEvents between the phases; adds a few hundred events per chunk)
     // M7.1
@@ -229,6 +229,8 @@ public:
     // M6.6c: grid of the chunk ends of the chunked GDN prefill scan (a multiple of 64; 0 when the per-token scan is selected). With it, every chunk end is a multiple of the grid, a
     // run ends with a tail chunk starting at the last multiple of 64, checkpoints sit only at multiples of 64, and a prefill() that starts at the (unaligned) end of a previous
     // prefill() rolls back to the checkpoint at the last multiple of 64 (prefix cache on) and re-evaluates up to 63 tokens.
+    // M9.17: the grid is counted from the start of the run, rounded down to 64, not from position 0: a follow-up of at most one chunk is one chunk. (A follow-up that starts on an odd
+    // position therefore pairs its tokens from there to its first chunk end; cuts at even multiples of 64 stay bit-identical.)
     int prefill_cut_grid() const;
     // M6.6c: length of a non-final piece of a run (prefill_part) starting at position pos with `rem` positions left in the run: n, shortened or extended (at most to the next multiple of 64) so
     // that the piece ends on a multiple of 64 when the chunked scan is on (a run that starts on an odd position, run_pos0, is not split inside its first chunk); n unchanged otherwise.
