@@ -680,6 +680,10 @@ struct Prefiller::Impl {
     // M6.6a: route_for(T): the chunk stages only the non-resident experts it routes to, after the router of each layer (pf_stage_plan); staging_for(T): the old path
     // (every non-resident expert, one layer ahead).
     bool route_for(int T) const { return stage_on && b.cache && rstage > 0 && T >= (rstage_min > 0 ? rstage_min : std::max(1, b.stage_min)) && T <= rstage_max; }
+    // M6.13b: the route-aware copy of layer il starts only after every kernel of layer il - 1 (ev_plan), so it never writes under a reader and the two halves of the area are one
+    // buffer of 2 x stage_cap experts. The old path copies one layer ahead and needs the halves.
+    int route_cap() const { return std::min(256, 2 * b.stage_cap); }
+    std::uint8_t* stage_at(int il, bool route) const { return stage_buf + (route ? 0 : std::size_t(il & 1) * b.stage_cap * stage_stride); }
     bool staging_for(int T) const { return stage_on && b.cache && T >= std::max(1, b.stage_min) && !route_for(T); }
     void prefetch(int il, int T) {
         if (!staging_for(T) || il >= n_layer) return;
@@ -784,12 +788,12 @@ struct Prefiller::Impl {
             // rstage 3: the list goes to pinned host memory; the host issues DMA copies (hipMemcpyAsync) once the plan is done (below, after the not-staged work is enqueued)
             int* lst = rstage == 3 ? const_cast<int*>(d_stage_list) + std::size_t(il) * 256 : rs_list;
             int* nl = rstage == 3 ? d_rs_n + il : rs_n;
-            lo("pf_stage_plan", dim3(1), 256, L.experts, rng_il, static_cast<const int*>(counts), static_cast<const int*>(offsets), b.stage_cap, stage_idx_dev + std::size_t(il) * 256,
+            lo("pf_stage_plan", dim3(1), 256, L.experts, rng_il, static_cast<const int*>(counts), static_cast<const int*>(offsets), route_cap(), stage_idx_dev + std::size_t(il) * 256,
                lst, nl, tA_e, tA_r0, tA_cnt, tB_e, tB_r0, tB_cnt, ntAB, rs_acc);
             MAAVO_HIP(hipEventRecord(ev_plan, st));
             if (rstage != 3) {
                 MAAVO_HIP(hipStreamWaitEvent(cst, ev_plan, 0));
-                O.launch("pf_stage_gather_n", dim3(stage_blocks), 256, cst, stage_buf + std::size_t(il & 1) * b.stage_cap * stage_stride, b.host_dev[il], static_cast<const int*>(rs_list),
+                O.launch("pf_stage_gather_n", dim3(stage_blocks), 256, cst, stage_at(il, true), b.host_dev[il], static_cast<const int*>(rs_list),
                          static_cast<unsigned long long>(stage_stride), static_cast<unsigned long long>(gm->off[2] + gm->len[2]), static_cast<const int*>(rs_n));
                 if (fail_gather) {
                     fail_gather = false;
@@ -801,7 +805,7 @@ struct Prefiller::Impl {
         }
         lo("pf_resolve", dim3(1), 256, L.experts, rng_il, il,
            (staged || rs) ? static_cast<const int*>(stage_idx_dev + std::size_t(il) * 256) : nullptr,
-           static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(stage_buf) + (std::size_t(il & 1) * b.stage_cap) * stage_stride), static_cast<unsigned long long>(stage_stride),
+           static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(stage_at(il, rs))), static_cast<unsigned long long>(stage_stride),
            static_cast<unsigned>(gm ? gm->off[0] : 0), static_cast<unsigned>(gm ? gm->off[1] : 0), static_cast<unsigned>(gm ? gm->off[2] : 0), eptr, bad);
         tick("moe route+sort");
         if (const char* ts = std::getenv("MAAVO_PF_TILESTAT")) {   // debug: expert row-count histogram of this layer and chunk
@@ -839,7 +843,7 @@ struct Prefiller::Impl {
         } else {
             // The shared expert and (rstage 1) the gate/up tiles of the experts that are not staged run while the copy is in flight; then the staged experts' tiles.
             // Tiles are independent blocks, so the order changes no result. Staged tiles: at most cap experts, each with ceil(count / 128) tiles.
-            const int gridB = std::min(max_tiles, b.stage_cap + NP / 128 + 1);
+            const int gridB = std::min(max_tiles, route_cap() + NP / 128 + 1);
             if (rstage != 2) gu(tA_e, tA_r0, tA_cnt, ntAB, max_tiles);
             tick("moe gate/up");
             shared();
@@ -851,7 +855,7 @@ struct Prefiller::Impl {
                 for (int i = 0; i < n;) {
                     int j = i + 1;
                     while (j < n && list[j] == list[j - 1] + 1) ++j;
-                    MAAVO_HIP(hipMemcpyAsync(stage_buf + (std::size_t(il & 1) * b.stage_cap + i) * stage_stride, b.host_store[il] + std::size_t(list[i]) * stage_stride,
+                    MAAVO_HIP(hipMemcpyAsync(stage_at(il, true) + std::size_t(i) * stage_stride, b.host_store[il] + std::size_t(list[i]) * stage_stride,
                                              std::size_t(j - i) * stage_stride, hipMemcpyHostToDevice, cst));
                     i = j;
                 }

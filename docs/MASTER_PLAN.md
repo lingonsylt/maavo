@@ -1282,3 +1282,6 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - Model switching gets a menu of tested setups. UD-IQ4_XS is the only one until M12 makes the abliterated file work.
   - Not in M13: chat, the model API over the tailnet, phone notifications.
   - **A/B (criterion 4), n = 5 rounds:** new build against old: decode +0.06 % (interval includes zero), prefill +0.09 %. Dashboard running or page open: no cost seen, with wide intervals (up to about 2 % on short prompts could hide).
+- **2026-12-22: M6.13 accepted, prefill with monitors connected 1.74 times as fast** (`docs/reports/task_m6.13a_report.md` analysis, `docs/reports/task_m6.13b_report.md` change). The staging area held 96 experts per layer; at 112 to 119 cache slots more are missing, and the rest was read over PCIe by the kernels. The two halves are now one buffer of 192, at no VRAM cost.
+  - **\[MEASURED\]** 17,881 tokens in desktop mode: 9137.5 to 5245.4 ms (1956.9 to 3408.9 tok/s), interval of the difference −42.9 to −42.3 %. Decode unchanged, replies bit-identical.
+  - Next candidates (same report and `task_m9.17a_report.md`): stage chunks under 48 tokens, do not split a suffix that fits in one chunk.

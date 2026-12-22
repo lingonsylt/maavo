@@ -56,7 +56,7 @@ struct EngineOptions {
     int prefill_chunk = 4096;
     bool prefill_lend = true;           // cache mode: lend cache slots for the scratch (false: allocate it separately, costing slots for good: A/B)
     int prefill_stage_min = 48;         // M9.3: smallest batched-prefill chunk (tokens) that stages its non-resident experts; smaller chunks read them zero-copy (was fixed at 128; 55..131-token chunks measured about 2x faster staged, below 55 not measured)
-    int prefill_stage_experts = 96;     // cache mode: experts per buffer of the 2-buffer VRAM staging area that batched prefill copies the non-resident experts of a layer into (one layer ahead); 0: read misses zero-copy over PCIe
+    int prefill_stage_experts = 96;     // cache mode: half the size, in experts, of the VRAM staging area that batched prefill copies the non-resident experts of a layer into. M6.13b: the route-aware path uses both halves as one buffer (192 experts); 0: read misses zero-copy over PCIe
     bool prefill_prof = false;          // GPU time per phase (hipEvents between the phases; adds a few hundred events per chunk)
     // M7.1
     int kv_int8 = -1;                   // M7.2: K / V caches as int8 with one F16 scale per row (window exec mode only): 1 on, 0 F16, -1 auto = on iff max_ctx > kv_int8_auto_ctx (logged at open)

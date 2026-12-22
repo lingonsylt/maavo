@@ -75,7 +75,7 @@ struct PrefillBinding {
     ExpertCache* cache = nullptr;            // non-null in cache mode: the chunk is one cache pass
     const void* cache_rng = nullptr;         // device PCacheRng records [n_layer] (cache mode)
     // Cache mode: experts missing from the VRAM slots are copied (DMA, one layer ahead, on a second stream) into a double-buffered VRAM staging area instead of being read
-    // over PCIe by the GEMM kernels. stage_cap = experts per buffer (0: off, every miss is read zero-copy).
+    // over PCIe by the GEMM kernels. stage_cap = experts per half of the area (0: off, every miss is read zero-copy).
     // MTP block 40 (EngineOptions::mtp): the prefill fills its K / V / indexer cache for every position (spec 7); null mtp_hprev: off
     PfLayer mtp_layer;
     PfLin mtp_eh;

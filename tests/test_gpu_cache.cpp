@@ -273,7 +273,7 @@ MAAVO_TEST(cache_prefill_route_stage_exact) {
     std::uint32_t r = 11;
     for (auto& v : ids) { r = r * 1664525u + 1013904223u; v = std::int32_t(1000 + (r >> 8) % 20000); }
     struct Out { std::vector<float> a, b; std::uint64_t staged = 0, zc = 0; };
-    auto run = [&](const char* mode, int chunk) {
+    auto run = [&](const char* mode, int chunk, int stage = 96) {
         setenv("MAAVO_PF_RSTAGE", mode, 1);
         engine::EngineOptions eo;
         eo.max_ctx = 1024;
@@ -284,6 +284,7 @@ MAAVO_TEST(cache_prefill_route_stage_exact) {
         eo.cache_slots = 64;
         eo.prefill_chunk = chunk;
         eo.prefill_stage_min = 1;
+        eo.prefill_stage_experts = stage;
         Out o;
         auto e = gputest::open_engine(*file, eo, err);
         if (!e) { std::printf("failed: %s\n", err.c_str()); CHECK(err.empty()); unsetenv("MAAVO_PF_RSTAGE"); return o; }
@@ -302,7 +303,7 @@ MAAVO_TEST(cache_prefill_route_stage_exact) {
         CHECK(e->prefill(ids.data() + 100, 60, nullptr, &w2) == 60);
         o.staged += e->prefill_info().staged_experts;
         o.zc += e->prefill_info().zero_copy_experts;
-        if (chunk == 2048 && std::string(mode) == "1") {
+        if (chunk == 2048 && stage == 96 && std::string(mode) == "1") {
             e->reset();
             e->debug_fail_prefill_gather();
             std::string failure;
@@ -332,9 +333,17 @@ MAAVO_TEST(cache_prefill_route_stage_exact) {
         std::printf("  chunk %d: staged / zero-copy records: old %llu / %llu, route split %llu / %llu, route no split %llu / %llu; logits differing from old: split %zu + %zu, no split %zu + %zu (of %zu)\n",
                     chunk, (unsigned long long)o.staged, (unsigned long long)o.zc, (unsigned long long)s.staged, (unsigned long long)s.zc, (unsigned long long)n.staged,
                     (unsigned long long)n.zc, d[0], d[2], d[1], d[3], o.a.size());
-        CHECK(s.staged > 0 && s.staged < o.staged);
+        CHECK(s.staged > 0 && s.staged + s.zc < o.staged + o.zc);
+        CHECK(s.zc <= o.zc);
         CHECK(n.staged > 0);   // (counts may differ by a few: the cache policy thread runs concurrently)
         CHECK(d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 0);
+        // M6.13b: a staging area far smaller than the need (2 x 16 experts as one buffer): the rest is read zero-copy, same bits
+        const Out few = run("1", chunk, 16);
+        std::size_t f[2] = {0, 0};
+        for (std::size_t i = 0; i < o.a.size() && i < few.a.size(); ++i) f[0] += std::memcmp(&o.a[i], &few.a[i], 4) != 0;
+        for (std::size_t i = 0; i < o.b.size() && i < few.b.size(); ++i) f[1] += std::memcmp(&o.b[i], &few.b[i], 4) != 0;
+        std::printf("  chunk %d, staging area of 32: staged / zero-copy %llu / %llu; logits differing %zu + %zu\n", chunk, (unsigned long long)few.staged, (unsigned long long)few.zc, f[0], f[1]);
+        CHECK(few.a.size() == o.a.size() && few.b.size() == o.b.size() && few.staged > 0 && few.zc > 0 && f[0] == 0 && f[1] == 0);
     }
     // The DMA experiments (M6.6a item 2): the old path with MAAVO_PF_STAGE_SDMA=1 and the route-aware path with host-issued DMA copies (MAAVO_PF_RSTAGE=3) write the
     // staging buffers (lent cache slots) with the DMA engine. Same bytes, same kernels: the logits must still match the shader-copy path bit for bit.
