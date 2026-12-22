@@ -1333,4 +1333,11 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - Merged into main: `ctest -N` gained only `gpu_images`; `unit_tests`, `gpu_prefill`, `gpu_variant`, `gpu_images`, `server_api`, `dashboard` and `gpu_quick` pass (`bench/results/m11.3b/merge/`).
   - **\[DECISION\]** `maavo start` turns images on for both models: `config/setups.tsv` names the vision file, a missing file is reported and the server starts without images. Checked on the desktop with both models, three pictures each: 119 and 105 slots as before.
   - The dashboard shows images and their encoding time per request and leaves that time out of the prefill speed.
-- **2026-12-22: M12.2 started, a study of what D14 could gain at best.** CPU only, no building; it ends in a recommendation. Nothing of D14 becomes a default without the maintainer.
+- **2026-12-22: M12.2 accepted, D14 is closed: no quantization format of our own** (`docs/reports/task_m12.2_report.md`, a study on paper and on the CPU). This completes M12, and with it every milestone of section 9 is accepted or shelved.
+  - **\[EST\]** A format that passes D14's gate makes the experts about 0.924 of today's size at best: decode +1.1 to +4.4 % on the desktop, +0.7 to +2.3 % headless. Free dequantization at the same size: at most +4.9 and +5.2 %.
+  - Derived from recorded runs: expert misses cost 14.7 to 22.3 % of a decode round on the desktop and 4.0 % headless. Only smaller experts with a larger error would remove a good part of that.
+  - **\[MEASURED\], the smaller file we already have, UD-IQ3_XXS:**
+    - Quality against UD-IQ4_XS, 10 chunks on the CPU reference: mean KLD 0.125786, p99 1.921849, top-1 91.8466 %. The gate is 0.021615 and 96.590 %.
+    - Speed, desktop, 11 prompts, order A B B A (`scripts/bench/m121_models.sh OUT FILE`): decode +4.52 % [+1.79, +7.26], mean 119.644 against 114.620 tok/s; prefill of about 13.3K tokens 3,889.6 and 3,902.8 against 3,624.7 and 3,739.7 tok/s. The third run ended at load 3.54; without it decode is +4.46 % [+1.73, +7.20].
+  - **\[DECISION\]** UD-IQ3_XXS is not offered in the model menu: little speed for a clear loss of quality, and it has no image kernels.
+  - Reopen D14 only if the quality gate is relaxed.

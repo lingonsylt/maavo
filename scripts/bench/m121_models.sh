@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # M12.1: speed of the abliterated file against the regular one in the desktop setting of maavo-server. Order A B B A, all prompts in every run, greedy.
-# Run under one lock hold: scripts/gpu_run.sh scripts/bench/m121_models.sh OUTDIR
+# Run under one lock hold: scripts/gpu_run.sh scripts/bench/m121_models.sh OUTDIR [other model file]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 out=$1; mkdir -p "$out"; port=18081
 eval "$(sed -n 's/^MODEL=/A=/p' scripts/serve.sh)"
-B="$HOME/ai/models/gguf/qwen4-uncensored/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf"
+B=${2:-$HOME/ai/models/gguf/qwen4-uncensored/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf}
 read -ra args <<< "$(sed -n '/^exec/,$p' scripts/serve.sh | sed 's/.*--model-id qwen4-35b-a3b//; s/\\$//; s/"\$@"//; s/--port [0-9]*//' | tr '\n' ' ')"
 echo "arguments: ${args[*]}" | tee "$out/setup.txt"
 n=0
