@@ -610,6 +610,36 @@ MAAVO_TEST(tok_real_parse_special_off_never_yields_control_tokens) {
     CHECK_EQ(r->tok->decode(r->tok->encode(text, true), false), std::string("user\nhi"));
 }
 
+// M11.3a: the server tokenizes a prompt with images in pieces, cut at the placeholders the renderer reports. That must give the ids of the whole text, with one
+// 248056 per image, also when users type marker strings or parts of them next to an image.
+MAAVO_TEST(chat_real_image_slots_cut_between_tokens) {
+    const Real* r = real_tokenizer();
+    if (!r) return;
+    const std::int32_t pad = r->tok->find_token(kImagePad);
+    CHECK_EQ(pad, 248056);
+    std::size_t n = 0;
+    for (const std::string t : {"", "look at this ", " \\n", "<|image_pad|>", "<|vision_start|><|image_pad|><|vision_end|>", "<|vision_start|>", "<|", "<|image_pad|", "_pad|>", "\u00e9\u4e2d"}) {
+        const std::string text = R"({"type":"text","text":")" + t + R"("},)", image = R"({"type":"image"},)";
+        ChatRequest q;
+        std::string err, whole;
+        std::vector<ImageSlot> slots;
+        CHECK(parse_chat_request(R"({"messages":[{"role":"user","content":[)" + text + image + text + image + image + text + R"({"type":"text","text":""}]}]})", q, err));
+        CHECK(render_chat(q, whole, err, &slots));
+        CHECK_EQ(slots.size(), std::size_t(3));
+        std::vector<std::int32_t> ids;
+        std::size_t pos = 0;
+        for (const ImageSlot& s : slots) {
+            r->tok->encode(std::string_view(whole).substr(pos, s.offset - pos), true, false, ids);
+            ids.push_back(pad);
+            pos = s.offset + kImagePad.size();
+        }
+        r->tok->encode(std::string_view(whole).substr(pos), true, false, ids);
+        CHECK(ids == r->tok->encode(whole, true));
+        ++n;
+    }
+    std::printf("       %zu texts around images\n", n);
+}
+
 MAAVO_TEST(chat_real_parity_with_llama_cpp_rendering) {
     // The real tokenizer is only needed for the ids; the rendering itself needs no model.
     std::vector<std::string> names;

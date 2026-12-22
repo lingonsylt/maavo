@@ -26,7 +26,7 @@ cmake --build <dir> --target maavo-server -j4
 ## Tests (CPU, no GPU, no model)
 
 ```
-ctest --test-dir build_m91 -R server_api --output-on-failure        # 21 tests, prefix srv_
+ctest --test-dir build_m91 -R server_api --output-on-failure        # 37 tests, prefix srv_
 build_m91/maavo_tests srv_                                          # same, direct
 ```
 
@@ -82,7 +82,7 @@ curl -s localhost:8081/v1/chat/completions -d '{"messages":[{"role":"user","cont
 - **Default sampling.** A request that omits a sampling parameter takes the GGUF's `general.sampling.*` value (temp 1.0, top_k 20, top_p 0.95 for this model); `temperature: 0` is greedy. `--no-default-sampling` restores greedy defaults.
 - **One request at a time.** Others wait in a FIFO queue (`/health` shows `queued`).
 - **Prefix reuse is off by default.** `--prefix-reuse` is experimental, plain decode only. See "Prefix reuse".
-- **Text only.** Image, audio and video content parts are refused with 400.
+- **Text only with the real engine.** Image, audio and video content parts are refused with 400. The server side of images exists, see "Images".
 
 ## Pointing clients at it
 
@@ -156,6 +156,31 @@ With `--spec K` a sampled request uses exact speculative rejection sampling agai
 Still refused with 400 (`unsupported_parameter`): `n > 1`, `best_of > 1`, `logprobs` / `top_logprobs`, `logit_bias`, `response_format` other than text, `echo`, `suffix`.
 
 `--allow-greedy-fallback` only matters when the backend cannot sample (the engine was not started with `--exec window`): such a server answers a request for `temperature > 0` or a penalty with 400 `unsupported_sampling`; with the flag it runs greedily instead and the response says so (`X-Maavo-Notes` header, `maavo.notes` array in JSON bodies, a log line). A window-mode server never uses it.
+
+## Images (M11.3a: not yet available with the real engine)
+
+The real engine still answers a request with images with 400 `unsupported_content`; that changes with M11.3b. To try the server side, start `maavo-server --fake --fake-images`: images are checked, decoded, resized and counted, but nothing looks at them.
+
+```
+B64=$(base64 -w0 photo.jpg)
+curl -s localhost:8081/v1/chat/completions -d @- <<EOF
+{"messages":[{"role":"user","content":[{"type":"text","text":"What is this?"},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,$B64"}}]}]}
+EOF
+curl -s localhost:8081/v1/messages -d @- <<EOF
+{"max_tokens":50,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"$B64"}},{"type":"text","text":"What is this?"}]}]}
+EOF
+```
+
+- **Where:** `/v1/chat/completions` (`image_url` as a string or an object with `url`), `/v1/messages` and `/v1/messages/count_tokens` (`image` blocks, also inside `tool_result`). `/v1/completions` takes no images. Images in Anthropic's `system` are refused.
+- **Only inline base64 data.** The server never fetches a URL; `http:`, `https:`, `file:` and Anthropic's `url` and `file` sources get 400.
+- **PNG and JPEG**, recognised from the bytes; the declared type is ignored. WebP, GIF and others get 400 naming the format. An animated PNG gives its default image.
+- **Limits:** 50,000,000 pixels per image, sides at most 200:1, 16 images per request. The request body may have 256 MiB (unchanged): one 50-megapixel RGB PNG that does not compress is about 150 MB, about 200 MB as base64.
+- **Pixels:** transparency is put on white. The EXIF orientation of a JPEG is applied; if the EXIF data is broken, the image stays as stored and `X-Maavo-Notes` says so. EXIF data in a PNG is ignored. **Colour profiles are ignored:** a photo in Display P3 or Adobe RGB is read as if it were sRGB, so its colours are slightly off.
+- **Tokens:** an image is resized to 64 to 2,116 tokens, one per 32 x 32 pixels, and they count in `usage` and in `count_tokens`. `image_url.detail` has no effect (noted in `X-Maavo-Notes`).
+- **Error codes** (OpenAI format): `invalid_image`, `too_many_images`, `unsupported_content`.
+- **Log:** the timing line of a request with images ends with `images`, `image_bytes`, `image_pixels`, `image_tokens`, `image_wait_ms` (waiting for another image to be decoded), `image_decode_ms` and `image_resize_ms`. Image content is never logged.
+
+`build/maavo-image decode IN OUT.ppm` shows an image as the server sees it before the resize; `build/maavo-image time 5 FILE...` measures decoding and resizing.
 
 ## Prefix reuse
 

@@ -31,6 +31,12 @@ public:
     GenOptions last_options() const { std::lock_guard<std::mutex> lk(mu_); return last_opt_; }
     void set_supports_sampling(bool v) { supports_sampling_ = v; }
     bool supports_sampling() const override { return supports_sampling_; }
+    // M11.3a: accept images. generate() then checks the contract of GenOptions::images (server/backend.h) and fails when it is broken. It does not look at the pictures.
+    void set_supports_images(bool v) { supports_images_ = v; }
+    bool supports_images() const override { return supports_images_; }
+    std::vector<std::int32_t> last_prompt_ids() const { std::lock_guard<std::mutex> lk(mu_); return last_ids_; }
+    // The images of the last call. Not kept alive here: `image` is null in last_options(), and these pointers expire with the request.
+    std::vector<std::weak_ptr<const cpu::ref::PreprocessedImage>> last_image_refs() const { std::lock_guard<std::mutex> lk(mu_); return last_image_refs_; }
     // Make the next generate() fail with this message.
     void fail_next(const std::string& msg) { fail_ = msg; }
 
@@ -55,6 +61,9 @@ private:
     std::atomic<int> running_{0};
     std::atomic<int> max_concurrent_{0};
     std::string last_prompt_;
+    std::vector<std::int32_t> last_ids_;
+    std::vector<std::weak_ptr<const cpu::ref::PreprocessedImage>> last_image_refs_;
+    std::atomic<bool> supports_images_{false};
     GenOptions last_opt_;
     std::atomic<bool> supports_sampling_{true};
     std::string fail_;

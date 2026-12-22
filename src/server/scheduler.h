@@ -55,7 +55,7 @@ public:
 
     std::string model_name() const override { return be_.model_name(); }
     int context_length() const override { return be_.context_length(); }
-    bool apply_template(const tok::ChatRequest& req, std::string& text, std::string& error) const override { return be_.apply_template(req, text, error); }
+    bool apply_template(const tok::ChatRequest& req, std::string& text, std::string& error, std::vector<tok::ImageSlot>& images) const override { return be_.apply_template(req, text, error, images); }
     std::vector<std::int32_t> tokenize(const std::string& text, bool parse_special) const override { return be_.tokenize(text, parse_special); }
     std::string piece(std::int32_t id) const override { return be_.piece(id); }
     bool is_eog(std::int32_t id) const override { return be_.is_eog(id); }

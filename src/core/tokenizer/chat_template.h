@@ -62,6 +62,7 @@ struct ChatMessage {
     std::string role;                // system, developer, user, assistant, tool
     std::string content;             // text parts concatenated; media parts are already placeholders
     bool content_plain_text = true;  // false if the content had parts other than text (see tool ordering)
+    std::vector<std::size_t> images; // byte offset in `content` of the "<|image_pad|>" of each image part, ascending; the same string inside text is not listed
     std::string reasoning_content;   // used only when non-empty (llama.cpp omits an empty one)
     bool has_tool_call_id = false;
     std::string tool_call_id;
@@ -86,8 +87,16 @@ struct ChatRequest {
 // <|vision_start|><|image_pad|><|vision_end|> style placeholders.
 bool parse_chat_request(std::string_view json_text, ChatRequest& out, std::string& error);
 
+// Where an image part ended up in the rendered prompt (M11.3a).
+struct ImageSlot {
+    std::size_t offset = 0;   // byte offset of its "<|image_pad|>" (kImagePad)
+    int image = 0;            // number of the image part, counted over ChatRequest::messages in order
+};
+inline constexpr std::string_view kImagePad = "<|image_pad|>";
+
 // Renders the prompt text. Special-token strings are emitted as text (the caller tokenizes it with
-// parse_special = true, like llama.cpp does).
-bool render_chat(const ChatRequest& req, std::string& out, std::string& error);
+// parse_special = true, like llama.cpp does). `images` receives the image parts in the order of the text: only the renderer
+// can tell them from the same string typed by a user.
+bool render_chat(const ChatRequest& req, std::string& out, std::string& error, std::vector<ImageSlot>* images = nullptr);
 
 } // namespace maavo::tok

@@ -1308,3 +1308,9 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - **\[DECISION\] M11.3 is split.** M11.3a (started): image input in the server up to the backend interface, CPU only. M11.3b (after M12.1 is merged, because both change `engine.cpp` and `prefill.cpp`): encode in borrowed cache slots, image tokens and their positions in `Engine::prefill`, park and spill.
     - Decoder: stb_image, vendored unmodified, PNG and JPEG only. Transparency on white, EXIF orientation applied, at most 50,000,000 pixels and 16 images per request.
     - Image tokens get negative ids from a hash of the image's content and the token's index, so that the prefix cache tells images apart (M11.1 report, section 5.4).
+- **2026-12-22: M11.3a accepted, image input in the server** (`docs/reports/task_m11.3a_report.md`, contract for the engine in its section 5). PNG and JPEG as inline data on `/v1/chat/completions`, `/v1/messages` and `count_tokens`. The real engine still refuses images until M11.3b.
+  - The template renderer records where each image goes, so a marker string typed by a user is never taken for an image. 157 text-only requests gave the same answers as before.
+  - **stb_image comes from its `dev` branch** (commit `593e3c2`): the release on `master` (v2.34) decoded 54 of 60 progressive JPEG test files wrongly. Move to a release once one contains the fix; `srv_img_progressive_jpeg_is_exact` guards it.
+  - **\[MEASURED\]** CPU: a 4032 x 3024 JPEG takes 55.347 ms to decode and 268.554 ms to resize; a 1920 x 1080 PNG 26.981 and 10.193 ms.
+  - Merged into main: the seven CPU test groups pass and the GPU code objects are unchanged.
+  - For M11.3b: `ConcurrentBackend` has to pass on `supports_images()`, rows are looked up by position and never by id, and a negative id outside the listed images is an error.

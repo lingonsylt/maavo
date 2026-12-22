@@ -351,6 +351,7 @@ bool parse_message(const Json& m, ChatMessage& msg, std::string& err) {
                     if (!text || !text->is_string()) { err = "text content part without a string 'text'"; return false; }
                     msg.content += text->s;
                 } else if (t == "image" || t == "image_url") {
+                    msg.images.push_back(msg.content.size() + std::strlen("<|vision_start|>"));
                     msg.content += kImage; msg.content_plain_text = false;
                 } else if (t == "video" || t == "video_url") {
                     msg.content += kVideo; msg.content_plain_text = false;
@@ -497,8 +498,8 @@ bool py_space(std::uint32_t cp) {
            (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000;
 }
 
-// Mirrors jinja::string::strip(true, true): invalid UTF-8 never counts as whitespace.
-std::string py_strip(const std::string& s) {
+// Mirrors jinja::string::strip(true, true): invalid UTF-8 never counts as whitespace. `start`: bytes removed at the front.
+std::string py_strip(const std::string& s, std::size_t* start = nullptr) {
     std::vector<std::uint32_t> cps;
     std::vector<std::size_t> starts;
     // Decode by hand so that invalid bytes stay distinguishable.
@@ -532,6 +533,7 @@ std::string py_strip(const std::string& s) {
     while (z > a && is_ws[z - 1]) --z;
     if (a == z) return std::string();
     const std::size_t b0 = spans[a].first;
+    if (start) *start = b0;
     const std::size_t b1 = spans[z - 1].first + spans[z - 1].second;
     return s.substr(b0, b1 - b0);
 }
@@ -557,8 +559,9 @@ void render_tool_calls(const std::vector<ChatToolCall>& calls, std::string& out)
 
 } // namespace
 
-bool render_chat(const ChatRequest& req, std::string& out, std::string& error) {
+bool render_chat(const ChatRequest& req, std::string& out, std::string& error, std::vector<ImageSlot>* images) {
     out.clear();
+    if (images) images->clear();
     // enable_thinking / reasoning_effort / effort (template lines 94-114)
     if (req.has_reasoning_effort && !in_set(req.reasoning_effort, {"xhigh", "high", "low", "off"})) {
         error = "Unexpected reasoning effort " + req.reasoning_effort + ". Supported efforts are xhigh, high, low and off.";
@@ -640,17 +643,32 @@ bool render_chat(const ChatRequest& req, std::string& out, std::string& error) {
         for (std::size_t k = 0; k < ordered.size(); ++k) if (ordered[k]->role == "user") last_user = static_cast<long>(k);
     }
 
+    std::vector<int> first_image;   // per message of the request: how many images come before it
+    int n_images = 0;
+    for (const ChatMessage& m : req.messages) { first_image.push_back(n_images); n_images += static_cast<int>(m.images.size()); }
+    // Notes the images of m, whose content (without its first `cut` bytes) is about to be appended to `out`.
+    auto note_images = [&](const ChatMessage& m, std::size_t cut) {
+        if (!images) return;
+        int n = first_image[static_cast<std::size_t>(&m - req.messages.data())];
+        for (const std::size_t at : m.images) images->push_back({out.size() + at - cut, n++});
+    };
+
     for (std::size_t k = 0; k < ordered.size(); ++k) {
         const ChatMessage& m = *ordered[k];
         const std::string role = m.role == "developer" ? "system" : m.role;
         if (role == "system" || role == "user") {
-            out += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
+            out += "<|im_start|>" + role + "\n";
+            note_images(m, 0);
+            out += m.content + "<|im_end|>\n";
         } else if (role == "assistant") {
             std::string reasoning;
             if (!preserve_thinking && static_cast<long>(k) < last_user) reasoning.clear();
             else if (!m.reasoning_content.empty()) reasoning = py_strip(m.reasoning_content);
-            const std::string content = py_strip(m.content);
-            out += "<|im_start|>assistant\n<think>" + reasoning + "</think>" + content;
+            std::size_t cut = 0;
+            const std::string content = py_strip(m.content, &cut);
+            out += "<|im_start|>assistant\n<think>" + reasoning + "</think>";
+            note_images(m, cut);
+            out += content;
             for (const ChatToolCall& c : m.tool_calls) {
                 if (c.arguments.type != Json::Type::Object && c.arguments.type != Json::Type::Null) {
                     error = "Unexpected argument types. Expected dict.";
@@ -660,7 +678,9 @@ bool render_chat(const ChatRequest& req, std::string& out, std::string& error) {
             render_tool_calls(m.tool_calls, out);
             out += "<|im_end|>\n";
         } else if (role == "tool") {
-            out += "<|im_start|>tool\n" + m.content + "\n<|im_end|>\n";
+            out += "<|im_start|>tool\n";
+            note_images(m, 0);
+            out += m.content + "\n<|im_end|>\n";
         } else {
             error = "Unexpected message role " + m.role + ". Supported roles are system, developer, user, assistant and tool.";
             return false;

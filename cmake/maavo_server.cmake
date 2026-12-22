@@ -14,11 +14,14 @@ add_library(maavo_server STATIC
     src/server/output_parser.cpp
     src/server/http.cpp
     src/server/api.cpp
+    src/server/image_input.cpp
+    src/server/stb_image.cpp
     src/server/prefix_plan.cpp
     src/server/metrics.cpp
 )
 target_include_directories(maavo_server PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(maavo_server PUBLIC maavo_tokenizer maavo_platform maavo_core)
+target_include_directories(maavo_server SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_link_libraries(maavo_server PUBLIC maavo_tokenizer maavo_platform maavo_core maavo_ref)   # maavo_ref: the image preprocessing (cpu/ref/vision.h)
 find_package(Threads REQUIRED)
 target_link_libraries(maavo_server PUBLIC Threads::Threads)
 # M13.1: the commit this build comes from ("-dirty" with local changes), refreshed at every build, so that the request history can tell builds apart.
@@ -30,6 +33,8 @@ add_dependencies(maavo_server maavo_build_id)
 
 add_executable(maavo-server src/tools/server/main.cpp)
 target_link_libraries(maavo-server PRIVATE maavo_server)
+add_executable(maavo-image src/tools/image/main.cpp)   # M11.3a: the server's image decoder and resizer on files
+target_link_libraries(maavo-image PRIVATE maavo_server)
 
 if(MAAVO_GPU)
     add_library(maavo_server_engine STATIC src/server/engine_backend.cpp src/server/scheduler.cpp)
@@ -50,7 +55,7 @@ if(MAAVO_GPU)
 endif()
 
 if(NOT MSVC)
-    foreach(tgt maavo_server maavo-server)
+    foreach(tgt maavo_server maavo-server maavo-image)
         target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wpedantic)
     endforeach()
     if(MAAVO_GPU)
@@ -58,7 +63,7 @@ if(NOT MSVC)
     endif()
 endif()
 
-target_sources(maavo_tests PRIVATE tests/test_server.cpp)
+target_sources(maavo_tests PRIVATE tests/test_server.cpp tests/test_server_images.cpp)
 target_link_libraries(maavo_tests PRIVATE maavo_server)
 add_test(NAME server_api COMMAND maavo_tests srv_
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

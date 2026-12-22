@@ -10,8 +10,10 @@
 #include <random>
 #include <stdexcept>
 
+#include "core/image_ids.h"
 #include "core/json.h"
 #include "platform/platform.h"
+#include "server/image_input.h"
 #include "server/output_parser.h"
 
 namespace maavo::server {
@@ -111,6 +113,11 @@ struct Prepared {
     std::string prompt_text;
     std::vector<std::int32_t> prompt_tokens;
     bool prompt_is_tokens = false;
+    // M11.3a: images. The sources point into the parsed request body, in the order of the image parts of `chat`
+    bool images_ok = false;                       // the backend takes images
+    std::vector<std::string_view> image_sources;  // base64
+    std::vector<PromptImage> images;              // loaded; `first` is set when the prompt is tokenized
+    std::vector<std::pair<std::string, double>> image_timing;   // for the request's log line
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -260,12 +267,47 @@ void resolve_thinking(const Value& body, bool default_on, Value& oa, Prepared& p
     p.thinking = *et;
 }
 
-// Rejects media: the vision module does not exist yet, and the template would turn an image into a placeholder the model cannot see.
-void reject_media_part(const std::string& type) {
-    fail(400, "content part type '" + type + "' is not supported: this server has no vision/audio input (text only)", "unsupported_content");
+// Rejects media the backend cannot take: the template would turn it into a placeholder the model cannot see.
+[[noreturn]] void reject_media_part(const std::string& type, bool images_ok) {
+    fail(400, "content part type '" + type + "' is not supported: " + (images_ok ? "this server takes text and images only" : "this server has no vision/audio input (text only)"), "unsupported_content");
 }
 
-Value normalize_openai_message(const Value& m) {
+// M11.3a: the part of the template request that stands for an image. The data stays in the request body.
+Value image_part() {
+    Value v = O();
+    v.set("type", S("image"));
+    return v;
+}
+Value text_part(const std::string& text) {
+    Value v = O();
+    v.set("type", S("text"));
+    v.set("text", S(text));
+    return v;
+}
+
+// OpenAI: {"type":"image_url","image_url": "data:..." or {"url":"data:..."}}
+std::string_view openai_image_source(const Value& part, Prepared& p) {
+    const Value* iu = get(part, "image_url");
+    const Value* url = iu && iu->is_object() ? get(*iu, "url") : iu;
+    if (!url || !url->is_string()) fail(400, "an image_url part needs 'image_url' with a string 'url'", "invalid_image");
+    const char* note = "image_url.detail is not used (every image is resized by the same rule)";
+    if (const Value* d = get_nonnull(*iu, "detail"); d && !(d->is_string() && d->as_string() == "auto") && std::find(p.notes.begin(), p.notes.end(), note) == p.notes.end()) p.notes.push_back(note);
+    try { return data_url_payload(url->as_string()); }
+    catch (const std::runtime_error& e) { fail(400, e.what(), "invalid_image"); }
+}
+
+// Anthropic: {"type":"image","source":{"type":"base64","media_type":...,"data":...}}. The format is read from the data, not from media_type.
+std::string_view anthropic_image_source(const Value& block) {
+    const Value* src = get(block, "source");
+    const Value* type = src ? get(*src, "type") : nullptr;
+    const Value* data = src ? get(*src, "data") : nullptr;
+    if (!type || !type->is_string()) fail(400, "an image block needs 'source' with a 'type'", "invalid_image");
+    if (type->as_string() != "base64") fail(400, "only image sources of type 'base64' are accepted: this server never fetches a URL or a file", "invalid_image");
+    if (!data || !data->is_string()) fail(400, "a base64 image source needs a string 'data'", "invalid_image");
+    return data->as_string();
+}
+
+Value normalize_openai_message(const Value& m, Prepared& p) {
     if (!m.is_object()) fail(400, "each message must be an object", "invalid_type");
     Value out = O();
     bool has_rc = m.has_key("reasoning_content") && !m.find("reasoning_content")->is_null();
@@ -275,10 +317,16 @@ Value normalize_openai_message(const Value& m) {
             continue;
         }
         if (k == "content" && v.is_array()) {
+            Value parts = A();
             for (const Value& part : v.items()) {
                 const Value* t = get(part, "type");
-                if (t && t->is_string() && t->as_string() != "text") reject_media_part(t->as_string());
+                const bool media = t && t->is_string() && t->as_string() != "text";
+                if (media && !(p.images_ok && t->as_string() == "image_url")) reject_media_part(t->as_string(), p.images_ok);
+                if (media) p.image_sources.push_back(openai_image_source(part, p));
+                parts.push_back(media ? image_part() : part);
             }
+            out.set(k, parts);
+            continue;
         }
         out.set(k, v);
     }
@@ -333,7 +381,7 @@ void prepare_openai_chat(const Value& body, const ServerOptions& o, Prepared& p)
     if (!msgs || !msgs->is_array() || msgs->items().empty()) fail(400, "'messages' must be a non-empty array", "invalid_request");
     Value oa = O();
     Value out_msgs = A();
-    for (const Value& m : msgs->items()) out_msgs.push_back(normalize_openai_message(m));
+    for (const Value& m : msgs->items()) out_msgs.push_back(normalize_openai_message(m, p));
     oa.set("messages", out_msgs);
     // tools and tool_choice
     bool drop_tools = false;
@@ -396,19 +444,36 @@ void prepare_completion(const Value& body, const ServerOptions& o, Prepared& p) 
 // Anthropic /v1/messages
 // ---------------------------------------------------------------------------------------------------------------------
 
-std::string anthropic_text_of(const Value& content, const char* what) {
-    if (content.is_string()) return content.as_string();
+// Content of an Anthropic message for the template: one string as long as there are only text blocks, a list of parts once there is an image. Neighbouring text blocks are
+// joined by a newline in both cases; nothing is put between text and image.
+struct AnthropicContent {
+    std::string text;
+    bool has_text = false;
+    Value parts = A();
+    void add_text(const std::string& t, bool newline) { if (newline) text += "\n"; text += t; has_text = true; }
+    void add_image() { flush(); parts.push_back(image_part()); }
+    void flush() { if (has_text) parts.push_back(text_part(text)); text.clear(); has_text = false; }
+    bool empty() const { return !has_text && parts.items().empty(); }
+    Value take() { if (parts.items().empty()) return S(text); flush(); return parts; }
+};
+
+// Text of `content`; image blocks are allowed (and their sources collected) when `images` is given.
+Value anthropic_content_of(const Value& content, const char* what, bool images_ok, std::vector<std::string_view>* images) {
+    if (content.is_string()) return content;
     if (!content.is_array()) fail(400, std::string(what) + " must be a string or an array of content blocks", "invalid_type");
-    std::string out;
+    AnthropicContent out;
     for (const Value& b : content.items()) {
         const Value* t = get(b, "type");
         if (!t || !t->is_string()) fail(400, std::string(what) + ": every content block needs a 'type'", "invalid_request");
         if (t->as_string() == "text") {
             const Value* tx = get(b, "text");
-            if (tx && tx->is_string()) { if (!out.empty()) out += "\n"; out += tx->as_string(); }
-        } else reject_media_part(t->as_string());
+            if (tx && tx->is_string()) out.add_text(tx->as_string(), !out.text.empty());
+        } else if (images && images_ok && t->as_string() == "image") {
+            images->push_back(anthropic_image_source(b));
+            out.add_image();
+        } else reject_media_part(t->as_string(), images_ok);
     }
-    return out;
+    return out.take();
 }
 
 void prepare_anthropic(const Value& body, const ServerOptions& o, Prepared& p, bool need_max_tokens) {
@@ -420,7 +485,7 @@ void prepare_anthropic(const Value& body, const ServerOptions& o, Prepared& p, b
     if (const Value* sys = get_nonnull(body, "system")) {
         Value m = O();
         m.set("role", S("system"));
-        m.set("content", S(anthropic_text_of(*sys, "'system'")));
+        m.set("content", anthropic_content_of(*sys, "'system'", p.images_ok, nullptr));
         msgs.push_back(m);
     }
     const Value* in = get_nonnull(body, "messages");
@@ -439,16 +504,19 @@ void prepare_anthropic(const Value& body, const ServerOptions& o, Prepared& p, b
         }
         if (!content->is_array()) fail(400, "message content must be a string or an array of blocks", "invalid_type");
         if (role->as_string() == "user") {
-            std::string text;
-            bool has_text = false;
+            AnthropicContent turn;
             std::vector<Value> tool_msgs;
+            std::vector<std::string_view> turn_images;   // after those of the tool results, like the messages
             for (const Value& b : content->items()) {
                 const Value* t = get(b, "type");
                 if (!t || !t->is_string()) fail(400, "every content block needs a 'type'", "invalid_request");
                 const std::string& ty = t->as_string();
                 if (ty == "text") {
                     const Value* tx = get(b, "text");
-                    if (tx && tx->is_string()) { if (has_text) text += "\n"; text += tx->as_string(); has_text = true; }
+                    if (tx && tx->is_string()) turn.add_text(tx->as_string(), turn.has_text);
+                } else if (ty == "image" && p.images_ok) {
+                    turn_images.push_back(anthropic_image_source(b));
+                    turn.add_image();
                 } else if (ty == "tool_result") {
                     const Value* id = get(b, "tool_use_id");
                     if (!id || !id->is_string()) fail(400, "tool_result needs 'tool_use_id'", "invalid_request");
@@ -456,15 +524,16 @@ void prepare_anthropic(const Value& body, const ServerOptions& o, Prepared& p, b
                     Value tm = O();
                     tm.set("role", S("tool"));
                     tm.set("tool_call_id", *id);
-                    tm.set("content", S(c && !c->is_null() ? anthropic_text_of(*c, "tool_result content") : std::string()));
+                    tm.set("content", c && !c->is_null() ? anthropic_content_of(*c, "tool_result content", p.images_ok, &p.image_sources) : S(""));
                     tool_msgs.push_back(tm);
-                } else reject_media_part(ty);
+                } else reject_media_part(ty, p.images_ok);
             }
             for (auto& tm : tool_msgs) msgs.push_back(tm);   // tool results come first in a user turn
-            if (has_text) {
+            p.image_sources.insert(p.image_sources.end(), turn_images.begin(), turn_images.end());
+            if (!turn.empty()) {
                 Value om = O();
                 om.set("role", S("user"));
-                om.set("content", S(text));
+                om.set("content", turn.take());
                 msgs.push_back(om);
             }
         } else {
@@ -496,7 +565,7 @@ void prepare_anthropic(const Value& body, const ServerOptions& o, Prepared& p, b
                     fn.set("arguments", input && input->is_object() ? *input : O());
                     call.set("function", fn);
                     calls.push_back(call);
-                } else reject_media_part(ty);
+                } else reject_media_part(ty, p.images_ok);
             }
             Value om = O();
             om.set("role", S("assistant"));
@@ -538,7 +607,9 @@ void prepare_anthropic(const Value& body, const ServerOptions& o, Prepared& p, b
         }
     }
     // Anthropic semantics: thinking is off unless the request enables it.
-    Value body2 = body;
+    Value body2 = O();   // without the messages: they can hold many megabytes of images
+    for (const auto& [k, v] : body.members())
+        if (k != "messages") body2.set(k, v);
     if (!get_nonnull(body, "thinking") && !get_nonnull(body, "enable_thinking") && !get_nonnull(body, "chat_template_kwargs") && !get_nonnull(body, "reasoning_effort") &&
         !get_nonnull(body, "output_config")) {
         Value th = O();
@@ -553,6 +624,64 @@ void prepare_anthropic(const Value& body, const ServerOptions& o, Prepared& p, b
     parse_stop(body, "stop_sequences", p);
     check_sampling(body, o, p);
     finish_chat_request(oa, p);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// images (M11.3a)
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Decodes and resizes the images of a request, in its own thread and before it queues for the engine. False: `gone` said that the client left.
+bool load_images(Prepared& p, const std::function<bool()>& gone) {
+    if (p.image_sources.empty()) return true;
+    if (p.image_sources.size() > static_cast<std::size_t>(kMaxImagesPerRequest))
+        fail(400, "the request has " + std::to_string(p.image_sources.size()) + " images, the limit is " + std::to_string(kMaxImagesPerRequest), "too_many_images");
+    static std::mutex one_at_a_time;   // a large image needs hundreds of MB while it is decoded, and the cores are shared with a running generation
+    double wait = 0, bytes = 0, pixels = 0, tokens = 0, decode = 0, resize = 0;
+    for (std::size_t i = 0; i < p.image_sources.size(); ++i) {
+        const std::string name = "image " + std::to_string(i + 1);
+        const std::uint64_t t0 = platform::now_ns();
+        std::lock_guard<std::mutex> lk(one_at_a_time);
+        wait += static_cast<double>(platform::now_ns() - t0) * 1e-6;
+        if (gone()) return false;
+        LoadedImage im;
+        try { im = load_image(p.image_sources[i]); }
+        catch (const std::runtime_error& e) { fail(400, name + ": " + e.what(), "invalid_image"); }
+        if (im.broken_exif) p.notes.push_back(name + ": its EXIF data cannot be read, the image was not rotated");
+        bytes += static_cast<double>(im.file_bytes);
+        pixels += static_cast<double>(im.w) * im.h;
+        tokens += im.image->n_tokens();
+        decode += im.decode_ms;
+        resize += im.resize_ms;
+        p.images.push_back({im.image, 0, im.image->grid_w, im.image->grid_h, im.hash});
+    }
+    p.image_timing = {{"images", static_cast<double>(p.images.size())}, {"image_bytes", bytes}, {"image_pixels", pixels}, {"image_tokens", tokens},
+                      {"image_wait_ms", wait}, {"image_decode_ms", decode}, {"image_resize_ms", resize}};
+    return true;
+}
+
+// Prompt ids of the rendered chat text. The renderer says where the placeholder of each image part is; the text is cut there and the image's ids go in between. A placeholder
+// string that a user typed is not in `slots`: it stays part of the text and becomes the ids it always did. Without images this is one tokenize() call on the whole text.
+std::vector<std::int32_t> tokenize_chat(const GenerateBackend& be, const std::string& text, const std::vector<tok::ImageSlot>& slots, std::vector<PromptImage>& images) {
+    if (slots.size() != images.size()) fail(500, "the chat template placed " + std::to_string(slots.size()) + " of " + std::to_string(images.size()) + " images", "template_error", "server_error");
+    if (slots.empty()) return be.tokenize(text, true);
+    std::vector<std::int32_t> ids;
+    std::vector<PromptImage> placed;   // in the order of the prompt
+    std::size_t pos = 0;
+    auto add_text = [&](std::size_t end) {
+        const std::vector<std::int32_t> t = be.tokenize(text.substr(pos, end - pos), true);
+        ids.insert(ids.end(), t.begin(), t.end());
+    };
+    for (const tok::ImageSlot& s : slots) {
+        add_text(s.offset);
+        pos = s.offset + tok::kImagePad.size();
+        placed.push_back(images.at(static_cast<std::size_t>(s.image)));
+        PromptImage& im = placed.back();
+        im.first = static_cast<int>(ids.size());
+        for (int i = 0; i < im.nx * im.ny; ++i) ids.push_back(image_token_id(im.hash, i));
+    }
+    add_text(text.size());
+    images = std::move(placed);
+    return ids;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -636,11 +765,13 @@ RunSummary run_generation(GenerateBackend& be, const Prepared& p, const std::vec
     go.seed = p.seed;
     go.session = p.session;
     go.progress = &progress;
+    go.images = p.images;
     const std::uint64_t tg0 = platform::now_ns();
     rs.gen = be.generate(prompt, go, on_token, cancel);
     const std::uint64_t tg1 = platform::now_ns();
     rs.gen.tags.emplace_back("prompt_hash", "u" + std::to_string(ph));
     rs.gen.tags.emplace_back("generated_hash", "u" + std::to_string(gh));
+    rs.gen.timing.insert(rs.gen.timing.end(), p.image_timing.begin(), p.image_timing.end());
     rs.gen_wall_ms = (tg1 - tg0) * 1e-6;
     // flush what the streaming stages still hold
     if (rs.gen.stop != StopReason::Error) {
@@ -1248,6 +1379,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
         if (!body.is_object()) fail(400, "the request body must be a JSON object", "invalid_json");
 
         Prepared p;
+        p.images_ok = be_.supports_images();
         if (chat) prepare_openai_chat(body, opt_, p);
         else if (comp) prepare_completion(body, opt_, p);
         else prepare_anthropic(body, opt_, p, !count);   // /v1/messages and count_tokens share the translation
@@ -1264,6 +1396,13 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             p.sampling = sampling::Params{};
         }
 
+        if (!load_images(p, [&] { return w.peer_closed(); })) {
+            if (opt_.log_requests) std::fprintf(stderr, "[req %s] client went away\n", log_id.c_str());
+            return;
+        }
+        p.image_sources.clear();   // they point into `body`
+        body = Value();
+
         // prompt tokens
         const std::uint64_t t_prep = platform::now_ns();
         std::uint64_t t_tmpl = t_prep;
@@ -1272,9 +1411,10 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             prompt = p.prompt_is_tokens ? p.prompt_tokens : be_.tokenize(p.prompt_text, true);
         } else {
             std::string text, terr;
-            if (!be_.apply_template(p.chat, text, terr)) fail(400, "chat template: " + terr, "template_error");
+            std::vector<tok::ImageSlot> slots;
+            if (!be_.apply_template(p.chat, text, terr, slots)) fail(400, "chat template: " + terr, "template_error");
             t_tmpl = platform::now_ns();
-            prompt = be_.tokenize(text, true);
+            prompt = tokenize_chat(be_, text, slots, p.images);
         }
         const std::uint64_t t_tok = platform::now_ns();
         if (prompt.empty()) fail(400, "the prompt is empty", "invalid_request");

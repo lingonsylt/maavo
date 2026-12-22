@@ -7,12 +7,15 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "core/sampling.h"
 #include "core/tokenizer/chat_template.h"
+
+namespace maavo::cpu::ref { struct PreprocessedImage; }   // cpu/ref/vision.h
 
 namespace maavo::server {
 
@@ -31,6 +34,15 @@ struct GenProgress {
     std::atomic<int> generated{0};    // tokens delivered (counted by the API layer, so every backend has it)
 };
 
+// M11.3a: one image of the prompt. Its nx * ny tokens (row by row) stand at prompt[first ...] with the ids image_token_id(hash, i) of core/image_ids.h, all below -1.
+// Only this list says where images are: the id 248056 (<|image_pad|>) in a prompt is text that a user typed, and a negative id outside the listed ranges is an error.
+struct PromptImage {
+    std::shared_ptr<const cpu::ref::PreprocessedImage> image;
+    int first = 0;
+    int nx = 0, ny = 0;        // = image->grid_w, grid_h
+    std::uint64_t hash = 0;    // image_content_hash of `image`
+};
+
 struct GenOptions {
     int max_tokens = 256;
     // Sampling (M5.3): temperature <= 0 is greedy decoding (the default). A backend that cannot honour the parameters must say so through
@@ -41,6 +53,7 @@ struct GenOptions {
     // M10.2: the X-Maavo-Session header ("" = route by longest prefix match). Backends without sessions ignore it.
     std::string session;
     GenProgress* progress = nullptr;   // M13.1: optional; valid for the duration of generate() only
+    std::vector<PromptImage> images;   // M11.3a: by ascending `first`; always empty for a backend without supports_images()
 };
 
 struct GenResult {
@@ -75,8 +88,8 @@ public:
     virtual int context_length() const = 0;
 
     // Chat template. The default is the native renderer (tok::render_chat, the Qwen4 template); a backend with another
-    // template overrides it. Returns false with `error` (the template's raise_exception texts).
-    virtual bool apply_template(const tok::ChatRequest& req, std::string& text, std::string& error) const;
+    // template overrides it. Returns false with `error` (the template's raise_exception texts). `images`: see tok::render_chat.
+    virtual bool apply_template(const tok::ChatRequest& req, std::string& text, std::string& error, std::vector<tok::ImageSlot>& images) const;
     // parse_special = true for rendered templates (the template text contains control-token strings), false for user text.
     virtual std::vector<std::int32_t> tokenize(const std::string& text, bool parse_special) const = 0;
     // Raw bytes of one token (control tokens as their text). Pieces of one UTF-8 code point may be split across tokens.
@@ -91,6 +104,9 @@ public:
     // true when generate() honours GenOptions::sampling (temperature > 0, penalties). The API refuses such requests with 400 otherwise
     // (or runs them greedily, flagged, with --allow-greedy-fallback).
     virtual bool supports_sampling() const { return true; }
+
+    // M11.3a: true when generate() honours GenOptions::images. The API refuses requests with images with 400 otherwise.
+    virtual bool supports_images() const { return false; }
 
     // Backend facts for /health and the startup log (free text, no secrets).
     virtual std::string describe() const { return model_name(); }

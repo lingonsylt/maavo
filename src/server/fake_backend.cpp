@@ -4,6 +4,8 @@
 #include <chrono>
 #include <thread>
 
+#include "core/image_ids.h"
+#include "cpu/ref/vision.h"
 #include "platform/platform.h"
 
 namespace maavo::server {
@@ -21,6 +23,23 @@ std::string FakeBackend::piece(std::int32_t id) const {
     if (id == 257) return "<|endoftext|>";
     return std::string();
 }
+
+namespace {
+// What a backend may rely on (GenOptions::images). Returns the first violation, "" if there is none.
+std::string check_images(const std::vector<std::int32_t>& prompt, const std::vector<PromptImage>& images) {
+    std::size_t pos = 0;
+    for (const PromptImage& im : images) {
+        const std::size_t first = static_cast<std::size_t>(im.first), n = static_cast<std::size_t>(im.nx) * static_cast<std::size_t>(im.ny);
+        if (!im.image || im.nx < 1 || im.ny < 1 || im.image->grid_w != im.nx || im.image->grid_h != im.ny) return "image grid";
+        if (im.hash != image_content_hash(im.image->size.w, im.image->size.h, im.image->pixels.data(), im.image->pixels.size())) return "image hash";
+        if (im.first < 0 || first < pos || first + n > prompt.size()) return "image range";
+        for (; pos < first; ++pos) if (prompt[pos] < 0) return "negative id outside an image";
+        for (std::size_t i = 0; i < n; ++i, ++pos) if (prompt[pos] != image_token_id(im.hash, static_cast<int>(i))) return "image token id";
+    }
+    for (; pos < prompt.size(); ++pos) if (prompt[pos] < 0) return "negative id outside an image";
+    return "";
+}
+} // namespace
 
 GenResult FakeBackend::generate(const std::vector<std::int32_t>& prompt, const GenOptions& opt, const TokenCallback& on_token,
                                 const CancelFn& cancel) {
@@ -45,7 +64,16 @@ GenResult FakeBackend::generate_impl(const std::vector<std::int32_t>& prompt, co
         last_prompt_ = prompt_text;
         last_opt_ = opt;
         last_opt_.progress = nullptr;   // only valid during this call
+        last_ids_ = prompt;
+        last_image_refs_.clear();
+        for (PromptImage& im : last_opt_.images) { last_image_refs_.push_back(im.image); im.image.reset(); }
     }
+    if (supports_images_)
+        if (const std::string why = check_images(prompt, opt.images); !why.empty()) {
+            r.stop = StopReason::Error;
+            r.error = "broken image contract: " + why;
+            return r;
+        }
     if (!fail_.empty()) {
         r.stop = StopReason::Error;
         r.error = fail_;
