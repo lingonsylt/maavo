@@ -13,6 +13,10 @@ systemd-run --user --unit=maavo-server --working-directory=$PWD scripts/serve.sh
 Clients: OpenAI base URL `http://127.0.0.1:8081/v1`, Anthropic base URL `http://127.0.0.1:8081`, any API key. One request at a time (FIFO queue).
 The "Limits" section below predates M6 and M7: window mode now runs to 131344 positions, and prefix reuse works with speculation (engine checkpoints, M7.1).
 
+## Two models
+
+`scripts/maavo.sh models` lists the tested models (`config/setups.tsv`). `maavo start --model abliterated` starts the second one, `maavo start` the regular one; `maavo restart` keeps the one that runs. Only one fits in RAM at a time. The model name in requests is not checked, so clients need no change.
+
 ## Build
 
 ```

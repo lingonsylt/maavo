@@ -150,3 +150,18 @@ An earlier batch of eight runs is not counted: four of them started above load 3
   - The speculative runs before 04:00 left a high load average behind, probably the reason the first M9.17 grid A/B started at 8.27. Later steps waited for the load to drop before releasing the lock.
 - `bench/results/m12.1/oracle_ad_0.kld` and `oracle_ad_1.kld` take about 5 GB each. Delete them when no more parity runs are planned.
 - Main has since moved to 01a09da (server images). The patch applies to it cleanly; that combination was not built or tested.
+
+## Added: speed against the regular file
+
+Both files on `maavo-server` in the desktop setting, greedy, no thinking, 11 prompts with up to 400 tokens, order A B B A in one lock hold, build of commit 10cc31a. The two runs of a prompt are averaged first; 95 % t interval over prompts.
+
+| | Regular | Abliterated |
+|---|---:|---:|
+| Decode, mean of 11 prompts | 115.105 tok/s | 105.758 tok/s |
+| Prefill, 13,348 tokens | 3,661.4 tok/s | 3,507.1 tok/s |
+| Prefill, 13,343 tokens | 3,741.3 tok/s | 3,574.6 tok/s |
+
+- Decode difference: **-7.97 % [-11.98, -3.96]**; single prompts from -20.55 to +3.37 %.
+- The first pass ended at a load average of 3.18, above the limit of 3. Without it: -7.94 % [-11.94, -3.94].
+- The models write different texts, so the number of accepted draft tokens differs as well.
+- To repeat: `scripts/gpu_run.sh scripts/bench/m121_models.sh DIR`, then `python3 scripts/bench/m121_models.py DIR`.
