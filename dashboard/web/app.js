@@ -1,442 +1,430 @@
 "use strict";
-const $ = id => document.getElementById(id);
-const el = Charts.node;
-const int = v => Math.round(v).toLocaleString("en-US");
-const requests = n => int(n) + (n === 1 ? " request" : " requests");
-const one = v => v.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-const gib = mib => one(mib / 1024) + " GiB";
-const has = v => v !== null && v !== undefined;
-const put = (id, text) => { const e = $(id); if (e.textContent !== text) e.textContent = text; };
-const speed = (id, v, digits = one) => { put(id, has(v) ? digits(v) : "–"); $(id).title = has(v) ? v + " tok/s" : ""; };
-const time = ms => ms < 1000 ? int(ms) + " ms" : ms < 60000 ? one(ms / 1000) + " s" : Math.floor(ms / 60000) + " min " + Math.floor(ms / 1000) % 60 + " s";
-const span = s => s < 3600 ? Math.floor(s / 60) + " min" : s < 86400 ? Math.floor(s / 3600) + " h " + Math.floor(s / 60) % 60 + " min" : Math.floor(s / 86400) + " d " + Math.floor(s / 3600) % 24 + " h";
-const bar = (id, part, warn) => { $(id).style.width = Math.min(100, Math.max(0, part * 100)) + "%"; $(id).className = warn ? "warn" : ""; };
-const when = t => {
-  const d = new Date(t * 1000), clock = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
-  return d.toDateString() === new Date().toDateString() ? clock : d.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + clock;
-};
-const SHORT_PROMPT = 512;   // every prefill has a fixed cost, so the speed of a few tokens says little
-const encodeMs = r => r.timing.pf_encode_ms || 0;   // the image encoder works inside the prefill time
-const shortPrompt = r => r.prompt - r.reused < SHORT_PROMPT;
-const endings = { stop: "finished", length: "hit the token limit", tool_calls: "tool call", cancelled: "cancelled", error: "failed" };
+let state = null;          // the newest numbers from the dashboard program
+const SHORT_PROMPT = 512;  // every prefill has a fixed cost, so the speed of a few tokens says little
+const ENDS = { stop: "Finished", length: "Token limit", tool_calls: "Tool call", cancelled: "Cancelled", error: "Failed" };
+const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch { /* private window: not remembered */ } } };
 
-function facts(dl, list) {
-  dl.replaceChildren(...list.map(([name, value, wide]) => {
-    const d = el("div", wide ? "wide" : "");
-    d.append(el("dt", "", name), el("dd", "", has(value) && value !== "" ? value : "unavailable"));
-    return d;
-  }));
-}
-const ratio = (t, part, whole) => has(t[part]) && t[whole] > 0 ? one(100 * t[part] / t[whole]) + " %" : null;
-
-let localNotice = "";   // about this page's own request to the dashboard
-function showStatus(s) {
-  const e = s.engine, busy = s.active.length > 0, c = s.control, starting = c && c.job && c.job.running;
-  const off = !c || c.note ? "Engine not answering: it is off or still loading"
-    : c.unit === "waiting" ? "Waiting for the graphics card: another job is using it"
-    : c.unit === "running" ? "Loading the model…" : c.unit === "stopping" ? "Stopping…" : starting ? "Starting…" : "Engine is off";
-  const words = {
-    on: (busy ? "Working" : "Ready") + " · " + e.model,
-    off,
-    no_metrics: "Engine is running, but without live numbers",
-    error: "Engine answered with a problem: " + e.detail,
-  };
-  put("status-text", words[e.status] || "Unknown");
-  $("status").dataset.s = e.status === "on" ? (busy ? "busy" : "on") : e.status === "off" && !(c && (c.unit === "waiting" || c.unit === "running" || starting)) ? "off" : "warn";
-  put("uptime", e.status === "on" ? "up " + span(s.t - e.started) : "");
-  const notes = [];
-  if (e.status === "no_metrics") notes.push("The running engine is an older build. Live numbers start after it is updated and restarted.");
-  if (s.history_error) notes.push("History cannot be saved: " + s.history_error);
-  if (e.queued > 0) notes.push(int(e.queued) + (e.queued === 1 ? " request is" : " requests are") + " waiting.");
-  if (c && c.mode === "headless" && c.monitors) notes.push("A monitor is connected but the engine runs in headless mode. Restart it in automatic mode.");
-  if (c && c.job && c.job.action !== "stop" && !c.job.running && !c.job.ok && c.unit === "stopped" && s.engine.status === "off") notes.push("The last start did not work. Open Engine to see why.");
-  if (localNotice) notes.push(localNotice);
-  $("notice").hidden = notes.length === 0;
-  put("notice", notes.join(" "));
-}
-
-function showSpeeds(s) {
-  speed("live", s.live_tps);
-  if (!has(s.live_tps) && !s.active.length) put("live", "Idle");
-  $("live").nextElementSibling.hidden = !has(s.live_tps);
-  $("live").className = has(s.live_tps) ? "" : "idle";
-  put("live-note", has(s.live_tps) ? "over the last 2 seconds" : !s.active.length ? "no request running" : s.active.some(a => a.phase === "decode") ? "measuring…" : "processing the prompt");
-  const l = s.last;
-  speed("last-tps", l && l.decode_tps);
-  speed("pre-tps", l && l.prefill_tps, int);
-  if (l) {
-    put("last-note", int(l.generated) + " tokens, " + when(l.t) + (l.in_averages ? "" : " (short reply)"));
-    put("pre-note", l.generated < 1 ? "ended before the reply" : int(l.prompt - l.reused) + " tokens in " + time(l.prefill_ms - encodeMs(l)) + (shortPrompt(l) ? " (few tokens)" : ""));
-    $("pre-tps").className = shortPrompt(l) ? "idle" : "";
-    $("last-tps").className = l.in_averages ? "" : "idle";
-  } else put("last-note", "no requests yet");
-  speed("day-tps", s.day.decode_tps);
-  put("day-note", int(s.day.counted) + " of " + requests(s.day.requests));
-  $("day-note").title = "Replies under " + s.min_tokens + " tokens are left out";
-}
-
-const jobs = new Map();   // request id -> its elements: kept between updates, so that the button can be clicked and keeps the focus
-function newJob(id) {
-  const d = el("div", "job"), j = { box: d, what: el("p"), cancel: el("button"), meter: el("div", "meter"), fill: el("i"), note: el("p", "muted") };
-  j.cancel.type = "button";
-  j.cancel.dataset.cancel = id;
-  j.cancel.setAttribute("aria-label", "Cancel this request");
-  j.meter.append(j.fill);
-  d.append(j.what, j.cancel, j.meter, j.note);
-  return j;
-}
-const text = (e, t) => { if (e.textContent !== t) e.textContent = t; };
-function showActive(s) {
-  if (s.engine.started !== askedOf) { askedOf = s.engine.started; asked.clear(); }
-  $("active").hidden = s.active.length === 0;
-  for (const [id, j] of jobs) if (!s.active.some(a => a.id === id)) { j.box.remove(); jobs.delete(id); asked.delete(id); }
-  for (const a of s.active) {
-    if (!jobs.has(a.id)) { jobs.set(a.id, newJob(a.id)); $("active").append(jobs.get(a.id).box); }
-    const j = jobs.get(a.id), reading = a.phase === "prefill";
-    text(j.what, reading ? "Reading the prompt: " + (has(a.prefilled) ? int(a.prefilled) + " of " : "") + int(a.prompt) + " tokens" : "Writing: " + int(a.generated) + " tokens so far");
-    text(j.cancel, asked.has(a.id) ? "Cancelling…" : "Cancel");
-    j.cancel.disabled = asked.has(a.id);
-    j.meter.hidden = !(reading && has(a.prefilled));
-    j.fill.style.width = has(a.prefilled) ? 100 * a.prefilled / a.prompt + "%" : "0";
-    text(j.note, ["prompt " + int(a.prompt), has(a.reused) ? int(a.reused) + " reused" : "reuse unknown", time(a.elapsed_ms) + " so far"].join(" · "));
-  }
-}
-
-function showMeters(s) {
-  const cur = s.active[0], l = s.last && s.last.generated > 0 ? s.last : null, ctx = s.engine.context;
-  const used = cur ? (cur.phase === "prefill" && has(cur.prefilled) ? cur.prefilled : cur.prompt + cur.generated) : l ? l.prompt + l.generated : null;
-  put("ctx-title", cur ? "Context used" : "Context, last request");
-  put("ctx-text", has(used) ? int(used) + " tokens" : "–");
-  bar("ctx-bar", has(used) && ctx > 0 ? used / ctx : 0, ctx > 0 && used / ctx > 0.9);
-  put("ctx-note", ctx > 0 ? "of " + int(ctx) : "limit unknown while the engine is off");
-  const g = s.gpu, why = g.note || "–";
-  const free = has(g.vram_used_mib) ? g.vram_total_mib - g.vram_used_mib : null;
-  put("vram-text", has(free) ? gib(free) : "–");
-  bar("vram-bar", has(free) ? g.vram_used_mib / g.vram_total_mib : 0, has(free) && free < 512);
-  put("vram-note", has(free) ? gib(g.vram_used_mib) + " of " + gib(g.vram_total_mib) + " used" : why);
-  put("temp-text", has(g.temp_junction) ? int(g.temp_junction) + " °C" : "–");
-  bar("temp-bar", has(g.temp_junction) ? g.temp_junction / 110 : 0, g.temp_junction >= 100);
-  put("temp-note", has(g.temp_junction) ? "memory " + (has(g.temp_mem) ? int(g.temp_mem) + " °C" : "unavailable") : why);
-  put("power-text", has(g.power_w) ? int(g.power_w) + " W" : "–");
-  bar("power-bar", has(g.power_w) && g.power_cap_w ? g.power_w / g.power_cap_w : 0);
-  put("power-note", has(g.power_w) ? (has(g.power_cap_w) ? "of " + int(g.power_cap_w) + " W, " : "") + "load " + (has(g.busy) ? int(g.busy) + " %" : "unavailable") : why);
-}
-
-function showFacts(s) {
-  const g = s.gpu, t = s.last ? s.last.timing : {}, unit = (v, u, f = int) => has(v) ? f(v) + " " + u : null;
-  facts($("facts"), [
-    ["GPU temperature", unit(g.temp_edge, "°C")],
-    ["GPU clock", unit(g.sclk_mhz, "MHz")],
-    ["Memory clock", unit(g.mclk_mhz, "MHz")],
-    ["System memory free", has(s.ram.available_mib) ? gib(s.ram.available_mib) + " of " + gib(s.ram.total_mib) : null],
-    ["Draft tokens accepted, last request", ratio(t, "dec_accepted", "dec_drafted")],
-    ["Expert cache hits, last request", ratio(t, "dec_expert_hits", "dec_expert_selections")],
-    ["Sessions kept, last request", has(t.sessions) ? int(t.sessions) : null],
-    ["Engine mode", s.control && s.control.mode ? s.control.mode : null],
-    ["Engine build", s.engine.build],
-    ["Engine setup", s.engine.backend, true],
-  ]);
-}
-
-function requestRow(r) {
-  const d = el("details"), sum = el("summary", "row");
-  const tps = el("span", r.in_averages ? "" : "short", has(r.decode_tps) ? one(r.decode_tps) : "–");
-  if (!r.in_averages) tps.title = "Short reply: left out of averages";
-  sum.append(el("span", "", when(r.t)), el("span", "", int(r.prompt)), el("span", "", int(r.reused)), el("span", "", int(r.generated)),
-    el("span", shortPrompt(r) ? "short" : "", has(r.prefill_tps) ? int(r.prefill_tps) : "–"), tps);
-  d.append(sum);
-  d.addEventListener("toggle", () => {
-    if (!d.open || d.childElementCount > 1) return;
-    const dl = el("dl"), stages = el("div", "stages");
-    // where the time went, in the colours of the legend below it
-    const parts = [["Waited in queue", r.queue_ms, "muted"], ["Preparation", r.setup_ms, "yellow"], ["Images", encodeMs(r), "violet"], ["Prefill", r.prefill_ms - encodeMs(r), "aqua"], ["Generation", r.decode_ms, "blue"]].filter(p => p[1] > 0);
-    stages.append(...parts.map(([, ms, color]) => { const i = el("i"); i.style.flex = ms + " 1 0"; i.style.background = "var(--" + color + ")"; return i; }));
-    d.append(stages, legend(parts.map(([name, , color]) => [color, name, "box"])));
-    facts(dl, [
-      ["Ended", endings[r.finish] || r.finish], ["Reused from earlier", int(r.reused) + " tokens"],
-      ["Waited in queue", time(r.queue_ms)], ["Preparation", time(r.setup_ms)], ...(r.timing.images ? [["Images", int(r.timing.images) + " (" + int(r.timing.image_tokens) + " tokens)"], ["Reading new images", time(encodeMs(r))]] : []),
-      ["Prefill", time(r.prefill_ms - encodeMs(r))], ["Generation", time(r.decode_ms)], ["Total", time(r.total_ms)],
-      ["Prefill speed", has(r.prefill_tps) ? int(r.prefill_tps) + " tok/s" : "–"],
-      ["Draft tokens accepted", ratio(r.timing, "dec_accepted", "dec_drafted")], ["Expert cache hits", ratio(r.timing, "dec_expert_hits", "dec_expert_selections")],
-      ["Session", r.session], ["Model", modelName(r.model)], ["Engine build", r.source === "import" ? "unknown (imported from the log)" : r.build],
-    ]);
-    d.append(dl);
-  });
-  return d;
-}
-
-let newest = null, oldest = 0, listed = new Set(), round = 0;
-const PAGE = 20;
+const problems = new Map();   // what this page itself could not do, by subject
+function problem(subject, text) { if (text) problems.set(subject, text); else problems.delete(subject); if (state) showNotice(state); }
 async function getJson(url) {
   const r = await fetch(url);
   if (!r.ok) throw new Error("HTTP " + r.status);
   return r.json();
 }
-async function loadRequests(before) {
-  const mine = before ? round : ++round;
-  const list = await getJson("/api/requests?limit=" + PAGE + "&before=" + before);
-  if (mine !== round) return;   // the list was started anew meanwhile
-  const fresh = list.filter(r => !listed.has(r.id)), box = $("requests");
-  if (before) box.append(...fresh.map(requestRow));
-  else if (fresh.length < list.length) box.prepend(...fresh.map(requestRow));   // new ones on top: opened rows and older pages stay
-  else {
-    listed.clear();
-    box.replaceChildren(...(list.length ? list.map(requestRow) : [el("p", "muted", "No requests recorded yet")]));
+
+// ---- models: the tested setups, in the order of config/setups.tsv, which also gives each its colour ----
+const models = () => state && state.control ? state.control.models || [] : [];
+const modelOf = id => models().find(m => m.id === id);
+const modelName = id => !id ? "Model not recorded" : (modelOf(id) || { label: id }).label;
+const colour = id => { const i = models().findIndex(m => m.id === id); return "m" + (i === 0 || i === 1 ? i + 1 : 0); };
+const labelOf = name => (models().find(m => m.name === name) || { label: name || "the engine" }).label;
+// "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" -> "UD-IQ4_XS"
+const quant = file => { const m = /((?:[A-Z]{2}-)?(?:I?Q\d\w*|BF16|F16|F32))(?:-\d+-of-\d+)?\.gguf$/.exec(file || ""); return m ? m[1] : (file || "").replace(/\.gguf$/, ""); };
+
+// ---- the engine: what it does now, and what is chosen for it ----
+// "maavo: the server stopped while starting (log above)" -> "The server stopped while starting."
+const sentence = text => { const t = text.replace(/^maavo: /, "").replace(/ \(log above\)$/, ""); return t.charAt(0).toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? "" : "."); };
+const PROFILES = { monitors: "Monitors", headless: "Headless" };
+const want = { model: null, prof: null };   // null: not touched
+let lastRun = null, runStarted = null;      // of the engine this page saw running
+let asking = null, unsure = false;          // "stop" | "restart": waits for a second click
+let sending = "", answer = "", restartOf = 0, dismissed = "";
+const running = s => s.engine.status !== "off" || !!(s.control && (s.control.unit === "running" || s.control.unit === "waiting"));
+
+function engineView(s) {
+  const c = s.control, job = c && c.job, starting = !!(job && job.running), up = s.engine.status !== "off", known = !!c && !c.note, unit = known ? c.unit : "";
+  // During a restart the old engine still answers for a while; the new one has another start time.
+  if (!starting) restartOf = 0; else if (up && !restartOf) restartOf = s.engine.started || -1;
+  const old = starting && up && restartOf === (s.engine.started || -1) && job.action === "restart";
+  const phase = sending === "stop" || unit === "stopping" && !up || old ? "stopping" : up ? "on" : unit === "waiting" ? "waiting" : unit === "running" ? "loading" : starting || sending ? "starting"
+    : !c || c.note ? "silent" : job && !job.ok && job.action !== "stop" ? "failed" : "off";
+  const byId = modelOf(s.engine.model), now = up || phase === "stopping" ? { model: byId ? byId.name : known ? c.model : "", prof: known ? c.mode : "" } : null;
+  if (phase === "on") {
+    if (runStarted !== s.engine.started) { if (runStarted !== null) { want.model = want.prof = null; asking = null; } runStarted = s.engine.started; }
+    if (now.model) lastRun = now.model;
   }
-  const reset = listed.size === 0;
-  fresh.forEach(r => listed.add(r.id));
-  if ((before || reset) && list.length) { oldest = list[list.length - 1].id; $("older").hidden = list.length < PAGE; }
+  const list = models(), names = list.map(m => m.name);
+  const fallback = [now && now.model, phase === "loading" || phase === "waiting" ? c.model : "", lastRun].find(n => names.includes(n)) || names[0] || "";
+  const monitors = known ? c.monitors : null, forced = monitors && now && now.prof === "headless";   // headless, and then a monitor was plugged in: a restart leaves it
+  if (monitors && want.prof === "headless") want.prof = null;
+  const pick = { model: names.includes(want.model) ? want.model : fallback, prof: want.prof || (now && PROFILES[now.prof] ? now.prof : monitors === null ? "" : monitors ? "monitors" : "headless") };
+  return { c, job, phase, now, pick, list, monitors, forced, on: phase === "on", changed: phase === "on" && !!now && ((!!want.model && want.model !== now.model) || (!!want.prof && want.prof !== now.prof)) };
 }
-$("older").addEventListener("click", () => loadRequests(oldest).catch(e => { localNotice = "Cannot load older requests: " + e.message; if (state) showStatus(state); }));
 
-// ---- graphs ----
-function legend(items) {
-  const p = el("p", "legend");
-  p.append(...items.map(([color, name, kind]) => { const s = el("span"), i = el("i", kind || ""); if (kind !== "dash") i.style.background = "var(--" + color + ")"; s.append(i, name); return s; }));
-  return p;
+const button = (text, cls, onclick, more) => h("button", { type: "button", class: cls, text, "data-k": text, onclick, ...more });
+// Rebuilds a part only when its content changed, so that a click or the focus is not lost between two updates.
+const drawn = new Map();
+function redraw(box, key, make) {
+  key = JSON.stringify(key);
+  if (drawn.get(box) === key) return;
+  drawn.set(box, key);
+  const had = box.contains(document.activeElement) ? document.activeElement.dataset.k : null;
+  box.replaceChildren(...make().filter(Boolean));
+  if (had) { const e = $$("[data-k]", box).find(e => e.dataset.k === had); if (e) e.focus(); }
 }
-function card(title, options) {   // a graph with its title, one line of numbers and, for more than one series, a legend
-  const c = el("div", "card chart" + (options.full ? " full" : "")), note = el("p", "muted"), plot = el("div", "plot");
-  c.append(el("h3", "", title), note);
-  if (options.legend) c.append(legend(options.legend));
-  c.append(plot);
-  $("charts").append(c);
-  const chart = Charts.make(plot, options);
-  return { set: (data, change, text) => { chart.set(data, change); if (note.textContent !== text) note.textContent = text; } };
+function segment(box, name, chosen, disabled, options) {
+  redraw(box, [chosen, disabled, options], () => options.map(o => h("label", { class: o.cls, title: o.title },
+    h("input", { type: "radio", name, value: o.v, "data-k": o.v, checked: o.v === chosen, disabled: disabled || o.off, onchange: () => { want[name] = o.v; asking = null; answer = ""; showEngine(state); } }), o.dot ? h("i") : null, o.text)));
 }
-const extent = a => { let lo = Infinity, hi = -Infinity, sum = 0, n = 0; for (const v of a) if (has(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); sum += v; n++; } return n ? { lo, hi, mean: sum / n, n } : null; };
-const median = a => { const b = [...a].sort((x, y) => x - y), m = b.length >> 1; return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2; };
-const AROUND = 4;   // the trend line: median of the request, the 4 before it and the 4 after it
-const views = {
-  speed: card("Generation speed", { full: true, x: "time", y: {}, nearest: true, series: [{ color: "blue", kind: "dots", faint: true }, { color: "blue", kind: "line" }],
-    legend: [["blue", "One request", "box"], ["blue", "Median of 9 neighbouring requests"], ["muted", "Engine build or model changed", "dash"]] }),
-  context: card("Generation speed by context size", { x: "number", y: {}, nearest: true, series: [{ color: "blue", kind: "dots" }] }),
-  prefill: card("Prefill speed by prompt size", { x: "number", y: {}, nearest: true, series: [{ color: "aqua", kind: "dots" }] }),
-  hits: card("Drafts accepted and expert cache hits", { x: "time", y: { min: 0, max: 100 }, series: [{ color: "orange", kind: "line", span: true, lone: true }, { color: "aqua", kind: "line", span: true, lone: true }],
-    legend: [["orange", "Draft tokens accepted, %"], ["aqua", "Expert cache hits, %"]], empty: "Requests in this time range have no such numbers" }),
-  generated: card("Tokens written per day", { x: "day", y: {}, series: [{ color: "blue", kind: "bars" }] }),
-  prompts: card("Prompt tokens per day", { x: "day", y: {}, series: [{ color: "violet", kind: "bars" }, { color: "aqua", kind: "bars" }], legend: [["aqua", "Processed", "box"], ["violet", "Reused from earlier", "box"]] }),
-  memory: card("Graphics memory used", { x: "time", y: {}, series: [{ color: "violet", kind: "area" }] }),
-  heat: card("Graphics card temperature", { x: "time", y: {}, series: [{ color: "orange", kind: "line" }, { color: "aqua", kind: "line" }], legend: [["orange", "Hotspot, °C"], ["aqua", "Memory, °C"]] }),
-  power: card("Graphics card power", { x: "time", y: {}, series: [{ color: "yellow", kind: "area" }] }),
-};
 
-function everyDay(d) {   // days without requests get a zero, so that neighbours on the graph are neighbours
-  const out = { day: [], requests: [], processed: [], reused: [], generated: [], decode_ms: [] }, pad = v => String(v).padStart(2, "0");
-  for (let i = 0; i < d.day.length; i++) {
-    for (const x = new Date((i ? d.day[i - 1] : d.day[0]) + "T12:00"); i;) {
-      x.setDate(x.getDate() + 1);
-      const name = x.getFullYear() + "-" + pad(x.getMonth() + 1) + "-" + pad(x.getDate());
-      if (name >= d.day[i]) break;
-      for (const k in out) out[k].push(k === "day" ? name : 0);
-    }
-    for (const k in out) out[k].push(d[k][i]);
+function stateWords(s, v) {
+  const e = s.engine;
+  if (v.phase === "on") return e.status !== "on" ? "Running" : !s.active.length ? "Ready" : s.active.some(a => a.phase === "decode") ? "Writing" : s.active.some(a => has(a.prefilled)) ? "Reading" : "Preparing";
+  return { stopping: "Stopping", waiting: "Waiting", loading: "Loading " + labelOf(v.pick.model), starting: "Starting", silent: "Not answering", failed: "Did not start", off: "Off" }[v.phase];
+}
+function stateNote(s, v) {
+  const e = s.engine;
+  if (v.phase === "on") return e.status === "on" ? "Up " + span(s.t - e.started) : "Without live numbers";
+  return { stopping: v.job && v.job.running ? "Then it loads " + labelOf(v.pick.model) : "Frees the graphics memory", waiting: "Another job uses the graphics card", loading: "Usually takes 10 s or more", starting: "Usually takes 10 s or more",
+    silent: "It is off or still loading", failed: "No model is loaded", off: "No model is loaded" }[v.phase];
+}
+
+function showEngine(s) {
+  const v = engineView(s), { c, now, pick } = v, busy = !v.on && !["off", "failed", "silent"].includes(v.phase), locked = busy || !!sending || !!(v.job && v.job.running);
+  const work = s.active.length > 0, writing = s.active.some(a => a.phase === "decode"), monitors = (v.monitors || "").split(" ").join(" and ");
+  put("#st", stateWords(s, v));
+  put("#up", stateNote(s, v));
+  $("#lamp").className = "lamp " + (v.phase === "failed" ? "bad" : v.phase === "off" || v.phase === "silent" ? "off" : busy ? "busy" : s.engine.status !== "on" ? "warn" : writing ? "write" : work ? "read" : "");
+  $("#page").className = "page " + colour(s.engine.model || (models().find(m => m.name === pick.model) || {}).id);
+
+  $("#pick-model").hidden = !v.list.length;
+  $("#pick-prof").hidden = !c;
+  const mark = (name, current) => now && now[name] === current ? "run" : pick[name] === current && (!now || v.changed || busy) ? "next" : "";
+  segment($("#model"), "model", pick.model, locked, v.list.map(m => ({ v: m.name, text: m.label, dot: true, cls: colour(m.id) + " " + mark("model", m.name) })));
+  segment($("#prof"), "prof", pick.prof, locked, Object.keys(PROFILES).map(p => ({ v: p, text: PROFILES[p], cls: mark("prof", p), off: p === "headless" && (v.monitors === null || !!v.monitors) })));
+  const m = v.list.find(m => m.name === pick.model);
+  if (m) {
+    put("#c-model", (quant(m.file) || m.id) + (v.on ? now.model === m.name ? ", loaded now" : ", not loaded" : v.phase === "loading" ? ", loading" : busy ? "" : ", loads at start"));
+    $("#c-model").title = m.file || "";
   }
-  return out;
-}
+  put("#c-prof", v.monitors === null ? "Connected monitors: unavailable" : v.monitors ? "Leaves memory for the desktop. Headless needs " + monitors + " unplugged."
+    : pick.prof === "headless" ? "Fastest. Leaves almost no graphics memory for a desktop." : "Leaves memory for the desktop. Headless is faster.");
 
-function drawGraphs(g) {
-  const r = g.requests, n = r.t.length, all = r.t.map((_, i) => i), size = i => r.prompt[i] + r.generated[i];
-  const about = i => when(r.t[i]) + " · prompt " + int(r.prompt[i]) + ", wrote " + int(r.generated[i]) + " tokens" + (r.model[i] ? " · " + modelName(r.model[i]) : "") + (r.build[i] ? " · build " + r.build[i].slice(0, 7) : "");
-  const e = extent(r.decode_tps), marks = [];
-  let build = "", model = "";   // "": imported from the log, not known
-  for (let i = 0; i < n; i++) {
-    const changes = [];
-    if (model && r.model[i] && r.model[i] !== model) changes.push(modelName(r.model[i]));
-    if (build && r.build[i] && r.build[i] !== build) changes.push(r.build[i].replace(/^([0-9a-f]{7})[0-9a-f]*/, "$1"));
-    if (changes.length) marks.push({ x: r.t[i], label: changes.join(" · ") });
-    build = r.build[i] || build;
-    model = r.model[i] || model;
+  // A click must not wait for the next update to be answered, hence `sending`.
+  const press = action => { if (!state.active.length) return act(action, false); asking = action; unsure = false; answer = ""; showEngine(state); };
+  const isUp = v.on || busy;
+  redraw($("#acts"), [!!c, v.phase, isUp, locked, sending, v.changed, work, pick.model], () => !c ? [] : isUp
+    ? [button("Restart", "", () => press("restart"), { disabled: locked || v.changed }), button("Stop", "danger", () => press("stop"), { disabled: !!sending || v.phase === "stopping" })]
+    : [button(m ? "Start " + m.label : "Start", "main", () => act("start", false), { disabled: !!sending })]);
+
+  const back = () => { want.model = want.prof = asking = null; answer = ""; showEngine(state); }, cut = unsure ? " A request may be running: the engine does not say. It would be cut off." : work || asking ? " The request that is running will be cut off." : "";
+  const job = v.job, message = job && !job.running && !job.ok && job.message !== dismissed && !(v.on && /not ready after/.test(job.message)) ? job.message : "";
+  let box = null;   // [title, text, buttons, log]
+  if (v.on && asking === "stop") box = ["Stop the engine?", cut.trim(), [["Stop anyway", () => act("stop", true)], ["Keep running", back]]];
+  else if (v.on && v.changed) {
+    const parts = [want.model && want.model !== now.model ? labelOf(want.model) : "", want.prof && want.prof !== now.prof ? PROFILES[want.prof] : ""].filter(Boolean);
+    box = ["Switch to " + parts.join(" and ") + "?", "The engine restarts, which takes 10 s or more, and kept sessions are lost." + cut, [["Restart and switch", () => act("restart", !!cut)], ["Keep " + (parts.length > 1 ? "both" : parts[0] === PROFILES[want.prof] ? PROFILES[now.prof] || "the profile" : labelOf(now.model)), back]]];
+  } else if (v.on && asking === "restart") box = ["Restart the engine?", cut.trim() + " Kept sessions are lost.", [["Restart anyway", () => act("restart", true)], ["Keep running", back]]];
+  else if (answer) box = ["Not done.", sentence(answer), [["OK", back]], "", true];
+  else if (message && !busy) {
+    const lines = message.split("\n").filter(x => x.trim()), last = (lines[lines.length - 1] || "");
+    box = [job.action === "stop" ? "The engine did not stop." : v.on ? "The restart did not work." : "The engine did not start.", sentence(last), [["OK", () => { dismissed = message; showEngine(state); }]], lines.length > 1 ? message : "", true];
   }
-  const trend = all.map(i => median(r.decode_tps.slice(Math.max(0, i - AROUND), i + AROUND + 1).filter(has)));
-  views.speed.set([r.t, r.decode_tps, trend], { marks, tip: i => [[["blue", one(r.decode_tps[i]) + " tok/s", "this request"], ["blue", one(trend[i]) + " tok/s", "median nearby"]], about(i)] },
-    e ? "tok/s · " + (r.total > n ? "newest " + int(e.n) + " of " + requests(r.total) : requests(e.n)) + ", from " + one(e.lo) + " to " + one(e.hi) + ", median " + one(median(r.decode_tps.filter(has))) + " · replies under 32 tokens are left out" : "tok/s");
-  const bySize = all.filter(i => has(r.decode_tps[i])).sort((a, b) => size(a) - size(b));
-  views.context.set([bySize.map(size), bySize.map(i => r.decode_tps[i])], { tip: k => [[["blue", one(r.decode_tps[bySize[k]]) + " tok/s", "at " + int(size(bySize[k])) + " tokens"]], about(bySize[k])] },
-    "tok/s · context at the end of the reply, in tokens");
-  const done = i => r.prompt[i] - r.reused[i], byPrompt = all.filter(i => has(r.prefill_tps[i]) && done(i) >= SHORT_PROMPT).sort((a, b) => done(a) - done(b));
-  views.prefill.set([byPrompt.map(done), byPrompt.map(i => r.prefill_tps[i])], { tip: k => [[["aqua", int(r.prefill_tps[byPrompt[k]]) + " tok/s", "for " + int(done(byPrompt[k])) + " tokens"]], about(byPrompt[k])] },
-    "tok/s · prompt tokens processed, without reused ones · from " + SHORT_PROMPT + " tokens");
-  const known = all.filter(i => has(r.accepted[i]) || has(r.cache_hits[i])), pct = v => has(v) ? one(v) + " %" : "–";
-  const a = extent(known.map(i => r.accepted[i])), h = extent(known.map(i => r.cache_hits[i]));
-  views.hits.set([known.map(i => r.t[i]), known.map(i => r.accepted[i]), known.map(i => r.cache_hits[i])],
-    { tip: k => [[["orange", pct(r.accepted[known[k]]), "drafts accepted"], ["aqua", pct(r.cache_hits[known[k]]), "cache hits"]], about(known[k])] },
-    a || h ? "Mean per request: " + pct(a && a.mean) + " accepted, " + pct(h && h.mean) + " hits" : "per request");
-
-  const d = everyDay(g.days), names = d.day.map(x => new Date(x + "T12:00").toLocaleDateString([], { day: "numeric", month: "short" })), xs = d.day.map((_, i) => i);
-  const sum = c => c.reduce((x, y) => x + y, 0);
-  views.generated.set([xs, d.generated], { days: names, tip: i => [[["blue", int(d.generated[i]), "tokens written"]], names[i] + " · " + requests(d.requests[i]) + " · " + time(d.decode_ms[i]) + " of writing"] },
-    int(sum(d.generated)) + " tokens in " + requests(sum(d.requests)) + " · whole days, the last one so far");
-  views.prompts.set([xs, d.processed.map((v, i) => v + d.reused[i]), d.processed], { days: names, tip: i => [[["aqua", int(d.processed[i]), "processed"], ["violet", int(d.reused[i]), "reused"]], names[i]] },
-    sum(d.reused) + sum(d.processed) > 0 ? one(100 * sum(d.reused) / (sum(d.reused) + sum(d.processed))) + " % did not need processing again" : "tokens");
-
-  const s = g.samples, t = [], from = [];
-  s.t.forEach((x, i) => {   // a hole where nothing was recorded (the PC was off)
-    if (i && x - s.t[i - 1] > 2.5 * s.step) { t.push(s.t[i - 1] + s.step); from.push(-1); }
-    t.push(x); from.push(i);
-  });
-  const col = c => from.map(i => i < 0 ? null : c[i]), at = i => when(t[i]) + (s.step > 10 ? " · average of " + time(s.step * 1000) : "");
-  const v = (c, i, unit, f = int) => from[i] < 0 || !has(c[from[i]]) ? "–" : f(c[from[i]]) + unit;
-  const vram = extent(s.vram_used), vramTop = extent(s.vram_used_max), power = extent(s.power), powerTop = extent(s.power_max), hot = extent(s.junction), hotTop = extent(s.junction_max), memTop = extent(s.mem_max);
-  const week = " · kept for 7 days";
-  views.memory.set([t, col(s.vram_used).map(x => has(x) ? x / 1024 : null)], { tip: i => [[["violet", v(s.vram_used, i, "", gib), "used"]], at(i)] }, vram ? "GiB · average " + one(vram.mean / 1024) + ", highest " + one(vramTop.hi / 1024) + week : "GiB" + week);
-  views.heat.set([t, col(s.junction), col(s.mem)], { tip: i => [[["orange", v(s.junction, i, " °C"), "hotspot"], ["aqua", v(s.mem, i, " °C"), "memory"]], at(i)] },
-    hot ? "Highest: hotspot " + int(hotTop.hi) + " °C" + (memTop ? ", memory " + int(memTop.hi) + " °C" : "") + week : "°C" + week);
-  views.power.set([t, col(s.power)], { tip: i => [[["yellow", v(s.power, i, " W"), "average"], ["yellow", v(s.power_max, i, " W"), "highest"]], at(i) + " · load " + v(s.busy, i, " %")] }, power ? "W · average " + int(power.mean) + ", highest " + int(powerTop.hi) + week : "W" + week);
+  $("#ask").hidden = !box;
+  $("#ask").classList.toggle("bad", !!box && !!box[4]);
+  if (box) redraw($("#ask"), [box[0], box[1], box[2].map(b => b[0]), box[3], !!sending, unsure], () => [h("p", null, h("b", { text: box[0] }), " " + box[1]),
+    h("div", { class: "b" }, box[2].map(([text, f], i) => button(text, i === 0 && !box[4] ? "main" : "", f, { disabled: !!sending }))), box[3] ? h("details", null, h("summary", { text: "Show what it printed" }), h("pre", { text: box[3] })) : null]);
+  else drawn.delete($("#ask"));
 }
 
-let hours = 24, graphsAt = 0, graphRound = 0;
-try { hours = Number(localStorage.getItem("hours") ?? 168); } catch { hours = 168; }
-async function loadGraphs() {
-  graphsAt = Date.now();
-  const mine = ++graphRound;
-  document.querySelectorAll("#ranges button").forEach(b => b.setAttribute("aria-pressed", String(Number(b.dataset.hours) === hours)));
-  $("charts").classList.add("loading");
-  try {
-    const g = await getJson("/api/graphs?hours=" + hours);
-    if (mine === graphRound) drawGraphs(g);
-  } catch (e) {
-    graphsAt = Date.now() - 50000;   // again in 10 s
-    localNotice = "Cannot load the graphs: " + e.message;
-    return;
-  } finally { if (mine === graphRound) $("charts").classList.remove("loading"); }
-  if (localNotice.startsWith("Cannot load the graphs")) localNotice = "";
-}
-$("ranges").addEventListener("click", e => {
-  if (!e.target.dataset.hours) return;
-  hours = Number(e.target.dataset.hours);
-  try { localStorage.setItem("hours", hours); } catch { /* private window: not remembered */ }
-  loadGraphs();
-});
-
-// The live graph: the last 5 minutes, from the dashboard's memory first and then from every update.
-const LIVE = 300, live = { t: [], v: [] };
-const liveChart = Charts.make($("chart-live"), { x: "time", y: { none: 100 }, series: [{ color: "blue", kind: "area", lone: true }], xRange: () => [live.now - LIVE, live.now],
-  tip: i => [[["blue", has(live.v[i]) ? one(live.v[i]) + " tok/s" : "idle", ""]], new Date(live.t[i] * 1000).toLocaleTimeString([], { hour12: false })] });
-let liveLoaded = false;
-async function loadLive() {
-  try {
-    const h = await getJson("/api/live");
-    const last = h.t.length ? h.t[h.t.length - 1] : 0, later = live.t.findIndex(t => t > last);
-    live.t = h.t.concat(later < 0 ? [] : live.t.slice(later));
-    live.v = h.tps.concat(later < 0 ? [] : live.v.slice(later));
-  } catch { /* the updates fill it */ }
-  liveLoaded = true;
-  if (state) showLive(state);
-}
-function showLive(s) {
-  if (!live.t.length || s.t > live.t[live.t.length - 1]) { live.t.push(s.t); live.v.push(has(s.live_tps) ? s.live_tps : null); }
-  while (live.t.length > 2 && live.t[0] < s.t - LIVE - 10) { live.t.shift(); live.v.shift(); }
-  live.now = s.t;
-  if (liveLoaded) liveChart.set([live.t, live.v]);
-}
-
-// ---- controls ----
-const asked = new Set();   // requests with a cancel under way
-let askedOf = 0;           // the engine process they belong to: another one counts from 1 again
 async function control(body) {
   const r = await fetch("/api/control", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   let message = "HTTP " + r.status;
   try { message = (await r.json()).message; } catch { /* keep the status */ }
   return { status: r.status, message };
 }
-$("active").addEventListener("click", async e => {
-  const id = Number(e.target.dataset.cancel);
-  if (!id || asked.has(id) || !confirm("Cancel this request? The program that sent it gets the text written so far.")) return;
-  asked.add(id);
-  if (state) showActive(state);
-  let r;
-  try { r = await control({ action: "cancel", id }); } catch (x) { r = { status: 0, message: x.message }; }
-  localNotice = r.status === 200 ? "" : "Not cancelled: " + r.message;
-  if (r.status !== 200) asked.delete(id);
-  if (state) showStatus(state);
-});
-
-let sure = null, unsure = false, sending = false, answer = "";   // sure: the action that waits for a second click because a request is running
-const running = s => s.engine.status !== "off" || (s.control && (s.control.unit === "running" || s.control.unit === "waiting"));
-const modelName = id => { const m = state && state.control && (state.control.models || []).find(m => m.id === id); return m ? m.label : id; };
-const picked = name => { const e = document.querySelector("input[name=" + name + "]:checked"); return e ? e.value : ""; };
-let offered = "";   // the models the choice was built from
-function showModels(c) {   // only worth asking when there are two tested models on the disk
-  const box = $("engine-models"), list = c.models || [], now = JSON.stringify([list, c.model]);
-  box.hidden = list.length < 2;
-  if (now === offered) return;
-  offered = now;
-  box.querySelectorAll("label").forEach(e => e.remove());
-  const chosen = list.some(m => m.name === c.model) ? c.model : list.length ? list[0].name : "";
-  for (const m of list) {
-    const label = el("label"), radio = el("input"), text = el("span", "", m.label);
-    radio.type = "radio"; radio.name = "model"; radio.value = m.name; radio.checked = m.name === chosen;
-    if (m.name === c.model) text.append(el("small", "", "Loaded now"));
-    label.append(radio, text);
-    box.append(label);
-  }
-}
-function showEngine(s) {
-  const c = s.control;
-  $("engine-open").hidden = !c;
-  if (!c || !$("engine").open) return;
-  const on = running(s), job = c.job, starting = !!(job && job.running), mode = picked("mode");
-  put("engine-state", $("status-text").textContent + (on && c.mode ? " · " + c.mode + " mode" : ""));
-  showModels(c);
-  const known = c.unit && !c.note;
-  put("mode-auto", !known ? "Picks the mode from the connected monitors" : c.monitors ? "Now: monitors, because " + c.monitors.split(" ").join(" and ") + (c.monitors.includes(" ") ? " are" : " is") + " connected" : "Now: headless, because no monitor is connected");
-  put("mode-headless", !known ? "Fastest. Connected monitors: unavailable" : c.monitors ? "Fastest. Not possible while a monitor is connected" : "Fastest. Only without a monitor connected");
-  const headless = document.querySelector("input[value=headless]");
-  headless.disabled = !known || !!c.monitors;
-  if (headless.disabled && mode === "headless") document.querySelector("input[value=auto]").checked = true;
-  $("engine-modes").disabled = $("engine-models").disabled = starting || sending;
-  put("engine-start", sure === "restart" ? "Restart anyway" : on ? "Restart" : "Start");
-  put("engine-stop", sure === "stop" ? "Stop anyway" : "Stop");
-  $("engine-start").disabled = starting || sending;
-  $("engine-stop").disabled = sending || !(on || starting);
-  $("engine-warning").hidden = !sure;
-  put("engine-warning", unsure ? "A request may be running: the engine does not say. It would be cut off." : "A request is running. It will be cut off.");
-  const text = [answer, c.note, job && !starting ? (job.ok ? "" : "Did not work: ") + job.message : ""].filter(Boolean).join("\n");
-  $("engine-message").hidden = !text;
-  put("engine-message", text);
-}
-async function act(action) {
-  const body = { action, confirm: sure === action };
-  if (action !== "stop") { body.mode = picked("mode"); if (!$("engine-models").hidden) body.model = picked("model"); }
-  sending = true; answer = "";
-  if (state) showEngine(state);
+async function act(action, confirm) {
+  const v = engineView(state), body = { action, confirm };
+  if (action === "start") { body.mode = want.prof || "auto"; if (v.pick.model) body.model = v.pick.model; }
+  // Untouched means "as it runs now", except for headless with a monitor connected, which the launcher would refuse.
+  if (action === "restart") { body.mode = want.prof || (v.forced ? "auto" : ""); body.model = want.model || ""; }
+  if (action === "start" || action === "restart") want.model = v.pick.model || null;
+  sending = action; answer = "";
+  showEngine(state);
   try {
     const r = await control(body);
-    if (r.status === 409) { sure = action; unsure = r.message === "unknown"; }
-    else { sure = null; if (r.status !== 200) answer = r.message; }
-  } catch (e) { answer = "Dashboard not reachable: " + e.message; }
-  sending = false;
-  if (state) showEngine(state);
+    if (r.status === 409) { asking = action; unsure = r.message === "unknown"; }
+    else { asking = null; if (action === "stop") want.model = want.prof = null; if (r.status !== 200) answer = r.message; }
+  } catch (e) { answer = "The dashboard is not reachable: " + e.message; }
+  sending = "";
+  showEngine(state);
 }
-$("engine-open").addEventListener("click", () => { sure = null; answer = ""; $("engine").showModal(); if (state) showEngine(state); });
-$("engine-close").addEventListener("click", () => $("engine").close());
-$("engine-start").addEventListener("click", () => act(state && running(state) ? "restart" : "start"));
-$("engine-stop").addEventListener("click", () => act("stop"));
-for (const id of ["engine-modes", "engine-models"]) $(id).addEventListener("change", () => { sure = null; if (state) showEngine(state); });
 
+function showNotice(s) {
+  const e = s.engine, c = s.control, notes = [];
+  if (e.status === "no_metrics") notes.push("The running engine is an older build. Live numbers start after it is updated and restarted.");
+  if (e.status === "error") notes.push("The engine answered with a problem: " + e.detail);
+  if (c && c.note) notes.push("The engine’s controls: " + c.note);
+  if (s.history_error) notes.push("The history cannot be saved: " + s.history_error);
+  if (c && c.mode === "headless" && c.monitors) notes.push("A monitor is connected, but the engine runs with the Headless profile. Restart switches it to Monitors.");
+  notes.push(...problems.values());
+  $("#notice").hidden = !notes.length;
+  put("#notice", notes.join(" "));
+}
+
+// ---- now ----
+const cancels = new Map();   // request id -> "sure?" | "asked"
+let cancelsOf = 0;           // the engine process they belong to: another one counts from 1 again
+async function cancel(id) {
+  cancels.set(id, "asked");
+  showJobs(state);
+  let r;
+  try { r = await control({ action: "cancel", id }); } catch (e) { r = { status: 0, message: e.message }; }
+  if (r.status !== 200) cancels.delete(id);
+  problem("cancel", r.status === 200 ? "" : "Not cancelled: " + r.message);
+}
+const isReading = a => a.phase !== "decode" && has(a.prefilled);
+const progress = a => a.phase === "decode" ? int(a.generated) + " tokens written so far" : has(a.prefilled) ? int(a.prefilled) + " of " + int(a.prompt) + " prompt tokens read" : "Prompt of " + int(a.prompt) + " tokens";
+function showJobs(s) {
+  if (s.engine.started !== cancelsOf) { cancelsOf = s.engine.started; cancels.clear(); }
+  for (const id of cancels.keys()) if (!s.active.some(a => a.id === id)) cancels.delete(id);
+  const box = $("#jobs"), set = (id, v) => { if (v) cancels.set(id, v); else cancels.delete(id); showJobs(state); };
+  box.classList.toggle("many", s.active.length > 1);
+  redraw(box, s.active.map(a => [a.id, cancels.get(a.id)]), () => s.active.map(a => {
+    const how = cancels.get(a.id), b = (text, cls, f, more) => button(text, cls, f, { "data-k": a.id + text, ...more });
+    return h("div", { class: "job" }, h("p", { class: "dim", "data-job": a.id }), how === "sure?" ? [h("p", { class: "dim", text: "The program that sent it gets the text written so far." }), h("div", null, b("Cancel it", "main", () => cancel(a.id)), b("Keep it", "", () => set(a.id)))]
+      : b(how ? "Cancelling…" : "Cancel request", "", () => set(a.id, "sure?"), { disabled: !!how }));
+  }));
+  for (const a of s.active) { const e = $(`[data-job="${a.id}"]`, box), t = progress(a); if (e.textContent !== t) e.textContent = t; }
+}
+
+function showSpeed(s) {
+  const l = s.last, on = s.engine.status !== "off", writing = has(s.live_tps), reading = !writing && s.active.some(isReading), e = $("#speed");
+  e.className = "speed " + (writing ? "write" : reading ? "quiet read" : "quiet");
+  const text = writing ? one(s.live_tps) : !on ? "Not running" : s.active.some(a => a.phase === "decode") ? "Writing" : reading ? "Reading" : s.active.length ? "Preparing" : l ? "Idle since " + when(l.t) : "Idle";
+  redraw(e, [text, writing], () => [text, writing ? h("small", { text: "tok/s" }) : ""]);
+  e.title = writing ? "Over the last 2 seconds" + (s.active.length > 1 ? ", all requests together" : "") : "";
+  const queued = s.engine.queued || 0;
+  put("#note", [queued ? many(queued, "request") + (queued === 1 ? " is" : " are") + " waiting." : "", s.active.length ? "" : !l ? "No requests yet" : l.generated < 1 ? "The last request ended before its reply"
+    : "Last reply: " + many(l.generated, "token") + (has(l.decode_tps) ? " at " + one(l.decode_tps) + " tok/s" : "") + ", first token after " + dur(l.total_ms - l.decode_ms)].filter(Boolean).join(" "));
+}
+
+const seen = new Map();   // running requests -> when their reading and writing began
+function showTrace(s) {
+  const el = $("#trace"), W = el.clientWidth;
+  if (!W) return;
+  const jobs = [];
+  for (const r of list) { const write = r.t - r.decode_ms / 1000; jobs.push({ read: write - r.prefill_ms / 1000, write: r.generated > 0 ? write : null, end: r.t, tps: r.decode_tps, cls: colour(r.model) }); }
+  for (const id of seen.keys()) if (!s.active.some(a => s.engine.started + "/" + a.id === id)) seen.delete(id);
+  for (const a of s.active) {
+    const id = s.engine.started + "/" + a.id, j = seen.get(id) || { read: s.t - a.elapsed_ms / 1000, write: null };
+    if (a.phase === "decode" && j.write === null) j.write = Math.max(j.read, s.t - (a.live_tps > 0 ? a.generated / a.live_tps : 0));
+    seen.set(id, j);
+    jobs.push({ ...j, end: s.t, tps: a.live_tps, cls: colour(s.engine.model) });
+  }
+  // Without recent work the graph shows the last minutes that had some.
+  const quiet = !s.active.length, newest = list.length ? list[0].t : s.t, now = quiet && s.t - newest > 240 ? newest + 5 : s.t;
+  el.replaceChildren(traceSvg(W, { now, clock: quiet, jobs }));
+}
+
+const reading = (name, value, unit, sub, part, high) => h("div", { class: high ? "high" : "" }, h("dt", { text: name }), h("dd", { class: "v" }, value, " ", h("small", { text: unit })), has(part) ? h("div", { class: "scale" }, h("i", { style: { width: Math.min(100, Math.max(0, 100 * part)) + "%" } })) : null, h("dd", { class: "s", text: sub }));
+function contextOf(s) {   // reused + read + written tokens of the running request, or of the last one
+  const a = s.active[0], l = s.last && s.last.generated > 0 ? s.last : null;
+  if (!a && !l) return reading("Context", "–", "", "no requests yet");
+  const reused = a ? a.reused || 0 : l.reused, wrote = a ? a.generated : l.generated;
+  const read = a ? Math.max(0, (a.phase === "decode" ? a.prompt : a.prefilled || 0) - reused) : l.prompt - l.reused, used = reused + read + wrote;
+  // The limit belongs to the engine, which may be off: then the one it had during the last request, if this browser saw it.
+  if (s.engine.context > 0 && l) store.set("context", l.id + "/" + s.engine.context);
+  const saved = (store.get("context") || "").split("/"), limit = s.engine.context || (l && Number(saved[0]) === l.id ? Number(saved[1]) : 0), whole = limit || used;
+  const part = (cls, v) => v > 0 && whole > 0 ? h("i", { class: cls, style: { width: 100 * v / whole + "%" } }) : null, key = (cls, v, t) => h("span", null, h("i", { class: "key " + cls }), int(v) + " " + t);
+  return h("div", { class: "wide " + colour(a ? s.engine.model : l.model) + (limit && used / limit > .9 ? " high" : "") }, h("dt", { text: a ? "Context" : "Context of the last request" }), h("dd", { class: "v" }, int(used), " ", h("small", { text: limit ? "of " + int(limit) + " tokens" : "tokens" })),
+    h("div", { class: "scale" }, part("again", reused), part("read", read), part("write", wrote)), h("dd", { class: "keys" }, key("again", reused, "reused"), key("read", read, "read"), key("write", wrote, "written")));
+}
+function showReadings(s) {
+  const g = s.gpu, why = g.note || "unavailable", free = has(g.vram_used_mib) && has(g.vram_total_mib) ? g.vram_total_mib - g.vram_used_mib : null, day = s.day, num = (v, f) => has(v) ? f(v) : "–";
+  const average = reading("24-hour average", num(day.decode_tps, one), "tok/s", int(day.counted) + " of " + many(day.requests, "request"));
+  average.title = "Replies under " + s.min_tokens + " tokens are left out";
+  $("#readings").replaceChildren(average, contextOf(s),
+    has(free) ? reading("Graphics memory", gib(g.vram_used_mib), "of " + gib(g.vram_total_mib) + " GiB", gib(free) + " GiB free", g.vram_used_mib / g.vram_total_mib, free < 512) : reading("Graphics memory", "–", "", why),
+    has(g.temp_junction) ? reading("Hotspot", int(g.temp_junction), "°C", "memory " + (has(g.temp_mem) ? int(g.temp_mem) + " °C" : "unavailable"), g.temp_junction / 110, g.temp_junction >= 100) : reading("Hotspot", "–", "", why),
+    has(g.power_w) ? reading("Power", int(g.power_w), has(g.power_cap_w) ? "of " + int(g.power_cap_w) + " W" : "W", "load " + (has(g.busy) ? int(g.busy) + " %" : "unavailable"), g.power_cap_w ? g.power_w / g.power_cap_w : null) : reading("Power", "–", "", why));
+}
+
+const fact = (name, value, wide) => h("div", { class: wide ? "wide" : "" }, h("dt", { text: name }), h("dd", { text: has(value) && value !== "" ? value : "unavailable" }));
+const ratio = (t, part, whole) => has(t[part]) && t[whole] > 0 ? one(100 * t[part] / t[whole]) + " %" : null;
+function showFacts(s) {
+  const g = s.gpu, unit = (v, u) => has(v) ? int(v) + " " + u : null, e = s.engine, off = e.status === "off" ? "the engine is off" : null;
+  const facts = [["GPU temperature", unit(g.temp_edge, "°C")], ["GPU clock", unit(g.sclk_mhz, "MHz")], ["Memory clock", unit(g.mclk_mhz, "MHz")], ["System memory free", has(s.ram.available_mib) ? gib(s.ram.available_mib) + " of " + gib(s.ram.total_mib) + " GiB" : null],
+    ["Engine build", e.build || off], ["Sessions kept, last request", s.last && has(s.last.timing.sessions) ? int(s.last.timing.sessions) : null], ["Engine setup", e.backend || off, true]];
+  redraw($("#facts"), facts, () => facts.map(f => fact(...f)));
+}
+
+// ---- requests ----
+const FIRST = 60;   // rows asked for at once: enough for the last minutes of the graph at the top
+let list = [], runs = new Map(), shown = 12, more = false, opened = new Set(), round = 0;
+async function loadRequests() {   // the newest ones; older pages that are already here stay
+  const mine = ++round, got = await getJson("/api/requests?limit=" + FIRST + "&before=0");
+  if (mine !== round) return;
+  got.forEach(r => runs.set(r.run.start, r.run));
+  const ids = new Set(got.map(r => r.id)), joined = list.some(r => ids.has(r.id));
+  if (joined) list = got.concat(list.filter(r => !ids.has(r.id)));
+  else { list = got; more = got.length === FIRST; }
+  showRequests();
+  if (state) showTrace(state);
+}
+async function loadOlder(limit) {
+  const before = list[list.length - 1].id, got = await getJson("/api/requests?limit=" + limit + "&before=" + before);
+  if (list[list.length - 1].id !== before) return;
+  got.forEach(r => { if (!runs.has(r.run.start)) runs.set(r.run.start, r.run); });
+  list = list.concat(got);
+  more = got.length === limit;
+}
+
+const stagesOf = r => {
+  const encode = r.timing.pf_encode_ms || 0;   // the image encoder works inside the prefill time
+  return [["Queue", r.queue_ms, "wait"], ["Preparation", r.total_ms - r.decode_ms - r.prefill_ms - r.queue_ms, "wait"], ["Images", encode, "image"], ["Reading the prompt", r.prefill_ms - encode, "read"], ["Writing", r.decode_ms, "write"]].filter(p => p[1] >= .5);
+};
+const timeBar = (r, whole) => h("span", { class: "tbar" + (r.total_ms > whole ? " over" : ""), title: r.total_ms > whole ? "Longer than this scale" : null, style: { width: Math.min(100, Math.max(.6, 100 * r.total_ms / whole)) + "%" } }, stagesOf(r).map(([, ms, cls]) => h("i", { class: "fill " + cls, style: { flexGrow: ms } })));
+const details = r => h("tr", { class: "more " + colour(r.model) }, h("td", { colspan: 8 }, timeBar(r, r.total_ms), h("p", { class: "keys" }, stagesOf(r).map(([name, ms, cls]) => h("span", null, h("i", { class: "key " + cls }), name + " " + dur(ms)))),
+  h("dl", null, fact("Ended with", ENDS[r.finish] || r.finish), fact("Reused from earlier", many(r.reused, "token")), fact("Reading speed", has(r.prefill_tps) ? int(r.prefill_tps) + " tok/s" + (r.prompt - r.reused < SHORT_PROMPT ? ", few tokens" : "") : null),
+    r.timing.images ? fact("Images", int(r.timing.images) + (has(r.timing.image_tokens) ? ", " + many(r.timing.image_tokens, "token") : "")) : null, fact("Drafts accepted", ratio(r.timing, "dec_accepted", "dec_drafted")), fact("Expert cache hits", ratio(r.timing, "dec_expert_hits", "dec_expert_selections")),
+    fact("Session", r.session), fact("Engine build", r.source === "import" ? "unknown, imported from the log" : r.build))));
+
+function showRequests() {
+  const rows = list.slice(0, shown), times = rows.map(r => r.total_ms).sort((a, b) => a - b), whole = times[Math.floor(.9 * (times.length - 1))] || 1, out = [];
+  const box = $("#rows"), had = box.contains(document.activeElement) ? document.activeElement.closest("tr").dataset.id : null;
+  let run = null;
+  for (const r of rows) {
+    const cls = colour(r.model);
+    if (r.run.start !== run) {
+      run = r.run.start;
+      const g = runs.get(run), day = dm(g.start) === dm(g.end) ? hm(g.end) : when(g.end);
+      out.push(h("tr", { class: "grp " + cls }, h("td", { colspan: 8 }, h("b", { text: when(g.start) + (day !== hm(g.start) ? " to " + day : "") }), h("span", { class: "name" }, h("i", { class: "key write" }), modelName(r.model)), h("span", { class: "dim", text: many(g.requests, "request") + (has(g.median) ? ", median " + one(g.median) + " tok/s" : "") }))));
+    }
+    const open = opened.has(r.id), began = r.generated > 0;
+    out.push(h("tr", { class: "r " + cls + (open ? " open" : ""), "data-id": r.id, onclick: () => { if (!opened.delete(r.id)) opened.add(r.id); showRequests(); } },
+      h("td", null, h("button", { type: "button", "aria-expanded": String(open), text: when(r.t) })), h("td", { class: "n", text: int(r.prompt) }), h("td", { class: "n opt", text: int(r.prompt - r.reused) }), h("td", { class: "n", text: int(r.generated) }), h("td", { class: "n opt", text: began ? dur(r.total_ms - r.decode_ms) : "–" }),
+      h("td", { class: "tb" }, timeBar(r, whole)), h("td", { class: "opt", text: dur(r.total_ms) }), h("td", { class: "n" + (r.in_averages ? "" : " soft"), title: r.in_averages ? null : "Short reply: left out of averages", text: has(r.decode_tps) ? one(r.decode_tps) : "–" })));
+    if (open) out.push(details(r));
+  }
+  box.replaceChildren(...(out.length ? out : [h("tr", null, h("td", { colspan: 8, class: "dim", text: "No requests recorded yet" }))]));
+  if (had) { const b = $(`tr[data-id="${had}"] button`, box); if (b) b.focus({ preventScroll: true }); }
+  $("#older").hidden = shown >= list.length && !more;
+}
+$("#older").addEventListener("click", async () => {
+  try { if (list.length < shown + 20 && more) await loadOlder(100); problem("older", ""); } catch (e) { return problem("older", "Cannot load older requests: " + e.message + "."); }
+  shown += 20;
+  showRequests();
+});
+async function reveal(id) {   // from a dot in a graph to its request in the table
+  tip();
+  try { while (!list.some(r => r.id === id) && more) await loadOlder(500); problem("older", ""); } catch (e) { return problem("older", "Cannot load older requests: " + e.message + "."); }
+  const at = list.findIndex(r => r.id === id);
+  if (at < 0) return;
+  if (at >= shown) shown = Math.ceil((at + 5) / 20) * 20;
+  opened = new Set([id]);
+  showRequests();
+  const tr = $(`#rows tr[data-id="${id}"]`);
+  tr.scrollIntoView({ block: "center" });
+  $("button", tr).focus({ preventScroll: true });
+}
+
+// ---- history ----
+const RANGES = [[24, "24 hours"], [168, "7 days"], [720, "30 days"], [0, "All"]];
+let hours = Number(store.get("range") || 24), points = null, card = null, days = null, allDays = false, graphRound = 0, graphsAt = 0;
+const about = r => [when(r.t) + ", " + int(r.prompt) + " token prompt, " + int(r.generated) + " written", r.model ? modelName(r.model) : "", r.build ? "build " + r.build.slice(0, 7) : ""].filter(Boolean).join(", ");
+const pick = r => reveal(r.id), written = r => [[["write " + r.cls, one(r.dt) + " tok/s", "writing"]], about(r)];
+const graphs = [
+  speedByRun($("#byrun"), { rows: () => points, say: written, pick }),
+  scatter($("#byctx"), { rows: () => points, x: r => r.prompt + r.generated, y: r => r.dt, cls: r => "write " + r.cls, label: "Writing speed by context size", say: r => [[["write " + r.cls, one(r.dt) + " tok/s", "at " + int(r.prompt + r.generated) + " tokens"]], about(r)], pick }),
+  scatter($("#bypre"), { rows: () => points && points.filter(r => r.fresh >= SHORT_PROMPT && has(r.pt)), x: r => r.fresh, y: r => r.pt, cls: () => "read", label: "Reading speed by prompt size", say: r => [[["read", int(r.pt) + " tok/s", "for " + int(r.fresh) + " tokens"]], about(r)], pick }),
+];
+const drawCard = hardware($("#hw"), () => card);
+
+function readPoints(q) {   // columns -> one object per request, with the run it belongs to
+  const out = [];
+  let run = 0, build = "", builds = false;
+  q.t.forEach((t, i) => {
+    while (run < q.runs.end.length - 1 && q.runs.end[run] < t) ++run;
+    const known = q.build[i], newBuild = !!known && !!build && known !== build;
+    if (known) build = known;
+    if (newBuild) builds = true;
+    if (has(q.decode_tps[i])) out.push({ id: q.id[i], t, prompt: q.prompt[i], fresh: q.prompt[i] - q.reused[i], generated: q.generated[i], dt: q.decode_tps[i], pt: q.prefill_tps[i], model: q.model[i], build: known, cls: colour(q.model[i]), run, start: q.runs.start[run], newBuild });
+  });
+  out.total = q.total;
+  out.builds = builds;
+  return out;
+}
+function showHistory() {
+  if (!points) return;
+  const n = points.length;
+  put("#sum", n ? "Median " + one(median(points.map(r => r.dt))) + " tok/s over " + (points.total > n ? "the newest " + int(n) + " of " : "") + many(Math.max(points.total, n), "request") + " of at least " + (state ? state.min_tokens : 32) + " tokens" : "");
+  const ids = [...models().map(m => m.id), ""], found = [...new Set(points.map(r => r.model))].sort((a, b) => (ids.indexOf(a) + 99) % 99 - (ids.indexOf(b) + 99) % 99);
+  $("#legend").replaceChildren(...found.map(id => h("span", null, h("i", { class: "key write " + colour(id) }), modelName(id))), n ? h("span", null, h("i", { class: "key median" }), "Median of the run") : "", points.builds ? h("span", null, h("i", { class: "key build" }), "New engine build") : "");
+  graphs.forEach(draw => draw());
+}
+function showDays() {
+  if (!days) return;
+  const all = days.day.map((day, i) => ({ day, n: days.requests[i], wrote: days.generated[i], read: days.processed[i], again: days.reused[i] })).reverse(), rows = allDays ? all : all.slice(0, 7);
+  if (!all.length) return $("#days").replaceChildren(nothing("No requests in the last 30 days."));
+  const top = Math.max(1, most(rows.map(r => r.read + r.again))), topW = Math.max(1, most(rows.map(r => r.wrote)));
+  const cell = (v, cls, whole) => h("td", { class: "n" }, int(v), h("span", { class: "bar" }, h("i", { class: "fill " + cls, style: { width: 100 * v / whole + "%" } })));
+  $("#days").replaceChildren(h("table", { class: "days m0" }, h("thead", null, h("tr", null, ["Day", "Requests", "Written", "Prompt tokens read", "Reused"].map((t, i) => h("th", { class: i ? "n" : "", text: t })))),
+    h("tbody", null, rows.map(r => h("tr", null, h("td", { text: Number(r.day.slice(8)) + " " + MON[Number(r.day.slice(5, 7)) - 1] }), h("td", { class: "n", text: int(r.n) }), cell(r.wrote, "write", topW), cell(r.read, "read", top), cell(r.again, "again", top))))),
+    all.length > rows.length ? button("Show all " + all.length + " days", "", () => { allDays = true; showDays(); }) : "");
+}
+function readCard(q) {
+  const g = state ? state.gpu : {}, to = Date.now() / 1000, high = v => most(v.filter(has).concat(0));
+  card = { t: q.t, step: q.step, from: to - 86400, to, panes: [
+    { name: "Memory used", unit: "GiB", top: Math.max(1024, g.vram_total_mib || high(q.vram_used_max)), format: gib, v: q.vram_used, high: q.vram_used_max },
+    { name: "Hotspot", unit: "°C", top: Math.max(100, high(q.junction_max)), format: int, v: q.junction, high: q.junction_max },
+    { name: "Power", unit: "W", top: Math.max(g.power_cap_w || 1, high(q.power)), format: int, v: q.power, high: q.power_max }] };
+  drawCard();
+}
+async function loadPoints() {
+  const mine = ++graphRound, q = (await getJson("/api/graphs?part=requests&hours=" + hours)).requests;
+  if (mine !== graphRound) return;
+  points = readPoints(q);
+  showHistory();
+}
+async function loadGraphs() {
+  graphsAt = Date.now();
+  try {
+    await Promise.all([loadPoints(), getJson("/api/graphs?part=samples&hours=24").then(g => readCard(g.samples)), getJson("/api/graphs?part=days&hours=720").then(g => { days = g.days; showDays(); })]);
+    problem("graphs", "");
+  } catch (e) {
+    graphsAt = Date.now() - 50000;   // again in 10 s
+    problem("graphs", "Cannot load the history: " + e.message + ".");
+  }
+}
+function showRanges() {
+  $("#range").replaceChildren(...RANGES.map(([v, text]) => h("button", { type: "button", "aria-pressed": String(v === hours), text, onclick: () => {
+    hours = v;
+    store.set("range", v);
+    showRanges();
+    $("#range [aria-pressed=true]").focus();
+    loadPoints().then(() => problem("graphs", ""), e => problem("graphs", "Cannot load the history: " + e.message + "."));
+  } })));
+}
+
+// ---- updates ----
+let newest = null, knownModels = "";
 function show(s) {
-  showStatus(s); showSpeeds(s); showActive(s); showMeters(s); showLive(s); showEngine(s);
-  if ($("more").open) showFacts(s);
+  const names = JSON.stringify(models());
+  if (names !== knownModels) {   // the list decides names and colours
+    knownModels = names;
+    if (points) { points.forEach(r => { r.cls = colour(r.model); }); showHistory(); }
+    if (list.length) showRequests();
+  }
+  showEngine(s); showNotice(s); showSpeed(s); showJobs(s); showTrace(s); showReadings(s); showFacts(s);
   const id = s.last ? s.last.id : 0;
-  if (id !== newest) { newest = id; graphsAt = 0; loadRequests(0).catch(() => { newest = null; }); }
+  if (id !== newest) { newest = id; graphsAt = 0; loadRequests().then(() => problem("list", ""), e => { newest = null; problem("list", "Cannot load the requests: " + e.message + "."); }); }
   if (Date.now() - graphsAt > 60000) loadGraphs();
 }
 
-let state = null, source = null, retry = 0, heard = 0;
+let source = null, retry = 0, heard = 0;
 function stale(yes) {   // the numbers on the page are from before the connection was lost
   document.body.classList.toggle("stale", yes);
   if (!yes) return;
-  put("status-text", "Dashboard not reachable, trying again…");
-  $("status").dataset.s = "warn";
-  put("live", "–");
+  put("#st", "No connection");
+  put("#up", "The dashboard is not reachable, trying again");
+  $("#lamp").className = "lamp warn";
+  $$("#acts button, #ask button, #jobs button, .dock input").forEach(b => { b.disabled = true; });
+  drawn.clear();
 }
-setInterval(() => { if (source && Date.now() - heard > 15000) { stale(true); connect(); } }, 5000);   // a connection that died without a word
-$("more").addEventListener("toggle", () => { if (state) showFacts(state); });
 function disconnect() { clearTimeout(retry); if (source) source.close(); source = null; }
 function connect() {
   disconnect();
-  loadLive();
   source = new EventSource("/api/stream");
   heard = Date.now();
   source.addEventListener("ping", () => { heard = Date.now(); });
@@ -446,6 +434,9 @@ function connect() {
     if (source && source.readyState === EventSource.CLOSED) retry = setTimeout(connect, 3000);
   };
 }
+setInterval(() => { if (source && Date.now() - heard > 15000) { stale(true); connect(); } }, 5000);   // a connection that died without a word
 // A hidden page lets go of the connection, so that the dashboard goes back to quiet recording.
 document.addEventListener("visibilitychange", () => { if (document.hidden) disconnect(); else if (!source) connect(); });
+new ResizeObserver(() => { if (state) showTrace(state); }).observe($("#trace"));
+showRanges();
 if (!document.hidden) connect();

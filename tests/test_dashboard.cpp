@@ -379,6 +379,30 @@ MAAVO_TEST(dash_graphs) {
     CHECK_EQ(at(at(t.s->graphs(1500, 3000), "requests"), "t").items().size(), std::size_t(1));
 }
 
+MAAVO_TEST(dash_runs) {
+    TempStore t;
+    std::string e;
+    RequestRow a = row(1000, 1, 101, 1000), b = row(1500, 2, 201, 1000), c = row(1600, 3, 3, 100), d = row(3000, 4, 101, 2000), f = row(3010, 5, 101, 1000), g = row(3020, 6, 101, 1000);
+    for (RequestRow* r : {&a, &b, &c, &d, &f, &g}) { r->total_ms = 2000; r->model = "one"; r->build = "aaa"; }
+    f.model = "two";
+    g.model = "two";
+    g.build = "bbb";
+    CHECK(t.s->runs(0).empty());
+    for (const RequestRow* r : {&a, &b, &c, &d, &f, &g}) CHECK(t.s->add(*r, e));
+    const auto all = t.s->runs(0);   // newest first: another build, another model, a pause, the first three
+    CHECK_EQ(all.size(), std::size_t(4));
+    CHECK(near(all[3].start, 998) && near(all[3].end, 1600));
+    CHECK_EQ(all[3].requests, 3LL);
+    CHECK(near(*all[3].median, 150));   // of 100 and 200 tok/s: the short reply is counted but has no say
+    CHECK_EQ(all[0].requests, 1LL);
+    CHECK_EQ(t.s->runs(2000).size(), std::size_t(3));
+    const auto part = t.s->runs(1550);   // a run that began earlier is still complete
+    CHECK_EQ(part.back().requests, 3LL);
+    const mj::Value only = t.s->graphs(1550, 4000, "requests");
+    CHECK(!only.find("samples") && !only.find("days"));
+    CHECK_EQ(at(at(at(only, "requests"), "runs"), "end").items().size(), std::size_t(4));
+}
+
 MAAVO_TEST(dash_web) {
     TempStore t;
     FakeFs fs = gpu_fs();
@@ -393,7 +417,8 @@ MAAVO_TEST(dash_web) {
     CHECK(page.find("200 OK") != std::string::npos && page.find("<title>maavo</title>") != std::string::npos);
     CHECK(page.find("Access-Control-Allow-Origin") == std::string::npos);
     CHECK(get("/app.js").find("text/javascript") != std::string::npos);
-    CHECK(get("/uplot.js").find("uPlot") != std::string::npos);
+    CHECK(get("/archivo.woff2").find("font/woff2") != std::string::npos);
+    CHECK(page.find("style=") == std::string::npos);   // the security policy forbids it
     CHECK(get("/api/graphs?hours=24").find("\"samples\"") != std::string::npos);
     CHECK(get("/api/live").find("\"tps\"") != std::string::npos);
     CHECK(get("/", "pc.example.ts.net:8444").find("200 OK") != std::string::npos);
@@ -401,7 +426,10 @@ MAAVO_TEST(dash_web) {
     CHECK(get("/../secret").find("404") != std::string::npos);
     CHECK(raw(port, "POST /api/state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").find("405") != std::string::npos);
     const HttpReply list = http_get("127.0.0.1", port, "/api/requests?limit=5", 2000);
-    CHECK_EQ(parsed(list.body).items().size(), std::size_t(1));
+    const mj::Value listed = parsed(list.body);
+    CHECK_EQ(listed.items().size(), std::size_t(1));
+    CHECK_EQ(at(at(listed.items()[0], "run"), "requests").as_integer(), 1LL);
+    CHECK(get("/api/graphs?part=days&hours=24").find("\"samples\"") == std::string::npos);
     // the event stream delivers states and ends when the collector stops
     c.start();
     std::string got;

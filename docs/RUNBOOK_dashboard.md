@@ -17,25 +17,28 @@ scripts/dashboard.sh status | logs | uninstall
 
 | Number | Definition |
 | --- | --- |
-| Live speed | Generated tokens over the last 2 seconds, summed over running requests. |
-| Last request | (generated - 1) / decode time, as in the server's log line: the first token comes out of the prefill. |
-| Prefill | Prompt tokens really processed (without the reused ones) / prefill time. The time the image encoder took is left out and shown on its own in the request's details. Dimmed under 512 tokens, where the fixed cost dominates. |
-| Average, 24 hours | All tokens over all decode time, replies with at least 32 tokens only. Imported requests count. |
+| The large number | Generated tokens over the last 2 seconds, summed over running requests. |
+| Tok/s of a request | (generated - 1) / decode time, as in the server's log line: the first token comes out of the prefill. Dimmed for replies under 32 tokens. |
+| Reading speed | Prompt tokens really processed (without the reused ones) / prefill time. The time the image encoder took is left out and shown on its own in the request's details. Marked "few tokens" under 512 tokens, where the fixed cost dominates. |
+| First token after | Total time without the decode time. |
+| Context | Prompt and reply of the running (or last) request: reused, read and written tokens. With the engine off, the limit is the one this browser saw during that request; if it saw none, only the split is shown. |
+| 24-hour average | All tokens over all decode time, replies with at least 32 tokens only. Imported requests count. |
 | Draft tokens accepted | Accepted / drafted tokens of the request. |
 | Expert cache hits | Hits / selections of the trunk layers during decode. The cache counts a pass shortly after it ran, so the edges of a request are approximate. |
 
 Imported requests have no engine build, and only the detailed numbers their log line had. The build of a live request is the git commit of the server binary; `-dirty` means it had local changes.
 
-The graphs leave out replies under 32 tokens, and prefills under 512 processed tokens in "Prefill speed by prompt size". A request cancelled before its first token has no prefill speed, because part of its prompt was never processed.
-Dashed lines in "Generation speed" mark the first request of another engine build or model. The three graphics card graphs only reach back 7 days, whatever the chosen range.
+The graphs leave out replies under 32 tokens, and prefills under 512 processed tokens in "Reading prompts". A request cancelled before its first token has no reading speed, because part of its prompt was never processed.
+A **run** is a series of requests of one model and one engine build without a pause of more than 10 minutes. "Writing speed" and the request list are grouped by run; a dashed line marks a new engine build. A click on a dot opens its request in the list.
+The time range belongs to the three speed graphs. The graphics card graph always shows 24 hours, "Tokens per day" the last 30 days. (Samples are kept for 7 days; `/api/graphs?part=samples&hours=168` returns them.)
 
 ## Controls
 
-- **Engine** opens start, stop, restart and the mode. The page runs `scripts/maavo.sh`, so its rules hold: headless mode is refused while a monitor is connected, and there is no "force" on the page.
+- The panel at the top shows the state, the model and the profile (the launcher's mode), and has start, stop and restart. Choosing another model or profile while the engine runs asks before it restarts. Untouched, the profile follows the monitors at a start and stays as it is at a restart. The page runs `scripts/maavo.sh`, so its rules hold: headless mode is refused while a monitor is connected, and there is no "force" on the page.
 - While a request runs, stop and restart ask a second time.
-- **Cancel** stops one running request. Its client gets the text written so far, marked as cut off ("length" / "max_tokens"). An error would make most agents send the request again. An agent may still go on with its next step.
-- The state in the header: off, starting, waiting for the graphics card (another job holds the GPU lock), loading, ready, working.
-- The model choice appears when `config/setups.tsv` lists at least two models whose files are on the disk. Only models that were tested with the engine belong in that file. `scripts/maavo.sh models` prints the list.
+- **Cancel request** stops one running request, after a second click. Its client gets the text written so far, marked as cut off ("length" / "max_tokens"). An error would make most agents send the request again. An agent may still go on with its next step.
+- The states: off, starting, waiting (another job holds the GPU lock), loading, ready, preparing, reading, writing, stopping, did not start (with what the launcher printed).
+- The model choice lists the models of `config/setups.tsv` whose files are on the disk. The first two have a colour of their own (`m1`, `m2` in `style.css`), others are grey. Only models that were tested with the engine belong in that file. `scripts/maavo.sh models` prints the list.
 
 ## How it asks
 
@@ -60,4 +63,4 @@ build_dashboard/maavo-dashboard --db /tmp/dash.db --port 18090 --engine-port 180
 
 ## Parts
 
-Plain HTML, CSS and JavaScript in `dashboard/web`, built into the program. The graphs use uPlot 1.6.32 (`uplot.js`, `uplot.css`, unchanged from the npm package; MIT, `dashboard/uplot-LICENSE.txt`). Nothing is loaded from the internet.
+Plain HTML, CSS and JavaScript in `dashboard/web`, built into the program. `charts.js` draws the graphs as SVG, `app.js` does the rest. The page is black only, for OLED screens. The font is Archivo (`archivo.woff2`, the Latin part of the Google Fonts version; SIL Open Font License, `dashboard/archivo-OFL.txt`). Nothing is loaded from the internet.

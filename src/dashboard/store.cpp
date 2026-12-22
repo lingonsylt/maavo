@@ -182,6 +182,40 @@ Summary Store::summary(double since_t) {
     return s;
 }
 
+std::vector<Run> Store::runs(double from_t) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    std::vector<Run> out;
+    Stmt q(db_, "SELECT t,total_ms,model,build,generated,decode_ms FROM requests ORDER BY t DESC,id DESC");
+    if (!q.s) return out;
+    std::string model, build;
+    std::vector<double> speeds;
+    auto close = [&] {
+        if (out.empty() || speeds.empty()) return;
+        std::sort(speeds.begin(), speeds.end());
+        const std::size_t m = speeds.size() / 2;
+        out.back().median = speeds.size() % 2 ? speeds[m] : (speeds[m - 1] + speeds[m]) / 2;
+        speeds.clear();
+    };
+    while (q.step() == SQLITE_ROW) {
+        const double t = sqlite3_column_double(q.s, 0), start = t - sqlite3_column_double(q.s, 1) * 1e-3;
+        const std::string m = q.text(2), b = q.text(3);
+        if (out.empty() || out.back().start - t > kRunPauseS || m != model || b != build) {
+            if (t < from_t) break;
+            close();
+            out.push_back({start, t, 0, std::nullopt});
+            model = m;
+            build = b;
+        }
+        Run& r = out.back();
+        r.start = std::min(r.start, start);
+        ++r.requests;
+        const int generated = sqlite3_column_int(q.s, 4);
+        if (const auto v = decode_tps(generated, sqlite3_column_double(q.s, 5)); v && generated >= kMinTokensForAverages) speeds.push_back(*v);
+    }
+    close();
+    return out;
+}
+
 namespace {
 
 // Runs the query and returns {name: [column values]}; empty numbers become null. The first column of a "text" name is kept as a string.
@@ -204,10 +238,11 @@ Value columns(Stmt& q, const std::vector<const char*>& names) {
 
 } // namespace
 
-Value Store::graphs(double since_t, double now) {
+Value Store::graphs(double since_t, double now, const std::string& part) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     Value out = Value::object();
-    {
+    auto wanted = [&](const char* name) { return part.empty() || part == name; };
+    if (wanted("requests")) {
         Stmt q(db_,
                "SELECT * FROM (SELECT id, t, prompt, reused, generated, CASE WHEN decode_ms>0 THEN (generated-1)*1000.0/decode_ms END,"
                " CASE WHEN prefill_ms>coalesce(json_extract(timing,'$.pf_encode_ms'),0) AND prompt>reused THEN (prompt-reused)*1000.0/(prefill_ms-coalesce(json_extract(timing,'$.pf_encode_ms'),0)) END,"
@@ -219,9 +254,15 @@ Value Store::graphs(double since_t, double now) {
         Stmt n(db_, "SELECT count(*) FROM requests WHERE t>=?1 AND generated>=?2");
         if (n.s) n.d(since_t).n(kMinTokensForAverages);
         r.set("total", n.step() == SQLITE_ROW ? Value::integer(sqlite3_column_int64(n.s, 0)) : Value::null());
+        Value starts = Value::array(), ends = Value::array(), rs = Value::object();
+        const std::vector<Run> all = runs(since_t);
+        for (auto it = all.rbegin(); it != all.rend(); ++it) { starts.push_back(Value::number(it->start)); ends.push_back(Value::number(it->end)); }
+        rs.set("start", starts);
+        rs.set("end", ends);
+        r.set("runs", rs);
         out.set("requests", r);
     }
-    {
+    if (wanted("samples")) {
         const double from = std::max(since_t, now - 7 * 86400);
         const long long step = std::max(10LL, static_cast<long long>((now - from) / 300));
         Stmt q(db_,
@@ -232,7 +273,7 @@ Value Store::graphs(double since_t, double now) {
         s.set("step", Value::integer(step));
         out.set("samples", s);
     }
-    {
+    if (wanted("days")) {
         Stmt q(db_,
                "SELECT date(t,'unixepoch','localtime'), count(*), sum(CASE WHEN generated>0 THEN max(prompt-reused,0) ELSE 0 END), sum(CASE WHEN generated>0 THEN reused ELSE 0 END),"
                " sum(generated), sum(prefill_ms), sum(decode_ms) FROM requests WHERE t>=unixepoch(?1,'unixepoch','localtime','start of day','utc') GROUP BY 1 ORDER BY 1");

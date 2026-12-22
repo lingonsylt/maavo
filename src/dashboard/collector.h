@@ -77,6 +77,7 @@ private:
     // on the monotonic clock, in seconds: the wall clock may jump after boot
     static constexpr double kNever = -1e9;
     double read_t_ = kNever, sample_t_ = kNever, purge_t_ = kNever, summary_t_ = kNever, control_t_ = kNever;
+    bool control_up_ = false;   // whether the engine answered when control_ was last asked
     std::vector<SampleRow> pending_;   // samples are written in batches of 6 (one minute)
     std::vector<RequestRow> last_;     // the newest request, if any
     Summary day_;

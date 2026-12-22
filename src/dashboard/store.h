@@ -50,6 +50,14 @@ struct Summary {   // of the replies with at least kMinTokensForAverages tokens
     std::optional<double> decode_tps;   // all their tokens over all their decode time
 };
 
+// Requests that belong together on the page: of one model and one build, without a pause of more than kRunPauseS between them.
+struct Run {
+    double start = 0, end = 0;        // of its first and last request
+    long long requests = 0;
+    std::optional<double> median;     // decode speed of the replies that count for averages
+};
+constexpr double kRunPauseS = 600;
+
 class Store {
 public:
     static std::unique_ptr<Store> open(const std::string& path, std::string& error);
@@ -58,12 +66,15 @@ public:
     bool add(const RequestRow& r, std::string& error);
     std::vector<RequestRow> recent(int limit, long long before_rowid);   // newest first; before_rowid 0: from the end
     Summary summary(double since_t);
-    // What the graphs need, as columns (task M13.3), from since_t on (0: everything):
-    //   requests: the newest kGraphRequests replies that count for averages, oldest first; "build" and "model" are "" when not known; "total" counts all of them
+    // The runs that end at or after from_t, newest first. Each one is complete, also when it began before from_t.
+    std::vector<Run> runs(double from_t);
+    // What the graphs need, as columns (task M13.3), from since_t on (0: everything); `part`: only the one of that name, "" for all three:
+    //   requests: the newest kGraphRequests replies that count for averages, oldest first; "build" and "model" are "" when not known; "total" counts all of them;
+    //             "runs" has the start and end of the runs they are in, oldest first
     //   samples:  averages (and the highest temperatures, power and memory use) per "step" seconds, about 300 steps; samples only exist for 7 days
     //   days:     totals per local calendar day, the first day from its midnight on. Requests cancelled before their first token add no prompt tokens: nobody knows how many
     //             were processed.
-    mj::Value graphs(double since_t, double now);
+    mj::Value graphs(double since_t, double now, const std::string& part = "");
     static constexpr int kGraphRequests = 3000;
     bool add_samples(const std::vector<SampleRow>& rows, std::string& error);
     bool purge_samples(long long before_t, std::string& error);

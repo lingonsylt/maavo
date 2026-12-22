@@ -170,8 +170,8 @@ void Collector::tick() {
     ask_engine();
     sample(now, mono, watched);
     refresh_history(now, mono);
-    // The service's state costs a few short processes: only for a page, and rarely while the engine answers or works.
-    if (control_ && watched && mono - control_t_ >= (!active_.items().empty() ? 600 : up_ ? 30 : 2)) { control_t_ = mono; control_->refresh(); }
+    // The service's state costs a few short processes: only for a page, and rarely while the engine answers or works. Once more when it has just come or gone.
+    if (control_ && watched && (control_up_ != up_ || mono - control_t_ >= (!active_.items().empty() ? 600 : up_ ? 30 : 2))) { control_t_ = mono; control_up_ = up_; control_->refresh(); }
 
     Value s = Value::object();
     s.set("t", Value::number(now));

@@ -3,104 +3,64 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark light">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
 <title>maavo</title>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/uplot.css">
+<link rel="preload" href="/archivo.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<header>
-  <img src="/icon.svg" alt="" width="28" height="28">
-  <h1>maavo</h1>
-  <p id="status" class="status" role="status"><span class="dot"></span><span id="status-text">Connecting…</span></p>
-  <p id="uptime" class="muted"></p>
-  <button id="engine-open" type="button" hidden>Engine</button>
-</header>
+<div class="page m0" id="page">
+<h1>maavo</h1>
+<div class="dock" role="region" aria-label="Engine">
+  <div class="ctl">
+    <div><p class="t st">Engine</p><p class="state" role="status"><i class="lamp off" id="lamp"></i><span id="st">Connecting</span></p><p class="c" id="up"></p></div>
+    <div class="pick" id="pick-model" hidden><p class="t" id="l-model">Model</p><div class="seg" id="model" role="radiogroup" aria-labelledby="l-model"></div><p class="c" id="c-model"></p></div>
+    <div class="pick" id="pick-prof" hidden><p class="t" id="l-prof">Profile</p><div class="seg" id="prof" role="radiogroup" aria-labelledby="l-prof"></div><p class="c" id="c-prof"></p></div>
+    <div class="acts" id="acts"></div>
+  </div>
+  <div class="ask" id="ask" role="status" hidden></div>
+</div>
 <p id="notice" class="notice" role="status" hidden></p>
 
 <main>
-  <section class="top" aria-label="Speed">
-    <div class="card hero">
-      <div class="hero-number">
-        <h2>Live speed</h2>
-        <p class="big"><span id="live">–</span> <small>tok/s</small></p>
-        <p id="live-note" class="muted">&nbsp;</p>
-      </div>
-      <div class="hero-chart"><div id="chart-live" class="plot"></div></div>
-      <div id="active" class="jobs"></div>
-    </div>
-    <div class="tiles">
-      <div class="card tile speed">
-        <h2>Last request</h2>
-        <p class="mid"><span id="last-tps">–</span> <small>tok/s</small></p>
-        <p id="last-note" class="muted">&nbsp;</p>
-      </div>
-      <div class="card tile prefill">
-        <h2>Prefill, last request</h2>
-        <p class="mid"><span id="pre-tps">–</span> <small>tok/s</small></p>
-        <p id="pre-note" class="muted">&nbsp;</p>
-      </div>
-      <div class="card tile speed">
-        <h2>Average, 24 hours</h2>
-        <p class="mid"><span id="day-tps">–</span> <small>tok/s</small></p>
-        <p id="day-note" class="muted">&nbsp;</p>
-      </div>
-    </div>
-  </section>
-
-  <section class="meters" aria-label="Right now">
-    <div class="card context"><h2 id="ctx-title">Context used</h2><p class="small-number" id="ctx-text">–</p><div class="meter"><i id="ctx-bar"></i></div><p class="muted" id="ctx-note">&nbsp;</p></div>
-    <div class="card memory"><h2>Graphics memory free</h2><p class="small-number" id="vram-text">–</p><div class="meter"><i id="vram-bar"></i></div><p class="muted" id="vram-note">&nbsp;</p></div>
-    <div class="card heat"><h2>Graphics card hotspot</h2><p class="small-number" id="temp-text">–</p><div class="meter"><i id="temp-bar"></i></div><p class="muted" id="temp-note">&nbsp;</p></div>
-    <div class="card power"><h2>Graphics card power</h2><p class="small-number" id="power-text">–</p><div class="meter"><i id="power-bar"></i></div><p class="muted" id="power-note">&nbsp;</p></div>
-  </section>
-
-  <section aria-labelledby="history-title">
-    <div class="section-head">
-      <h2 id="history-title">History</h2>
-      <div class="ranges" id="ranges" role="group" aria-label="Time range">
-        <button type="button" data-hours="24">24 hours</button><button type="button" data-hours="168">7 days</button><button type="button" data-hours="720">30 days</button><button type="button" data-hours="0">All</button>
-      </div>
-    </div>
-    <div class="charts" id="charts"></div>
-  </section>
-
-  <section class="card">
-    <h2>Requests</h2>
-    <div class="row head" aria-hidden="true"><span>Finished</span><span>Prompt</span><span>Reused</span><span>Generated</span><span>Prefill</span><span>Speed</span></div>
-    <div id="requests"></div>
-    <button id="older" type="button" hidden>Show older</button>
-  </section>
-
-  <details class="card" id="more">
-    <summary><h2>Technical details</h2></summary>
-    <dl id="facts"></dl>
-  </details>
-</main>
-
-<dialog id="engine" aria-labelledby="engine-title">
-  <h2 id="engine-title">Engine</h2>
-  <p id="engine-state"></p>
-  <fieldset id="engine-models" hidden>
-    <legend class="muted">Model</legend>
-  </fieldset>
-  <fieldset id="engine-modes">
-    <legend class="muted">Mode</legend>
-    <label><input type="radio" name="mode" value="auto" checked><span>Automatic<small id="mode-auto"></small></span></label>
-    <label><input type="radio" name="mode" value="monitors"><span>Monitors<small>Leaves graphics memory for the desktop</small></span></label>
-    <label><input type="radio" name="mode" value="headless"><span>Headless<small id="mode-headless">Fastest. Only without a monitor connected</small></span></label>
-  </fieldset>
-  <p id="engine-warning" class="notice" hidden></p>
-  <p id="engine-message" class="message" role="status" hidden></p>
-  <div class="actions">
-    <button type="button" id="engine-close">Close</button>
-    <button type="button" id="engine-stop" class="danger">Stop</button>
-    <button type="button" id="engine-start" class="primary">Start</button>
+  <div class="now">
+    <div><p class="speed quiet" id="speed">–</p><p class="dim" id="note"></p><div id="jobs"></div></div>
+    <div id="trace"></div>
   </div>
-</dialog>
-<div id="tip" class="tip" hidden></div>
-<script src="/uplot.js"></script>
+  <dl class="readings" id="readings"></dl>
+
+  <section>
+    <div class="head"><h2>Writing speed</h2><p class="dim" id="sum"></p><div class="range seg" id="range" role="group" aria-label="Time range"></div></div>
+    <p class="keys" id="legend"></p>
+    <div id="byrun"></div>
+    <div class="two">
+      <div><h3>Longer contexts</h3><p class="dim">Writing speed in tok/s, by context size in tokens</p><div id="byctx"></div></div>
+      <div><h3>Reading prompts</h3><p class="dim">Tok/s, by new prompt tokens. From 512 tokens</p><div id="bypre"></div></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="head"><h2>Requests</h2><p class="keys end"><span><i class="key wait"></i>Waiting</span><span><i class="key read"></i>Reading</span><span><i class="key both"></i>Writing, in the model’s colour</span></p></div>
+    <table class="req">
+      <thead><tr><th>Finished</th><th class="n">Prompt</th><th class="n opt">New in prompt</th><th class="n">Written</th><th class="n opt">First token after</th><th class="tb">Total time</th><th class="opt"></th><th class="n">Tok/s</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <button type="button" id="older" hidden>Show 20 older</button>
+  </section>
+
+  <section>
+    <div class="two">
+      <div><div class="head"><h2>Tokens per day</h2></div><div id="days"></div></div>
+      <div><div class="head"><h2>Graphics card, 24 hours</h2></div><div id="hw"></div></div>
+    </div>
+  </section>
+
+  <section><div class="head"><h2>Technical details</h2></div><dl class="facts" id="facts"></dl></section>
+</main>
+</div>
+<div class="tip" id="tip" hidden></div>
 <script src="/charts.js"></script>
 <script src="/app.js"></script>
 </body>

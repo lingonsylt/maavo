@@ -13,15 +13,19 @@ namespace {
 
 constexpr int kMaxViewers = 32;   // each open page holds a thread
 
-long long query_int(const std::string& query, const std::string& key, long long none) {
+std::string query_text(const std::string& query, const std::string& key) {
     std::size_t p = 0;
     while (p < query.size()) {
         std::size_t e = query.find('&', p);
         if (e == std::string::npos) e = query.size();
-        if (query.compare(p, key.size() + 1, key + "=") == 0) return std::strtoll(query.c_str() + p + key.size() + 1, nullptr, 10);
+        if (query.compare(p, key.size() + 1, key + "=") == 0) return query.substr(p + key.size() + 1, e - p - key.size() - 1);
         p = e + 1;
     }
-    return none;
+    return "";
+}
+long long query_int(const std::string& query, const std::string& key, long long none) {
+    const std::string s = query_text(query, key);
+    return s.empty() ? none : std::strtoll(s.c_str(), nullptr, 10);
 }
 
 const std::vector<std::pair<std::string, std::string>> kHeaders = {
@@ -114,13 +118,27 @@ void App::handle(const server::HttpRequest& req, server::ResponseWriter& w) {
     if (req.path == "/api/graphs") {
         const double now = static_cast<double>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
         const long long hours = std::clamp<long long>(query_int(req.query, "hours", 0), 0, 24 * 366 * 100);
-        w.send(200, "application/json", store_.graphs(hours > 0 ? now - static_cast<double>(hours) * 3600 : 0, now).dump(0));
+        w.send(200, "application/json", store_.graphs(hours > 0 ? now - static_cast<double>(hours) * 3600 : 0, now, query_text(req.query, "part")).dump(0));
         return;
     }
     if (req.path == "/api/requests") {
         const int limit = static_cast<int>(std::clamp<long long>(query_int(req.query, "limit", 30), 1, 500));
         mj::Value a = mj::Value::array();
-        for (const RequestRow& r : store_.recent(limit, query_int(req.query, "before", 0))) a.push_back(to_json(r));
+        const std::vector<RequestRow> rows = store_.recent(limit, query_int(req.query, "before", 0));
+        const std::vector<Run> runs = rows.empty() ? std::vector<Run>() : store_.runs(rows.back().t);
+        std::size_t k = 0;   // both are newest first
+        for (const RequestRow& r : rows) {
+            mj::Value v = to_json(r), of = mj::Value::object();
+            while (k + 1 < runs.size() && runs[k + 1].end >= r.t) ++k;
+            if (k < runs.size()) {
+                of.set("start", mj::Value::number(runs[k].start));
+                of.set("end", mj::Value::number(runs[k].end));
+                of.set("requests", mj::Value::integer(runs[k].requests));
+                of.set("median", runs[k].median ? mj::Value::number(*runs[k].median) : mj::Value::null());
+            }
+            v.set("run", of);
+            a.push_back(std::move(v));
+        }
         w.send(200, "application/json", a.dump(0));
         return;
     }

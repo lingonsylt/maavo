@@ -161,7 +161,7 @@ state() {   # unit: stopped | stopping | waiting (for the GPU lock) | running (l
         # serve.sh became "flock <lock> <server>": without a child process flock is still waiting
         [[ $s == running && $(cat "/proc/$pid/comm" 2>/dev/null) == flock && ! $(cat "/proc/$pid/task/$pid/children" 2>/dev/null) ]] && s=waiting
     fi
-    list=$(models | awk -F'\t' '{ printf "%s{\"name\":\"%s\",\"label\":\"%s\",\"id\":\"%s\"}", (NR > 1 ? "," : ""), $1, $2, $3 }')
+    list=$(models | awk -F'\t' '{ n = split($4, p, "/"); printf "%s{\"name\":\"%s\",\"label\":\"%s\",\"id\":\"%s\",\"file\":\"%s\"}", (NR > 1 ? "," : ""), $1, $2, $3, p[n] }')
     printf '{"unit":"%s","mode":"%s","monitors":"%s","model":"%s","models":[%s]}\n' "$s" "$mode" "$mons" "$model" "$list"
 }
 
