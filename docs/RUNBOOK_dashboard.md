@@ -35,7 +35,7 @@ Dashed lines in "Generation speed" mark the first request of another engine buil
 - While a request runs, stop and restart ask a second time.
 - **Cancel** stops one running request. Its client gets the text written so far, marked as cut off ("length" / "max_tokens"). An error would make most agents send the request again. An agent may still go on with its next step.
 - The state in the header: off, starting, waiting for the graphics card (another job holds the GPU lock), loading, ready, working.
-- There is no model menu yet: one model setup is tested. The page shows its name.
+- The model choice appears when `config/setups.tsv` lists at least two models whose files are on the disk. Only models that were tested with the engine belong in that file. `scripts/maavo.sh models` prints the list.
 
 ## How it asks
 

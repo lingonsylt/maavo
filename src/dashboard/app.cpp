@@ -97,7 +97,7 @@ void App::control(const server::HttpRequest& req, server::ResponseWriter& w) {
     if (!(yes && yes->is_bool() && yes->as_bool()))
         if (const int busy = engine_busy(engine_port_); busy != 0) return answer(w, 409, busy > 0 ? "busy" : "unknown");
     std::string message;
-    const bool ok = control_->run(action, text("mode"), message);
+    const bool ok = control_->run(action, text("mode"), text("model"), message);
     control_->refresh();
     c_.wake();
     answer(w, ok ? 200 : 400, message);

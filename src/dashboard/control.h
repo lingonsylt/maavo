@@ -16,10 +16,10 @@ public:
     ~Control() { if (th_.joinable()) th_.join(); }
 
     // "start" | "restart" | "stop", with mode "" | "auto" | "monitors" | "headless". Starting takes up to a minute and runs in the background; stop returns when it is done
-    // and also ends a start that is under way. false: not done, `message` says why.
-    bool run(const std::string& action, const std::string& mode, std::string& message);
+    // and also ends a start that is under way. `model`: a name of the last refresh()'s list, or "" for the script's choice. false: not done, `message` says why.
+    bool run(const std::string& action, const std::string& mode, const std::string& model, std::string& message);
     void refresh();     // asks `maavo.sh state` (a few short processes)
-    mj::Value json();   // {"unit","mode","monitors","note","job":{"action","running","ok","message"}|null}
+    mj::Value json();   // {"unit","mode","monitors","model","models":[{"name","label"}],"note","job":{"action","running","ok","message"}|null}
     void wait() { if (th_.joinable()) th_.join(); }   // for tests
 
 private:
@@ -30,7 +30,8 @@ private:
     std::mutex start_mu_;   // one start at a time gets as far as creating the thread
     std::thread th_;
     std::mutex mu_;
-    std::string unit_, mode_, monitors_, note_;
+    std::string unit_, mode_, monitors_, model_, note_;
+    mj::Value models_ = mj::Value::array();
     std::string action_, message_;
     bool running_ = false, ok_ = false, stopping_ = false;
 };

@@ -349,19 +349,37 @@ $("active").addEventListener("click", async e => {
 
 let sure = null, unsure = false, sending = false, answer = "";   // sure: the action that waits for a second click because a request is running
 const running = s => s.engine.status !== "off" || (s.control && (s.control.unit === "running" || s.control.unit === "waiting"));
+const picked = name => { const e = document.querySelector("input[name=" + name + "]:checked"); return e ? e.value : ""; };
+let offered = "";   // the models the choice was built from
+function showModels(c) {   // only worth asking when there are two tested models on the disk
+  const box = $("engine-models"), list = c.models || [], now = JSON.stringify([list, c.model]);
+  box.hidden = list.length < 2;
+  if (now === offered) return;
+  offered = now;
+  box.querySelectorAll("label").forEach(e => e.remove());
+  const chosen = list.some(m => m.name === c.model) ? c.model : list.length ? list[0].name : "";
+  for (const m of list) {
+    const label = el("label"), radio = el("input"), text = el("span", "", m.label);
+    radio.type = "radio"; radio.name = "model"; radio.value = m.name; radio.checked = m.name === chosen;
+    if (m.name === c.model) text.append(el("small", "", "Loaded now"));
+    label.append(radio, text);
+    box.append(label);
+  }
+}
 function showEngine(s) {
   const c = s.control;
   $("engine-open").hidden = !c;
   if (!c || !$("engine").open) return;
-  const on = running(s), job = c.job, starting = !!(job && job.running), mode = document.querySelector("input[name=mode]:checked").value;
+  const on = running(s), job = c.job, starting = !!(job && job.running), mode = picked("mode");
   put("engine-state", $("status-text").textContent + (on && c.mode ? " · " + c.mode + " mode" : ""));
+  showModels(c);
   const known = c.unit && !c.note;
   put("mode-auto", !known ? "Picks the mode from the connected monitors" : c.monitors ? "Now: monitors, because " + c.monitors.split(" ").join(" and ") + (c.monitors.includes(" ") ? " are" : " is") + " connected" : "Now: headless, because no monitor is connected");
   put("mode-headless", !known ? "Fastest. Connected monitors: unavailable" : c.monitors ? "Fastest. Not possible while a monitor is connected" : "Fastest. Only without a monitor connected");
   const headless = document.querySelector("input[value=headless]");
   headless.disabled = !known || !!c.monitors;
   if (headless.disabled && mode === "headless") document.querySelector("input[value=auto]").checked = true;
-  $("engine-modes").disabled = starting || sending;
+  $("engine-modes").disabled = $("engine-models").disabled = starting || sending;
   put("engine-start", sure === "restart" ? "Restart anyway" : on ? "Restart" : "Start");
   put("engine-stop", sure === "stop" ? "Stop anyway" : "Stop");
   $("engine-start").disabled = starting || sending;
@@ -374,7 +392,7 @@ function showEngine(s) {
 }
 async function act(action) {
   const body = { action, confirm: sure === action };
-  if (action !== "stop") body.mode = document.querySelector("input[name=mode]:checked").value;
+  if (action !== "stop") { body.mode = picked("mode"); if (!$("engine-models").hidden) body.model = picked("model"); }
   sending = true; answer = "";
   if (state) showEngine(state);
   try {
@@ -389,7 +407,7 @@ $("engine-open").addEventListener("click", () => { sure = null; answer = ""; $("
 $("engine-close").addEventListener("click", () => $("engine").close());
 $("engine-start").addEventListener("click", () => act(state && running(state) ? "restart" : "start"));
 $("engine-stop").addEventListener("click", () => act("stop"));
-$("engine-modes").addEventListener("change", () => { sure = null; if (state) showEngine(state); });
+for (const id of ["engine-modes", "engine-models"]) $(id).addEventListener("change", () => { sure = null; if (state) showEngine(state); });
 
 function show(s) {
   showStatus(s); showSpeeds(s); showActive(s); showMeters(s); showLive(s); showEngine(s);

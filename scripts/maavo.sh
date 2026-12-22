@@ -3,8 +3,9 @@
 #   maavo start              pick the mode from the monitors plugged into the RX 7800 XT
 #   maavo start monitors     desktop in use: 52 workgroups, 5120 MiB reserve or more (at least 3072 MiB really free at start)
 #   maavo start headless     no monitors: 60 workgroups, 512 MiB reserve or more. Refused while a monitor is connected, unless --force
-#   maavo restart [mode]     stop, then start again in the same mode (or the given one)
-#   maavo stop | status | logs | state      (state: one line of JSON for maavo-dashboard)
+#   maavo start --model NAME another tested model file (config/setups.tsv; 'maavo models' lists them); with or without a mode
+#   maavo restart [mode]     stop, then start again with the same mode and model (or the given ones)
+#   maavo stop | status | logs | models | state      (state: one line of JSON for maavo-dashboard)
 # --dry-run prints the choice and changes nothing. Install: ln -s "$PWD/scripts/maavo.sh" ~/.local/bin/maavo
 # The engine sizes its cache from hipMemGetInfo, which does not see VRAM held by other programs (measured 2026-12-21). So the VRAM others hold
 # is read from sysfs here, with our server stopped, and added to the reserve.
@@ -13,6 +14,7 @@ root=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 unit=maavo-server
 health=http://127.0.0.1:8081/health
 drm=${MAAVO_DRM_ROOT:-/sys/class/drm}   # override for tests
+setups=${MAAVO_SETUPS:-$root/config/setups.tsv}
 
 die() { echo "maavo: $*" >&2; exit 1; }
 
@@ -44,6 +46,18 @@ running_mode() {   # from the workgroup count of the running unit
     fi
     echo custom
 }
+models() {   # the setups whose file is on the disk: name, label, model id, file
+    local name label id file f
+    while IFS=$'\t' read -r name label id file; do
+        [[ $name && $name != \#* ]] || continue
+        for f in ${file/#\~/$HOME}; do [[ -r $f ]] && { printf '%s\t%s\t%s\t%s\n' "$name" "$label" "$id" "$f"; break; }; done
+    done < "$setups"
+}
+running_model() {   # name of the setup whose model id the running unit has
+    local cmd; cmd=$(systemctl --user show "$unit" -p ExecStart --value)
+    [[ $cmd =~ --model-id[[:space:]]+([^[:space:]]+) ]] || { echo custom; return; }
+    models | awk -F'\t' -v id="${BASH_REMATCH[1]}" '$3 == id && !f { f = $1 } END { print f ? f : "custom" }'
+}
 settle_vram() {   # wait until the stopped server's VRAM is returned
     local a b i
     a=$(vram_used)
@@ -51,29 +65,35 @@ settle_vram() {   # wait until the stopped server's VRAM is returned
 }
 
 start() {
-    local mode=auto force=0 dry=0 again=0 a mons
-    for a in "$@"; do
+    local mode=auto force=0 dry=0 again=0 a mons model= setup
+    while (( $# )); do
+        a=$1; shift
         case $a in
+            --model) [[ $# -gt 0 ]] || die "--model needs a name (see: maavo models)"; model=$1; shift ;;
             auto|monitors|headless) mode=$a ;;
             --force) force=1 ;;
             --again) again=1 ;;   # restart: even when it already runs in this mode
             --dry-run) dry=1 ;;
-            *) die "unknown option '$a' (use: maavo start [monitors|headless] [--force] [--dry-run])" ;;
+            *) die "unknown option '$a' (use: maavo start [monitors|headless] [--model NAME] [--force] [--dry-run])" ;;
         esac
     done
+    setup=$(models | awk -F'\t' -v n="$model" '!f && (n == "" || $1 == n) { f = 1; print }')
+    [[ $setup ]] || die "unavailable: model '${model:-default}' is not in config/setups.tsv or its file is missing (see: maavo models)"
+    local label id file
+    IFS=$'\t' read -r model label id file <<< "$setup"
     find_gpu
     mons=$(monitors | paste -sd' ')
     [[ $mode != auto ]] || { [[ $mons ]] && mode=monitors || mode=headless; }
     if [[ $mode == headless && $mons && $force == 0 ]]; then
         die "$mons is connected to the graphics card. Headless mode leaves almost no VRAM for a desktop. Unplug it, use 'maavo start monitors', or add --force."
     fi
-    echo "Monitors on the graphics card: ${mons:-none}. Mode: $mode."
+    echo "Monitors on the graphics card: ${mons:-none}. Mode: $mode. Model: $label."
 
     local wgs floor room park
     if [[ $mode == monitors ]]; then wgs=52 floor=5120 room=3072 park=2048; else wgs=60 floor=512 room=320 park=4096; fi
 
     if running; then
-        if [[ $again == 0 && $(running_mode) == "$mode" ]] && healthy; then echo "Already running in $mode mode: ${health%/health}/v1"; return; fi
+        if [[ $again == 0 && $(running_mode) == "$mode" && $(running_model) == "$model" ]] && healthy; then echo "Already running in $mode mode: ${health%/health}/v1"; return; fi
         if [[ $dry == 1 ]]; then echo "Dry run: would restart the server that is running in $(running_mode) mode."; return; fi
         echo "Stopping the server running in $(running_mode) mode..."
         systemctl --user stop "$unit"
@@ -87,7 +107,7 @@ start() {
 
     systemctl --user reset-failed "$unit" 2>/dev/null || true
     systemd-run --user --quiet --unit="$unit" --collect --working-directory="$root" \
-        "$root/scripts/serve.sh" build_release --cache-reserve "$reserve" --wgs "$wgs" --park-mib "$park"
+        "$root/scripts/serve.sh" build_release --model "$file" --model-id "$id" --cache-reserve "$reserve" --wgs "$wgs" --park-mib "$park"
     local i
     for i in {1..120}; do
         if healthy; then
@@ -108,27 +128,31 @@ status() {
     echo "VRAM free: $(( $(vram_total) - $(vram_used) )) of $(vram_total) MiB"
     if ! running; then echo "Server: stopped"; return; fi
     mode=$(running_mode)
-    if healthy; then echo "Server: running in $mode mode, ${health%/health}/v1"; else echo "Server: $mode mode, not answering (starting?)"; fi
+    if healthy; then echo "Server: running in $mode mode with the model $(running_model), ${health%/health}/v1"; else echo "Server: $mode mode, not answering (starting?)"; fi
     if [[ $mode == headless && $mons ]]; then echo "WARNING: a monitor is connected but the server runs in headless mode. Run: maavo start"; fi
     if [[ $mode == monitors && ! $mons ]]; then echo "No monitors connected: 'maavo start' would switch to the faster headless mode."; fi
 }
 
 restart() {   # start does the checks before it stops anything
-    local mode=auto
-    if running; then mode=$(running_mode); [[ $mode == monitors || $mode == headless ]] || mode=auto; fi
-    start "$mode" --again "$@"
+    local mode=auto model=
+    if running; then
+        mode=$(running_mode); [[ $mode == monitors || $mode == headless ]] || mode=auto
+        model=$(running_model); [[ $model != custom ]] || model=
+    fi
+    start "$mode" --again ${model:+--model "$model"} "$@"
 }
 state() {   # unit: stopped | stopping | waiting (for the GPU lock) | running (loaded or loading: the caller asks /health or /metrics)
     find_gpu
-    local mons s=stopped mode= pid
+    local mons s=stopped mode= pid model= list
     mons=$(monitors | paste -sd' ')
     if running; then
-        s=running mode=$(running_mode) pid=$(systemctl --user show "$unit" -p MainPID --value)
+        s=running mode=$(running_mode) model=$(running_model) pid=$(systemctl --user show "$unit" -p MainPID --value)
         [[ $(systemctl --user show "$unit" -p ActiveState --value) != deactivating ]] || s=stopping
         # serve.sh became "flock <lock> <server>": without a child process flock is still waiting
         [[ $s == running && $(cat "/proc/$pid/comm" 2>/dev/null) == flock && ! $(cat "/proc/$pid/task/$pid/children" 2>/dev/null) ]] && s=waiting
     fi
-    printf '{"unit":"%s","mode":"%s","monitors":"%s"}\n' "$s" "$mode" "$mons"
+    list=$(models | awk -F'\t' '{ printf "%s{\"name\":\"%s\",\"label\":\"%s\"}", (NR > 1 ? "," : ""), $1, $2 }')
+    printf '{"unit":"%s","mode":"%s","monitors":"%s","model":"%s","models":[%s]}\n' "$s" "$mode" "$mons" "$model" "$list"
 }
 
 cmd=${1:-}; shift || true
@@ -136,8 +160,9 @@ case $cmd in
     start) start "$@" ;;
     restart) restart "$@" ;;
     state) state ;;
+    models) models | awk -F'\t' '{ printf "%-12s %s (%s)\n", $1, $2, $4 }' ;;
     stop) if running; then systemctl --user stop "$unit"; echo "Stopped."; else echo "Not running."; fi ;;
     status) status ;;
     logs) exec journalctl --user -u "$unit" -f -n 40 -o cat ;;
-    *) sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; [[ $cmd == "" || $cmd == help || $cmd == --help ]] || exit 2 ;;
+    *) sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; [[ $cmd == "" || $cmd == help || $cmd == --help ]] || exit 2 ;;
 esac

@@ -21,9 +21,15 @@ void Control::finish(bool ok, std::string text) {
     message_ = stopping_ ? "Stopped before it was ready" : std::move(text);
 }
 
-bool Control::run(const std::string& action, const std::string& mode, std::string& message) {
+bool Control::run(const std::string& action, const std::string& mode, const std::string& model, std::string& message) {
     if (action != "start" && action != "restart" && action != "stop") { message = "unknown action"; return false; }
     if (!mode.empty() && mode != "auto" && mode != "monitors" && mode != "headless") { message = "unknown mode"; return false; }
+    if (!model.empty()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        bool known = false;
+        for (const Value& m : models_.items()) known = known || (m.is_object() && m.find("name") && m.find("name")->is_string() && m.find("name")->as_string() == model);
+        if (!known) { message = "unknown model"; return false; }
+    }
     if (action == "stop") {
         // The script of a running start may still be on its way to launching the server: stop until that script has given up, then once more.
         auto starting = [&] { std::lock_guard<std::mutex> lk(mu_); stopping_ = running_; return running_; };
@@ -46,9 +52,10 @@ bool Control::run(const std::string& action, const std::string& mode, std::strin
         message_.clear();
     }
     if (th_.joinable()) th_.join();
-    th_ = std::thread([this, action, mode] {
+    th_ = std::thread([this, action, mode, model] {
         std::vector<std::string> args{action};
         if (!mode.empty()) args.push_back(mode);
+        if (!model.empty()) args.insert(args.end(), {"--model", model});
         std::string text;
         const bool ok = call(args, text);
         refresh();
@@ -67,6 +74,9 @@ void Control::refresh() {
     unit_ = get("unit");
     mode_ = get("mode");
     monitors_ = get("monitors");
+    model_ = get("model");
+    const Value* list = ok ? v.find("models") : nullptr;
+    models_ = list && list->is_array() ? *list : Value::array();
     note_ = ok ? "" : "unavailable: " + text;
 }
 
@@ -76,6 +86,8 @@ Value Control::json() {
     v.set("unit", Value::string(unit_));
     v.set("mode", Value::string(mode_));
     v.set("monitors", Value::string(monitors_));
+    v.set("model", Value::string(model_));
+    v.set("models", models_);
     v.set("note", Value::string(note_));
     Value j;
     if (!action_.empty()) {

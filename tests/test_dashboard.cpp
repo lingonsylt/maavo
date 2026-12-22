@@ -325,19 +325,21 @@ MAAVO_TEST(dash_cancel) {
 MAAVO_TEST(dash_control) {   // scripts/maavo.sh replaced by an echo: which arguments it gets, and what happens to its answer
     std::string m;
     Control c("echo");
-    CHECK(!c.run("destroy", "", m));
+    CHECK(!c.run("destroy", "", "", m));
     { const mj::Value v0 = c.json(); CHECK(at(v0, "job").is_null()); }
-    CHECK(!c.run("start", "headless --force", m));
-    CHECK(c.run("start", "monitors", m));
+    CHECK(!c.run("start", "headless --force", "", m));
+    CHECK(c.run("start", "monitors", "", m));
     c.wait();
     mj::Value v = c.json();
     CHECK(at(at(v, "job"), "ok").as_bool() && !at(at(v, "job"), "running").as_bool());
     CHECK_EQ(at(at(v, "job"), "message").as_string(), std::string("start monitors"));
     CHECK(at(v, "note").as_string().rfind("unavailable:", 0) == 0);   // "state" is not JSON
-    CHECK(c.run("stop", "", m));
+    CHECK(c.run("stop", "", "", m));
     CHECK_EQ(m, std::string("stop"));
+    CHECK(!c.run("start", "", "regular", m));   // only models the script has listed
+    CHECK_EQ(m, std::string("unknown model"));
     Control bad("/nonexistent/maavo.sh");
-    CHECK(!bad.run("stop", "", m));
+    CHECK(!bad.run("stop", "", "", m));
 }
 
 MAAVO_TEST(dash_graphs) {
