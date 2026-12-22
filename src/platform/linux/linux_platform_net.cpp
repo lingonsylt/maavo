@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstring>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -77,7 +78,7 @@ long net_recv(const NetSocket& s, void* buf, std::size_t n, int timeout_ms, std:
 bool net_send_all(const NetSocket& s, const void* data, std::size_t n, std::string& error) {
     const char* p = static_cast<const char*>(data);
     while (n > 0) {
-        const ssize_t w = ::send(fd_of(s), p, n, MSG_NOSIGNAL);
+        const ssize_t w = ::send(fd_of(s), p, n, MSG_NOSIGNAL | MSG_DONTWAIT);   // a peer that stops reading must not hold the thread: the poll below gives up
         if (w < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -120,8 +121,22 @@ bool net_connect(const std::string& host, int port, int timeout_ms, NetSocket& o
     sa.sin_family = AF_INET;
     sa.sin_addr = addr;
     sa.sin_port = htons(static_cast<std::uint16_t>(port));
-    (void)timeout_ms;   // loopback / LAN connect: the kernel's own timeout applies
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0) { error = errno_text("connect"); ::close(fd); return false; }
+    // Non-blocking connect, so that timeout_ms holds even when the listener's queue is full (a frozen server); then back to blocking.
+    const int flags = ::fcntl(fd, F_GETFL);
+    ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0) {
+        if (errno != EINPROGRESS) { error = errno_text("connect"); ::close(fd); return false; }
+        pollfd p{fd, POLLOUT, 0};
+        int r;
+        do { r = ::poll(&p, 1, timeout_ms); } while (r < 0 && errno == EINTR);
+        int failed = 0;
+        socklen_t len = sizeof failed;
+        if (r > 0 && ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &failed, &len) != 0) failed = errno;
+        if (r == 0) failed = ETIMEDOUT;
+        if (r < 0) failed = errno;
+        if (failed != 0) { errno = failed; error = errno_text("connect"); ::close(fd); return false; }
+    }
+    ::fcntl(fd, F_SETFL, flags);
     out.handle = fd;
     return true;
 }

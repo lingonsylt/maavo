@@ -12,11 +12,12 @@ build-native/
 build_gpu/
 build_m51/
 build_m*/
+build_dashboard/
+build_release/
 bench/spikes/m3.9/build/
 
 # build logs and caches
-/build_m*.log
-/build_m*.cfg.log
+/build_*.log
 __pycache__/
 bench/spikes/*/build/
 /tmp/

@@ -490,9 +490,10 @@ std::int32_t EngineBackend::prefill(const std::vector<std::int32_t>& prompt, int
         // M5.5: the engine polls the cancel function between chunks (about 0.8 s at 16K context); a cancelled prefill returns fewer tokens than asked
         struct CancelGuard {
             engine::Engine& e;
-            ~CancelGuard() { e.set_prefill_cancel(nullptr); }
+            ~CancelGuard() { e.set_prefill_cancel(nullptr); e.set_prefill_progress(nullptr); }
         } guard{e_};
         if (cancel) e_.set_prefill_cancel(cancel);
+        if (GenProgress* pr = opt.progress) e_.set_prefill_progress([pr](int pos) { pr->prefilled.store(pos, std::memory_order_relaxed); });
         if (opt.sampling.needs_sampler()) {
             std::vector<float> row;
             engine::Engine::PrefillLogits want;
@@ -576,6 +577,7 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
             T("reset_ms", now_ms() - tr);
         }
         r.n_prompt_reused = start;
+        if (opt.progress) { opt.progress->reused = start; opt.progress->prefilled = start; }
         const double t0 = now_ms();
         r.setup_ms = t0 - tg;
         faults("setup");
@@ -635,6 +637,8 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
         std::vector<std::int32_t> gen;
         engine::SpecStats ss;
         const engine::EngineStats sd0 = e_.stats();
+        const bool cached = e_.expert_mode() == engine::ExpertMode::Cache;
+        const engine::ExpertCacheStats ec0 = cached ? e_.cache_stats() : engine::ExpertCacheStats{};
         const engine::GenOutcome o = engine::decode(e_, prompt, first, gp, [this](std::int32_t id) { return tk_.is_eog(id); }, opt_.speculative ? &sc : nullptr, &ss, hooks, &gen);
         {
             const engine::EngineStats& sd1 = e_.stats();
@@ -656,6 +660,19 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
             T("dec_prestage_ms", sd1.prestage_ms - sd0.prestage_ms);
             T("dec_prestage_wait_ms", sd1.prestage_wait_ms - sd0.prestage_wait_ms);
             T("dec_prestage_majflt", static_cast<double>(sd1.prestage_major - sd0.prestage_major));
+            // M13.1: draft acceptance and expert cache hits of this decode. The cache's policy thread counts a pass shortly after it ran, so the last passes of a request may be counted in the next one.
+            if (opt_.speculative) {
+                long drafted = 0, accepted = 0;
+                for (int j = 1; j <= 3; ++j) { drafted += j * ss.rounds_k[j]; accepted += ss.accepted[j]; }
+                T("dec_drafted", static_cast<double>(drafted));
+                T("dec_accepted", static_cast<double>(accepted));
+            }
+            if (cached) {
+                const engine::ExpertCacheStats ec1 = e_.cache_stats();
+                T("dec_expert_selections", static_cast<double>(ec1.trunk_selections - ec0.trunk_selections));
+                T("dec_expert_hits", static_cast<double>(ec1.trunk_hits - ec0.trunk_hits));
+                T("cache_slots", sd1.cache_slots);
+            }
             if (const char* sv = std::getenv("MAAVO_M101_SPECSTATS"); sv && *sv == '1') {   // M10.1 debug: acceptance counts (reached / accepted per draft position, accepted-drafts histogram per draft length)
                 T("spec_committed", static_cast<double>(ss.committed));
                 for (int j = 1; j <= 3; ++j) { T(("spec_reached" + std::to_string(j)).c_str(), static_cast<double>(ss.reached[j])); T(("spec_accepted" + std::to_string(j)).c_str(), static_cast<double>(ss.accepted[j])); }

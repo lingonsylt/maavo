@@ -192,6 +192,8 @@ public:
     int prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr);
     void debug_fail_prefill_gather();
     void set_prefill_cancel(std::function<bool()> f);
+    // M13.1: f(position after the chunk) after every finished prefill chunk, on the calling thread. Empty: off.
+    void set_prefill_progress(std::function<void(int)> f);
     struct PrefillInfo {
         int chunks = 0;
         double ms = 0;                                   // host wall time of the last prefill() call

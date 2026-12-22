@@ -65,6 +65,15 @@ struct ApiError {
     throw ApiError{status, std::move(type), std::move(code), std::move(message)};
 }
 
+// M13: /metrics and /cancel need no API key, so they answer only programs on this machine: no other host, no web page (browsers send Origin with cross-site
+// requests, and a site whose name was pointed at 127.0.0.1 shows in Host).
+void local_programs_only(const HttpRequest& req) {
+    std::string host = req.header("host");
+    host = host.substr(0, host.rfind(':'));
+    if (req.peer.rfind("127.", 0) != 0 || !req.header("origin").empty() || (host != "127.0.0.1" && host != "localhost"))
+        fail(403, req.path + " is only for programs on this machine", "forbidden");
+}
+
 const Value* get(const Value& o, const char* key) { return o.is_object() ? o.find(key) : nullptr; }
 const Value* get_nonnull(const Value& o, const char* key) {
     const Value* v = get(o, key);
@@ -579,7 +588,7 @@ struct RunSummary {
 };
 
 RunSummary run_generation(GenerateBackend& be, const Prepared& p, const std::vector<std::int32_t>& prompt, int max_tokens, Sink& sink,
-                          const CancelFn& cancel) {
+                          const CancelFn& cancel, GenProgress& progress) {
     RunSummary rs;
     Utf8Holder u8;
     OutputParser parser(p.thinking && !p.plain, p.schemas, p.plain);
@@ -615,6 +624,7 @@ RunSummary run_generation(GenerateBackend& be, const Prepared& p, const std::vec
     for (auto id : prompt) ph = mix(ph, id);
     auto on_token = [&](std::int32_t id) {
         gh = mix(gh, id);
+        progress.generated.fetch_add(1, std::memory_order_relaxed);
         std::string text;
         u8.push(be.piece(id), text);
         if (!text.empty()) parser.feed(text, events);
@@ -625,6 +635,7 @@ RunSummary run_generation(GenerateBackend& be, const Prepared& p, const std::vec
     go.sampling = p.sampling;
     go.seed = p.seed;
     go.session = p.session;
+    go.progress = &progress;
     const std::uint64_t tg0 = platform::now_ns();
     rs.gen = be.generate(prompt, go, on_token, cancel);
     const std::uint64_t tg1 = platform::now_ns();
@@ -1149,7 +1160,8 @@ void ApiServer::release_slot() {
 
 void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
     const Api err_api = is_anthropic_path(req.path) ? Api::Anthropic : Api::OpenAIChat;
-    const std::string log_id = std::to_string(++request_counter_);
+    const std::uint64_t request_counter_id = ++request_counter_;
+    const std::string log_id = std::to_string(request_counter_id);
     try {
         if (req.method == "OPTIONS") {
             w.send(204, "", "",
@@ -1172,6 +1184,30 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
                 for (const auto& kv : st) c.set(kv.first, Value::number(kv.second));
                 r.set("concurrency", c);
             }
+            w.send(200, "application/json", r.dump(0));
+            return;
+        }
+        if (path == "/metrics") {   // M13.1: numbers only, no text of any request
+            local_programs_only(req);
+            if (req.method != "GET") fail(405, "use GET", "method_not_allowed");
+            std::uint64_t since = 0;
+            if (req.query.rfind("since=", 0) == 0) since = std::strtoull(req.query.c_str() + 6, nullptr, 10);
+            Value r = metrics_.json(since);
+            r.set("model", S(opt_.model_id.empty() ? be_.model_name() : opt_.model_id));
+            r.set("backend", S(be_.describe()));
+            r.set("context", I(be_.context_length()));
+            r.set("queued", I(waiting_.load()));
+            w.send(200, "application/json", r.dump(0));
+            return;
+        }
+        if (path == "/cancel") {   // M13.2: POST /cancel?id=N stops running request N (the id of /metrics); for maavo-dashboard, never for a web page
+            local_programs_only(req);
+            if (req.method != "POST") fail(405, "use POST", "method_not_allowed");
+            if (req.query.rfind("id=", 0) != 0) fail(400, "use /cancel?id=N");
+            const bool found = metrics_.cancel(std::strtoull(req.query.c_str() + 3, nullptr, 10));
+            if (!found) fail(404, "no such running request", "not_found");
+            Value r = O();
+            r.set("cancelled", Value::boolean(true));
             w.send(200, "application/json", r.dump(0));
             return;
         }
@@ -1261,16 +1297,32 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             for (const auto& s : p.notes) n += (n.empty() ? "" : "; ") + s;
             hdr.emplace_back("X-Maavo-Notes", n);
         }
-        const CancelFn cancel = [&] { return shutting_down_.load() || w.peer_closed(); };
 
         acquire_slot();
         struct Release { ApiServer* s; ~Release() { s->release_slot(); } } release{this};
         const std::uint64_t t_slot = platform::now_ns();
         RunSummary rs;
+        bool by_operator = false;
+        Metrics::Request live(metrics_, request_counter_id, p.api == Api::Anthropic ? "anthropic" : p.api == Api::OpenAICompletion ? "completion" : "chat", p.stream,
+                              static_cast<int>(prompt.size()));
+        const CancelFn cancel = [&] { return shutting_down_.load() || live.cancelled() || w.peer_closed(); };
+        // Recorded when the generation is over, whatever happens to the response afterwards.
+        const auto finished = [&] {
+            // M13.2: stopped from the dashboard while the client still waits. It gets what was generated so far as a cut-off reply ("length"): an error or a dropped
+            // connection would make most agents send the same request again.
+            if (rs.gen.stop == StopReason::Cancelled && live.cancelled() && !shutting_down_.load() && !w.peer_closed()) {
+                rs.client_gone = false;
+                rs.finish = "length";
+                by_operator = true;
+            }
+            const std::uint64_t t = platform::now_ns();
+            live.finish(rs.gen, !rs.error.empty() ? "error" : rs.gen.stop == StopReason::Cancelled || rs.client_gone ? "cancelled" : rs.finish, (t_slot - t_tok) * 1e-6, (t - req.t_head_ns) * 1e-6);
+        };
         const double t0 = static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
         if (!p.stream) {
             Collector col;
-            rs = run_generation(be_, p, prompt, max_tokens, col, cancel);
+            rs = run_generation(be_, p, prompt, max_tokens, col, cancel, live.progress());
+            finished();
             if (!rs.error.empty()) fail(500, rs.error, "backend_error", "server_error");
             if (rs.client_gone) { if (opt_.log_requests) std::fprintf(stderr, "[req %s] client went away\n", log_id.c_str()); return; }
             Value r = p.api == Api::Anthropic ? anthropic_response(p, col, rs, p.model)
@@ -1296,21 +1348,24 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
         } else if (p.api == Api::OpenAIChat) {
             OpenAIChatStream s(w, p.model);
             s.headers = hdr;
-            rs = run_generation(be_, p, prompt, max_tokens, s, cancel);
+            rs = run_generation(be_, p, prompt, max_tokens, s, cancel, live.progress());
+            finished();
             if (!rs.error.empty() && !s.started) fail(500, rs.error, "backend_error", "server_error");
             if (!rs.error.empty()) s.error(rs.error);
             else if (!rs.client_gone) s.finish(rs, p.include_usage);
         } else if (p.api == Api::OpenAICompletion) {
             CompletionStream s(w, p.model);
             s.headers = hdr;
-            rs = run_generation(be_, p, prompt, max_tokens, s, cancel);
+            rs = run_generation(be_, p, prompt, max_tokens, s, cancel, live.progress());
+            finished();
             if (!rs.error.empty() && !s.started) fail(500, rs.error, "backend_error", "server_error");
             if (!rs.error.empty()) s.error(rs.error);
             else if (!rs.client_gone) s.finish(rs, p.include_usage);
         } else {
             AnthropicStream s(w, p.model, static_cast<int>(prompt.size()));
             s.headers = hdr;
-            rs = run_generation(be_, p, prompt, max_tokens, s, cancel);
+            rs = run_generation(be_, p, prompt, max_tokens, s, cancel, live.progress());
+            finished();
             if (!rs.error.empty() && !s.started) fail(500, rs.error, "backend_error", "server_error");
             if (!rs.error.empty()) s.error(rs.error);
             else if (!rs.client_gone) s.finish(rs);
@@ -1318,7 +1373,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
         if (opt_.log_requests) {
             const double t1 = static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
             std::fprintf(stderr, "[req %s] %s %s stream=%d prompt=%d (reused %d) gen=%d finish=%s%s setup=%.0fms prefill=%.0fms decode=%.0fms (%.2f tok/s) total=%.0fms%s\n", log_id.c_str(),
-                         req.method.c_str(), req.path.c_str(), p.stream ? 1 : 0, rs.n_prompt, rs.n_reused, rs.n_completion, rs.finish.c_str(),
+                         req.method.c_str(), req.path.c_str(), p.stream ? 1 : 0, rs.n_prompt, rs.n_reused, rs.n_completion, by_operator ? "cancelled" : !rs.error.empty() ? "error" : rs.finish.c_str(),
                          rs.client_gone ? " (client gone)" : "", rs.gen.setup_ms, rs.gen.prefill_ms, rs.gen.decode_ms, rs.gen.decode_ms > 0 && rs.n_completion > 1 ? (rs.n_completion - 1) * 1000.0 / rs.gen.decode_ms : 0.0, t1 - t0,
                          rs.malformed_tool_calls ? " MALFORMED-TOOL-CALL" : "");
             for (const auto& n : p.notes) std::fprintf(stderr, "[req %s] note: %s\n", log_id.c_str(), n.c_str());

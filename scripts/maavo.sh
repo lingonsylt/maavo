@@ -3,7 +3,8 @@
 #   maavo start              pick the mode from the monitors plugged into the RX 7800 XT
 #   maavo start monitors     desktop in use: 52 workgroups, 5120 MiB reserve or more (at least 3072 MiB really free at start)
 #   maavo start headless     no monitors: 60 workgroups, 512 MiB reserve or more. Refused while a monitor is connected, unless --force
-#   maavo stop | status | logs
+#   maavo restart [mode]     stop, then start again in the same mode (or the given one)
+#   maavo stop | status | logs | state      (state: one line of JSON for maavo-dashboard)
 # --dry-run prints the choice and changes nothing. Install: ln -s "$PWD/scripts/maavo.sh" ~/.local/bin/maavo
 # The engine sizes its cache from hipMemGetInfo, which does not see VRAM held by other programs (measured 2026-12-21). So the VRAM others hold
 # is read from sysfs here, with our server stopped, and added to the reserve.
@@ -111,11 +112,32 @@ status() {
     if [[ $mode == monitors && ! $mons ]]; then echo "No monitors connected: 'maavo start' would switch to the faster headless mode."; fi
 }
 
+restart() {
+    local mode=${1:-}
+    if [[ ! $mode ]]; then mode=$(running_mode); [[ $mode == monitors || $mode == headless ]] || mode=auto; fi
+    if running; then echo "Stopping..."; systemctl --user stop "$unit"; find_gpu; settle_vram; fi
+    start "$mode"
+}
+state() {   # unit: stopped | stopping | waiting (for the GPU lock) | running (loaded or loading: the caller asks /health or /metrics)
+    find_gpu
+    local mons s=stopped mode= pid
+    mons=$(monitors | paste -sd' ')
+    if running; then
+        s=running mode=$(running_mode) pid=$(systemctl --user show "$unit" -p MainPID --value)
+        [[ $(systemctl --user show "$unit" -p ActiveState --value) != deactivating ]] || s=stopping
+        # serve.sh became "flock <lock> <server>": without a child process flock is still waiting
+        [[ $s == running && $(cat "/proc/$pid/comm" 2>/dev/null) == flock && ! $(cat "/proc/$pid/task/$pid/children" 2>/dev/null) ]] && s=waiting
+    fi
+    printf '{"unit":"%s","mode":"%s","monitors":"%s"}\n' "$s" "$mode" "$mons"
+}
+
 cmd=${1:-}; shift || true
 case $cmd in
     start) start "$@" ;;
+    restart) restart "$@" ;;
+    state) state ;;
     stop) if running; then systemctl --user stop "$unit"; echo "Stopped."; else echo "Not running."; fi ;;
     status) status ;;
     logs) exec journalctl --user -u "$unit" -f -n 40 -o cat ;;
-    *) sed -n '2,7p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; [[ $cmd == "" || $cmd == help || $cmd == --help ]] || exit 2 ;;
+    *) sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; [[ $cmd == "" || $cmd == help || $cmd == --help ]] || exit 2 ;;
 esac

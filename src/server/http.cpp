@@ -18,6 +18,7 @@ std::string http_reason(int status) {
         case 204: return "No Content";
         case 400: return "Bad Request";
         case 401: return "Unauthorized";
+        case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 408: return "Request Timeout";
@@ -51,7 +52,7 @@ std::string ResponseWriter::head(int status, const std::string& content_type, co
     if (!content_type.empty()) h += "Content-Type: " + content_type + "\r\n";
     if (chunked) h += "Transfer-Encoding: chunked\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n";
     else h += "Content-Length: " + std::to_string(length) + "\r\n";
-    h += "Access-Control-Allow-Origin: *\r\n";
+    if (cors_) h += "Access-Control-Allow-Origin: *\r\n";
     h += keep_alive_ ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
     for (const auto& kv : default_extra_) h += kv.first + ": " + kv.second + "\r\n";
     for (const auto& kv : extra) h += kv.first + ": " + kv.second + "\r\n";
@@ -280,7 +281,7 @@ void HttpServer::serve(platform::NetSocket conn, std::string peer) {
                 default: break;   // Closed, Error: nothing to answer
             }
             if (code) {
-                ResponseWriter w(conn, false);
+                ResponseWriter w(conn, false, opt_.cors);
                 w.send(code, "application/json", std::string("{\"error\":{\"message\":\"") + msg + "\",\"type\":\"invalid_request_error\"}}");
             }
             break;
@@ -289,7 +290,7 @@ void HttpServer::serve(platform::NetSocket conn, std::string peer) {
         const bool http10 = req.header("x-http-version") == "HTTP/1.0";
         const std::string conn_hdr = lower(req.header("connection"));
         const bool keep = !stop_ && (http10 ? conn_hdr == "keep-alive" : conn_hdr.find("close") == std::string::npos);
-        ResponseWriter w(conn, keep);
+        ResponseWriter w(conn, keep, opt_.cors);
         try {
             handler_(req, w);
         } catch (const std::exception& e) {

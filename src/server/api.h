@@ -11,6 +11,7 @@
 
 #include "server/backend.h"
 #include "server/http.h"
+#include "server/metrics.h"
 
 namespace maavo::server {
 
@@ -53,6 +54,7 @@ private:
     std::atomic<int> waiting_{0};
     std::atomic<bool> shutting_down_{false};
     std::atomic<std::uint64_t> request_counter_{0};
+    Metrics metrics_;   // M13.1: GET /metrics
 };
 
 } // namespace maavo::server

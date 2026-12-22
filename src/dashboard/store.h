@@ -1,0 +1,80 @@
+#pragma once
+// The dashboard's history (task M13.1): one SQLite file with a row per request (kept for good) and GPU / memory samples (kept for 7 days). Numbers only.
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "core/json.h"
+#include "dashboard/sensors.h"
+
+struct sqlite3;
+
+namespace maavo::dashboard {
+
+struct RequestRow {
+    long long rowid = 0;
+    double t = 0;                    // when it finished (Unix seconds)
+    long pid = 0;                    // of the server process, with `req` what identifies a request
+    long long req = 0;
+    std::string build, model;        // "" for rows from the log: not known
+    std::string source = "live";     // live | import
+    std::string api, finish, session, route;
+    bool stream = false;
+    int prompt = 0, reused = 0, generated = 0;
+    double queue_ms = 0, setup_ms = 0, prefill_ms = 0, decode_ms = 0, total_ms = 0;
+    std::string timing = "{}";       // JSON object: the backend's detailed numbers
+};
+
+// Replies shorter than this are listed but left out of averages: a few tokens say little about the speed.
+constexpr int kMinTokensForAverages = 32;
+
+// Generation speed without the prompt: the first token comes out of the prefill, so it is not counted (as in the server's log line).
+std::optional<double> decode_tps(int generated, double decode_ms);
+// Prompt tokens really processed (without the reused ones) per second.
+std::optional<double> prefill_tps(int prompt, int reused, double prefill_ms);
+// The same for a request: nothing when it ended before its first token, because then part of the prompt was never processed.
+std::optional<double> prefill_tps(const RequestRow& r);
+mj::Value to_json(const RequestRow& r);
+
+struct SampleRow {
+    long long t = 0;
+    Readings r;
+    bool engine_up = false;
+    std::optional<double> live_tps;
+};
+
+struct Summary {   // of the replies with at least kMinTokensForAverages tokens
+    long long requests = 0, counted = 0;
+    std::optional<double> decode_tps;   // all their tokens over all their decode time
+};
+
+class Store {
+public:
+    static std::unique_ptr<Store> open(const std::string& path, std::string& error);
+    ~Store();
+    // false + empty error: this request is already there
+    bool add(const RequestRow& r, std::string& error);
+    std::vector<RequestRow> recent(int limit, long long before_rowid);   // newest first; before_rowid 0: from the end
+    Summary summary(double since_t);
+    // What the graphs need, as columns (task M13.3), from since_t on (0: everything):
+    //   requests: the newest kGraphRequests replies that count for averages, oldest first; "build" is "" when not known
+    //   samples:  averages (and the highest temperatures, power and memory use) per "step" seconds, about 300 steps; samples only exist for 7 days
+    //   days:     totals per local calendar day
+    mj::Value graphs(double since_t, double now);
+    static constexpr int kGraphRequests = 3000;
+    bool add_samples(const std::vector<SampleRow>& rows, std::string& error);
+    bool purge_samples(long long before_t, std::string& error);
+    // Many add() calls as one transaction.
+    bool begin(std::string& error);
+    bool commit(std::string& error);
+
+private:
+    explicit Store(sqlite3* db) : db_(db) {}
+    bool exec(const char* sql, std::string& error);
+    sqlite3* db_;
+    std::recursive_mutex mu_;
+};
+
+} // namespace maavo::dashboard

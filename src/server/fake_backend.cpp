@@ -4,6 +4,8 @@
 #include <chrono>
 #include <thread>
 
+#include "platform/platform.h"
+
 namespace maavo::server {
 
 std::vector<std::int32_t> FakeBackend::tokenize(const std::string& text, bool) const {
@@ -42,6 +44,7 @@ GenResult FakeBackend::generate_impl(const std::vector<std::int32_t>& prompt, co
         std::lock_guard<std::mutex> lk(mu_);
         last_prompt_ = prompt_text;
         last_opt_ = opt;
+        last_opt_.progress = nullptr;   // only valid during this call
     }
     if (!fail_.empty()) {
         r.stop = StopReason::Error;
@@ -54,23 +57,34 @@ GenResult FakeBackend::generate_impl(const std::vector<std::int32_t>& prompt, co
         r.error = "prompt (" + std::to_string(prompt.size()) + " tokens) does not fit the context (" + std::to_string(context_) + ")";
         return r;
     }
+    const std::uint64_t t_prefill = platform::now_ns();
+    if (opt.progress) opt.progress->reused = 0;
+    if (prefill_ms_ > 0 && prefill_chunk_ > 0) {
+        for (int p = 0; p < r.n_prompt; p += prefill_chunk_) {
+            if (opt.progress) opt.progress->prefilled = p;
+            if (cancel && cancel()) { r.stop = StopReason::Cancelled; return r; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(prefill_ms_));
+        }
+    }
+    if (opt.progress) opt.progress->prefilled = r.n_prompt;
+    const std::uint64_t t_decode = platform::now_ns();
+    r.prefill_ms = (t_decode - t_prefill) * 1e-6;
     const std::string out = script_ ? script_(prompt_text) : std::string("ok");
     const int room = context_ - static_cast<int>(prompt.size());
     const int limit = std::min(opt.max_tokens, room);
+    auto done = [&](StopReason why) { r.stop = why; r.decode_ms = (platform::now_ns() - t_decode) * 1e-6; return r; };
     for (std::size_t i = 0; i < out.size(); ++i) {
-        if (cancel && cancel()) { r.stop = StopReason::Cancelled; return r; }
+        if (cancel && cancel()) return done(StopReason::Cancelled);
         if (r.n_generated >= limit) {
-            r.stop = StopReason::MaxTokens;
             r.context_limited = room < opt.max_tokens;
-            return r;
+            return done(StopReason::MaxTokens);
         }
         if (delay_ms_ > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
         ++r.n_generated;
-        if (!on_token(static_cast<unsigned char>(out[i]))) { r.stop = StopReason::Callback; return r; }
+        if (!on_token(static_cast<unsigned char>(out[i]))) return done(StopReason::Callback);
     }
-    if (cancel && cancel()) { r.stop = StopReason::Cancelled; return r; }
-    r.stop = StopReason::Eog;   // the script ended: the "model" emits <|im_end|>
-    return r;
+    if (cancel && cancel()) return done(StopReason::Cancelled);
+    return done(StopReason::Eog);   // the script ended: the "model" emits <|im_end|>
 }
 
 } // namespace maavo::server

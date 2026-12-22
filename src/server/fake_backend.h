@@ -23,6 +23,8 @@ public:
     int generate_calls() const { return calls_; }
     // Sleep per token (ms), so cancellation can be exercised.
     void set_token_delay_ms(int ms) { delay_ms_ = ms; }
+    // M13.1: pretend to prefill in chunks of `chunk` tokens that take `ms` each, with progress and cancellation between them (0: instant).
+    void set_prefill_delay(int chunk, int ms) { prefill_chunk_ = chunk; prefill_ms_ = ms; }
     StopReason last_stop() const { return static_cast<StopReason>(last_stop_.load()); }
     int max_concurrent() const { return max_concurrent_; }   // highest number of generate() calls seen running at once
     // The options of the last generate() call (the fake ignores the sampling parameters: its output is scripted), and a switch for supports_sampling().
@@ -46,6 +48,7 @@ private:
     Script script_;
     int context_;
     int delay_ms_ = 0;
+    int prefill_chunk_ = 0, prefill_ms_ = 0;
     std::atomic<int> calls_{0};
     std::atomic<int> last_stop_{static_cast<int>(StopReason::Eog)};
     mutable std::mutex mu_;

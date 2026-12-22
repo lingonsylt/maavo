@@ -118,6 +118,8 @@ Things to check on the first pi session, because they depend on what pi sends an
 | Endpoint | Notes |
 | --- | --- |
 | `GET /v1/models`, `GET /health` | `/health` is never queued and needs no API key. |
+| `GET /metrics?since=SEQ` | Numbers for `maavo-dashboard` (M13.1): running requests with live progress, and those finished after sequence number SEQ (the last 256 are kept). Never queued, no API key, no request text; answers only programs on this PC (403 for other hosts and for web pages). |
+| `POST /cancel?id=N` | Stops running request N (the `id` in `/metrics`); its client gets the text written so far as a cut-off reply. Same access rule as `/metrics` (M13.2). |
 | `POST /v1/chat/completions` | messages, tools, tool_calls, streaming (SSE, `stream_options.include_usage`), `reasoning_content`, `max_tokens` / `max_completion_tokens`, `stop`. |
 | `POST /v1/completions` | raw prompt (string, one-element array, or token ids), no template, output not interpreted, streaming. |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | Anthropic: system, text / tool_use / tool_result / thinking blocks, tools, streaming events (`message_start`, `ping`, `content_block_*`, `message_delta`, `message_stop`), `stop_sequences`, `thinking`. |

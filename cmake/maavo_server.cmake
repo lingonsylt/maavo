@@ -15,11 +15,18 @@ add_library(maavo_server STATIC
     src/server/http.cpp
     src/server/api.cpp
     src/server/prefix_plan.cpp
+    src/server/metrics.cpp
 )
 target_include_directories(maavo_server PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(maavo_server PUBLIC maavo_tokenizer maavo_platform maavo_core)
 find_package(Threads REQUIRED)
 target_link_libraries(maavo_server PUBLIC Threads::Threads)
+# M13.1: the commit this build comes from ("-dirty" with local changes), refreshed at every build, so that the request history can tell builds apart.
+set(MAAVO_BUILD_ID_CPP ${CMAKE_CURRENT_BINARY_DIR}/generated/build_id.cpp)
+add_custom_target(maavo_build_id BYPRODUCTS ${MAAVO_BUILD_ID_CPP}
+    COMMAND ${CMAKE_COMMAND} -DOUT=${MAAVO_BUILD_ID_CPP} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_id.cmake VERBATIM)
+target_sources(maavo_server PRIVATE ${MAAVO_BUILD_ID_CPP})
+add_dependencies(maavo_server maavo_build_id)
 
 add_executable(maavo-server src/tools/server/main.cpp)
 target_link_libraries(maavo-server PRIVATE maavo_server)

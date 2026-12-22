@@ -4,6 +4,7 @@
 //   - FakeBackend (fake_backend.h): scripted output for tests and for `maavo-server --fake`, no GPU.
 // One generation at a time: the server serialises calls (queueing), so a backend need not be thread safe. M10.4: a backend whose max_concurrent() is above 1 (the concurrent
 // scheduler, server/scheduler.h) takes that many generate() calls at once from different threads.
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -23,6 +24,13 @@ enum class StopReason {
     Error,       // backend failure: GenResult::error is set
 };
 
+// M13.1: live progress of one generation, written by the thread that runs it and read by GET /metrics. -1: the backend does not report it.
+struct GenProgress {
+    std::atomic<int> reused{-1};      // prompt tokens taken from an earlier state
+    std::atomic<int> prefilled{-1};   // prompt positions evaluated so far (reused ones included)
+    std::atomic<int> generated{0};    // tokens delivered (counted by the API layer, so every backend has it)
+};
+
 struct GenOptions {
     int max_tokens = 256;
     // Sampling (M5.3): temperature <= 0 is greedy decoding (the default). A backend that cannot honour the parameters must say so through
@@ -32,6 +40,7 @@ struct GenOptions {
     std::uint64_t seed = 0;
     // M10.2: the X-Maavo-Session header ("" = route by longest prefix match). Backends without sessions ignore it.
     std::string session;
+    GenProgress* progress = nullptr;   // M13.1: optional; valid for the duration of generate() only
 };
 
 struct GenResult {

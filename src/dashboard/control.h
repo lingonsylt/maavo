@@ -1,0 +1,38 @@
+#pragma once
+// Starting and stopping maavo-server from the page (task M13.2). All decisions stay in scripts/maavo.sh (mode, memory reserve, the refusal of headless mode while a monitor
+// is connected): this only runs it and keeps its last answer.
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "core/json.h"
+
+namespace maavo::dashboard {
+
+class Control {
+public:
+    explicit Control(std::string script) : script_(std::move(script)) {}
+    ~Control() { if (th_.joinable()) th_.join(); }
+
+    // "start" | "restart" | "stop", with mode "" | "auto" | "monitors" | "headless". Starting takes up to a minute and runs in the background; stop returns when it is done
+    // (and is allowed during a start). false: not done, `message` says why.
+    bool run(const std::string& action, const std::string& mode, std::string& message);
+    void refresh();     // asks `maavo.sh state` (a few short processes)
+    mj::Value json();   // {"unit","mode","monitors","note","job":{"action","running","ok","message"}|null}
+    void wait() { if (th_.joinable()) th_.join(); }   // for tests
+
+private:
+    bool call(const std::vector<std::string>& args, std::string& text);
+    void finish(bool ok, std::string text);
+
+    std::string script_;
+    std::mutex start_mu_;   // one start at a time gets as far as creating the thread
+    std::thread th_;
+    std::mutex mu_;
+    std::string unit_, mode_, monitors_, note_;
+    std::string action_, message_;
+    bool running_ = false, ok_ = false;
+};
+
+} // namespace maavo::dashboard

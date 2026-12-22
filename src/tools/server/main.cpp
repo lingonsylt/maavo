@@ -37,6 +37,7 @@ struct Args {
     int port = 8081;
     std::string api_key, model_id, model;
     bool fake = false;
+    bool fake_slow = false;   // M13.1: --fake that takes its time (for trying out maavo-dashboard)
     bool allow_greedy_fallback = false;
     bool default_thinking = true;
     int max_tokens_cap = 0;
@@ -87,6 +88,7 @@ void usage() {
     std::fprintf(stderr,
         "usage: maavo-server (--fake | --model <gguf shard1>) [options]\n"
         "  --host ADDR (127.0.0.1)   --port N (8081)   --api-key KEY   --model-id NAME   --quiet\n"
+        "  --fake-slow               --fake with a longer reply, a delay per token and a chunked prefill (to try out maavo-dashboard)\n"
         "  --allow-greedy-fallback   only matters when the engine cannot sample (not --exec window): run requests that ask for temperature > 0 / penalties\n"
         "                            greedily and flag them in X-Maavo-Notes (default: refuse them with 400)\n"
         "  --thinking on|off         thinking default for OpenAI-style requests that do not say (default on)\n"
@@ -145,6 +147,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--model-id") { if (!next(a.model_id)) return false; }
         else if (s == "--model") { if (!next(a.model)) return false; }
         else if (s == "--fake") a.fake = true;
+        else if (s == "--fake-slow") a.fake = a.fake_slow = true;
         else if (s == "--quiet") a.quiet = true;
         else if (s == "--allow-greedy-fallback") a.allow_greedy_fallback = true;
         else if (s == "--thinking") { std::string t; if (!next(t) || (t != "on" && t != "off")) return false; a.default_thinking = t == "on"; }
@@ -241,7 +244,15 @@ int main(int argc, char** argv) {
 #endif
     if (a.fake) {
         // Echoes a short canned reply so that clients can be pointed at it; a tool-capable client gets a plain answer.
-        backend = std::make_unique<server::FakeBackend>([](const std::string&) { return std::string("This is the maavo fake backend: no model is loaded."); }, a.ctx);
+        const bool slow = a.fake_slow;
+        auto fb = std::make_unique<server::FakeBackend>([slow](const std::string&) {
+            const std::string line = "This is the maavo fake backend: no model is loaded.";
+            std::string out = line;
+            for (int i = 1; slow && i < 20; ++i) out += " " + line;
+            return out;
+        }, a.ctx);
+        if (slow) { fb->set_token_delay_ms(10); fb->set_prefill_delay(512, 300); }
+        backend = std::move(fb);
     } else {
 #ifdef MAAVO_SERVER_WITH_ENGINE
         std::string err;

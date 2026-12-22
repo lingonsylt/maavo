@@ -3148,6 +3148,9 @@ void Engine::debug_fail_prefill_gather() {
 void Engine::set_prefill_cancel(std::function<bool()> f) {
     if (impl_->pf) impl_->pf->set_cancel(std::move(f));
 }
+void Engine::set_prefill_progress(std::function<void(int)> f) {
+    if (impl_->pf) impl_->pf->set_progress(std::move(f));
+}
 
 int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last, const PrefillLogits* want) {
     Impl& I = *impl_;

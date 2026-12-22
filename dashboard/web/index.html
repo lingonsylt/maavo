@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>maavo</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/uplot.css">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <img src="/icon.svg" alt="" width="28" height="28">
+  <h1>maavo</h1>
+  <p id="status" class="status" role="status"><span class="dot"></span><span id="status-text">Connecting…</span></p>
+  <p id="uptime" class="muted"></p>
+  <button id="engine-open" type="button" hidden>Engine</button>
+</header>
+<p id="notice" class="notice" role="status" hidden></p>
+
+<main>
+  <section class="top" aria-label="Speed">
+    <div class="card hero">
+      <div class="hero-number">
+        <h2>Live speed</h2>
+        <p class="big"><span id="live">–</span> <small>tok/s</small></p>
+        <p id="live-note" class="muted">&nbsp;</p>
+      </div>
+      <div class="hero-chart"><div id="chart-live" class="plot"></div></div>
+      <div id="active" class="jobs"></div>
+    </div>
+    <div class="tiles">
+      <div class="card tile speed">
+        <h2>Last request</h2>
+        <p class="mid"><span id="last-tps">–</span> <small>tok/s</small></p>
+        <p id="last-note" class="muted">&nbsp;</p>
+      </div>
+      <div class="card tile prefill">
+        <h2>Prefill, last request</h2>
+        <p class="mid"><span id="pre-tps">–</span> <small>tok/s</small></p>
+        <p id="pre-note" class="muted">&nbsp;</p>
+      </div>
+      <div class="card tile speed">
+        <h2>Average, 24 hours</h2>
+        <p class="mid"><span id="day-tps">–</span> <small>tok/s</small></p>
+        <p id="day-note" class="muted">&nbsp;</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="meters" aria-label="Right now">
+    <div class="card context"><h2 id="ctx-title">Context used</h2><p class="small-number" id="ctx-text">–</p><div class="meter"><i id="ctx-bar"></i></div><p class="muted" id="ctx-note">&nbsp;</p></div>
+    <div class="card memory"><h2>Graphics memory free</h2><p class="small-number" id="vram-text">–</p><div class="meter"><i id="vram-bar"></i></div><p class="muted" id="vram-note">&nbsp;</p></div>
+    <div class="card heat"><h2>Graphics card hotspot</h2><p class="small-number" id="temp-text">–</p><div class="meter"><i id="temp-bar"></i></div><p class="muted" id="temp-note">&nbsp;</p></div>
+    <div class="card power"><h2>Graphics card power</h2><p class="small-number" id="power-text">–</p><div class="meter"><i id="power-bar"></i></div><p class="muted" id="power-note">&nbsp;</p></div>
+  </section>
+
+  <section aria-labelledby="history-title">
+    <div class="section-head">
+      <h2 id="history-title">History</h2>
+      <div class="ranges" id="ranges" role="group" aria-label="Time range">
+        <button type="button" data-hours="24">24 hours</button><button type="button" data-hours="168">7 days</button><button type="button" data-hours="720">30 days</button><button type="button" data-hours="0">All</button>
+      </div>
+    </div>
+    <div class="charts" id="charts"></div>
+  </section>
+
+  <section class="card">
+    <h2>Requests</h2>
+    <div class="row head" aria-hidden="true"><span>Finished</span><span>Prompt</span><span>Reused</span><span>Generated</span><span>Prefill</span><span>Speed</span></div>
+    <div id="requests"></div>
+    <button id="older" type="button" hidden>Show older</button>
+  </section>
+
+  <details class="card" id="more">
+    <summary><h2>Technical details</h2></summary>
+    <dl id="facts"></dl>
+  </details>
+</main>
+
+<dialog id="engine" aria-labelledby="engine-title">
+  <h2 id="engine-title">Engine</h2>
+  <p id="engine-state"></p>
+  <fieldset id="engine-modes">
+    <legend class="muted">Mode</legend>
+    <label><input type="radio" name="mode" value="auto" checked><span>Automatic<small id="mode-auto"></small></span></label>
+    <label><input type="radio" name="mode" value="monitors"><span>Monitors<small>Leaves graphics memory for the desktop</small></span></label>
+    <label><input type="radio" name="mode" value="headless"><span>Headless<small id="mode-headless">Fastest. Only without a monitor connected</small></span></label>
+  </fieldset>
+  <p id="engine-warning" class="notice" hidden></p>
+  <p id="engine-message" class="message" role="status" hidden></p>
+  <div class="actions">
+    <button type="button" id="engine-close">Close</button>
+    <button type="button" id="engine-stop" class="danger">Stop</button>
+    <button type="button" id="engine-start" class="primary">Start</button>
+  </div>
+</dialog>
+<div id="tip" class="tip" hidden></div>
+<script src="/uplot.js"></script>
+<script src="/charts.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -263,6 +263,9 @@ endif()
 # HTTP inference server, task M9.1 (needs maavo_tests and, with the GPU build, maavo_engine: keep this last).
 include(cmake/maavo_server.cmake)
 
+# Web dashboard (task M13.1).
+include(cmake/maavo_dashboard.cmake)
+
 # Token sampling, exact speculative sampling (task M5.3).
 include(cmake/maavo_sampling.cmake)
 
@@ -270,7 +273,7 @@ include(cmake/maavo_sampling.cmake)
 #   ctest -L quick   the CPU tests plus gpu_quick: ONE maavo_gpu_tests process that runs a curated subtest list, at least one GPU test per subsystem, about 3 minutes
 #   ctest -L full    everything: the CPU tests and every per-area GPU entry (gpu_quick is not part of it: its subtests are all inside the per-area entries)
 # The per-area entries stay separate processes (a failing area is named by ctest, and `ctest -R gpu_spec` still works).
-set(MAAVO_CPU_TESTS unit_tests tokenizer_parity chat_template_parity schema_validation sampling_cpu server_api)
+set(MAAVO_CPU_TESTS unit_tests tokenizer_parity chat_template_parity schema_validation sampling_cpu server_api dashboard)
 set(MAAVO_GPU_AREA_TESTS gpu_gemv gpu_moe gpu_ops gpu_forward gpu_persistent gpu_window gpu_spec gpu_cache gpu_prefill gpu_sampling gpu_spec_sampling gpu_backend)
 foreach(t ${MAAVO_CPU_TESTS})
     if(TEST ${t})

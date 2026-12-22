@@ -206,6 +206,7 @@ struct Prefiller::Impl {
     std::uint64_t launches_at_start = 0;
     std::function<void(int, int, int, const float*)> tap;
     std::function<bool()> cancel;
+    std::function<void(int)> progress;   // M13.1
     std::function<void(int, const float*, int)> chunk_hook;   // M7.1; M6.6c: (position, hidden state of its last row, ring slot of its recurrent state) for a checkpoint taken inside the last chunk, (pos, nullptr, -1) at a chunk end
     std::vector<float> tap_buf;
 
@@ -1140,6 +1141,7 @@ int Prefiller::cut_grid() const {
 void Prefiller::debug_fail_gather() { p_->fail_gather = true; }
 bool Prefiller::poll_cancel() const { return p_->cancel && p_->cancel(); }
 void Prefiller::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
+void Prefiller::set_progress(std::function<void(int)> f) { p_->progress = std::move(f); }
 void Prefiller::set_chunk_hook(std::function<void(int, const float*, int)> f) { p_->chunk_hook = std::move(f); }
 void Prefiller::set_tap(std::function<void(int, int, int, const float*)> f) { p_->tap = std::move(f); }
 void Prefiller::kv_guard_set_limit(int positions) { gpu::kv_guard_set_limit(p_->O.module(), positions); }
@@ -1209,6 +1211,7 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
             I.chunk(tokens + c0, T, pos0 + c0, history, c0 + T >= n, argmax_last, want, n, pos0);
             ++st.chunks;
             st.tokens_done = c0 + T;
+            if (I.progress) I.progress(pos0 + c0 + T);
             if (I.mid_rows > 0) {   // M6.6c: the aligned checkpoint inside this last chunk: its state is in the spare ring slot, the hidden state of its last row in hprev_mid
                 const auto tk = Clock::now();
                 I.chunk_hook(mid_M, I.hprev_mid, I.mid_slot);

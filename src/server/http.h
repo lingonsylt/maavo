@@ -36,7 +36,7 @@ struct HttpRequest {
 
 class ResponseWriter {
 public:
-    ResponseWriter(platform::NetSocket sock, bool keep_alive) : sock_(sock), keep_alive_(keep_alive) {}
+    ResponseWriter(platform::NetSocket sock, bool keep_alive, bool cors = true) : sock_(sock), keep_alive_(keep_alive), cors_(cors) {}
 
     // Complete response with a Content-Length body.
     bool send(int status, const std::string& content_type, const std::string& body,
@@ -59,6 +59,7 @@ private:
 
     platform::NetSocket sock_;
     bool keep_alive_;
+    bool cors_;
     bool started_ = false, failed_ = false, streaming_ = false;
     std::vector<std::pair<std::string, std::string>> default_extra_;
 };
@@ -70,6 +71,7 @@ struct HttpOptions {
     std::size_t max_header = 64u << 10;
     int read_timeout_ms = 30000;           // while a request is being received
     int idle_timeout_ms = 120000;          // between requests on a kept-alive connection
+    bool cors = true;                      // send Access-Control-Allow-Origin: * (the model API); the dashboard turns it off so that other web sites cannot read it
 };
 
 class HttpServer {
