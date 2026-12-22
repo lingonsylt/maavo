@@ -53,7 +53,13 @@ std::optional<double> prefill_tps(int prompt, int reused, double prefill_ms) {
     return (prompt - reused) * 1000.0 / prefill_ms;
 }
 
-std::optional<double> prefill_tps(const RequestRow& r) { return r.generated < 1 ? std::nullopt : prefill_tps(r.prompt, r.reused, r.prefill_ms); }
+std::optional<double> prefill_tps(const RequestRow& r) {
+    if (r.generated < 1) return std::nullopt;
+    Value timing;
+    std::string err;
+    const Value* encode = mj::parse(r.timing, timing, err) && timing.is_object() ? timing.find("pf_encode_ms") : nullptr;
+    return prefill_tps(r.prompt, r.reused, r.prefill_ms - (encode && encode->is_number() ? encode->as_number() : 0));
+}
 
 Value to_json(const RequestRow& r) {
     auto opt = [](const std::optional<double>& v) { return v ? Value::number(*v) : Value::null(); };
@@ -204,7 +210,7 @@ Value Store::graphs(double since_t, double now) {
     {
         Stmt q(db_,
                "SELECT * FROM (SELECT id, t, prompt, reused, generated, CASE WHEN decode_ms>0 THEN (generated-1)*1000.0/decode_ms END,"
-               " CASE WHEN prefill_ms>0 AND prompt>reused THEN (prompt-reused)*1000.0/prefill_ms END,"
+               " CASE WHEN prefill_ms>coalesce(json_extract(timing,'$.pf_encode_ms'),0) AND prompt>reused THEN (prompt-reused)*1000.0/(prefill_ms-coalesce(json_extract(timing,'$.pf_encode_ms'),0)) END,"
                " json_extract(timing,'$.dec_accepted')*100.0/nullif(json_extract(timing,'$.dec_drafted'),0),"
                " json_extract(timing,'$.dec_expert_hits')*100.0/nullif(json_extract(timing,'$.dec_expert_selections'),0), build, model"
                " FROM requests WHERE t>=?1 AND generated>=?2 ORDER BY t DESC, id DESC LIMIT ?3) ORDER BY 2, 1");

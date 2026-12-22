@@ -34,7 +34,7 @@ constexpr int kMinTokensForAverages = 32;
 std::optional<double> decode_tps(int generated, double decode_ms);
 // Prompt tokens really processed (without the reused ones) per second.
 std::optional<double> prefill_tps(int prompt, int reused, double prefill_ms);
-// The same for a request: nothing when it ended before its first token, because then part of the prompt was never processed.
+// The same for a request, without the time the image encoder took (timing.pf_encode_ms, inside prefill_ms): nothing when it ended before its first token, because then part of the prompt was never processed.
 std::optional<double> prefill_tps(const RequestRow& r);
 mj::Value to_json(const RequestRow& r);
 

@@ -349,7 +349,7 @@ MAAVO_TEST(dash_graphs) {
     a.build = "aaa";
     b.build = "bbb";
     b.model = "other";
-    b.timing = R"({"dec_drafted":200,"dec_accepted":150})";
+    b.timing = R"({"dec_drafted":200,"dec_accepted":150,"pf_encode_ms":20})";
     dead.finish = "cancelled";
     for (const RequestRow* r : {&a, &b, &s, &dead}) CHECK(t.s->add(*r, e));
     CHECK(!prefill_tps(dead) && prefill_tps(a));   // cancelled in the prefill: no speed
@@ -360,6 +360,8 @@ MAAVO_TEST(dash_graphs) {
     CHECK_EQ(at(q, "t").items().size(), std::size_t(2));   // the short and the cancelled one are left out
     CHECK(near(at(q, "decode_tps").items()[0].as_number(), 100) && near(at(q, "decode_tps").items()[1].as_number(), 50));
     CHECK(at(q, "accepted").items()[0].is_null() && near(at(q, "accepted").items()[1].as_number(), 75));
+    CHECK(near(at(q, "prefill_tps").items()[0].as_number(), 2000) && near(at(q, "prefill_tps").items()[1].as_number(), 6000));   // 60 tokens in 30 ms, and in 30 - 20 ms: the image encoder does not count
+    CHECK(near(*prefill_tps(b), 6000));
     CHECK_EQ(at(q, "build").items()[1].as_string(), std::string("bbb"));
     CHECK_EQ(at(q, "model").items()[1].as_string(), std::string("other"));
     CHECK(at(p, "step").as_integer() >= 10);

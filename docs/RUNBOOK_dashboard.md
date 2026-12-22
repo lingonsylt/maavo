@@ -19,7 +19,7 @@ scripts/dashboard.sh status | logs | uninstall
 | --- | --- |
 | Live speed | Generated tokens over the last 2 seconds, summed over running requests. |
 | Last request | (generated - 1) / decode time, as in the server's log line: the first token comes out of the prefill. |
-| Prefill | Prompt tokens really processed (without the reused ones) / prefill time. Dimmed under 512 tokens, where the fixed cost dominates. |
+| Prefill | Prompt tokens really processed (without the reused ones) / prefill time. The time the image encoder took is left out and shown on its own in the request's details. Dimmed under 512 tokens, where the fixed cost dominates. |
 | Average, 24 hours | All tokens over all decode time, replies with at least 32 tokens only. Imported requests count. |
 | Draft tokens accepted | Accepted / drafted tokens of the request. |
 | Expert cache hits | Hits / selections of the trunk layers during decode. The cache counts a pass shortly after it ran, so the edges of a request are approximate. |

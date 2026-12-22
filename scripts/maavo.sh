@@ -46,11 +46,16 @@ running_mode() {   # from the workgroup count of the running unit
     fi
     echo custom
 }
-models() {   # the setups whose file is on the disk: name, label, model id, file
-    local name label id file f
-    while IFS=$'\t' read -r name label id file; do
+models() {   # the setups whose file is on the disk: name, label, model id, file, vision file ("-": none, "missing:<pattern>": not on the disk)
+    local name label id file vision f v
+    while IFS=$'\t' read -r name label id file vision; do
         [[ $name && $name != \#* ]] || continue
-        for f in ${file/#\~/$HOME}; do [[ -r $f ]] && { printf '%s\t%s\t%s\t%s\n' "$name" "$label" "$id" "$f"; break; }; done
+        v=${vision:--}
+        if [[ $v != - ]]; then
+            v=missing:$vision
+            for f in ${vision/#\~/$HOME}; do [[ -r $f ]] && { v=$f; break; }; done
+        fi
+        for f in ${file/#\~/$HOME}; do [[ -r $f ]] && { printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$label" "$id" "$f" "$v"; break; }; done
     done < "$setups"
 }
 running_model() {   # name of the setup whose model id the running unit has
@@ -79,15 +84,20 @@ start() {
     done
     setup=$(models | awk -F'\t' -v n="$model" '!f && (n == "" || $1 == n) { f = 1; print }')
     [[ $setup ]] || die "unavailable: model '${model:-default}' is not in config/setups.tsv or its file is missing (see: maavo models)"
-    local label id file
-    IFS=$'\t' read -r model label id file <<< "$setup"
+    local label id file vision images
+    IFS=$'\t' read -r model label id file vision <<< "$setup"
+    case $vision in
+        -) vision= images="unavailable: no vision file for this model in config/setups.tsv" ;;
+        missing:*) images="unavailable: no such file: ${vision#missing:}"; vision= ;;
+        *) images=yes ;;
+    esac
     find_gpu
     mons=$(monitors | paste -sd' ')
     [[ $mode != auto ]] || { [[ $mons ]] && mode=monitors || mode=headless; }
     if [[ $mode == headless && $mons && $force == 0 ]]; then
         die "$mons is connected to the graphics card. Headless mode leaves almost no VRAM for a desktop. Unplug it, use 'maavo start monitors', or add --force."
     fi
-    echo "Monitors on the graphics card: ${mons:-none}. Mode: $mode. Model: $label."
+    echo "Monitors on the graphics card: ${mons:-none}. Mode: $mode. Model: $label. Images: $images."
 
     local wgs floor room park
     if [[ $mode == monitors ]]; then wgs=52 floor=5120 room=3072 park=2048; else wgs=60 floor=512 room=320 park=4096; fi
@@ -107,7 +117,7 @@ start() {
 
     systemctl --user reset-failed "$unit" 2>/dev/null || true
     systemd-run --user --quiet --unit="$unit" --collect --working-directory="$root" \
-        "$root/scripts/serve.sh" build_release --model "$file" --model-id "$id" --cache-reserve "$reserve" --wgs "$wgs" --park-mib "$park"
+        "$root/scripts/serve.sh" build_release --model "$file" --model-id "$id" --cache-reserve "$reserve" --wgs "$wgs" --park-mib "$park" ${vision:+--mmproj "$vision"}
     local i
     for i in {1..120}; do
         if healthy; then
@@ -160,7 +170,7 @@ case $cmd in
     start) start "$@" ;;
     restart) restart "$@" ;;
     state) state ;;
-    models) models | awk -F'\t' '{ printf "%-12s %s (%s)\n", $1, $2, $4 }' ;;
+    models) models | awk -F'\t' '{ printf "%-12s %s (%s), images: %s\n", $1, $2, $4, $5 == "-" ? "no vision file" : $5 }' ;;
     stop) if running; then systemctl --user stop "$unit"; echo "Stopped."; else echo "Not running."; fi ;;
     status) status ;;
     logs) exec journalctl --user -u "$unit" -f -n 40 -o cat ;;

@@ -16,6 +16,7 @@ const when = t => {
   return d.toDateString() === new Date().toDateString() ? clock : d.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + clock;
 };
 const SHORT_PROMPT = 512;   // every prefill has a fixed cost, so the speed of a few tokens says little
+const encodeMs = r => r.timing.pf_encode_ms || 0;   // the image encoder works inside the prefill time
 const shortPrompt = r => r.prompt - r.reused < SHORT_PROMPT;
 const endings = { stop: "finished", length: "hit the token limit", tool_calls: "tool call", cancelled: "cancelled", error: "failed" };
 
@@ -65,7 +66,7 @@ function showSpeeds(s) {
   speed("pre-tps", l && l.prefill_tps, int);
   if (l) {
     put("last-note", int(l.generated) + " tokens, " + when(l.t) + (l.in_averages ? "" : " (short reply)"));
-    put("pre-note", l.generated < 1 ? "ended before the reply" : int(l.prompt - l.reused) + " tokens in " + time(l.prefill_ms) + (shortPrompt(l) ? " (few tokens)" : ""));
+    put("pre-note", l.generated < 1 ? "ended before the reply" : int(l.prompt - l.reused) + " tokens in " + time(l.prefill_ms - encodeMs(l)) + (shortPrompt(l) ? " (few tokens)" : ""));
     $("pre-tps").className = shortPrompt(l) ? "idle" : "";
     $("last-tps").className = l.in_averages ? "" : "idle";
   } else put("last-note", "no requests yet");
@@ -148,12 +149,13 @@ function requestRow(r) {
     if (!d.open || d.childElementCount > 1) return;
     const dl = el("dl"), stages = el("div", "stages");
     // where the time went, in the colours of the legend below it
-    const parts = [["Waited in queue", r.queue_ms, "muted"], ["Preparation", r.setup_ms, "yellow"], ["Prefill", r.prefill_ms, "aqua"], ["Generation", r.decode_ms, "blue"]].filter(p => p[1] > 0);
+    const parts = [["Waited in queue", r.queue_ms, "muted"], ["Preparation", r.setup_ms, "yellow"], ["Images", encodeMs(r), "violet"], ["Prefill", r.prefill_ms - encodeMs(r), "aqua"], ["Generation", r.decode_ms, "blue"]].filter(p => p[1] > 0);
     stages.append(...parts.map(([, ms, color]) => { const i = el("i"); i.style.flex = ms + " 1 0"; i.style.background = "var(--" + color + ")"; return i; }));
     d.append(stages, legend(parts.map(([name, , color]) => [color, name, "box"])));
     facts(dl, [
       ["Ended", endings[r.finish] || r.finish], ["Reused from earlier", int(r.reused) + " tokens"],
-      ["Waited in queue", time(r.queue_ms)], ["Preparation", time(r.setup_ms)], ["Prefill", time(r.prefill_ms)], ["Generation", time(r.decode_ms)], ["Total", time(r.total_ms)],
+      ["Waited in queue", time(r.queue_ms)], ["Preparation", time(r.setup_ms)], ...(r.timing.images ? [["Images", int(r.timing.images) + " (" + int(r.timing.image_tokens) + " tokens)"], ["Reading new images", time(encodeMs(r))]] : []),
+      ["Prefill", time(r.prefill_ms - encodeMs(r))], ["Generation", time(r.decode_ms)], ["Total", time(r.total_ms)],
       ["Prefill speed", has(r.prefill_tps) ? int(r.prefill_tps) + " tok/s" : "–"],
       ["Draft tokens accepted", ratio(r.timing, "dec_accepted", "dec_drafted")], ["Expert cache hits", ratio(r.timing, "dec_expert_hits", "dec_expert_selections")],
       ["Session", r.session], ["Model", modelName(r.model)], ["Engine build", r.source === "import" ? "unknown (imported from the log)" : r.build],
