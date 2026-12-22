@@ -2,6 +2,7 @@
 const $ = id => document.getElementById(id);
 const el = Charts.node;
 const int = v => Math.round(v).toLocaleString("en-US");
+const requests = n => int(n) + (n === 1 ? " request" : " requests");
 const one = v => v.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const gib = mib => one(mib / 1024) + " GiB";
 const has = v => v !== null && v !== undefined;
@@ -69,7 +70,7 @@ function showSpeeds(s) {
     $("last-tps").className = l.in_averages ? "" : "idle";
   } else put("last-note", "no requests yet");
   speed("day-tps", s.day.decode_tps);
-  put("day-note", int(s.day.counted) + " of " + int(s.day.requests) + " requests");
+  put("day-note", int(s.day.counted) + " of " + requests(s.day.requests));
   $("day-note").title = "Replies under " + s.min_tokens + " tokens are left out";
 }
 
@@ -244,7 +245,7 @@ function drawGraphs(g) {
   }
   const trend = all.map(i => median(r.decode_tps.slice(Math.max(0, i - AROUND), i + AROUND + 1).filter(has)));
   views.speed.set([r.t, r.decode_tps, trend], { marks, tip: i => [[["blue", one(r.decode_tps[i]) + " tok/s", "this request"], ["blue", one(trend[i]) + " tok/s", "median nearby"]], about(i)] },
-    e ? "tok/s · " + (r.total > n ? "newest " + int(e.n) + " of " + int(r.total) : int(e.n)) + " requests, from " + one(e.lo) + " to " + one(e.hi) + ", median " + one(median(r.decode_tps.filter(has))) + " · replies under 32 tokens are left out" : "tok/s");
+    e ? "tok/s · " + (r.total > n ? "newest " + int(e.n) + " of " + requests(r.total) : requests(e.n)) + ", from " + one(e.lo) + " to " + one(e.hi) + ", median " + one(median(r.decode_tps.filter(has))) + " · replies under 32 tokens are left out" : "tok/s");
   const bySize = all.filter(i => has(r.decode_tps[i])).sort((a, b) => size(a) - size(b));
   views.context.set([bySize.map(size), bySize.map(i => r.decode_tps[i])], { tip: k => [[["blue", one(r.decode_tps[bySize[k]]) + " tok/s", "at " + int(size(bySize[k])) + " tokens"]], about(bySize[k])] },
     "tok/s · context at the end of the reply, in tokens");
@@ -259,8 +260,8 @@ function drawGraphs(g) {
 
   const d = everyDay(g.days), names = d.day.map(x => new Date(x + "T12:00").toLocaleDateString([], { day: "numeric", month: "short" })), xs = d.day.map((_, i) => i);
   const sum = c => c.reduce((x, y) => x + y, 0);
-  views.generated.set([xs, d.generated], { days: names, tip: i => [[["blue", int(d.generated[i]), "tokens written"]], names[i] + " · " + int(d.requests[i]) + " requests · " + time(d.decode_ms[i]) + " of writing"] },
-    int(sum(d.generated)) + " tokens in " + int(sum(d.requests)) + " requests · whole days, the last one so far");
+  views.generated.set([xs, d.generated], { days: names, tip: i => [[["blue", int(d.generated[i]), "tokens written"]], names[i] + " · " + requests(d.requests[i]) + " · " + time(d.decode_ms[i]) + " of writing"] },
+    int(sum(d.generated)) + " tokens in " + requests(sum(d.requests)) + " · whole days, the last one so far");
   views.prompts.set([xs, d.processed.map((v, i) => v + d.reused[i]), d.processed], { days: names, tip: i => [[["aqua", int(d.processed[i]), "processed"], ["violet", int(d.reused[i]), "reused"]], names[i]] },
     sum(d.reused) + sum(d.processed) > 0 ? one(100 * sum(d.reused) / (sum(d.reused) + sum(d.processed))) + " % did not need processing again" : "tokens");
 
