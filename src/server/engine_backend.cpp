@@ -467,7 +467,7 @@ std::string EngineBackend::piece(std::int32_t id) const {
 
 std::string EngineBackend::describe() const {
     std::string d = opt_.model_name + ", ctx " + std::to_string(opt_.ctx);
-    d += opt_.speculative ? ", speculative (MTP k=" + std::to_string(opt_.spec_k) + (opt_.spec_adaptive ? (opt_.spec_static_cost ? " adaptive, static cost table" : " adaptive") : "") + (opt_.spec_sampled_k > 0 ? ", sampled requests fixed k=" + std::to_string(std::min(opt_.spec_sampled_k, opt_.spec_k)) : "") + ")" : ", plain";
+    d += opt_.speculative ? ", speculative (MTP k=" + std::to_string(opt_.spec_k) + (opt_.spec_adaptive ? (opt_.spec_static_cost ? " adaptive, static cost table, sampled requests alone" : opt_.spec_table_cost ? " adaptive, static cost table" : " adaptive, measured cost") : "") + (opt_.spec_sampled_k > 0 ? ", sampled requests fixed k=" + std::to_string(std::min(opt_.spec_sampled_k, opt_.spec_k)) : "") + ")" : ", plain";
     d += supports_sampling() ? ", sampling on" : ", greedy only (sampling needs --exec window)";
     d += opt_.prefix_reuse ? (e_.prefix_cache_enabled() ? ", prefix reuse ON (engine checkpoints)" : ", prefix reuse ON (experimental, live state only)") : ", prefix reuse off";
     if (sessions_on()) d += ", sessions " + std::to_string(opt_.max_sessions) + " (park pool " + std::to_string(opt_.park_mib) + " MiB" + (opt_.park_prealloc ? " preallocated" : " on demand") +
@@ -634,7 +634,7 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
         sc.k = opt_.spec_k;
         sc.kmax = opt_.spec_k;
         sc.adaptive = opt_.spec_adaptive;
-        sc.static_cost = opt_.spec_static_cost;
+        sc.static_cost = opt_.spec_static_cost || opt_.spec_table_cost;
         if (sampled_now && opt_.spec_sampled_k > 0) { sc.adaptive = false; sc.k = sc.kmax = std::min(opt_.spec_sampled_k, opt_.spec_k); }   // M9.5: reproducible sampled output
         std::vector<std::int32_t> gen;
         engine::SpecStats ss;

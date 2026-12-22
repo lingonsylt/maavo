@@ -561,7 +561,7 @@ void ConcurrentBackend::solo_decode(Job& j, bool one_round, double deadline_ms) 
     sc.k = bo.spec_k;
     sc.kmax = bo.spec_k;
     sc.adaptive = bo.spec_adaptive;
-    sc.static_cost = bo.spec_static_cost;
+    sc.static_cost = bo.spec_static_cost || bo.spec_table_cost;
     if (sampled_now && bo.spec_sampled_k > 0) { sc.adaptive = false; sc.k = sc.kmax = std::min(bo.spec_sampled_k, bo.spec_k); }
     if (bo.speculative && !j.ctl) j.ctl = std::make_unique<engine::DraftController>(sc);   // carried across this request's decode calls (same draft lengths as one call)
     gp.ctl = j.ctl.get();
