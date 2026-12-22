@@ -37,7 +37,6 @@ public:
     void tick();   // one round; called by the thread (and by tests, without start())
     std::string state();
     std::string live_history();   // the live speed of the last minutes: {"t":[...],"tps":[...]}, null where nothing was generated
-    int running();                // requests running or waiting, as of the last answer of the engine
     void wake();                  // ask again now
 
     // An open page. wait() blocks until there is a state newer than `seen` (true, copied to `out`), the timeout, or the end of the program.
@@ -88,7 +87,6 @@ private:
     std::string state_ = "{}";
     std::uint64_t version_ = 0;
     std::deque<std::pair<double, std::optional<double>>> live_;   // (time, live speed) of the last 10 minutes
-    int busy_ = 0;
     int viewers_ = 0;
     bool wake_ = false, stop_ = false;
     std::thread th_;

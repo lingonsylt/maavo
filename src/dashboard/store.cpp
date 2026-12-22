@@ -209,7 +209,11 @@ Value Store::graphs(double since_t, double now) {
                " json_extract(timing,'$.dec_expert_hits')*100.0/nullif(json_extract(timing,'$.dec_expert_selections'),0), build"
                " FROM requests WHERE t>=?1 AND generated>=?2 ORDER BY t DESC, id DESC LIMIT ?3) ORDER BY 2, 1");
         q.d(since_t).n(kMinTokensForAverages).n(kGraphRequests);
-        out.set("requests", columns(q, {"id", "t", "prompt", "reused", "generated", "decode_tps", "prefill_tps", "accepted", "cache_hits", "build"}));
+        Value r = columns(q, {"id", "t", "prompt", "reused", "generated", "decode_tps", "prefill_tps", "accepted", "cache_hits", "build"});
+        Stmt n(db_, "SELECT count(*) FROM requests WHERE t>=?1 AND generated>=?2");
+        if (n.s) n.d(since_t).n(kMinTokensForAverages);
+        r.set("total", n.step() == SQLITE_ROW ? Value::integer(sqlite3_column_int64(n.s, 0)) : Value::null());
+        out.set("requests", r);
     }
     {
         const double from = std::max(since_t, now - 7 * 86400);
@@ -224,7 +228,8 @@ Value Store::graphs(double since_t, double now) {
     }
     {
         Stmt q(db_,
-               "SELECT date(t,'unixepoch','localtime'), count(*), sum(max(prompt-reused,0)), sum(reused), sum(generated), sum(prefill_ms), sum(decode_ms) FROM requests WHERE t>=?1 GROUP BY 1 ORDER BY 1");
+               "SELECT date(t,'unixepoch','localtime'), count(*), sum(CASE WHEN generated>0 THEN max(prompt-reused,0) ELSE 0 END), sum(CASE WHEN generated>0 THEN reused ELSE 0 END),"
+               " sum(generated), sum(prefill_ms), sum(decode_ms) FROM requests WHERE t>=unixepoch(?1,'unixepoch','localtime','start of day','utc') GROUP BY 1 ORDER BY 1");
         q.d(since_t);
         out.set("days", columns(q, {"day", "requests", "processed", "reused", "generated", "prefill_ms", "decode_ms"}));
     }

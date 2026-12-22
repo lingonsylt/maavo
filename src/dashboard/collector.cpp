@@ -170,8 +170,8 @@ void Collector::tick() {
     ask_engine();
     sample(now, mono, watched);
     refresh_history(now, mono);
-    // The service's state costs a few short processes: only for a page, never during a request, and rarely while the engine answers.
-    if (control_ && watched && active_.items().empty() && mono - control_t_ >= (up_ ? 30 : 2)) { control_t_ = mono; control_->refresh(); }
+    // The service's state costs a few short processes: only for a page, and rarely while the engine answers or works.
+    if (control_ && watched && mono - control_t_ >= (!active_.items().empty() ? 600 : up_ ? 30 : 2)) { control_t_ = mono; control_->refresh(); }
 
     Value s = Value::object();
     s.set("t", Value::number(now));
@@ -208,7 +208,6 @@ void Collector::tick() {
     std::lock_guard<std::mutex> lk(mu_);
     state_ = std::move(out);
     ++version_;
-    busy_ = static_cast<int>(active_.items().size() + (up_ ? num(engine_, "queued") : 0));
     live_.emplace_back(now, live_tps_);
     while (live_.size() > 1 && live_.front().first < now - 600) live_.pop_front();
     cv_.notify_all();
@@ -238,7 +237,6 @@ void Collector::stop() {
 }
 
 std::string Collector::state() { std::lock_guard<std::mutex> lk(mu_); return state_; }
-int Collector::running() { std::lock_guard<std::mutex> lk(mu_); return busy_; }
 void Collector::wake() {
     { std::lock_guard<std::mutex> lk(mu_); wake_ = true; }
     cv_.notify_all();

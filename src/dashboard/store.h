@@ -59,9 +59,10 @@ public:
     std::vector<RequestRow> recent(int limit, long long before_rowid);   // newest first; before_rowid 0: from the end
     Summary summary(double since_t);
     // What the graphs need, as columns (task M13.3), from since_t on (0: everything):
-    //   requests: the newest kGraphRequests replies that count for averages, oldest first; "build" is "" when not known
+    //   requests: the newest kGraphRequests replies that count for averages, oldest first; "build" is "" when not known; "total" counts all of them
     //   samples:  averages (and the highest temperatures, power and memory use) per "step" seconds, about 300 steps; samples only exist for 7 days
-    //   days:     totals per local calendar day
+    //   days:     totals per local calendar day, the first day from its midnight on. Requests cancelled before their first token add no prompt tokens: nobody knows how many
+    //             were processed.
     mj::Value graphs(double since_t, double now);
     static constexpr int kGraphRequests = 3000;
     bool add_samples(const std::vector<SampleRow>& rows, std::string& error);

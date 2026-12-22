@@ -302,7 +302,6 @@ MAAVO_TEST(dash_cancel) {
         const auto& a = at(s, "active").items();
         if (!a.empty() && at(a[0], "generated").as_integer() > 3) id = at(a[0], "id").as_integer();
     }
-    CHECK(c.running() == 1);
     auto post = [&](const std::string& body, const std::string& headers) {
         return raw(w.http.port(), "POST /api/control HTTP/1.1\r\nHost: localhost:8090\r\nConnection: close\r\n" + headers + "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
     };
@@ -327,6 +326,7 @@ MAAVO_TEST(dash_control) {   // scripts/maavo.sh replaced by an echo: which argu
     std::string m;
     Control c("echo");
     CHECK(!c.run("destroy", "", m));
+    { const mj::Value v0 = c.json(); CHECK(at(v0, "job").is_null()); }
     CHECK(!c.run("start", "headless --force", m));
     CHECK(c.run("start", "monitors", m));
     c.wait();
@@ -366,6 +366,10 @@ MAAVO_TEST(dash_graphs) {
     long long written = 0;
     for (const auto& x : at(d, "generated").items()) written += x.as_integer();
     CHECK_EQ(written, 307LL);
+    long long processed = 0;
+    for (const auto& x : at(d, "processed").items()) processed += x.as_integer();
+    CHECK_EQ(processed, 180LL);   // not the 60 of the request cancelled in its prefill
+    CHECK_EQ(at(q, "total").as_integer(), 2LL);
     CHECK_EQ(at(at(t.s->graphs(1500, 3000), "requests"), "t").items().size(), std::size_t(1));
 }
 

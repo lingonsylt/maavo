@@ -36,7 +36,7 @@ const Charts = (() => {
     });
   }
 
-  // o: { height?, x: "time" | "number" | "day", xRange?, xNote?(v), y: { min?, max?, format }, series: [{ color, kind: "line"|"area"|"dots"|"bars", name, format?, gap? }],
+  // o: { height?, x: "time" | "number" | "day", xRange?, xNote?(v), y: { min?, max?, none? (top of an empty graph) }, series: [{ color, kind: "line"|"area"|"dots"|"bars", name, format?, gap? }],
   //      nearest: true for clouds of dots, marks: [{ x, label }], tip(i): [rows, note] }
   function make(el, o) {
     let u = null, data = null, opts = o;
@@ -73,7 +73,7 @@ const Charts = (() => {
         },
         scales: {
           x: { time: false, range: opts.xRange || ((u, a, b) => opts.x === "day" ? [-0.5, u.data[0].length - 0.5] : a === b ? [a - 1, b + 1] : opts.x === "number" ? [0, b * 1.03] : [a, b]) },
-          y: { range: (u, a, b) => { const top = opts.y.max !== undefined ? opts.y.max : b == null ? 1 : b * 1.08 || 1, low = opts.y.min !== undefined ? opts.y.min : 0; return [low, Math.max(top, low + 1)]; } },
+          y: { range: (u, a, b) => { const top = opts.y.max !== undefined ? opts.y.max : b ? b * 1.08 : opts.y.none || 1, low = opts.y.min !== undefined ? opts.y.min : 0; return [low, Math.max(top, low + 1)]; } },
         },
         axes: [
           { ...axis, grid: { show: false }, space: opts.x === "day" ? 60 : 70, size: opts.x === "time" ? 40 : 28, gap: 6,

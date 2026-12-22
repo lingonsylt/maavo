@@ -5,8 +5,8 @@
 //   GET /api/requests?limit=&before=   finished requests, newest first
 //   GET /api/live                  the live speed of the last 10 minutes
 //   GET /api/graphs?hours=         the graphs' data (Store::graphs); 0 or none: everything
-//   POST /api/control              {"action":"start|restart|stop|cancel","mode":"auto|monitors|headless","id":N,"confirm":true}; 409 "busy" when requests are running and
-//                                  confirm is missing. Only from the page itself (see from_this_page).
+//   POST /api/control              {"action":"start|restart|stop|cancel","mode":"auto|monitors|headless","id":N,"confirm":true}; 409 "busy" (requests are running) or "unknown" (the engine
+//                                  does not say) when confirm is missing. Only from the page itself (see from_this_page).
 #include <string>
 #include <vector>
 

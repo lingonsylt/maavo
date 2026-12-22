@@ -38,6 +38,18 @@ bool from_this_page(const server::HttpRequest& req) {
     return p != std::string::npos && origin.substr(p + 3) == req.header("host") && type.rfind("application/json", 0) == 0;
 }
 
+// Requests running or waiting right now; -1: something answers but does not say.
+int engine_busy(int port) {
+    const HttpReply r = http_get("127.0.0.1", port, "/metrics?since=9000000000000000000", 2000);
+    if (!r.connected) return 0;
+    mj::Value v;
+    std::string err;
+    if (r.status != 200 || !mj::parse(r.body, v, err)) return -1;
+    const mj::Value *a = v.find("active"), *q = v.find("queued");
+    if (!a || !a->is_array() || !q || !q->is_number()) return -1;
+    return static_cast<int>(a->items().size()) + static_cast<int>(q->as_number());
+}
+
 void answer(server::ResponseWriter& w, int status, const std::string& message) {
     mj::Value v = mj::Value::object();
     v.set("message", mj::Value::string(message));
@@ -59,7 +71,7 @@ void App::stream(server::ResponseWriter& w) {
     while (!c_.stopping() && !w.peer_closed()) {
         const bool fresh = v.wait(s, 5000);
         if (c_.stopping()) break;
-        if (!w.write_chunk(fresh ? "data: " + s + "\n\n" : ": waiting\n\n")) return;
+        if (!w.write_chunk(fresh ? "data: " + s + "\n\n" : "event: ping\ndata:\n\n")) return;
     }
     w.end_stream();
 }
@@ -82,7 +94,8 @@ void App::control(const server::HttpRequest& req, server::ResponseWriter& w) {
     }
     if (!control_) return answer(w, 501, "unavailable: started without --control");
     const mj::Value* yes = v.find("confirm");
-    if (c_.running() > 0 && !(yes && yes->is_bool() && yes->as_bool())) return answer(w, 409, "busy");
+    if (!(yes && yes->is_bool() && yes->as_bool()))
+        if (const int busy = engine_busy(engine_port_); busy != 0) return answer(w, 409, busy > 0 ? "busy" : "unknown");
     std::string message;
     const bool ok = control_->run(action, text("mode"), message);
     control_->refresh();

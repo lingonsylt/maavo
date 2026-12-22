@@ -39,7 +39,8 @@ header #uptime { margin-left: auto; }
 .status[data-s="warn"] .dot { background: var(--warn); }
 .notice { border: 1px solid var(--warn); border-radius: 12px; padding: 10px 14px; margin-bottom: 16px; }
 
-main { display: grid; gap: 16px; }
+main { display: grid; gap: 16px; transition: opacity .3s; }
+.stale main { opacity: .45; }
 main > *, .top > *, .charts > * { min-width: 0; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; min-width: 0; }
 .speed { --c: var(--blue); } .prefill { --c: var(--aqua); } .context { --c: var(--blue); }

@@ -47,7 +47,7 @@ function showStatus(s) {
   if (s.history_error) notes.push("History cannot be saved: " + s.history_error);
   if (e.queued > 0) notes.push(int(e.queued) + (e.queued === 1 ? " request is" : " requests are") + " waiting.");
   if (c && c.mode === "headless" && c.monitors) notes.push("A monitor is connected but the engine runs in headless mode. Restart it in automatic mode.");
-  if (c && c.job && !c.job.running && !c.job.ok && s.engine.status === "off") notes.push("The last start did not work. Open Engine to see why.");
+  if (c && c.job && c.job.action !== "stop" && !c.job.running && !c.job.ok && c.unit === "stopped" && s.engine.status === "off") notes.push("The last start did not work. Open Engine to see why.");
   if (localNotice) notes.push(localNotice);
   $("notice").hidden = notes.length === 0;
   put("notice", notes.join(" "));
@@ -73,25 +73,31 @@ function showSpeeds(s) {
   $("day-note").title = "Replies under " + s.min_tokens + " tokens are left out";
 }
 
+const jobs = new Map();   // request id -> its elements: kept between updates, so that the button can be clicked and keeps the focus
+function newJob(id) {
+  const d = el("div", "job"), j = { box: d, what: el("p"), cancel: el("button"), meter: el("div", "meter"), fill: el("i"), note: el("p", "muted") };
+  j.cancel.type = "button";
+  j.cancel.dataset.cancel = id;
+  j.cancel.setAttribute("aria-label", "Cancel this request");
+  j.meter.append(j.fill);
+  d.append(j.what, j.cancel, j.meter, j.note);
+  return j;
+}
+const text = (e, t) => { if (e.textContent !== t) e.textContent = t; };
 function showActive(s) {
+  if (s.engine.started !== askedOf) { askedOf = s.engine.started; asked.clear(); }
   $("active").hidden = s.active.length === 0;
-  $("active").replaceChildren(...s.active.map(a => {
-    const d = el("div", "job"), reading = a.phase === "prefill";
-    const cancel = el("button", "", asked.has(a.id) ? "Cancelling…" : "Cancel");
-    cancel.type = "button";
-    cancel.disabled = asked.has(a.id);
-    cancel.setAttribute("aria-label", "Cancel this request");
-    cancel.dataset.cancel = a.id;
-    d.append(el("p", "", reading ? "Reading the prompt: " + (has(a.prefilled) ? int(a.prefilled) + " of " : "") + int(a.prompt) + " tokens" : "Writing: " + int(a.generated) + " tokens so far"), cancel);
-    if (reading && has(a.prefilled)) {
-      const m = el("div", "meter"), i = el("i");
-      i.style.width = 100 * a.prefilled / a.prompt + "%";
-      m.append(i);
-      d.append(m);
-    }
-    d.append(el("p", "muted", ["prompt " + int(a.prompt), has(a.reused) ? int(a.reused) + " reused" : "reuse unknown", time(a.elapsed_ms) + " so far"].join(" · ")));
-    return d;
-  }));
+  for (const [id, j] of jobs) if (!s.active.some(a => a.id === id)) { j.box.remove(); jobs.delete(id); asked.delete(id); }
+  for (const a of s.active) {
+    if (!jobs.has(a.id)) { jobs.set(a.id, newJob(a.id)); $("active").append(jobs.get(a.id).box); }
+    const j = jobs.get(a.id), reading = a.phase === "prefill";
+    text(j.what, reading ? "Reading the prompt: " + (has(a.prefilled) ? int(a.prefilled) + " of " : "") + int(a.prompt) + " tokens" : "Writing: " + int(a.generated) + " tokens so far");
+    text(j.cancel, asked.has(a.id) ? "Cancelling…" : "Cancel");
+    j.cancel.disabled = asked.has(a.id);
+    j.meter.hidden = !(reading && has(a.prefilled));
+    j.fill.style.width = has(a.prefilled) ? 100 * a.prefilled / a.prompt + "%" : "0";
+    text(j.note, ["prompt " + int(a.prompt), has(a.reused) ? int(a.reused) + " reused" : "reuse unknown", time(a.elapsed_ms) + " so far"].join(" · "));
+  }
 }
 
 function showMeters(s) {
@@ -199,7 +205,7 @@ const extent = a => { let lo = Infinity, hi = -Infinity, sum = 0, n = 0; for (co
 const median = a => { const b = [...a].sort((x, y) => x - y), m = b.length >> 1; return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2; };
 const AROUND = 4;   // the trend line: median of the request, the 4 before it and the 4 after it
 const views = {
-  speed: card("Generation speed", { full: true, x: "time", y: { format: one }, nearest: true, series: [{ color: "blue", kind: "dots", faint: true }, { color: "blue", kind: "line" }],
+  speed: card("Generation speed", { full: true, x: "time", y: {}, nearest: true, series: [{ color: "blue", kind: "dots", faint: true }, { color: "blue", kind: "line" }],
     legend: [["blue", "One request", "box"], ["blue", "Median of 9 neighbouring requests"], ["muted", "Engine build changed", "dash"]] }),
   context: card("Generation speed by context size", { x: "number", y: {}, nearest: true, series: [{ color: "blue", kind: "dots" }] }),
   prefill: card("Prefill speed by prompt size", { x: "number", y: {}, nearest: true, series: [{ color: "aqua", kind: "dots" }] }),
@@ -211,6 +217,20 @@ const views = {
   heat: card("Graphics card temperature", { x: "time", y: {}, series: [{ color: "orange", kind: "line" }, { color: "aqua", kind: "line" }], legend: [["orange", "Hotspot, °C"], ["aqua", "Memory, °C"]] }),
   power: card("Graphics card power", { x: "time", y: {}, series: [{ color: "yellow", kind: "area" }] }),
 };
+
+function everyDay(d) {   // days without requests get a zero, so that neighbours on the graph are neighbours
+  const out = { day: [], requests: [], processed: [], reused: [], generated: [], decode_ms: [] }, pad = v => String(v).padStart(2, "0");
+  for (let i = 0; i < d.day.length; i++) {
+    for (const x = new Date((i ? d.day[i - 1] : d.day[0]) + "T12:00"); i;) {
+      x.setDate(x.getDate() + 1);
+      const name = x.getFullYear() + "-" + pad(x.getMonth() + 1) + "-" + pad(x.getDate());
+      if (name >= d.day[i]) break;
+      for (const k in out) out[k].push(k === "day" ? name : 0);
+    }
+    for (const k in out) out[k].push(d[k][i]);
+  }
+  return out;
+}
 
 function drawGraphs(g) {
   const r = g.requests, n = r.t.length, all = r.t.map((_, i) => i), size = i => r.prompt[i] + r.generated[i];
@@ -224,7 +244,7 @@ function drawGraphs(g) {
   }
   const trend = all.map(i => median(r.decode_tps.slice(Math.max(0, i - AROUND), i + AROUND + 1).filter(has)));
   views.speed.set([r.t, r.decode_tps, trend], { marks, tip: i => [[["blue", one(r.decode_tps[i]) + " tok/s", "this request"], ["blue", one(trend[i]) + " tok/s", "median nearby"]], about(i)] },
-    e ? "tok/s · " + int(e.n) + " requests, from " + one(e.lo) + " to " + one(e.hi) + ", median " + one(median(r.decode_tps.filter(has))) + " · replies under 32 tokens are left out" : "tok/s");
+    e ? "tok/s · " + (r.total > n ? "newest " + int(e.n) + " of " + int(r.total) : int(e.n)) + " requests, from " + one(e.lo) + " to " + one(e.hi) + ", median " + one(median(r.decode_tps.filter(has))) + " · replies under 32 tokens are left out" : "tok/s");
   const bySize = all.filter(i => has(r.decode_tps[i])).sort((a, b) => size(a) - size(b));
   views.context.set([bySize.map(size), bySize.map(i => r.decode_tps[i])], { tip: k => [[["blue", one(r.decode_tps[bySize[k]]) + " tok/s", "at " + int(size(bySize[k])) + " tokens"]], about(bySize[k])] },
     "tok/s · context at the end of the reply, in tokens");
@@ -237,10 +257,10 @@ function drawGraphs(g) {
     { tip: k => [[["orange", pct(r.accepted[known[k]]), "drafts accepted"], ["aqua", pct(r.cache_hits[known[k]]), "cache hits"]], about(known[k])] },
     a || h ? "Mean per request: " + pct(a && a.mean) + " accepted, " + pct(h && h.mean) + " hits" : "per request");
 
-  const d = g.days, names = d.day.map(x => new Date(x + "T12:00").toLocaleDateString([], { day: "numeric", month: "short" })), xs = d.day.map((_, i) => i);
+  const d = everyDay(g.days), names = d.day.map(x => new Date(x + "T12:00").toLocaleDateString([], { day: "numeric", month: "short" })), xs = d.day.map((_, i) => i);
   const sum = c => c.reduce((x, y) => x + y, 0);
   views.generated.set([xs, d.generated], { days: names, tip: i => [[["blue", int(d.generated[i]), "tokens written"]], names[i] + " · " + int(d.requests[i]) + " requests · " + time(d.decode_ms[i]) + " of writing"] },
-    int(sum(d.generated)) + " tokens in " + int(sum(d.requests)) + " requests");
+    int(sum(d.generated)) + " tokens in " + int(sum(d.requests)) + " requests · whole days, the last one so far");
   views.prompts.set([xs, d.processed.map((v, i) => v + d.reused[i]), d.processed], { days: names, tip: i => [[["aqua", int(d.processed[i]), "processed"], ["violet", int(d.reused[i]), "reused"]], names[i]] },
     sum(d.reused) + sum(d.processed) > 0 ? one(100 * sum(d.reused) / (sum(d.reused) + sum(d.processed))) + " % did not need processing again" : "tokens");
 
@@ -285,7 +305,7 @@ $("ranges").addEventListener("click", e => {
 
 // The live graph: the last 5 minutes, from the dashboard's memory first and then from every update.
 const LIVE = 300, live = { t: [], v: [] };
-const liveChart = Charts.make($("chart-live"), { x: "time", y: {}, series: [{ color: "blue", kind: "area", lone: true }], xRange: () => [live.now - LIVE, live.now],
+const liveChart = Charts.make($("chart-live"), { x: "time", y: { none: 100 }, series: [{ color: "blue", kind: "area", lone: true }], xRange: () => [live.now - LIVE, live.now],
   tip: i => [[["blue", has(live.v[i]) ? one(live.v[i]) + " tok/s" : "idle", ""]], new Date(live.t[i] * 1000).toLocaleTimeString([], { hour12: false })] });
 let liveLoaded = false;
 async function loadLive() {
@@ -307,6 +327,7 @@ function showLive(s) {
 
 // ---- controls ----
 const asked = new Set();   // requests with a cancel under way
+let askedOf = 0;           // the engine process they belong to: another one counts from 1 again
 async function control(body) {
   const r = await fetch("/api/control", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   let message = "HTTP " + r.status;
@@ -325,7 +346,7 @@ $("active").addEventListener("click", async e => {
   if (state) showStatus(state);
 });
 
-let sure = null, sending = false, answer = "";   // sure: the action that waits for a second click because a request is running
+let sure = null, unsure = false, sending = false, answer = "";   // sure: the action that waits for a second click because a request is running
 const running = s => s.engine.status !== "off" || (s.control && (s.control.unit === "running" || s.control.unit === "waiting"));
 function showEngine(s) {
   const c = s.control;
@@ -333,10 +354,11 @@ function showEngine(s) {
   if (!c || !$("engine").open) return;
   const on = running(s), job = c.job, starting = !!(job && job.running), mode = document.querySelector("input[name=mode]:checked").value;
   put("engine-state", $("status-text").textContent + (on && c.mode ? " · " + c.mode + " mode" : ""));
-  put("mode-auto", c.note ? "Picks the mode from the connected monitors" : c.monitors ? "Now: monitors, because " + c.monitors.split(" ").join(" and ") + (c.monitors.includes(" ") ? " are" : " is") + " connected" : "Now: headless, because no monitor is connected");
-  put("mode-headless", c.monitors ? "Fastest. Not possible while a monitor is connected" : "Fastest. Only without a monitor connected");
+  const known = c.unit && !c.note;
+  put("mode-auto", !known ? "Picks the mode from the connected monitors" : c.monitors ? "Now: monitors, because " + c.monitors.split(" ").join(" and ") + (c.monitors.includes(" ") ? " are" : " is") + " connected" : "Now: headless, because no monitor is connected");
+  put("mode-headless", !known ? "Fastest. Connected monitors: unavailable" : c.monitors ? "Fastest. Not possible while a monitor is connected" : "Fastest. Only without a monitor connected");
   const headless = document.querySelector("input[value=headless]");
-  headless.disabled = !!c.monitors;
+  headless.disabled = !known || !!c.monitors;
   if (headless.disabled && mode === "headless") document.querySelector("input[value=auto]").checked = true;
   $("engine-modes").disabled = starting || sending;
   put("engine-start", sure === "restart" ? "Restart anyway" : on ? "Restart" : "Start");
@@ -344,7 +366,7 @@ function showEngine(s) {
   $("engine-start").disabled = starting || sending;
   $("engine-stop").disabled = sending || !(on || starting);
   $("engine-warning").hidden = !sure;
-  put("engine-warning", "A request is running. It will be cut off.");
+  put("engine-warning", unsure ? "A request may be running: the engine does not say. It would be cut off." : "A request is running. It will be cut off.");
   const text = [answer, c.note, job && !starting ? (job.ok ? "" : "Did not work: ") + job.message : ""].filter(Boolean).join("\n");
   $("engine-message").hidden = !text;
   put("engine-message", text);
@@ -356,7 +378,7 @@ async function act(action) {
   if (state) showEngine(state);
   try {
     const r = await control(body);
-    if (r.status === 409) sure = action;
+    if (r.status === 409) { sure = action; unsure = r.message === "unknown"; }
     else { sure = null; if (r.status !== 200) answer = r.message; }
   } catch (e) { answer = "Dashboard not reachable: " + e.message; }
   sending = false;
@@ -376,18 +398,26 @@ function show(s) {
   if (Date.now() - graphsAt > 60000) loadGraphs();
 }
 
-let state = null, source = null, retry = 0;
+let state = null, source = null, retry = 0, heard = 0;
+function stale(yes) {   // the numbers on the page are from before the connection was lost
+  document.body.classList.toggle("stale", yes);
+  if (!yes) return;
+  put("status-text", "Dashboard not reachable, trying again…");
+  $("status").dataset.s = "warn";
+  put("live", "–");
+}
+setInterval(() => { if (source && Date.now() - heard > 15000) { stale(true); connect(); } }, 5000);   // a connection that died without a word
 $("more").addEventListener("toggle", () => { if (state) showFacts(state); });
 function disconnect() { clearTimeout(retry); if (source) source.close(); source = null; }
 function connect() {
   disconnect();
   loadLive();
   source = new EventSource("/api/stream");
-  source.onmessage = m => { state = JSON.parse(m.data); show(state); };
+  heard = Date.now();
+  source.addEventListener("ping", () => { heard = Date.now(); });
+  source.onmessage = m => { heard = Date.now(); stale(false); state = JSON.parse(m.data); show(state); };
   source.onerror = () => {
-    put("status-text", "Dashboard not reachable, trying again…");
-    $("status").dataset.s = "warn";
-    put("live", "–");
+    stale(true);
     if (source && source.readyState === EventSource.CLOSED) retry = setTimeout(connect, 3000);
   };
 }

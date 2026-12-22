@@ -51,11 +51,12 @@ settle_vram() {   # wait until the stopped server's VRAM is returned
 }
 
 start() {
-    local mode=auto force=0 dry=0 a mons
+    local mode=auto force=0 dry=0 again=0 a mons
     for a in "$@"; do
         case $a in
             auto|monitors|headless) mode=$a ;;
             --force) force=1 ;;
+            --again) again=1 ;;   # restart: even when it already runs in this mode
             --dry-run) dry=1 ;;
             *) die "unknown option '$a' (use: maavo start [monitors|headless] [--force] [--dry-run])" ;;
         esac
@@ -72,7 +73,7 @@ start() {
     if [[ $mode == monitors ]]; then wgs=52 floor=5120 room=3072 park=2048; else wgs=60 floor=512 room=320 park=4096; fi
 
     if running; then
-        if [[ $(running_mode) == "$mode" ]] && healthy; then echo "Already running in $mode mode: ${health%/health}/v1"; return; fi
+        if [[ $again == 0 && $(running_mode) == "$mode" ]] && healthy; then echo "Already running in $mode mode: ${health%/health}/v1"; return; fi
         if [[ $dry == 1 ]]; then echo "Dry run: would restart the server that is running in $(running_mode) mode."; return; fi
         echo "Stopping the server running in $(running_mode) mode..."
         systemctl --user stop "$unit"
@@ -112,11 +113,10 @@ status() {
     if [[ $mode == monitors && ! $mons ]]; then echo "No monitors connected: 'maavo start' would switch to the faster headless mode."; fi
 }
 
-restart() {
-    local mode=${1:-}
-    if [[ ! $mode ]]; then mode=$(running_mode); [[ $mode == monitors || $mode == headless ]] || mode=auto; fi
-    if running; then echo "Stopping..."; systemctl --user stop "$unit"; find_gpu; settle_vram; fi
-    start "$mode"
+restart() {   # start does the checks before it stops anything
+    local mode=auto
+    if running; then mode=$(running_mode); [[ $mode == monitors || $mode == headless ]] || mode=auto; fi
+    start "$mode" --again "$@"
 }
 state() {   # unit: stopped | stopping | waiting (for the GPU lock) | running (loaded or loading: the caller asks /health or /metrics)
     find_gpu

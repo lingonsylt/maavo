@@ -41,6 +41,16 @@ An independent review found no severe defect. Fixed from it:
 - a hidden page cannot keep a second connection; new requests no longer reset the request list;
 - a request that failed while streaming is logged as `error`.
 
+A second review, of the controls and graphs, found ten defects. All are fixed:
+- `maavo restart` checked its arguments only after stopping the engine; now nothing stops before the checks pass;
+- stop during a start could report success while the engine still came up;
+- the Cancel button was rebuilt on every update, so clicks and keyboard focus could be lost;
+- the check for a running request used the last poll; now the engine is asked at that moment, and if it does not say, the page asks for confirmation;
+- the page could claim "no monitor is connected" before it knew;
+- Cancel could stay blocked after an engine restart; a stopped or still waiting start could be shown as failed;
+- the per-day graphs started in the middle of a day, skipped empty days, and counted prompts cancelled before they were processed;
+- graphs over more than 3000 requests now say so; numbers are dimmed when the connection to the dashboard is lost.
+
 ## Checked
 
 - GPU tests on the final code (`build_m131`): `gpu_quick`, `gpu_backend` and `gpu_scheduler` pass.

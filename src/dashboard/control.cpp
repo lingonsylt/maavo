@@ -17,17 +17,23 @@ bool Control::call(const std::vector<std::string>& args, std::string& text) {
 void Control::finish(bool ok, std::string text) {
     std::lock_guard<std::mutex> lk(mu_);
     running_ = false;
-    ok_ = ok;
-    message_ = std::move(text);
+    ok_ = ok || stopping_;
+    message_ = stopping_ ? "Stopped before it was ready" : std::move(text);
 }
 
 bool Control::run(const std::string& action, const std::string& mode, std::string& message) {
     if (action != "start" && action != "restart" && action != "stop") { message = "unknown action"; return false; }
     if (!mode.empty() && mode != "auto" && mode != "monitors" && mode != "headless") { message = "unknown mode"; return false; }
     if (action == "stop") {
-        const bool ok = call({"stop"}, message);
+        // The script of a running start may still be on its way to launching the server: stop until that script has given up, then once more.
+        auto starting = [&] { std::lock_guard<std::mutex> lk(mu_); stopping_ = running_; return running_; };
+        bool ok = call({"stop"}, message);
+        if (starting()) {
+            do { platform::sleep_ms(300); ok = call({"stop"}, message); } while (starting());
+            ok = call({"stop"}, message);
+        }
         std::lock_guard<std::mutex> lk(mu_);
-        if (!running_) { action_ = action; ok_ = ok; message_ = message; }   // a start that this ended reports for itself
+        if (!running_) { action_ = action; ok_ = ok; message_ = message; }
         return ok;
     }
     std::lock_guard<std::mutex> one(start_mu_);
@@ -35,6 +41,7 @@ bool Control::run(const std::string& action, const std::string& mode, std::strin
         std::lock_guard<std::mutex> lk(mu_);
         if (running_) { message = "the engine is already being started"; return false; }
         running_ = true;
+        stopping_ = false;
         action_ = action;
         message_.clear();
     }
