@@ -11,9 +11,12 @@
 #include <vector>
 
 #include "core/gguf/gguf.h"
+#include "core/image_span.h"
 #include "core/model/config.h"
 #include "core/sampling.h"
 #include "engine/expert_cache.h"
+
+namespace maavo::cpu::ref { struct PreprocessedImage; struct VisionConfig; }
 
 namespace maavo::engine {
 
@@ -40,6 +43,7 @@ struct EngineOptions {
     bool mtp = false;
     int mtp_vocab = 32768;              // rows (M5.2: 32768 measured best) of the draft head; 0 or >= n_vocab: the full output head (no device-side chaining: each draft step is its own launch)
     std::string mtp_file;               // M5.4: GGUF holding block 40 (dense weights, experts, nextn tensors) used instead of the main model's MTP block; empty: the main model's. Checked tensor by tensor (shape, type), nothing is rewritten
+    std::string mmproj;                 // M11.3b: GGUF of the vision encoder (mmproj-BF16.gguf); empty: no images. Read at open; device and pinned memory of the encoder are taken with the first image
     std::string mtp_vocab_list;         // little-endian int32 token ids, most frequent first (config/draft_vocab_*.i32); required unless the full head is used
     // M4.1 expert cache (ExpertMode::Cache)
     int cache_slots = 0;                // slots per layer; 0: as many as the free VRAM allows after everything else (minus cache_reserve_mib)
@@ -189,7 +193,17 @@ public:
     // Returns the number of tokens evaluated: n, or fewer when the callback of set_prefill_cancel() returned true before a chunk (checked between chunks only; a chunk of
     // prefill_chunk tokens takes about 0.8 s at 16K context). After a cancelled call the engine state is that of the returned count of tokens (n_past advanced by it), *argmax_last
     // and `want` are incomplete, and the caller is expected to discard or rewind the sequence.
-    int prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr);
+    // M11.3b: `images` (EngineOptions::mmproj) are the images of the whole prompt, by position. The tokens of an image have the ids image_token_id(hash, i) (core/image_ids.h) and take their
+    // input rows from the encoder, which runs in the prefill's borrowed slots; the rows of recent images are kept in host memory (kImageRowBytes). Images already in the sequence are only
+    // compared: an image before n_past() that is not the evaluated one is an error, and so is an image token outside an image. The cancel callback is also asked after every encoded image.
+    struct ImageInput {
+        std::shared_ptr<const cpu::ref::PreprocessedImage> image;
+        ImageSpan span;                 // span.first is a position of the sequence
+    };
+    static constexpr std::size_t kImageRowBytes = 64u << 20;
+    const cpu::ref::VisionConfig* vision_config() const;    // null: no encoder loaded
+    std::vector<ImageSpan> sequence_images() const;         // images of the live sequence
+    int prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr, const std::vector<ImageInput>* images = nullptr);
     void debug_fail_prefill_gather();
     void set_prefill_cancel(std::function<bool()> f);
     // M13.1: f(position after the chunk) after every finished prefill chunk, on the calling thread. Empty: off.
@@ -213,6 +227,8 @@ public:
         double enqueue_ms = 0, sync_ms = 0, head_ms = 0, hook_ms = 0;
         unsigned long long prep_major = 0, prep_minor = 0, touch_major = 0, touch_minor = 0;
         double end_ckpt_ms = 0;   // the end-of-prompt checkpoint taken after the last chunk (inside prefill())
+        double encode_ms = 0;                     // M11.3b: vision encoder (in ms); the first image includes loading its kernels
+        int images_encoded = 0, image_tokens_encoded = 0;
     };
     const PrefillInfo& prefill_info() const;
 
@@ -260,7 +276,7 @@ public:
     // greedy token after the prefill, for example). load_state() does reset() and then restores exactly that; the logits of the next evaluation are bit-identical to those of an engine that
     // evaluated the same tokens (checked by `maavo-long --mode statecheck`). The file is valid for the same model file, the same KV type (int8 / F16) and MTP on / off; a fingerprint of the
     // model shapes and the options is checked, a mismatch fails with a reason. Not available without the window exec mode.
-    // sequence(): the token history of the live state.
+    // sequence(): the token history of the live state. A sequence with images cannot be saved (M11.3b: unavailable; park and spill can).
     bool save_state(const std::string& path, const std::vector<std::int32_t>& note, std::string& error);
     bool load_state(const std::string& path, std::vector<std::int32_t>& note, std::string& error);
     std::vector<std::int32_t> sequence() const;
@@ -340,7 +356,7 @@ public:
     // M6.2 debug: the recurrent and cached state after n_past() tokens, as host floats: "gdn_S" (32 x 128 x 128) and "gdn_conv" (8192 x 3) of every GDN layer (ring slot of the last
     // position), "K", "V" ([n_past][512]), "idxraw" ([n_past][128]) and "pooled" ([n_past / 4][128]) of every QSA layer (F16 widened), "ple_hist" (9 x 8192, layer -1). Synchronises the stream.
     struct StateTensor { std::string name; int layer = -1; std::vector<float> data; };
-    std::vector<StateTensor> state_snapshot() const;
+    std::vector<StateTensor> state_snapshot(bool mtp = false) const;   // mtp: also the K / V / indexer rows of the MTP block, as layer n_layer, [mtp_past()] rows
     // Persistent mode debugging: after eval of the first `layer + 1` layers of the token (pending update applied) copy H
     // (8192 floats) to `h`. Runs the persistent kernel for that token only up to that layer (state is updated as usual).
     // Window mode (ExecMode::Window): evaluates tokens[0..n) at positions start_pos .. start_pos + n - 1 (start_pos must equal n_past(),
@@ -374,7 +390,7 @@ public:
     MsInfo ms_info() const;
     int ms_append_pages(int sid, int n) const;  // additional pool pages for an eval_ms run, including retained pages after rollback
     // ms_store(sid): copies the live sequence (history, recurrent state of its last position, KV rows [0, n_past) of the trunk QSA layers and [0, mtp_past) of the MTP block, the
-    // kept MTP hidden state) into secondary sid, replacing what it held. The live sequence is unchanged. ms_load(sid): reset(), then the live sequence becomes an exact copy of
+    // kept MTP hidden state) into secondary sid, replacing what it held (not for a sequence with images: M11.3b). The live sequence is unchanged. ms_load(sid): reset(), then the live sequence becomes an exact copy of
     // secondary sid (which keeps its copy). The rollback limit of the copy is its n_past. ms_drop(sid): gives its pages back.
     bool ms_store(int sid, std::string& error);
     bool ms_load(int sid, std::string& error);
@@ -398,7 +414,8 @@ public:
     // after run.pos0 (the paired attention of M6.3): checkpoints are taken only where the uninterrupted call takes them, and the odd-end rule (a lone last token) applies only
     // to the piece that ends the run. A piece cut short by the prefill cancel callback is a piece too (it ends at a chunk boundary of the call). Same return value as prefill().
     struct PrefillRun { int pos0 = 0, end = 0; };
-    int prefill_part(const std::int32_t* tokens, int n, const PrefillRun& run, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr);
+    int prefill_part(const std::int32_t* tokens, int n, const PrefillRun& run, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr,
+                     const std::vector<ImageInput>* images = nullptr);
     // ms_load_extend(sid): the live sequence (whose history must be a prefix of secondary sid's, e.g. the same session unparked at an earlier position) becomes secondary sid's
     // sequence WITHOUT a reset: only the KV rows the secondary added are copied, and the prefix checkpoints and the M10.2b park link of the live sequence stay. With an empty live
     // sequence it is ms_load(). The secondary keeps its copy.

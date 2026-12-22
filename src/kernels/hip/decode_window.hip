@@ -33,7 +33,7 @@ template <int NT, bool SPLITK>
 __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PTokenW tk, const PTokMs& ms) {
 #else
 template <int NT, bool SPLITK>
-__device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PTokenW tk) {
+__device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) {
 #endif
     const int wg = blockIdx.x, nwg = gridDim.x;
     int t = M76_T, w = (t >> 5), lane = t & 31;
@@ -47,6 +47,9 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
 #endif
 #if M103_MS
     if (t == 0) s_ms = ms;   // the token table of the pass (window_common.h: ms_pos, ms_desc, ms_lay); read after the barrier below
+    __syncthreads();
+#elif M113_IMG
+    if (t == 0) s_img = img;
     __syncthreads();
 #endif
     Sync S;
@@ -437,16 +440,20 @@ extern "C" __global__ __launch_bounds__(256) void decode_window_ms4(const PGloba
 // M7.17: decode_window_spec.hip defines M717_SPEC_ONLY: its code object holds only the N = 2..4 kernels (plain decode keeps decode_window.co; LLVM compiles
 // the kernels of one module with module-wide state, so the N = 1 kernels must not share a module with changed N >= 2 code)
 #ifndef M717_SPEC_ONLY
-extern "C" __global__ __launch_bounds__(256) void decode_window_n1(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<1, true>(G, tk); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_n1(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<1, true>(G, tk IMG_ARG); }
 #endif
-extern "C" __global__ __launch_bounds__(256) void decode_window_n2(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<2, true>(G, tk); }
-extern "C" __global__ __launch_bounds__(256) void decode_window_n3(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<3, true>(G, tk); }
-extern "C" __global__ __launch_bounds__(256) void decode_window_n4(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<4, true>(G, tk); }
+#if !M113_IMG || defined(M717_SPEC_ONLY)   // M11.3b: decode_window_img.co holds the N = 1 kernels only
+extern "C" __global__ __launch_bounds__(256) void decode_window_n2(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<2, true>(G, tk IMG_ARG); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_n3(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<3, true>(G, tk IMG_ARG); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_n4(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<4, true>(G, tk IMG_ARG); }
+#endif
 // M7.6: variants without the split-K code (selected by the host when every token has fewer than M73_THR cells)
 #ifndef M717_SPEC_ONLY
-extern "C" __global__ __launch_bounds__(256) void decode_window_ns1(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<1, false>(G, tk); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_ns1(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<1, false>(G, tk IMG_ARG); }
 #endif
-extern "C" __global__ __launch_bounds__(256) void decode_window_ns2(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<2, false>(G, tk); }
-extern "C" __global__ __launch_bounds__(256) void decode_window_ns3(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<3, false>(G, tk); }
-extern "C" __global__ __launch_bounds__(256) void decode_window_ns4(const PGlobalW* __restrict__ G, PTokenW tk) { window_kernel<4, false>(G, tk); }
+#if !M113_IMG || defined(M717_SPEC_ONLY)
+extern "C" __global__ __launch_bounds__(256) void decode_window_ns2(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<2, false>(G, tk IMG_ARG); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_ns3(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<3, false>(G, tk IMG_ARG); }
+extern "C" __global__ __launch_bounds__(256) void decode_window_ns4(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<4, false>(G, tk IMG_ARG); }
+#endif
 #endif

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "core/gguf/gguf.h"
+#include "core/image_span.h"
 #include "cpu/ref/ops.h"
 
 namespace maavo::cpu::ref {
@@ -93,7 +94,7 @@ void interpolate_positions(const float* table, int side, int n, int patches_w, i
 void rope_vision(float* v, int dim, int y, int x, float base);
 
 // Position of an image token in the text model (M-RoPE) and the number of text positions one image consumes.
-struct MropePos { int t = 0, h = 0, w = 0; };
+using MropePos = RopePos;   // core/image_span.h
 std::vector<MropePos> image_token_positions(int grid_w, int grid_h, int pos0);
 int image_position_count(int grid_w, int grid_h);
 

@@ -13,6 +13,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include "core/image_span.h"
 #include "core/model/config.h"
 #include "core/quant/dequant.h"
 #include "gpu/gemv.h"
@@ -98,6 +99,15 @@ struct PrefillLogits {
     std::function<void(int pos, const float* logits)> fn;
 };
 
+// M11.3b: the images of a run. Image tokens have ids below -1 (core/image_ids.h); their input rows are found by position, never by id.
+struct PrefillImages {
+    std::vector<ImageSpan> spans;                                  // every image of the sequence up to the end of the run, by ascending `first`
+    std::vector<std::shared_ptr<const std::vector<float>>> rows;   // per span its rows [count][n_embd]; null for an image that ends before the run
+    // Called once, inside the loan and before the scratch is used: `mem` (Prefiller::image_bytes()) is free for the encoder, which must write it with shaders only. Fills the
+    // missing rows. False: cancelled, the run ends without having evaluated anything.
+    std::function<bool(PrefillImages& self, void* mem, std::size_t bytes)> encode;
+};
+
 struct PrefillStats {
     int chunks = 0;
     double ms_total = 0;                     // host wall time of the call
@@ -147,7 +157,9 @@ public:
     // the last position goes to *argmax_last (if non-null). Throws on error.
     // M10.4: final_piece = false: the call is a piece of a longer run that continues at pos0 + n (Engine::prefill_part); the odd-end rule (a lone last token) is not applied.
     void run(const std::int32_t* tokens, int n, int pos0, std::vector<std::int32_t>& history, std::int32_t* argmax_last, const PrefillLogits* want, PrefillStats& st,
-             bool final_piece = true, int run0 = -1);   // run0: start of the run the call is a piece of (-1: the call is the run)
+             bool final_piece = true, int run0 = -1,    // run0: start of the run the call is a piece of (-1: the call is the run)
+             PrefillImages* images = nullptr);          // null: no image in the sequence
+    std::size_t image_bytes() const;                    // bytes PrefillImages::encode gets
 
 private:
     struct Impl;

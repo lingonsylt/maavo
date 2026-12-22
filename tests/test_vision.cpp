@@ -1,12 +1,14 @@
 // CPU reference of the vision path (task M11.1): preprocessing, positions, token counts and a tiny synthetic encoder.
 // No model file is needed; the comparison with llama.cpp on the real file is scripts/study/m11_1_parity.sh.
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <map>
 #include <random>
 #include <string>
 #include <vector>
 
+#include "core/image_span.h"
 #include "cpu/ref/vision.h"
 #include "gguf_writer.h"
 #include "test_framework.h"
@@ -194,6 +196,33 @@ MAAVO_TEST(vision_text_positions_mrope) {
         const double th = pos[i % 3] * std::pow(1e7, -static_cast<double>(i) / 32.0);
         CHECK(std::fabs(u[i] - std::cos(th)) < 1e-5 && std::fabs(u[i + 32] - std::sin(th)) < 1e-5);
     }
+}
+
+// Images in a sequence (core/image_span.h): text, 3 x 2 tokens at rank 5, 4 text tokens, 2 x 5 tokens at rank 15, text
+MAAVO_TEST(vision_image_spans) {
+    const std::vector<ImageSpan> im = {{5, 3, 2, 77}, {15, 2, 5, 78}};
+    std::vector<RopePos> want;
+    int pos = 0;
+    auto text = [&](int n) { for (int i = 0; i < n; ++i, ++pos) want.push_back({pos, pos, pos}); };
+    auto image = [&](int nx, int ny) {
+        const auto p = image_token_positions(nx, ny, pos);
+        want.insert(want.end(), p.begin(), p.end());
+        pos += image_position_count(nx, ny);
+    };
+    text(5); image(3, 2); text(4); image(2, 5); text(9);
+    for (int r = 0; r < static_cast<int>(want.size()); ++r) {
+        CHECK(rope_position(im, r) == want[static_cast<std::size_t>(r)]);
+        CHECK(rope_position({}, r) == (RopePos{r, r, r}));
+    }
+    CHECK(image_token_fits(im, 4, 9) && !image_token_fits(im, 4, -2) && !image_token_fits(im, 4, -1));
+    CHECK(image_token_fits(im, 15, image_token_id(78, 0)) && image_token_fits(im, 24, image_token_id(78, 9)) && !image_token_fits(im, 24, image_token_id(78, 8)) && !image_token_fits(im, 15, 9));
+    for (const auto& [n, left] : {std::pair{40, 2}, {16, 2}, {15, 1}, {6, 1}, {5, 0}, {0, 0}}) {
+        std::vector<ImageSpan> t = im;
+        trim_images(t, n);
+        CHECK_EQ(t.size(), static_cast<std::size_t>(left));
+    }
+    // the engram hash sees <|image_pad|> at every image position, for the token and as a predecessor; -1 stays "no token"
+    CHECK(engram_token(-2) == kImagePadId && engram_token(INT32_MIN) == kImagePadId && engram_token(-1) == -1 && engram_token(0) == 0);
 }
 
 MAAVO_TEST(vision_compare_embeddings) {

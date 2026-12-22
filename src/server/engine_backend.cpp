@@ -7,9 +7,12 @@
 #include <exception>
 #include <stdexcept>
 
+#include "core/image_ids.h"
+#include "cpu/ref/vision.h"
 #include "engine/spec.h"
 #include "platform/platform.h"
 #include "platform/platform_spill.h"
+#include "server/image_input.h"
 #include "server/prefix_plan.h"
 
 namespace maavo::server {
@@ -25,6 +28,12 @@ std::unique_ptr<EngineBackend> EngineBackend::create(engine::Engine& engine, con
         if (opt.spec_k < 1 || opt.spec_k > 3) { error = "spec_k must be 1..3"; return nullptr; }
         if (opt.spec_sampled_k < 0 || opt.spec_sampled_k > 3) { error = "spec_sampled_k must be 0..3"; return nullptr; }
         if (opt.prefix_reuse && !engine.prefix_cache_enabled()) { error = "prefix reuse together with the MTP draft needs the engine's prefix cache (EngineOptions::prefix_cache_mib)"; return nullptr; }
+    }
+    if (const cpu::ref::VisionConfig* vc = engine.vision_config()) {   // M11.3b: the server preprocesses images without the vision file: both must mean the same picture
+        const cpu::ref::VisionConfig& ip = image_preprocessing();
+        if (vc->patch != ip.patch || vc->merge != ip.merge || vc->mean != ip.mean || vc->std != ip.std) { error = "the vision file (--mmproj) needs another image preprocessing than this server does"; return nullptr; }
+        if (tokenizer.encode("<|image_pad|>", true, false) != std::vector<std::int32_t>{kImagePadId}) { error = "the model's vocabulary has no <|image_pad|> with id " + std::to_string(kImagePadId) + ": it does not take images"; return nullptr; }
+        if (!opt.batched_prefill) { error = "images (--mmproj) need the batched prefill"; return nullptr; }
     }
     // prefix reuse without window mode is allowed: Continue works in every mode, Rollback is only planned in window mode (window_start()).
     std::unique_ptr<EngineBackend> be(new EngineBackend(engine, tokenizer, opt));
@@ -469,6 +478,7 @@ std::string EngineBackend::describe() const {
     std::string d = opt_.model_name + ", ctx " + std::to_string(opt_.ctx);
     d += opt_.speculative ? ", speculative (MTP k=" + std::to_string(opt_.spec_k) + (opt_.spec_adaptive ? (opt_.spec_static_cost ? " adaptive, static cost table, sampled requests alone" : opt_.spec_table_cost ? " adaptive, static cost table" : " adaptive, measured cost") : "") + (opt_.spec_sampled_k > 0 ? ", sampled requests fixed k=" + std::to_string(std::min(opt_.spec_sampled_k, opt_.spec_k)) : "") + ")" : ", plain";
     d += supports_sampling() ? ", sampling on" : ", greedy only (sampling needs --exec window)";
+    if (supports_images()) d += ", images on";
     d += opt_.prefix_reuse ? (e_.prefix_cache_enabled() ? ", prefix reuse ON (engine checkpoints)" : ", prefix reuse ON (experimental, live state only)") : ", prefix reuse off";
     if (sessions_on()) d += ", sessions " + std::to_string(opt_.max_sessions) + " (park pool " + std::to_string(opt_.park_mib) + " MiB" + (opt_.park_prealloc ? " preallocated" : " on demand") +
                             ", " + std::to_string(opt_.park_ckpts) + " checkpoints per parked session)";
@@ -483,6 +493,8 @@ std::int32_t EngineBackend::prefill(const std::vector<std::int32_t>& prompt, int
     const int n = static_cast<int>(prompt.size());
     std::int32_t last = -1;
     if (opt_.batched_prefill) {
+        std::vector<engine::Engine::ImageInput> images;
+        for (const PromptImage& im : opt.images) images.push_back({im.image, {im.first, im.nx, im.ny, im.hash}});
         // M9.2: one batched call for prompt[start..). Greedy: the engine returns the argmax after the last position. Sampled: the logits of the last position come
         // back on the host and the first token is a draw with RNG index 0 (what prefill_window does on the GPU).
         const std::int32_t* toks = prompt.data() + start;
@@ -500,14 +512,14 @@ std::int32_t EngineBackend::prefill(const std::vector<std::int32_t>& prompt, int
             want.lo = n - 1;
             want.hi = n;
             want.fn = [&row, this](int, const float* lg) { row.assign(lg, lg + e_.n_vocab()); };
-            if (e_.prefill(toks, cnt, nullptr, &want) < cnt) { cancelled = true; return -1; }
+            if (e_.prefill(toks, cnt, nullptr, &want, &images) < cnt) { cancelled = true; return -1; }
             if (row.empty()) throw std::runtime_error("batched prefill returned no logits for the last position");
             std::vector<sampling::Entry> ent;
             sampling::build_entries(prompt.data(), n, opt.sampling.penalty_last_n, e_.n_vocab(), ent);
             const sampling::Dist d = sampling::process(row.data(), e_.n_vocab(), opt.sampling, ent.data(), static_cast<int>(ent.size()));
             last = d.sample(sampling::rng64(opt.seed, 0, 0));
         } else {
-            if (e_.prefill(toks, cnt, &last) < cnt) { cancelled = true; return -1; }
+            if (e_.prefill(toks, cnt, &last, nullptr, &images) < cnt) { cancelled = true; return -1; }
         }
     } else if (e_.exec_mode() == engine::ExecMode::Window) {
         // windows of 4 positions; with the MTP draft the MTP cache is caught up per window (start must be 0 then: prefix reuse is refused with MTP)
@@ -610,6 +622,11 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
             T("pf_ckpt_alloc_ms", px1.alloc_ms_total - px0.alloc_ms_total);
             T("pf_prep_majflt", static_cast<double>(pf.prep_major));
             T("pf_touch_majflt", static_cast<double>(pf.touch_major));
+            if (!opt.images.empty()) {   // M11.3b: of this request, without the images that were known already
+                T("pf_encode_ms", pf.encode_ms);
+                T("pf_images_encoded", pf.images_encoded);
+                T("pf_image_tokens_encoded", pf.image_tokens_encoded);
+            }
             T("pf_outside_engine_ms", r.prefill_ms - pf.ms);   // host sampling of the first token, the call overhead
         }
         faults("prefill");

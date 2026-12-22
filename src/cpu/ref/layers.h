@@ -9,6 +9,7 @@
 #include <functional>
 #include <vector>
 
+#include "core/image_span.h"
 #include "core/model/config.h"
 #include "cpu/ref/ops.h"
 
@@ -85,7 +86,8 @@ void hc_combine(Ctx& c, float* H, const float* y, const float* inj, int T);
 // ---------------------------------------------------------------- PLE / engram
 
 // Rows of the engram table for one token. prev1/prev2 are the tokens 1 and 2 positions
-// back, or -1 when the position does not exist (sequence start). Spec 3.2. `rows` has
+// back, or -1 when the position does not exist (sequence start). Ids below -1 are image tokens (core/image_ids.h) and
+// count as <|image_pad|>. Spec 3.2. `rows` has
 // ple_n_heads entries.
 void ple_rows(const ModelConfig& cfg, std::int32_t tok, std::int32_t prev1, std::int32_t prev2,
               std::int64_t* rows);
@@ -142,10 +144,12 @@ struct QsaState {
     std::vector<float> K, V;         // [n][kv_total]
     std::vector<float> idx_raw;      // [n][idx_dim]
     std::vector<float> pooled;       // [n/kpool][idx_dim]
-    void reset() { n = 0; K.clear(); V.clear(); idx_raw.clear(); pooled.clear(); }
+    std::vector<RopePos> rope;       // [n] rotary position of every token (the rank, unless the caller gave others)
+    void reset() { n = 0; K.clear(); V.clear(); idx_raw.clear(); pooled.clear(); rope.clear(); }
 };
 // il selects the compress ratio (k-pool size). pos0 must equal st.n (single sequence).
-void qsa_forward(Ctx& c, const QsaWeights& w, QsaState& st, int il, const float* a, int pos0, int T, float* y);
+// rope: [T] rotary positions of the tokens (images: docs/spec/qwen4exp_vision.md section 7.3); null: the ranks.
+void qsa_forward(Ctx& c, const QsaWeights& w, QsaState& st, int il, const float* a, int pos0, int T, float* y, const RopePos* rope = nullptr);
 
 // Cells attended by the token of rank `rank`: complete visible blocks nv = (rank+1)/kpool with
 // `scores[0..nv)`; the min(nv, top_blocks) best blocks (score desc, block index asc on ties),

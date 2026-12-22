@@ -17,6 +17,7 @@
 
 #include "platform/platform.h"
 
+#include "core/image_ids.h"
 #include "cpu/ref/layers.h"
 #include "engine/expert_cache.h"
 #include "gpu/device.h"
@@ -313,6 +314,7 @@ struct Prefiller::Impl {
         if (h_stage_list) (void)hipHostFree(h_stage_list);
         if (h_rs_n) (void)hipHostFree(h_rs_n);
         if (h_H) (void)hipHostFree(h_H);
+        if (h_mrope) (void)hipHostFree(h_mrope);
         if (h_eng) (void)hipHostFree(h_eng);
         if (h_bad) (void)hipHostFree(h_bad);
         if (h_route) (void)hipHostFree(h_route);
@@ -504,6 +506,56 @@ struct Prefiller::Impl {
     template <class... A>
     void lo(const char* k, dim3 grid, unsigned block, A... a) { O.launch(k, grid, block, st, a...); }
 
+    // ---- images (M11.3b) -----------------------------------------------------------------------------------------------------------------------------------
+    PrefillImages* img = nullptr;             // of the running call; null: no image in the sequence
+    bool mrope_on = false;                    // the running chunk holds or follows an image: its rotary positions come from the table
+    std::unique_ptr<PfLauncher> OI;           // prefill_image.co, loaded with the first image
+    DeviceBuffer mrope;                       // [C + 3][3] int: positions (t, h, w) of the ranks from pos0 & ~3 (first member of the first pooled block) to the end of the chunk
+    int* h_mrope = nullptr;
+    int kvg_limit = 0;
+
+    const ImageSpan* image_at(int pos) const {
+        if (img) for (const ImageSpan& s : img->spans) if (pos >= s.first && pos < s.end()) return &s;
+        return nullptr;
+    }
+    const float* image_row(int pos) const {
+        const ImageSpan* s = image_at(pos);
+        const auto& r = s ? img->rows.at(static_cast<std::size_t>(s - img->spans.data())) : nullptr;
+        if (!r) throw std::runtime_error("prefill: no image rows for position " + std::to_string(pos));
+        return r->data() + std::size_t(pos - s->first) * E;
+    }
+    // Positions of the chunk [pos0, pos0 + T) for pf_qsa_prep / pf_qsa_pool
+    void load_positions(int T, int pos0) {
+        mrope_on = img && !img->spans.empty() && img->spans.front().first < pos0 + T;
+        if (!mrope_on) return;
+        const std::size_t bytes = (std::size_t(C) + 3) * 12;
+        if (!OI) {
+            OI = std::make_unique<PfLauncher>("prefill_image");
+            gpu::kv_guard_set_limit(OI->module(), kvg_limit);
+            mrope.alloc(bytes);
+            MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_mrope), bytes, hipHostMallocDefault));
+        }
+        const int r0 = pos0 & ~3;
+        for (int r = r0; r < pos0 + T; ++r) {
+            const RopePos p = rope_position(img->spans, r);
+            int* o = h_mrope + std::size_t(r - r0) * 3;
+            o[0] = p.t; o[1] = p.h; o[2] = p.w;
+        }
+        MAAVO_HIP(hipMemcpyAsync(mrope.data(), h_mrope, std::size_t(pos0 + T - r0) * 12, hipMemcpyHostToDevice, st));
+    }
+    // K / V / indexer rows of the chunk and the pooled keys of the blocks it completes. kv_only: the MTP cache fill
+    void qsa_prep(const PfLayer& L, int T, int pos0, int kv_only) {
+        const int nrot = static_cast<int>(cfg.n_rot);
+        const int bl0 = pos0 / 4, bl1 = (pos0 + T) / 4;
+        auto run = [&](const PfLauncher& P, auto... pos) {
+            P.launch("pf_qsa_prep", dim3(23, T), 256, st, static_cast<const float*>(Qf), static_cast<const float*>(Kp), static_cast<const float*>(Vp), static_cast<const float*>(Ik),
+                     static_cast<const float*>(Iq), L.q_norm, L.k_norm, L.idx_q_norm, Qn, IQn, L.Kc, L.Vc, L.idxraw, pos0, b.theta_scale, nrot, eps, kv_only, L.Ks, L.Vs, static_cast<int>(b.kv_i8), pos...);
+            if (bl1 > bl0) P.launch("pf_qsa_pool", dim3(bl1 - bl0), 128, st, static_cast<const void*>(L.idxraw), L.pooled, L.idx_k_norm, bl0, b.theta_scale, nrot, eps, pos...);
+        };
+        if (mrope_on) run(*OI, static_cast<const int*>(mrope.as<int>()), pos0 & ~3);
+        else run(O);
+    }
+
     // M6.4: kernel name suffix of the deferred dequantisation variant of a dense GEMM: none, the Q5_K / Q8_0 / Q6_K variants were slower in prefill_perf_dense
     const char* dsuf(WType) const { return ""; }
 
@@ -618,17 +670,13 @@ struct Prefiller::Impl {
     }
 
     void qsa_layer(const PfLayer& L, int T, int pos0) {
-        const int nrot = static_cast<int>(cfg.n_rot);
         gemm(L.q, a16, E, T, Qf, 8192);
         gemm(L.k, a16, E, T, Kp, 512);
         gemm(L.v, a16, E, T, Vp, 512);
         gemm(L.idx_k, abf, E, T, Ik, 128);
         gemm(L.idx_q, abf, E, T, Iq, 512);
         tick("qsa gemm in");
-        lo("pf_qsa_prep", dim3(23, T), 256, static_cast<const float*>(Qf), static_cast<const float*>(Kp), static_cast<const float*>(Vp), static_cast<const float*>(Ik),
-           static_cast<const float*>(Iq), L.q_norm, L.k_norm, L.idx_q_norm, Qn, IQn, L.Kc, L.Vc, L.idxraw, pos0, b.theta_scale, nrot, eps, 0, L.Ks, L.Vs, static_cast<int>(b.kv_i8));
-        const int bl0 = pos0 / 4, bl1 = (pos0 + T) / 4;   // pooled blocks completed by this chunk
-        if (bl1 > bl0) lo("pf_qsa_pool", dim3(bl1 - bl0), 128, static_cast<const void*>(L.idxraw), L.pooled, L.idx_k_norm, bl0, b.theta_scale, nrot, eps);
+        qsa_prep(L, T, pos0, 0);
         tick("qsa prep+pool");
         if ((pos0 + T) / 4 > kTop) {
             const int nbmax = (pos0 + T) / 4;
@@ -949,7 +997,6 @@ struct Prefiller::Impl {
     // attention-side hyper-connection mix -> K, V, raw indexer key projections -> cache rows and pooled keys.
     void mtp_fill(int T, int pos0) {
         const PfLayer& L = b.mtp_layer;
-        const int nrot = static_cast<int>(cfg.n_rot);
         std::uint16_t* X = reinterpret_cast<std::uint16_t*>(gate32);
         lo("pf_mtp_prep", dim3(T), 256, static_cast<const float*>(emb_dev), static_cast<const float*>(H), static_cast<const float*>(b.mtp_hprev), b.mtp_enorm, b.mtp_hnorm, eps, X);
         if (mid_rows > 0) MAAVO_HIP(hipMemcpyAsync(hprev_mid, H + std::size_t(mid_rows - 1) * HD, HD * 4, hipMemcpyDeviceToDevice, st));
@@ -959,10 +1006,7 @@ struct Prefiller::Impl {
         gemm(L.k, a16, E, T, Kp, 512);
         gemm(L.v, a16, E, T, Vp, 512);
         gemm(L.idx_k, abf, E, T, Ik, 128);
-        lo("pf_qsa_prep", dim3(23, T), 256, static_cast<const float*>(Qf), static_cast<const float*>(Kp), static_cast<const float*>(Vp), static_cast<const float*>(Ik),
-           static_cast<const float*>(Iq), L.q_norm, L.k_norm, L.idx_q_norm, Qn, IQn, L.Kc, L.Vc, L.idxraw, pos0, b.theta_scale, nrot, eps, 1, L.Ks, L.Vs, static_cast<int>(b.kv_i8));
-        const int bl0 = pos0 / 4, bl1 = (pos0 + T) / 4;
-        if (bl1 > bl0) lo("pf_qsa_pool", dim3(bl1 - bl0), 128, static_cast<const void*>(L.idxraw), L.pooled, L.idx_k_norm, bl0, b.theta_scale, nrot, eps);
+        qsa_prep(L, T, pos0, 1);
         tick("mtp cache fill");
     }
 
@@ -1021,7 +1065,7 @@ struct Prefiller::Impl {
                         if (platform::read_at(*b.engram_rd, b.engram_foff + std::uint64_t(rows[hh]) * b.engram_row_bytes, &one, 1, err)) acc += one;
                     }
                 }
-                acc += b.tok_embd[std::size_t(nxt_tokens[i]) * b.embd_row_bytes];
+                if (nxt_tokens[i] >= 0) acc += b.tok_embd[std::size_t(nxt_tokens[i]) * b.embd_row_bytes];
             }
             sink += acc;
         });
@@ -1043,7 +1087,8 @@ struct Prefiller::Impl {
             prefetch_rows(tokens, i0, i1, pos0, [&](int p) -> std::int32_t { return p < 0 ? -1 : history[p]; });
             for (int i = i0; i < i1; ++i) {
                 float* h = h_H + std::size_t(i) * HD;
-                b.embd_deq(b.tok_embd + std::size_t(tokens[i]) * b.embd_row_bytes, h, E);
+                if (tokens[i] < 0) std::memcpy(h, image_row(pos0 + i), sizeof(float) * E);
+                else b.embd_deq(b.tok_embd + std::size_t(tokens[i]) * b.embd_row_bytes, h, E);
                 for (int s = 1; s < HC; ++s) std::memcpy(h + s * E, h, sizeof(float) * E);
                 const int pos = pos0 + i;
                 std::int64_t rows[16];
@@ -1070,6 +1115,7 @@ struct Prefiller::Impl {
         if (b.mtp_hprev) lo("pf_copy_rows", dim3(8, T), 256, reinterpret_cast<std::uint8_t*>(emb_dev), reinterpret_cast<const std::uint8_t*>(d_H), std::size_t(E) * 4, std::size_t(E) * 4, std::size_t(HD) * 4);
         lo("pf_copy_rows", dim3(4, T), 256, eng_dev, static_cast<const std::uint8_t*>(d_eng), std::size_t(16) * b.engram_row_bytes, std::size_t(16) * b.engram_row_bytes, std::size_t(16) * b.engram_row_bytes);
         MAAVO_HIP(hipMemsetAsync(bad, 0, 8 * 4, st));
+        load_positions(T, pos0);
         if (b.cache) b.cache->check();
         ExpertCache::PassGuard pg(b.cache);
         tick("start");
@@ -1167,15 +1213,28 @@ void Prefiller::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f);
 void Prefiller::set_progress(std::function<void(int)> f) { p_->progress = std::move(f); }
 void Prefiller::set_chunk_hook(std::function<void(int, const float*, int)> f) { p_->chunk_hook = std::move(f); }
 void Prefiller::set_tap(std::function<void(int, int, int, const float*)> f) { p_->tap = std::move(f); }
-void Prefiller::kv_guard_set_limit(int positions) { gpu::kv_guard_set_limit(p_->O.module(), positions); }
-gpu::KvGuardHit Prefiller::kv_guard_take() { return gpu::kv_guard_take(p_->O.module()); }
+void Prefiller::kv_guard_set_limit(int positions) {
+    p_->kvg_limit = positions;
+    gpu::kv_guard_set_limit(p_->O.module(), positions);
+    if (p_->OI) gpu::kv_guard_set_limit(p_->OI->module(), positions);
+}
+gpu::KvGuardHit Prefiller::kv_guard_take() {
+    const gpu::KvGuardHit h = gpu::kv_guard_take(p_->O.module());
+    return h.count || !p_->OI ? h : gpu::kv_guard_take(p_->OI->module());
+}
+std::size_t Prefiller::image_bytes() const { return p_->b.defer_mem ? p_->total + p_->stage_bytes : p_->total; }
 
-void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std::int32_t>& history, std::int32_t* argmax_last, const PrefillLogits* want, PrefillStats& st, bool final_piece, int run0) {
+void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std::int32_t>& history, std::int32_t* argmax_last, const PrefillLogits* want, PrefillStats& st, bool final_piece, int run0,
+                    PrefillImages* images) {
     Impl& I = *p_;
     if (n < 1) throw std::runtime_error("prefill: no tokens");
     if (pos0 + n > I.b.max_ctx) throw std::runtime_error("prefill: positions up to " + std::to_string(pos0 + n - 1) + " exceed max_ctx " + std::to_string(I.b.max_ctx));
-    for (int i = 0; i < n; ++i)
-        if (tokens[i] < 0 || static_cast<std::uint32_t>(tokens[i]) >= I.cfg.n_vocab) throw std::runtime_error("prefill: token id outside the vocabulary");
+    I.img = images;
+    for (int i = 0; i < n; ++i) {
+        const ImageSpan* s = I.image_at(pos0 + i);
+        if (s ? tokens[i] != image_token_id(s->hash, pos0 + i - s->first) : tokens[i] < 0 || static_cast<std::uint32_t>(tokens[i]) >= I.cfg.n_vocab)
+            throw std::runtime_error("prefill: token id " + std::to_string(tokens[i]) + " at position " + std::to_string(pos0 + i) + (s ? " is not the image token that belongs there" : " is outside the vocabulary"));
+    }
     const auto t0 = std::chrono::steady_clock::now();
     I.read_env();
     I.n_staged = I.n_zero_copy = 0;
@@ -1191,6 +1250,7 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
     I.O.launches = 0;
     I.G.launches = 0;
     if (I.EV) I.EV->launches = 0;
+    if (I.OI) I.OI->launches = 0;
     if (I.b.defer_mem && !I.lending) throw std::logic_error("prefill: memory not attached");
     using Clock = std::chrono::steady_clock;
     auto since = [](Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); };
@@ -1203,7 +1263,13 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
             st.lend_ms = since(t);
             st.lend_sync_ms = I.b.cache->last_lend_sync_ms();
             lent = true;
-            t = Clock::now();
+        }
+        if (images && images->encode) {   // M11.3b: the encoder works in the same loan, before the scratch is laid out
+            MAAVO_HIP(hipStreamSynchronize(I.st));
+            if (!images->encode(*images, I.lending ? I.ext_mem : I.scratch.as<std::uint8_t>(), image_bytes())) { st.cancelled = true; return; }
+        }
+        if (I.lending) {
+            const auto t = Clock::now();
             MAAVO_HIP(hipMemsetAsync(I.ext_mem, 0, I.total, I.st));
             st.zero_ms = since(t);
         }
@@ -1291,7 +1357,7 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
         st.unlend_ms = since(t);
     }
     if (failure) std::rethrow_exception(failure);
-    st.launches = I.O.launches + I.G.launches + (I.EV ? I.EV->launches : 0);
+    st.launches = I.O.launches + I.G.launches + (I.EV ? I.EV->launches : 0) + (I.OI ? I.OI->launches : 0);
     st.staged_experts = I.n_staged;
     st.zero_copy_experts = I.n_zero_copy;
     st.prep_ms = I.prep_ms;

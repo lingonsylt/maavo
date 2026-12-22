@@ -86,6 +86,14 @@ struct PTokenW {
     int pad[3];
 };
 
+// M11.3b: kernel argument of the image variants (beside PTokenW / PTokenM): rotary positions of a sequence whose images all end before the tokens of the pass. The rotary position of rank r
+// is r - shift. The pooled key of a block takes the position of the block's first member; when the last image ends inside a block, that member is an image token.
+struct PImagePos {
+    int shift;
+    int rank;           // first rank of the block in which the last image ends; -1: the image ends at a block boundary
+    int pos[3];         // its position (t, h, w)
+};
+
 // ---- M10.3: multi-session window (decode_window_ms.hip, docs/design/m10_concurrency.md section 2.2) ------------------------------------------------------------
 // One pass evaluates tokens of up to kWMax sessions. The tokens of a session form one contiguous run of the window at consecutive positions. Every per-token
 // computation is that of the single-sequence window kernel; only the addresses of the per-session state change: recurrent state (GDN S, conv, PLE history) in a

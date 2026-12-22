@@ -1,6 +1,6 @@
 #pragma once
 // Vision encoder on the GPU (M11.2, docs/spec/qwen4exp_vision.md): preprocessed image in, image tokens in host memory out.
-// The class owns no device memory besides its code objects. Every call works inside a block given by the caller, so that it can later run in the
+// open() only reads the file: streams, code objects and pinned memory are created by the first encode() (M11.3b). The class owns no other device memory: every call works inside a block given by the caller, so that it can later run in the
 // expert-cache slots that the prefill borrows. The weights stay in the memory-mapped file; they pass through a pinned staging buffer into two weight
 // buffers inside the block, one is filled while the other is used. All writes into the block are made by shaders (the rule for cache slots).
 #include <cstddef>
@@ -33,7 +33,7 @@ struct VisionGpuStats {
 
 class VisionGpu {
 public:
-    // Checks the file like the CPU reference and also what the kernels need. The HIP device must be selected; the file must outlive the object.
+    // Checks the file like the CPU reference and also what the kernels need. Uses no GPU. The file must outlive the object.
     // nullptr with `error` on any mismatch.
     static std::unique_ptr<VisionGpu> open(const gguf::GgufFile& f, const VisionGpuOptions& opt, std::string& error);
     ~VisionGpu();
@@ -47,13 +47,15 @@ public:
     // Debug tap: called with the hidden state after the patch embedding (layer -1) and after every block. Slow: synchronises every time.
     using Tap = std::function<void(int layer, const float* h, int rows, int cols)>;
 
-    // Encodes one image inside mem[0 .. bytes) (device memory, 256-byte aligned). Returns n_tokens rows of config().n_out floats in row-major grid
+    // Encodes one image (the HIP device must be selected) inside mem[0 .. bytes) (device memory, 256-byte aligned). Returns n_tokens rows of config().n_out floats in row-major grid
     // order, in pinned host memory that stays valid until the next call. The block is free again on return, also when the call throws.
     const float* encode(const cpu::ref::PreprocessedImage& img, void* mem, std::size_t bytes, VisionGpuStats* stats = nullptr, const Tap& tap = nullptr);
 
 private:
     VisionGpu();
-    struct Impl;
+    struct Plan;                   // the file: configuration, weight stages, layout of the block
+    struct Impl;                   // the plan with everything that lives on the device or is pinned
+    std::unique_ptr<Plan> plan_;
     std::unique_ptr<Impl> p_;
 };
 

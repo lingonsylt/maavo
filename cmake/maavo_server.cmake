@@ -52,6 +52,11 @@ if(MAAVO_GPU)
     add_test(NAME gpu_scheduler COMMAND maavo_gpu_tests ^sched_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(gpu_scheduler PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
+    # M11.3b: images in the engine and in EngineBackend
+    target_sources(maavo_gpu_tests PRIVATE tests/test_gpu_images.cpp)
+    add_test(NAME gpu_images COMMAND maavo_gpu_tests ^image_
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(gpu_images PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
 endif()
 
 if(NOT MSVC)

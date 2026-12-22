@@ -84,7 +84,7 @@ struct Layout {
 
 } // namespace
 
-struct VisionGpu::Impl {
+struct VisionGpu::Plan {
     ref::VisionConfig c;
     VisionGpuOptions opt;
     bool bf16 = false;
@@ -93,25 +93,6 @@ struct VisionGpu::Impl {
     BlockOffsets bo{};
     std::size_t e_w = 0, e_b = 0, e_table = 0, pn_w = 0, pn_b = 0, m_bias = 0, m_w = 0;   // offsets in the embedding and merger stages
     std::size_t slot_bytes = 0;
-
-    ref::ThreadPool pool;
-    gpu::PfLauncher ops{"vision_ops"}, gemm{"prefill_gemm"};
-    hipStream_t st = nullptr, cs = nullptr;        // compute, weight copies
-    gpu::Event copied[2], used[2];
-    Pinned stage_mem, io;
-    std::vector<std::unique_ptr<gpu::Event>> events;
-    std::vector<std::pair<const char*, std::size_t>> marks;   // label, index of its start event
-
-    explicit Impl(const VisionGpuOptions& o) : opt(o), pool(std::max(1, o.copy_threads)) {
-        MAAVO_HIP(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
-        int lo = 0, hi = 0;
-        MAAVO_HIP(hipDeviceGetStreamPriorityRange(&lo, &hi));
-        MAAVO_HIP(hipStreamCreateWithPriority(&cs, hipStreamNonBlocking, lo));
-    }
-    ~Impl() {
-        for (hipStream_t s : {st, cs})
-            if (s) { (void)hipStreamSynchronize(s); (void)hipStreamDestroy(s); }
-    }
 
     // ------------------------------------------------------------------------------------------------------------------ weights
     void bind(const gguf::GgufFile& f) {
@@ -195,6 +176,27 @@ struct VisionGpu::Impl {
     static std::size_t meta_bytes(int T, int a, int b) {
         return up(static_cast<std::size_t>(T) * 4 * 8) + 2 * up(static_cast<std::size_t>(std::max(a, b)) * sizeof(ref::PosTap)) + up(static_cast<std::size_t>(std::max(a, b)) * (kHeadDim / 4) * 8);
     }
+};
+
+struct VisionGpu::Impl : VisionGpu::Plan {
+    ref::ThreadPool pool;
+    gpu::PfLauncher ops{"vision_ops"}, gemm{"prefill_gemm"};
+    hipStream_t st = nullptr, cs = nullptr;        // compute, weight copies
+    gpu::Event copied[2], used[2];
+    Pinned stage_mem, io;
+    std::vector<std::unique_ptr<gpu::Event>> events;
+    std::vector<std::pair<const char*, std::size_t>> marks;   // label, index of its start event
+
+    explicit Impl(const Plan& p) : Plan(p), pool(std::max(1, p.opt.copy_threads)) {
+        MAAVO_HIP(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
+        int lo = 0, hi = 0;
+        MAAVO_HIP(hipDeviceGetStreamPriorityRange(&lo, &hi));
+        MAAVO_HIP(hipStreamCreateWithPriority(&cs, hipStreamNonBlocking, lo));
+    }
+    ~Impl() {
+        for (hipStream_t s : {st, cs})
+            if (s) { (void)hipStreamSynchronize(s); (void)hipStreamDestroy(s); }
+    }
 
     // ------------------------------------------------------------------------------------------------------------------ launches
     template <class... A>
@@ -236,15 +238,16 @@ struct VisionGpu::Impl {
 
 VisionGpu::VisionGpu() = default;
 VisionGpu::~VisionGpu() = default;
-const ref::VisionConfig& VisionGpu::config() const { return p_->c; }
+const ref::VisionConfig& VisionGpu::config() const { return plan_->c; }
 
 std::unique_ptr<VisionGpu> VisionGpu::open(const gguf::GgufFile& f, const VisionGpuOptions& opt, std::string& error) {
     const auto cpu = ref::VisionEncoder::open(f, {}, error);   // checks every key, tensor name, shape and type
     if (!cpu) return nullptr;
     try {
         std::unique_ptr<VisionGpu> v(new VisionGpu());
-        v->p_ = std::make_unique<Impl>(opt);
-        Impl& I = *v->p_;
+        v->plan_ = std::make_unique<Plan>();
+        Plan& I = *v->plan_;
+        I.opt = opt;
         I.c = cpu->config();
         I.E = I.c.n_embd; I.FF = I.c.n_ff; I.P = I.c.patch; I.M4 = 4 * I.E;
         auto need = [](bool ok, const std::string& what) { if (!ok) throw std::runtime_error("unsupported by the GPU encoder: " + what); };
@@ -263,7 +266,7 @@ std::unique_ptr<VisionGpu> VisionGpu::open(const gguf::GgufFile& f, const Vision
 
 std::size_t VisionGpu::required_bytes(int n_tokens) const {
     if (n_tokens <= 0) throw std::runtime_error("vision: token count " + std::to_string(n_tokens) + " is not positive");
-    return p_->layout(n_tokens).total;
+    return plan_->layout(n_tokens).total;
 }
 
 void VisionGpu::Impl::run(const ref::PreprocessedImage& img, std::uint8_t* mem, VisionGpuStats& s, const Tap& tap) {
@@ -367,8 +370,7 @@ void VisionGpu::Impl::run(const ref::PreprocessedImage& img, std::uint8_t* mem, 
 }
 
 const float* VisionGpu::encode(const ref::PreprocessedImage& img, void* mem, std::size_t bytes, VisionGpuStats* stats, const Tap& tap) {
-    Impl& I = *p_;
-    const int a = I.c.align();
+    const int a = plan_->c.align();
     if (img.grid_w <= 0 || img.grid_h <= 0 || img.size.w != img.grid_w * a || img.size.h != img.grid_h * a ||
         img.pixels.size() != static_cast<std::size_t>(img.size.w) * static_cast<std::size_t>(img.size.h) * 3)
         throw std::runtime_error("vision: the image is not preprocessed (size " + std::to_string(img.size.w) + "x" + std::to_string(img.size.h) + ")");
@@ -377,6 +379,8 @@ const float* VisionGpu::encode(const ref::PreprocessedImage& img, void* mem, std
     if (bytes < want) throw std::runtime_error("vision: " + std::to_string(img.n_tokens()) + " tokens need a block of " + std::to_string(want) + " bytes, got " + std::to_string(bytes));
     VisionGpuStats s;
     const double t0 = now_ms();
+    if (!p_) p_ = std::make_unique<Impl>(*plan_);
+    Impl& I = *p_;
     const std::uint64_t l0 = I.ops.launches + I.gemm.launches;
     I.stage_mem.ensure(2 * I.slot_bytes);
     I.marks.clear();

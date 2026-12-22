@@ -1,6 +1,9 @@
 #include <string>
 #include "cpu/ref/layers.h"
 
+#include "core/image_ids.h"
+#include "cpu/ref/vision.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -93,9 +96,9 @@ void ple_rows(const ModelConfig& cfg, std::int32_t tok, std::int32_t prev1, std:
     const int n_gram = static_cast<int>(cfg.ple_ngram);
     const int per_gram = static_cast<int>(cfg.ple_heads_per_ngram);
     std::int64_t ctx[8];  // ngram <= 8 (checked by validate: 3)
-    ctx[0] = tok;
+    ctx[0] = engram_token(tok);
     bool cut = false;
-    const std::int32_t prev[2] = {prev1, prev2};
+    const std::int32_t prev[2] = {engram_token(prev1), engram_token(prev2)};
     for (int s = 1; s < n_gram; ++s) {
         const std::int64_t t = cut ? -1 : (s <= 2 ? prev[s - 1] : -1);
         cut = cut || t < 0 || t == eos;
@@ -327,7 +330,7 @@ void qsa_select_cells(const float* scores, int rank, int kpool, int top_blocks,
     if (picked) *picked = idx;
 }
 
-void qsa_forward(Ctx& c, const QsaWeights& w, QsaState& st, int il, const float* a, int pos0, int T, float* y) {
+void qsa_forward(Ctx& c, const QsaWeights& w, QsaState& st, int il, const float* a, int pos0, int T, float* y, const RopePos* rope) {
     const ModelConfig& cfg = c.cfg;
     const int E = static_cast<int>(cfg.n_embd);
     const int NH = static_cast<int>(cfg.n_head);
@@ -347,6 +350,8 @@ void qsa_forward(Ctx& c, const QsaWeights& w, QsaState& st, int il, const float*
     st.V.resize(static_cast<std::size_t>(n_total) * KVT);
     st.idx_raw.resize(static_cast<std::size_t>(n_total) * ID);
     st.pooled.resize(static_cast<std::size_t>(n_total / KP) * ID);
+    st.rope.resize(static_cast<std::size_t>(n_total));
+    for (int t = 0; t < T; ++t) st.rope[static_cast<std::size_t>(pos0 + t)] = rope ? rope[t] : RopePos{pos0 + t, pos0 + t, pos0 + t};
 
     std::vector<float> Qf(static_cast<std::size_t>(T) * 2 * QT), Kp(static_cast<std::size_t>(T) * KVT),
         Vp(static_cast<std::size_t>(T) * KVT), Ik(static_cast<std::size_t>(T) * ID),
@@ -362,17 +367,18 @@ void qsa_forward(Ctx& c, const QsaWeights& w, QsaState& st, int il, const float*
     c.pool.parallel_for(T, grain_for(c, T), [&](std::int64_t b, std::int64_t e, int) {
         for (std::int64_t t = b; t < e; ++t) {
             const int pos = pos0 + static_cast<int>(t);
+            const RopePos& rp = st.rope[static_cast<std::size_t>(pos)];
             for (int h = 0; h < NH; ++h) {
                 const float* src = Qf.data() + t * 2 * QT + h * 2 * HD;
                 float* qd = Qn.data() + t * QT + h * HD;
                 rmsnorm(src, w.q_norm.data(), qd, HD, cfg.rms_eps);
-                rope_neox(qd, NROT, pos, cfg.rope_freq_base);
+                rope_mrope(qd, NROT, rp, cfg.rope_freq_base);
                 std::memcpy(Gt.data() + t * QT + h * HD, src + HD, sizeof(float) * HD);
             }
             for (int g = 0; g < NKV; ++g) {
                 float* kd = st.K.data() + static_cast<std::size_t>(pos) * KVT + g * HD;
                 rmsnorm(Kp.data() + t * KVT + g * HD, w.k_norm.data(), kd, HD, cfg.rms_eps);
-                rope_neox(kd, NROT, pos, cfg.rope_freq_base);
+                rope_mrope(kd, NROT, rp, cfg.rope_freq_base);
                 float* vd = st.V.data() + static_cast<std::size_t>(pos) * KVT + g * HD;
                 for (int d = 0; d < HD; ++d) {
                     kd[d] = maybe_f16(c, kd[d]);
@@ -384,7 +390,7 @@ void qsa_forward(Ctx& c, const QsaWeights& w, QsaState& st, int il, const float*
             for (int h = 0; h < IH; ++h) {
                 float* qd = IQn.data() + (t * IH + h) * ID;
                 rmsnorm(Iq.data() + (t * IH + h) * ID, w.idx_q_norm.data(), qd, ID, cfg.rms_eps);
-                rope_neox(qd, NROT, pos, cfg.rope_freq_base);
+                rope_mrope(qd, NROT, rp, cfg.rope_freq_base);
             }
         }
     });
@@ -406,7 +412,7 @@ void qsa_forward(Ctx& c, const QsaWeights& w, QsaState& st, int il, const float*
             }
             float* kp = st.pooled.data() + static_cast<std::size_t>(b) * ID;
             rmsnorm(m, w.idx_k_norm.data(), kp, ID, cfg.rms_eps);
-            rope_neox(kp, NROT, b * KP, cfg.rope_freq_base);  // position of the block's first member
+            rope_mrope(kp, NROT, st.rope[static_cast<std::size_t>(b * KP)], cfg.rope_freq_base);  // position of the block's first member
             for (int d = 0; d < ID; ++d) kp[d] = maybe_f16(c, kp[d]);
         }
     }

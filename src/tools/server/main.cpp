@@ -53,6 +53,7 @@ struct Args {
     bool spec_adaptive = false;
     int mtp_vocab = 32768;
     std::string mtp_list, mtp_file;
+    std::string mmproj;                // M11.3b: vision encoder; empty: requests with images are refused
     bool spec_set = false, no_spec = false;   // M5.5: speculative decoding is on by default (adaptive k <= 3, --exec window); --spec K sets it explicitly, --no-spec / --spec 0 turn it off
     bool no_mtp_file = false;          // M5.5: do not look for the default updated MTP file
     std::string prefill = "batched";   // M9.2: batched (Engine::prefill) | teacher
@@ -106,6 +107,7 @@ void usage() {
         "  --spec-clock-cost  adaptive draft length from measured round times instead of the static cost table (the default before M7.21b)\n"
         "  --spec-sampled-k N  sampled requests use a fixed draft length N (1..K) instead of the adaptive one; makes sampled output reproducible (a sampled request then never shares its passes). Greedy requests are unaffected\n"
         "  --spec-adaptive   choose the draft length per round, 1..K (engine::DraftController)\n"
+        "  --mmproj FILE     accept images: the vision encoder of the model (mmproj-BF16.gguf); it uses no memory before the first image. Not with --concurrent\n"
         "  --mtp-vocab V (32768)  --mtp-list FILE  --mtp-file GGUF (block 40 from this file instead of the model)\n"
         "  --no-mtp-file     with --spec and no --mtp-file: do not use ~/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf (the updated MTP block, M5.4) even\n"
         "                    when it exists; by default it is used when it exists and the model's own block 40 is not already Q4_K (logged at start)\n"
@@ -170,6 +172,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--mtp-list") { if (!next(a.mtp_list)) return false; }
         else if (s == "--mtp-file") { if (!next(a.mtp_file)) return false; }
         else if (s == "--no-mtp-file") a.no_mtp_file = true;
+        else if (s == "--mmproj") { if (!next(a.mmproj)) return false; }
         else if (s == "--no-default-sampling") a.no_default_sampling = true;
         else if (s == "--prefill") { if (!next(a.prefill)) return false; }
         else if (s == "--prefill-chunk") { if (!next_int(a.prefill_chunk)) return false; }
@@ -220,8 +223,8 @@ bool parse(int argc, char** argv, Args& a) {
 int main(int argc, char** argv) {
     Args a;
     if (!parse(argc, argv, a)) { usage(); return 2; }
-    if (a.fake && (a.spec > 0 || a.prefix_reuse || a.sessions > 1 || a.concurrent > 1 || a.coop || a.experts != "auto" || a.exec != "window" || !a.mtp_list.empty() || !a.mtp_file.empty())) {
-        std::fprintf(stderr, "engine options (--spec, --prefix-reuse, --coop, --experts, --exec, --mtp-list, --mtp-file) do nothing with --fake: refusing to ignore them\n");
+    if (a.fake && (a.spec > 0 || a.prefix_reuse || a.sessions > 1 || a.concurrent > 1 || a.coop || a.experts != "auto" || a.exec != "window" || !a.mtp_list.empty() || !a.mtp_file.empty() || !a.mmproj.empty())) {
+        std::fprintf(stderr, "engine options (--spec, --prefix-reuse, --coop, --experts, --exec, --mtp-list, --mtp-file, --mmproj) do nothing with --fake: refusing to ignore them\n");
         return 2;
     }
     if (a.spec_clock_cost && a.spec_static_cost) { std::fprintf(stderr, "--spec-clock-cost contradicts --spec-static-cost\n"); return 2; }
@@ -303,6 +306,8 @@ int main(int argc, char** argv) {
         if (a.prefill == "batched") { eo.prefill_chunk = a.prefill_chunk; eo.prefill_stage_experts = a.prefill_stage; eo.prefill_stage_min = a.prefill_stage_min; }
         else if (a.prefill == "teacher") eo.prefill_chunk = 0;   // M6.2: the engine default is now batched (chunk 4096 since M6.3)
         else if (a.prefill != "teacher") { std::fprintf(stderr, "unknown --prefill %s (batched or teacher)\n", a.prefill.c_str()); return 2; }
+        if (!a.mmproj.empty() && a.concurrent > 1) { std::fprintf(stderr, "--mmproj does not work with --concurrent: the concurrent scheduler has no images. Leave one of them out\n"); return 2; }
+        eo.mmproj = a.mmproj;
         eo.persistent_coop = a.coop;
         eo.persistent_wgs = a.wgs;
         eo.kv_int8 = a.kv_int8;

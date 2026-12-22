@@ -20,6 +20,12 @@ struct RefOptions {
     const gguf::GgufFile* mtp_file = nullptr;   // M5.4: source of the MTP block's tensors ("blk.<n_layer>.*"), must outlive the model; nullptr: the main file
 };
 
+// M11.3b: what differs from plain text for the tokens of one eval() call. A null array: like text.
+struct RefInputs {
+    const float* const* rows = nullptr;   // [n] input row (n_embd floats) that replaces the token embedding; null entries: the token's own. Tokens with a row may have an id below -1 (image_ids.h)
+    const RopePos* rope = nullptr;        // [n] rotary positions; `positions` stay the ranks
+};
+
 class RefModel {
 public:
     // The GgufFile must outlive the model. Fails (nullptr, error set) on any missing,
@@ -41,7 +47,7 @@ public:
     // mixer (the MTP input). Throws std::runtime_error on invalid input.
     void eval(const std::int32_t* tokens, const std::int32_t* positions, int n,
               const std::uint8_t* want_logits, std::vector<float>* logits_out,
-              std::vector<float>* h_nextn_out = nullptr);
+              std::vector<float>* h_nextn_out = nullptr, const RefInputs& in = {});
 
     // The MTP (nextn) block, an independent callable with its own KV / indexer state.
     // Token x_p at position p is paired with h_prev[p] = the trunk's h_nextn of position
@@ -52,10 +58,12 @@ public:
     int n_past_mtp() const;
     void eval_mtp(const std::int32_t* tokens, const std::int32_t* positions, int n,
                   const float* h_prev, const std::uint8_t* want_logits,
-                  std::vector<float>* logits_out, std::vector<float>* h_nextn_out = nullptr);
+                  std::vector<float>* logits_out, std::vector<float>* h_nextn_out = nullptr, const RefInputs& in = {});
     // Drop the MTP cache cells (KV, indexer keys, pooled blocks) at positions >= n, as llama.cpp's
     // llama_memory_seq_rm does for rejected draft positions. n must be in [0, n_past_mtp()].
     void truncate_mtp(int n);
+    // The K, V and indexer rows of layer `il` (n_layer: the MTP block), as rotated and stored (M11.3b).
+    const QsaState& qsa_state(int il) const;
 
     // The output head (shared by the trunk and the MTP block): tensor type name and bytes of one row.
     std::string output_type_name() const;

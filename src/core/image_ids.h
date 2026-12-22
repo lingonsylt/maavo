@@ -6,6 +6,10 @@
 
 namespace maavo {
 
+// What the model's engram hash sees at every image position, for the token itself and as a predecessor (docs/spec/qwen4exp_vision.md section 7): the id of <|image_pad|>.
+constexpr std::int32_t kImagePadId = 248056;
+inline std::int32_t engram_token(std::int32_t id) { return id < -1 ? kImagePadId : id; }
+
 // 64-bit hash of a preprocessed image: its size and all values. Not cryptographic: it separates images, it does not withstand someone who builds a collision on purpose.
 inline std::uint64_t image_content_hash(int w, int h, const float* pixels, std::size_t n) {
     // every step is a bijection of the state, so two images that differ in one 8-byte word never collide

@@ -121,7 +121,11 @@ struct RefModel::Impl {
 
     void bind(Binder& b);
     void bind_layer(Binder& b, int il);
-    void run_block(Ctx& c, int il, int pos0, int n, float* H, bool trunk);
+    void run_block(Ctx& c, int il, int pos0, int n, float* H, bool trunk, const RopePos* rope);
+    void input_row(const std::int32_t* tokens, const RefInputs& in, std::int64_t t, float* x) const {
+        if (in.rows && in.rows[t]) std::memcpy(x, in.rows[t], sizeof(float) * cfg.n_embd);
+        else token_embd.deq(token_embd.data + static_cast<std::size_t>(tokens[t]) * token_embd.row_bytes, x, cfg.n_embd);
+    }
     void predict_next(Ctx& c, int layer, int variant, int pos0, int n, const float* H);
     void compute_logits(Ctx& c, const HcWeights& hw, const float* H, int n, const std::uint8_t* want,
                         std::vector<float>* logits_out);
@@ -269,6 +273,8 @@ void RefModel::reset_mtp() {
     I.n_past_mtp = 0;
 }
 
+const QsaState& RefModel::qsa_state(int il) const { return impl_->qsa_state.at(static_cast<std::size_t>(il)); }
+
 void RefModel::truncate_mtp(int n) {
     Impl& I = *impl_;
     if (I.cfg.n_nextn == 0) throw std::runtime_error("truncate_mtp: the model has no MTP block");
@@ -283,6 +289,7 @@ void RefModel::truncate_mtp(int n) {
     st.V.resize(static_cast<std::size_t>(n) * KVT);
     st.idx_raw.resize(static_cast<std::size_t>(n) * ID);
     st.pooled.resize(static_cast<std::size_t>(n / KP) * ID);  // only complete blocks are pooled
+    st.rope.resize(static_cast<std::size_t>(n));
     I.n_past_mtp = n;
 }
 
@@ -293,7 +300,7 @@ const Mat& RefModel::token_embd_mat() const { return impl_->token_embd; }
 const Mat& RefModel::output_mat() const { return impl_->output; }
 
 // One block (mixer + MoE) with the hyper-connection residual, in place on H [n][hc*n_embd].
-void RefModel::Impl::run_block(Ctx& c, int il, int pos0, int n, float* H, bool trunk) {
+void RefModel::Impl::run_block(Ctx& c, int il, int pos0, int n, float* H, bool trunk, const RopePos* rope) {
     const int E = static_cast<int>(cfg.n_embd);
     const int hc = static_cast<int>(cfg.hc);
     LayerW& L = layers[static_cast<std::size_t>(il)];
@@ -304,7 +311,7 @@ void RefModel::Impl::run_block(Ctx& c, int il, int pos0, int n, float* H, bool t
     if (cfg.is_recurrent(static_cast<std::uint32_t>(il)))
         gdn_forward(c, L.gdn, gdn_state[static_cast<std::size_t>(il)], a.data(), n, y.data(), il, pos0);
     else
-        qsa_forward(c, L.qsa, qsa_state[static_cast<std::size_t>(il)], il, a.data(), pos0, n, y.data());
+        qsa_forward(c, L.qsa, qsa_state[static_cast<std::size_t>(il)], il, a.data(), pos0, n, y.data(), rope);
     if (trunk) tap("mixer_out", il, pos0, n, E, y.data());
     hc_combine(c, H, y.data(), inj.data(), n);
 
@@ -361,7 +368,7 @@ void RefModel::Impl::compute_logits(Ctx& c, const HcWeights& hw, const float* H,
 }
 
 void RefModel::eval(const std::int32_t* tokens, const std::int32_t* positions, int n,
-                    const std::uint8_t* want, std::vector<float>* logits_out, std::vector<float>* h_nextn_out) {
+                    const std::uint8_t* want, std::vector<float>* logits_out, std::vector<float>* h_nextn_out, const RefInputs& in) {
     Impl& I = *impl_;
     const ModelConfig& cfg = I.cfg;
     if (n <= 0) throw std::runtime_error("eval: no tokens");
@@ -369,7 +376,7 @@ void RefModel::eval(const std::int32_t* tokens, const std::int32_t* positions, i
         if (positions[i] != I.n_past + i)
             throw std::runtime_error("eval: positions must be " + std::to_string(I.n_past) + ", " + std::to_string(I.n_past + 1) +
                                      ", ... (one sequence from position 0); got " + std::to_string(positions[i]) + " at index " + std::to_string(i));
-        if (tokens[i] < 0 || static_cast<std::uint32_t>(tokens[i]) >= cfg.n_vocab)
+        if (!(in.rows && in.rows[i]) && (tokens[i] < 0 || static_cast<std::uint32_t>(tokens[i]) >= cfg.n_vocab))
             throw std::runtime_error("eval: token id " + std::to_string(tokens[i]) + " is outside the vocabulary");
     }
     const int pos0 = I.n_past;
@@ -384,7 +391,7 @@ void RefModel::eval(const std::int32_t* tokens, const std::int32_t* positions, i
     c.pool.parallel_for(n, 4, [&](std::int64_t b, std::int64_t e, int) {
         for (std::int64_t t = b; t < e; ++t) {
             float* h = H.data() + t * hd;
-            I.token_embd.deq(I.token_embd.data + static_cast<std::size_t>(tokens[t]) * I.token_embd.row_bytes, h, E);
+            I.input_row(tokens, in, t, h);
             for (int s = 1; s < hc; ++s) std::memcpy(h + s * E, h, sizeof(float) * E);
         }
     });
@@ -412,7 +419,7 @@ void RefModel::eval(const std::int32_t* tokens, const std::int32_t* positions, i
             });
             ple_forward(c, I.layers[static_cast<std::size_t>(il)].ple, I.ple_state, Ev.data(), H.data(), n);
         }
-        I.run_block(c, il, pos0, n, H.data(), true);
+        I.run_block(c, il, pos0, n, H.data(), true, in.rope);
         I.tap("l_last", il, pos0, n, hd, H.data());
         if (predict && il + 1 < static_cast<int>(cfg.n_layer)) I.predict_next(c, il, 0, pos0, n, H.data());
     }
@@ -422,7 +429,7 @@ void RefModel::eval(const std::int32_t* tokens, const std::int32_t* positions, i
 }
 
 void RefModel::eval_mtp(const std::int32_t* tokens, const std::int32_t* positions, int n, const float* h_prev,
-                        const std::uint8_t* want, std::vector<float>* logits_out, std::vector<float>* h_nextn_out) {
+                        const std::uint8_t* want, std::vector<float>* logits_out, std::vector<float>* h_nextn_out, const RefInputs& in) {
     Impl& I = *impl_;
     const ModelConfig& cfg = I.cfg;
     if (cfg.n_nextn == 0) throw std::runtime_error("eval_mtp: the model has no MTP block");
@@ -430,7 +437,7 @@ void RefModel::eval_mtp(const std::int32_t* tokens, const std::int32_t* position
     for (int i = 0; i < n; ++i) {
         if (positions[i] != I.n_past_mtp + i)
             throw std::runtime_error("eval_mtp: positions must continue the MTP cache (expected " + std::to_string(I.n_past_mtp + i) + ")");
-        if (tokens[i] < 0 || static_cast<std::uint32_t>(tokens[i]) >= cfg.n_vocab)
+        if (!(in.rows && in.rows[i]) && (tokens[i] < 0 || static_cast<std::uint32_t>(tokens[i]) >= cfg.n_vocab))
             throw std::runtime_error("eval_mtp: token id outside the vocabulary");
     }
     const int pos0 = I.n_past_mtp;
@@ -444,7 +451,7 @@ void RefModel::eval_mtp(const std::int32_t* tokens, const std::int32_t* position
     c.pool.parallel_for(n, 1, [&](std::int64_t b, std::int64_t e, int) {
         std::vector<float> emb(E), hn(hd);
         for (std::int64_t t = b; t < e; ++t) {
-            I.token_embd.deq(I.token_embd.data + static_cast<std::size_t>(tokens[t]) * I.token_embd.row_bytes, emb.data(), E);
+            I.input_row(tokens, in, t, emb.data());
             std::vector<float> en(E);
             rmsnorm(emb.data(), I.mtp.enorm.data(), en.data(), E, cfg.rms_eps);
             rmsnorm(h_prev + t * hd, I.mtp.hnorm.data(), hn.data(), hd, cfg.rms_eps);  // one RMS over all 8192
@@ -457,7 +464,7 @@ void RefModel::eval_mtp(const std::int32_t* tokens, const std::int32_t* position
     });
     std::vector<float> H(static_cast<std::size_t>(n) * hd);
     matmul(c.pool, I.mtp.eh_proj, X.data(), 2 * E, nullptr, n * hc, H.data(), E);
-    I.run_block(c, il, pos0, n, H.data(), false);
+    I.run_block(c, il, pos0, n, H.data(), false, in.rope);
     I.n_past_mtp += n;
     if (h_nextn_out) h_nextn_out->assign(H.begin(), H.end());
     I.compute_logits(c, I.mtp.head, H.data(), n, want, logits_out);

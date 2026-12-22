@@ -33,6 +33,21 @@ __device__ __forceinline__ int block_sum_i(int v, int* sh) {
 
 constexpr int E = 2048, HD = 8192;
 
+// M11.3b: prefill_image.hip compiles this file with M113_IMG = 1 and gets only pf_qsa_prep and pf_qsa_pool, with the rotary positions from a table: mrope[r - mrope0] = (t, h, w) of rank r.
+// Without the macro ROPE_POS(rank) is the rank, and the code object is unchanged.
+#ifndef M113_IMG
+#define M113_IMG 0
+#endif
+#if M113_IMG
+#define ROPE_POS(rank) mrope[((rank) - mrope0) * 3 + threadIdx.x % 3]
+#define IMG_PARAMS , const int* mrope, int mrope0
+#else
+#define ROPE_POS(rank) (rank)
+#define IMG_PARAMS
+#endif
+
+#if !M113_IMG
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------------
 // Hyper-connections (spec 3.4). H: F32 [T][8192].
 // One wave per (token, stream) row of 2048 (no block barriers): grid = ceil(T * 4 / 8), block 256 (8 rows). xn16[t][s*2048 + i] = f16(rmsnorm(H[t][s]) * gamma[s*2048 + i]).
@@ -905,6 +920,8 @@ extern "C" __global__ __launch_bounds__(128) void pf_gdn_out(const float* o, con
     og16[(size_t)t * 4096 + j * D + c] = (f16)((v * nsc * ssm_norm[c]) * sigm(z));
 }
 
+#endif   // !M113_IMG
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------------
 // QSA (spec 3.6).
 __device__ __forceinline__ float rms_block(float v, float w, int n, float eps, float* sh) {
@@ -926,7 +943,7 @@ __device__ __forceinline__ void rope_lds(float* xs, int n_rot, int pos, float th
 // grid = (23, T): items 0..15 q heads, 16..17 kv groups, 18..21 indexer q heads, 22 raw indexer key. Position of token t = pos0 + t.
 extern "C" __global__ __launch_bounds__(256) void pf_qsa_prep(const float* Qf, const float* Kp, const float* Vp, const float* Ik, const float* Iq, const float* qn, const float* kn,
                                                              const float* iqn, float* Qn, float* IQn, f16* Kc, f16* Vc, f16* idxraw, int pos0, float theta_scale, int n_rot, float eps, int kv_only,
-                                                             f16* Ks, f16* Vs, int kv_i8) {
+                                                             f16* Ks, f16* Vs, int kv_i8 IMG_PARAMS) {
     __shared__ float xs[256], sh[32];
     const int b = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, pos = pos0 + t;
     if (kv_only && (b < 16 || (b >= 18 && b < 22))) return;   // MTP cache fill: only K, V and the raw indexer key are needed
@@ -934,7 +951,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_prep(const float* Qf, c
         const float v = Qf[(size_t)t * 8192 + b * 512 + tid];
         xs[tid] = rms_block(v, qn[tid], 256, eps, sh);
         __syncthreads();
-        rope_lds(xs, n_rot, pos, theta_scale);
+        rope_lds(xs, n_rot, ROPE_POS(pos), theta_scale);
         __syncthreads();
         Qn[(size_t)t * 4096 + b * 256 + tid] = xs[tid];
     } else if (b < 18) {
@@ -942,7 +959,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_prep(const float* Qf, c
         const float v = Kp[(size_t)t * 512 + g * 256 + tid];
         xs[tid] = rms_block(v, kn[tid], 256, eps, sh);
         __syncthreads();
-        rope_lds(xs, n_rot, pos, theta_scale);
+        rope_lds(xs, n_rot, ROPE_POS(pos), theta_scale);
         __syncthreads();
         if (tid == 0) KVG(1, pos);
         if (kv_i8) {   // M7.1: int8 rows, one F16 scale per (position, group) = f16(amax / 127) (same rule as qsa_prep_task of the window kernel)
@@ -969,7 +986,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_prep(const float* Qf, c
         const float y = rms_block(v, tid < 128 ? iqn[tid] : 0.f, 128, eps, sh);
         xs[tid] = y;
         __syncthreads();
-        rope_lds(xs, n_rot, pos, theta_scale);
+        rope_lds(xs, n_rot, ROPE_POS(pos), theta_scale);
         __syncthreads();
         if (tid < 128) IQn[(size_t)t * 512 + h * 128 + tid] = xs[tid];
     } else {
@@ -979,7 +996,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_prep(const float* Qf, c
 }
 
 // Pooled keys of blocks b0 .. b0 + gridDim.x - 1 (every member is cached): mean of 4 raw F16 keys, rmsnorm, rope at the block's first position, F16. block 128.
-extern "C" __global__ __launch_bounds__(128) void pf_qsa_pool(const f16* idxraw, f16* pooled, const float* kn, int b0, float theta_scale, int n_rot, float eps) {
+extern "C" __global__ __launch_bounds__(128) void pf_qsa_pool(const f16* idxraw, f16* pooled, const float* kn, int b0, float theta_scale, int n_rot, float eps IMG_PARAMS) {
     __shared__ float xs[128], sh[32];
     const int t = threadIdx.x, blk = b0 + blockIdx.x;
     if (t == 0) { KVG(3, blk * 4 + 3); KVG(6, blk * 4); }
@@ -991,11 +1008,12 @@ extern "C" __global__ __launch_bounds__(128) void pf_qsa_pool(const f16* idxraw,
     const float m = s * 0.25f;
     xs[t] = rms_block(m, kn[t], 128, eps, sh);
     __syncthreads();
-    rope_lds(xs, n_rot, blk * 4, theta_scale);
+    rope_lds(xs, n_rot, ROPE_POS(blk * 4), theta_scale);
     __syncthreads();
     pooled[(size_t)blk * 128 + t] = (f16)xs[t];
 }
 
+#if !M113_IMG
 // scores[t][b] = sum_h max(IQn[t][h] . pooled[b], 0) / sqrt(128) for the visible blocks b < (pos + 1) / 4 of tokens with more than `top` visible blocks (the others select every block).
 // grid = (ceil(nblk_max / 8), T), one wave per block, 8 per workgroup.
 extern "C" __global__ __launch_bounds__(256) void pf_qsa_score(const float* IQn, const f16* pooled, float* scores, int stride, int pos0, int top) {
@@ -2815,3 +2833,4 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_attn_q2p8(const float* 
                                                                    int pos0, float kq_scale, const f16* Ks, const f16* Vs, int) {
     qsa_attn_q2p<true>(Qn, Qf, Kc, Vc, ub, ub_stride, nub, O16, T, pos0, kq_scale, Ks, Vs);
 }
+#endif   // !M113_IMG

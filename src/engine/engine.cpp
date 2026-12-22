@@ -25,6 +25,7 @@
 #include "engine/prefill.h"
 #include "engine/sampler.h"
 #include "engine/sampler_history.h"
+#include "engine/vision_gpu.h"
 #include "gpu/device.h"
 #include "platform/platform.h"
 #include "platform/platform_spill.h"
@@ -257,6 +258,24 @@ struct Engine::Impl {
     std::vector<std::int32_t> history;
     int n_past = 0;
     float theta_scale = 0;
+
+    // ---- images (M11.3b) --------------------------------------------------------------------------
+    std::unique_ptr<gguf::GgufFile> vision_file;
+    std::unique_ptr<VisionGpu> vision;             // null: no images
+    std::vector<ImageSpan> images;                 // of the live sequence: every image that starts before n_past
+    using ImageRows = std::shared_ptr<const std::vector<float>>;
+    std::vector<std::pair<std::uint64_t, ImageRows>> image_rows;   // encoder output by image hash, latest use last, at most kImageRowBytes
+    struct ImageKernels {                          // the kernels of a sequence with images, loaded with the first one
+        std::unique_ptr<gpu::Module> n1, spec, mtp;
+        hipFunction_t wfn[4] = {}, wfn_ns[4] = {}, mfn = nullptr;
+    } ik;
+    void open_vision();
+    void load_image_kernels();
+    ImageRows find_image_rows(std::uint64_t hash);
+    std::vector<ImageSpan> merge_images(const std::vector<ImageInput>* in, int end) const;
+    PrefillImages prefill_images(std::vector<ImageSpan> spans, const std::vector<ImageInput>* in, int first);
+    // Rotary positions of a pass that starts at rank `first`; false: no image in the sequence, the text kernels run
+    bool image_pos(int first, const char* who, maavo_pk::PImagePos& p) const;
 
     // ---- persistent decode kernel (M3.2) ------------------------------------------------------
     std::unique_ptr<gpu::Module> pmod;
@@ -832,6 +851,7 @@ struct Engine::Impl {
         MAAVO_HIP(hipMemsetAsync(state.data(), 0, state.size(), stream));
         MAAVO_HIP(hipStreamSynchronize(stream));
         history.clear();
+        images.clear();
         link_uid = 0;
         n_past = 0;
         win_start = 0;
@@ -1273,6 +1293,7 @@ void Engine::Impl::kvg_push() {
     if (wmod) gpu::kv_guard_set_limit(*wmod, lim);
     if (smod && gpu::kv_guard_present(*smod)) gpu::kv_guard_set_limit(*smod, lim);
     if (mtp.mod) gpu::kv_guard_set_limit(*mtp.mod, lim);
+    for (const gpu::Module* m : {ik.n1.get(), ik.spec.get(), ik.mtp.get()}) if (m) gpu::kv_guard_set_limit(*m, lim);
     if (pf) pf->kv_guard_set_limit(lim);
 }
 
@@ -1281,6 +1302,7 @@ void Engine::Impl::kvg_poll(const char* who) {
     gpu::KvGuardHit h = wmod ? gpu::kv_guard_take(*wmod) : gpu::KvGuardHit{};
     if (!h.count && smod && gpu::kv_guard_present(*smod)) h = gpu::kv_guard_take(*smod);
     if (!h.count && mtp.mod) h = gpu::kv_guard_take(*mtp.mod);
+    for (const gpu::Module* m : {ik.n1.get(), ik.spec.get(), ik.mtp.get()}) if (!h.count && m) h = gpu::kv_guard_take(*m);
     if (!h.count && pf) h = pf->kv_guard_take();
     if (h.count)
         throw std::logic_error(std::string("KV overrun guard (device): ") + who + ": " + std::to_string(h.count) + " KV access(es) beyond the addressable range; first: kind " + std::to_string(h.kind) +
@@ -1727,6 +1749,7 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
         if (opt.exec == ExecMode::Persistent || opt.exec == ExecMode::Window) I.setup_persistent();
         phase("setup persistent/window/MTP (incl. module load)");
         if (opt.prefill_chunk > 0) I.setup_prefill();   // before the cache arena takes the free VRAM
+        if (!opt.mmproj.empty()) I.open_vision();
         phase("setup prefill");
         if (I.mode == ExpertMode::Cache) { I.setup_cache(); I.kv_static_map(); }
         phase("setup cache + seed + KV static map");
@@ -2401,12 +2424,14 @@ void Engine::Impl::mtp_draft(int pos0, const std::int32_t* ctoks, const int* hse
     const PMtp* mp = reinterpret_cast<const PMtp*>(M.pm_dev.data());
     unsigned barriers = 0;
     int steps = 0;
+    PImagePos ip{};
+    const hipFunction_t fn = image_pos(pos0, "mtp_draft", ip) ? ik.mfn : M.fn;
     auto launch = [&](PTokenM& tk) {
-        void* argv[3] = {&gp, &mp, &tk};
+        void* argv[4] = {&gp, &mp, &tk, &ip};   // ip: only the image kernel has this parameter
         if (cache) cache->check();
         ExpertCache::PassGuard pg(cache.get());
-        if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(M.fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
-        else MAAVO_HIP(hipModuleLaunchKernel(M.fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
+        if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
+        else MAAVO_HIP(hipModuleLaunchKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
         const int nsteps_logged = tk.ncatch + (tk.nd > 1 ? tk.nd - 1 : 0);
         read_reply(M.reply, M.pg, tk.nd, cache ? nsteps_logged : 0);
         if (tk.prof) MAAVO_HIP(hipMemcpyAsync(M.h_prof, M.pg.prof, std::size_t(kProfWords) * 8, hipMemcpyDeviceToHost, stream));
@@ -2645,10 +2670,12 @@ void Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const 
     if (cache) cache->check();
     ExpertCache::PassGuard pg(cache.get());
     int route_steps = 0;
+    PImagePos ip{};
+    const hipFunction_t fn = image_pos(pos0, "mtp_draft_sampled", ip) ? ik.mfn : M.fn;
     auto launch = [&](PTokenM& tk) {
-        void* argv[3] = {&gp, &mp, &tk};
-        if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(M.fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
-        else MAAVO_HIP(hipModuleLaunchKernel(M.fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
+        void* argv[4] = {&gp, &mp, &tk, &ip};   // ip: only the image kernel has this parameter
+        if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
+        else MAAVO_HIP(hipModuleLaunchKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
         if (cache) {   // the routing log of this launch (steps * 8 ids) goes to its own place in the pinned log; the launches overwrite each other's device log
             const int steps = tk.ncatch + (tk.nd > 1 ? tk.nd - 1 : 0);
             MAAVO_HIP(hipMemcpyAsync(M.reply->routes + std::size_t(route_steps) * 8, M.pg.route_log, std::size_t(steps) * 8 * 4, hipMemcpyDeviceToHost, stream));
@@ -2789,6 +2816,8 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
             if (m73_dbg_on()) { std::fprintf(stderr, "M73DBG bad window token %d at i %d, start %d\n", tokens[i], i, start_pos); m73_dbg_check(pgw.apart, "window", win_start, win_n); m73_dbg_check(mtp.pg.apart, "mtp", start_pos, n); m73_dbg_state(pgw.apart, wlogits, win_n, cfg.n_vocab, h_win->tokens); }
             throw std::runtime_error("eval_window: token id outside the vocabulary");
         }
+    PImagePos ip{};
+    const bool with_images = image_pos(start_pos, "eval_window", ip);   // M11.3b
     const auto t0 = std::chrono::steady_clock::now();
     static const bool m94_on = [] { const char* e = std::getenv("MAAVO_M94_TRACE"); return e && *e && *e != '0'; }();   // M9.4: host stamps of one window pass (stderr), off by default
     static std::chrono::steady_clock::time_point m94_prev_end{};
@@ -2836,12 +2865,12 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     tk.want_logits = (host_logits != nullptr || keep_dev_logits) ? 1 : 0;
     tk.prof = opt.persistent_prof;
     const PGlobalW* gp = reinterpret_cast<const PGlobalW*>(pgw_dev.data());
-    void* argv[2] = {&gp, &tk};
-    hipFunction_t fn = wfn[n - 1];   // 1..4 tokens: decode_window_n1 .. n4
-    if (wfn_ns[n - 1]) {   // M7.6: no token of the window reaches M73_THR cells -> the variant without the split-K code (same per-head path, same bits)
+    void* argv[3] = {&gp, &tk, &ip};   // ip: only the image kernels have this parameter
+    hipFunction_t fn = (with_images ? ik.wfn : wfn)[n - 1];   // 1..4 tokens: decode_window_n1 .. n4
+    if (const hipFunction_t fn_ns = (with_images ? ik.wfn_ns : wfn_ns)[n - 1]) {   // M7.6: no token of the window reaches M73_THR cells -> the variant without the split-K code (same per-head path, same bits)
         bool all_short = true;
         for (int i = 0; i < n; ++i) all_short = all_short && qsa_ncell_max_pos(start_pos + i, static_cast<int>(pgw.idx_top_blocks)) < M73_THR;
-        if (all_short) fn = wfn_ns[n - 1];
+        if (all_short) fn = fn_ns;
     }
     ExpertCache::PassGuard pg(cache.get());
     m94();   // 3: pass_begin
@@ -3057,6 +3086,7 @@ void Engine::rollback(int to_pos) {
     I.note_write(to_pos);
     I.n_past = to_pos;
     I.history.resize(to_pos);
+    trim_images(I.images, to_pos);
     I.win_n = to_pos - I.win_start;
     I.ckpt_drop_after(to_pos);
 }
@@ -3177,7 +3207,125 @@ void Engine::set_prefill_progress(std::function<void(int)> f) {
     if (impl_->pf) impl_->pf->set_progress(std::move(f));
 }
 
-int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last, const PrefillLogits* want) {
+// ---- images (M11.3b) -----------------------------------------------------------------------------------------------------------------------------
+// Checks everything an image will need, so that a server that starts can also take one. Uses no device memory.
+void Engine::Impl::open_vision() {
+    const std::string what = "unavailable: images (" + opt.mmproj + "): ";
+    if (opt.exec != ExecMode::Window || !pf) throw std::runtime_error(what + "they need the window exec mode and the batched prefill");
+    if (!wobj.spec) throw std::runtime_error(what + "the kernels of this model's expert format have no variant for them");
+    std::string why;
+    vision_file = gguf::GgufFile::open(opt.mmproj, why);
+    if (!vision_file) throw std::runtime_error(what + why);
+    vision = VisionGpu::open(*vision_file, {}, why);
+    if (!vision) throw std::runtime_error(what + why);
+    const cpu::ref::VisionConfig& vc = vision->config();
+    if (static_cast<std::uint32_t>(vc.n_out) != cfg.n_embd) throw std::runtime_error(what + "the encoder writes rows of " + std::to_string(vc.n_out) + " values, the model reads " + std::to_string(cfg.n_embd));
+    const int most = static_cast<int>(cpu::ref::PixelLimits::product(vc).max_pixels / (std::int64_t(vc.align()) * vc.align()));
+    const std::size_t need = vision->required_bytes(most), have = pf->image_bytes();
+    if (have < need)
+        throw std::runtime_error(what + "an image of " + std::to_string(most) + " tokens needs " + std::to_string(need) + " bytes, the memory of the prefill has " + std::to_string(have) + " (--prefill-chunk is too small)");
+    if (opt.verbose) std::fprintf(stderr, "engine: images on, up to %d tokens each, encoder in the memory of the prefill (%.0f of %.0f MiB)\n", most, need / 1048576.0, have / 1048576.0);
+}
+
+void Engine::Impl::load_image_kernels() {
+    if (ik.mfn || (ik.n1 && !mtp.on)) return;
+    ik.n1 = std::make_unique<gpu::Module>(std::string(wobj.base) + "_img");
+    ik.spec = std::make_unique<gpu::Module>(std::string(wobj.spec) + "_img");
+    for (int n = 1; n <= maavo_pk::kWMax; ++n) {
+        const gpu::Module& m = n == 1 ? *ik.n1 : *ik.spec;
+        ik.wfn[n - 1] = m.function(("decode_window_n" + std::to_string(n)).c_str());
+        if (wfn_ns[n - 1]) ik.wfn_ns[n - 1] = m.function(("decode_window_ns" + std::to_string(n)).c_str());
+    }
+    if (mtp.on) {
+        ik.mtp = std::make_unique<gpu::Module>(std::string(mtp.object) + "_img");
+        ik.mfn = ik.mtp->function("decode_mtp");
+    }
+    int dev = 0, nmp = 0;
+    MAAVO_HIP(hipGetDevice(&dev));
+    MAAVO_HIP(hipDeviceGetAttribute(&nmp, hipDeviceAttributeMultiprocessorCount, dev));
+    for (hipFunction_t f : {ik.wfn[0], ik.wfn[1], ik.wfn[2], ik.wfn[3], ik.wfn_ns[0], ik.wfn_ns[1], ik.wfn_ns[2], ik.wfn_ns[3], ik.mfn}) {
+        int o = 0;
+        if (!f) continue;
+        MAAVO_HIP(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&o, f, 256, 0));
+        if (!opt.persistent_coop && (o < 1 || pwgs > o * nmp)) throw std::runtime_error("unavailable: the image kernels do not fit co-resident with " + std::to_string(pwgs) + " workgroups");
+    }
+    kvg_push();
+}
+
+bool Engine::Impl::image_pos(int first, const char* who, maavo_pk::PImagePos& p) const {
+    if (images.empty()) return false;
+    const int end = images.back().end();
+    if (first < end) throw std::runtime_error(std::string(who) + ": position " + std::to_string(first) + " lies before the end of an image (" + std::to_string(end) + "): only the batched prefill evaluates images");
+    p.shift = first - rope_position(images, first).t;
+    p.rank = end & 3 ? end & ~3 : -1;
+    const RopePos r = rope_position(images, end & ~3);
+    p.pos[0] = r.t; p.pos[1] = r.h; p.pos[2] = r.w;
+    return true;
+}
+
+Engine::Impl::ImageRows Engine::Impl::find_image_rows(std::uint64_t hash) {
+    const auto it = std::find_if(image_rows.begin(), image_rows.end(), [&](const auto& e) { return e.first == hash; });
+    if (it == image_rows.end()) return nullptr;
+    std::rotate(it, it + 1, image_rows.end());
+    return image_rows.back().second;
+}
+
+// The images of the sequence up to position `end`: those already evaluated and the new ones of `in`
+std::vector<ImageSpan> Engine::Impl::merge_images(const std::vector<ImageInput>* in, int end) const {
+    std::vector<ImageSpan> out = images;
+    if (in)
+        for (const ImageInput& x : *in) {
+            const ImageSpan& s = x.span;
+            if (s.first >= end) break;
+            if (std::find(out.begin(), out.end(), s) != out.end()) continue;
+            if (s.first < n_past) throw std::runtime_error("prefill: the image at position " + std::to_string(s.first) + " is not the one that was evaluated there");
+            if (s.nx < 1 || s.ny < 1 || (!out.empty() && s.first < out.back().end())) throw std::runtime_error("prefill: bad image span at position " + std::to_string(s.first));
+            out.push_back(s);
+        }
+    return out;
+}
+
+// What the prefill of the positions from `first` on needs: the rows of every image that is not completely evaluated, known ones or from the encoder
+PrefillImages Engine::Impl::prefill_images(std::vector<ImageSpan> spans, const std::vector<ImageInput>* in, int first) {
+    PrefillImages r;
+    r.spans = std::move(spans);
+    r.rows.resize(r.spans.size());
+    std::vector<std::shared_ptr<const cpu::ref::PreprocessedImage>> todo(r.spans.size());
+    bool encode = false;
+    for (std::size_t k = 0; k < r.spans.size(); ++k) {
+        const ImageSpan& s = r.spans[k];
+        if (s.end() <= first || (r.rows[k] = find_image_rows(s.hash))) continue;
+        if (in) for (const ImageInput& x : *in) if (x.span == s) todo[k] = x.image;
+        if (!vision) throw std::runtime_error("unavailable: prefill: images need a vision file (EngineOptions::mmproj)");
+        if (!todo[k]) throw std::runtime_error("prefill: the image at position " + std::to_string(s.first) + " was not given");
+        if (todo[k]->grid_w != s.nx || todo[k]->grid_h != s.ny) throw std::runtime_error("prefill: the image at position " + std::to_string(s.first) + " does not have the size of its tokens");
+        encode = true;
+    }
+    if (encode)
+        r.encode = [this, todo = std::move(todo)](PrefillImages& r, void* mem, std::size_t bytes) {
+            for (std::size_t k = 0; k < todo.size(); ++k) {
+                if (!todo[k] || (r.rows[k] = find_image_rows(r.spans[k].hash))) continue;   // the same image twice
+                const auto t = std::chrono::steady_clock::now();
+                const float* rows = vision->encode(*todo[k], mem, bytes);
+                r.rows[k] = std::make_shared<const std::vector<float>>(rows, rows + std::size_t(r.spans[k].count()) * E);
+                image_rows.emplace_back(r.spans[k].hash, r.rows[k]);
+                std::size_t held = 0;
+                for (const auto& e : image_rows) held += e.second->size() * 4;
+                while (held > kImageRowBytes) { held -= image_rows.front().second->size() * 4; image_rows.erase(image_rows.begin()); }
+                pf_info.encode_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+                ++pf_info.images_encoded;
+                pf_info.image_tokens_encoded += r.spans[k].count();
+                if (pf->poll_cancel()) return false;
+            }
+            return true;
+        };
+    return r;
+}
+
+const cpu::ref::VisionConfig* Engine::vision_config() const { return impl_->vision ? &impl_->vision->config() : nullptr; }
+std::vector<ImageSpan> Engine::sequence_images() const { return impl_->images; }
+
+int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last, const PrefillLogits* want, const std::vector<ImageInput>* images) {
     Impl& I = *impl_;
     if (!I.pf) throw std::runtime_error("prefill: the engine was opened without a prefill scratch (EngineOptions::prefill_chunk = 0)");
     if (I.mtp.on && I.mtp.n != I.n_past)
@@ -3193,6 +3341,7 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
         return 0;
     }
     PrefillStats ps;
+    std::vector<ImageSpan> spans = I.merge_images(images, I.n_past + n);
     // M6.6c: a call that starts at the unaligned end of a previous prefill run rolls back to the checkpoint at the last multiple of 64 and re-evaluates the (at most 63) tokens in between, so
     // that its sub-chunks are those of one uninterrupted run. Without that checkpoint (prefix cache off or too small) it continues in place and says so (resume_inexact).
     I.pf_G = I.pf->cut_grid();
@@ -3215,6 +3364,7 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
                 I.ckpt_load(*ck);
                 I.n_past = A;
                 I.history.resize(static_cast<std::size_t>(A));
+                trim_images(I.images, A);
                 if (I.mtp.on) I.mtp.n = A;
                 I.win_start = A;
                 I.win_n = 0;
@@ -3242,10 +3392,19 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     I.pf_end = run_end;
     I.note_write(I.n_past);
     if (n > 0) I.kv_check(I.n_past, n, "prefill");
-    I.pf->run(tokens, n, I.n_past, I.history, argmax_last, want ? &w : nullptr, ps, final_piece, run0);
+    I.pf_info.encode_ms = 0;
+    I.pf_info.images_encoded = I.pf_info.image_tokens_encoded = 0;
+    PrefillImages pi;
+    if (!spans.empty()) {
+        I.load_image_kernels();   // here, so that a failure does not come in the middle of the answer
+        pi = I.prefill_images(spans, images, I.n_past);
+    }
+    I.pf->run(tokens, n, I.n_past, I.history, argmax_last, want ? &w : nullptr, ps, final_piece, run0, spans.empty() ? nullptr : &pi);
     I.kvg_poll("prefill");
     const int done = ps.tokens_done;
     I.n_past += done;
+    I.images = std::move(spans);
+    trim_images(I.images, I.n_past);
     if (I.mtp.on) I.mtp.n = I.n_past;   // the prefill filled block 40's cache for every position and left h_{n-1} in the kept-hidden buffer
     I.win_start = I.n_past;
     I.win_n = 0;
@@ -3343,6 +3502,7 @@ int Engine::prefix_restore(const std::int32_t* tokens, int n) {
         I.note_write(kept);
         I.n_past = kept;
         I.history.resize(static_cast<std::size_t>(kept));
+        trim_images(I.images, kept);
         if (I.mtp.on) I.mtp.n = kept;
         I.win_start = kept;
         I.win_n = 0;
@@ -3375,11 +3535,11 @@ Engine::PrefixInfo Engine::prefix_info() const {
 }
 
 
-std::vector<Engine::StateTensor> Engine::state_snapshot() const {
+std::vector<Engine::StateTensor> Engine::state_snapshot(bool mtp) const {
     Impl& I = *impl_;
     MAAVO_HIP(hipStreamSynchronize(I.stream));
     if (I.n_past < 1) throw std::runtime_error("state_snapshot: no tokens evaluated");
-    const int n = I.n_past;
+    int n = I.n_past;
     const std::size_t ring = I.use_ring() ? maavo_pk::kRing : 1;
     const std::size_t slot = ring == 1 ? 0 : static_cast<std::size_t>((n - 1) % static_cast<int>(ring));
     std::vector<StateTensor> out;
@@ -3395,8 +3555,9 @@ std::vector<Engine::StateTensor> Engine::state_snapshot() const {
         for (std::size_t i = 0; i < cnt; ++i) v[i] = static_cast<float>(h[i]);
         return v;
     };
-    for (int il = 0; il < static_cast<int>(I.cfg.n_layer); ++il) {
+    for (int il = 0; il < static_cast<int>(I.cfg.n_layer) + (mtp && I.mtp.on ? 1 : 0); ++il) {
         const LayerW& L = I.layers[il];
+        if (il == static_cast<int>(I.cfg.n_layer)) n = I.mtp.n;
         if (L.gdn) {
             out.push_back({"gdn_S", il, dl_f32(L.gdn_S + slot * std::size_t(NV) * 128 * 128, std::size_t(NV) * 128 * 128)});
             out.push_back({"gdn_conv", il, dl_f32(L.gdn_conv + slot * std::size_t(CD) * 3, std::size_t(CD) * 3)});
@@ -3444,6 +3605,7 @@ bool Engine::save_state(const std::string& path, const std::vector<std::int32_t>
     try {
         if (I.opt.exec != ExecMode::Window) throw std::runtime_error("unavailable: save_state needs the window exec mode");
         if (I.n_past < 1 || static_cast<int>(I.history.size()) != I.n_past) throw std::runtime_error("unavailable: save_state: no sequence (n_past " + std::to_string(I.n_past) + ", history " + std::to_string(I.history.size()) + ")");
+        if (!I.images.empty()) throw std::runtime_error("unavailable: save_state: a sequence with images");
         MAAVO_HIP(hipStreamSynchronize(I.stream));
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         if (!f) throw std::runtime_error("cannot write " + path);
@@ -3579,6 +3741,7 @@ struct Engine::ParkedState {
     std::vector<std::vector<Seg>> segs; // per KV region (qi * 6 + b)
     std::uint64_t uid = 0;
     std::vector<std::int32_t> history;
+    std::vector<ImageSpan> images;
     int n_past = 0, mtp_n = 0;
     bool dirty_tail = false;
     std::vector<Impl::Ckpt> ckpts;   // sorted by pos
@@ -3754,6 +3917,7 @@ Engine::ParkedPtr Engine::park(bool keep_live, int keep_ckpts, ParkIo& io, std::
         st->bytes = P.total;
         st->uid = g_park_uid++;
         st->history = I.history;
+        st->images = I.images;
         st->dirty_tail = I.tail_dirty();
         st->n_past = I.n_past;
         st->mtp_n = mtp_n;
@@ -3812,6 +3976,7 @@ bool Engine::unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& er
         io.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
         I.n_past = s.n_past;
         I.history = s.history;
+        I.images = s.images;
         if (s.dirty_tail) { I.tail_pos = s.n_past; I.tail_hash = Impl::fnv(I.history.data(), s.n_past); }
         if (I.mtp.on) I.mtp.n = s.mtp_n;
         I.win_start = I.n_past;
@@ -3854,10 +4019,11 @@ int Engine::park_probe(const ParkedState& s, const std::int32_t* tokens, int n, 
 
 // ---- M10.6a: NVMe tier of parked sessions ------------------------------------------------------------------------------------------------------------------
 // File: [header, padded to 4 KiB][image stream, chunks of 16 MiB (chunk k = pool page k), the last one padded to 4 KiB][checkpoints, each padded to 4 KiB, in pieces of 16 MiB].
-// Header: SpillHeader, then int32 history[n_hist], uint32 segs per region[n_regions], {dev_off, len, host_off} u64 x 3 [n_segs], {pos, hash} u64 x 2 [n_ckpt], u64 chunk hash[n_chunks].
+// Header: SpillHeader, then int32 history[n_hist], uint32 segs per region[n_regions], {dev_off, len, host_off} u64 x 3 [n_segs], {pos, hash} u64 x 2 [n_ckpt], {first, nx << 32 | ny, hash} u64 x 3
+// [n_images], u64 chunk hash[n_chunks].
 namespace {
 constexpr char kSpillMagic[8] = {'M', 'A', 'A', 'V', 'O', 'P', 'K', '1'};
-constexpr std::uint32_t kSpillVersion = 2;
+constexpr std::uint32_t kSpillVersion = 3;   // 3: images (M11.3b)
 constexpr std::size_t kSpillChunk = ParkPool::kPage;
 constexpr std::size_t kSpillAl = platform::kSpillAlignment;
 struct SpillHeader {
@@ -3866,6 +4032,7 @@ struct SpillHeader {
     std::uint64_t build, model_fp, layout_fp, tag;
     std::uint64_t header_bytes, tail, image_bytes, fixed, dead, ckpt_bytes, ckpt_off, file_bytes;
     std::uint64_t dirty_tail;  // position and hash reconstructed from checked history
+    std::uint64_t n_images;
     std::uint64_t header_hash;   // spill_hash of the header bytes with this field 0
 };
 std::uint64_t spill_hash(const void* p, std::size_t n) {   // 4 independent multiply chains over 64-bit words (n: multiple of 32 bytes), then the tail; not cryptographic
@@ -3989,6 +4156,7 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
         using Seg = ParkedState::Seg;
         std::vector<std::vector<Seg>> segs;
         std::vector<std::int32_t> hist;
+        std::vector<ImageSpan> images;
         std::vector<const Impl::Ckpt*> ck_all;
         std::vector<std::pair<std::uint8_t*, std::size_t>> fx;
         std::size_t fixed = 0, tail = 0, dead = 0, image_bytes = 0;
@@ -3999,6 +4167,7 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
             if (img->pages.empty() || img->n_past < 1) throw std::runtime_error("spill_write: empty image");
             segs = img->segs;
             hist = img->history;
+            images = img->images;
             np = img->n_past;
             mtp_n = img->mtp_n;
             fixed = img->fixed;
@@ -4016,6 +4185,7 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
             for (std::size_t r = 0; r < nr; ++r)
                 if (P.now[r]) { segs[r].push_back({0, P.now[r], host}); host += P.now[r]; }
             hist = I.history;
+            images = I.images;
             np = I.n_past;
             mtp_n = I.mtp.on ? I.mtp.n : 0;
             fixed = P.fixed;
@@ -4031,7 +4201,7 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
         std::size_t nseg = 0;
         for (const auto& v : segs) nseg += v.size();
         // header (its size first: the chunk table is part of it)
-        const std::size_t meta = sizeof(SpillHeader) + hist.size() * 4 + nr * 4 + nseg * 24 + ck.size() * 16;
+        const std::size_t meta = sizeof(SpillHeader) + hist.size() * 4 + nr * 4 + nseg * 24 + ck.size() * 16 + images.size() * 24;
         std::size_t n_chunks = 0;
         {
             std::uint64_t co = 0, fb = 0;
@@ -4163,6 +4333,7 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
         std::memcpy(h.magic, kSpillMagic, 8);
         h.version = kSpillVersion;
         h.dirty_tail = img ? img->dirty_tail : I.tail_dirty();
+        h.n_images = images.size();
         h.n_past = static_cast<std::uint32_t>(np);
         h.mtp_n = static_cast<std::uint32_t>(mtp_n);
         h.n_hist = static_cast<std::uint32_t>(hist.size());
@@ -4188,6 +4359,7 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
         for (const auto& v : segs) { const std::uint32_t n = static_cast<std::uint32_t>(v.size()); put(&n, 4); }
         for (const auto& v : segs) for (const auto& g : v) { const std::uint64_t x[3] = {g.dev_off, g.len, g.host_off}; put(x, 24); }
         for (const auto* c : ck) { const std::uint64_t x[2] = {static_cast<std::uint64_t>(c->pos), c->hash}; put(x, 16); }
+        for (const ImageSpan& s : images) { const std::uint64_t x[3] = {static_cast<std::uint64_t>(s.first), static_cast<std::uint64_t>(s.nx) << 32 | static_cast<std::uint32_t>(s.ny), s.hash}; put(x, 24); }
         put(hashes.data(), hashes.size() * 8);
         std::memcpy(hbuf, &h, sizeof h);
         h.header_hash = spill_hash(hbuf, hb);
@@ -4220,6 +4392,7 @@ struct Engine::SpillRestore {
     platform::SpillFile f;
     SpillHeader h{};
     std::vector<std::int32_t> hist;
+    std::vector<ImageSpan> images;
     std::vector<std::vector<ParkedState::Seg>> segs;
     std::vector<std::pair<int, std::uint64_t>> ck;   // pos, hash
     std::vector<std::uint64_t> hashes;
@@ -4333,7 +4506,8 @@ Engine::SpillRestorePtr Engine::spill_restore_begin(const std::string& path, std
             std::memcpy(hbuf, &z, sizeof z);
             if (spill_hash(hbuf, h.header_bytes) != h.header_hash) throw std::runtime_error("checksum mismatch in the spill file header");
         }
-        const std::size_t meta = sizeof(SpillHeader) + std::size_t(h.n_hist) * 4 + nr * 4 + std::size_t(h.n_segs) * 24 + std::size_t(h.n_ckpt) * 16 + std::size_t(h.n_chunks) * 8;
+        if (h.n_images > h.n_past) throw stale("image table");
+        const std::size_t meta = sizeof(SpillHeader) + std::size_t(h.n_hist) * 4 + nr * 4 + std::size_t(h.n_segs) * 24 + std::size_t(h.n_ckpt) * 16 + h.n_images * 24 + std::size_t(h.n_chunks) * 8;
         if (meta > h.header_bytes) throw stale("header tables larger than the header");
         const std::uint8_t* rp = hbuf + sizeof(SpillHeader);
         auto get = [&](void* p, std::size_t n) { std::memcpy(p, rp, n); rp += n; };
@@ -4360,6 +4534,13 @@ Engine::SpillRestorePtr Engine::spill_restore_begin(const std::string& path, std
             if (x[0] < 1 || x[0] > h.n_past || x[1] != Impl::fnv(J.hist.data(), static_cast<int>(x[0]))) throw stale("checkpoint " + std::to_string(k) + " does not belong to the history");
             J.ck.emplace_back(static_cast<int>(x[0]), x[1]);
         }
+        for (std::uint64_t k = 0; k < h.n_images; ++k) {
+            std::uint64_t x[3];
+            get(x, 24);
+            J.images.push_back({static_cast<int>(x[0]), static_cast<int>(x[1] >> 32), static_cast<int>(x[1] & 0xFFFFFFFFu), x[2]});
+        }
+        for (int p = 0; p < static_cast<int>(h.n_hist); ++p)
+            if (!image_token_fits(J.images, p, J.hist[p])) throw stale("the images do not belong to the history");
         J.hashes.resize(h.n_chunks);
         get(J.hashes.data(), J.hashes.size() * 8);
         std::uint64_t co = 0, fb = 0;
@@ -4472,6 +4653,7 @@ bool Engine::spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo
         // the sequence is live (as after unpark)
         I.n_past = static_cast<int>(h.n_past);
         I.history = J.hist;
+        I.images = J.images;
         if (h.dirty_tail) { I.tail_pos = I.n_past; I.tail_hash = Impl::fnv(I.history.data(), I.n_past); }
         if (I.mtp.on) I.mtp.n = static_cast<int>(h.mtp_n);
         I.win_start = I.n_past;
@@ -4492,6 +4674,7 @@ bool Engine::spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo
             st->segs = std::move(J.segs);
             st->uid = g_park_uid++;
             st->history = I.history;
+            st->images = I.images;
             st->dirty_tail = I.tail_dirty();
             st->n_past = I.n_past;
             st->mtp_n = static_cast<int>(h.mtp_n);
@@ -4799,6 +4982,7 @@ bool Engine::ms_store(int sid, std::string& error) {
         if (sid < 1 || sid > I.ms.S) throw std::runtime_error("ms_store: session " + std::to_string(sid) + " outside 1.." + std::to_string(I.ms.S));
         const int np = I.n_past;
         if (np < 1 || static_cast<int>(I.history.size()) != np) throw std::runtime_error("ms_store: no live sequence");
+        if (!I.images.empty()) throw std::runtime_error("unavailable: ms_store: a sequence with images");
         const auto t0 = std::chrono::steady_clock::now();
         I.prestage_take(-1, -1, -1, -1);
         Impl::MsSess& m = I.ms.sess[sid];
@@ -4943,6 +5127,7 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
     for (int r = 0; r < nruns; ++r) {
         const MsRun& x = runs[r];
         if (x.sid < 0 || x.sid > ms.S) throw std::runtime_error("eval_ms: session " + std::to_string(x.sid) + " outside 0.." + std::to_string(ms.S));
+        if (x.sid == 0 && !images.empty()) throw std::runtime_error("unavailable: eval_ms: a sequence with images");
         if (seen[x.sid]) throw std::runtime_error("eval_ms: session " + std::to_string(x.sid) + " appears twice");
         seen[x.sid] = true;
         if (x.sid > 0 && !ms.sess[x.sid].used) throw std::runtime_error("eval_ms: session " + std::to_string(x.sid) + " holds no sequence");
@@ -5104,7 +5289,7 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
 
 
 // ---- M10.4 scheduler support ----------------------------------------------------------------------------------------------------------------------------------
-int Engine::prefill_part(const std::int32_t* tokens, int n, const PrefillRun& run, std::int32_t* argmax_last, const PrefillLogits* want) {
+int Engine::prefill_part(const std::int32_t* tokens, int n, const PrefillRun& run, std::int32_t* argmax_last, const PrefillLogits* want, const std::vector<ImageInput>* images) {
     Impl& I = *impl_;
     if (run.pos0 < 0 || run.pos0 > I.n_past || I.n_past + n > run.end)
         throw std::runtime_error("prefill_part: piece [" + std::to_string(I.n_past) + ", " + std::to_string(I.n_past + n) + ") is not inside the run [" + std::to_string(run.pos0) + ", " +
@@ -5126,7 +5311,7 @@ int Engine::prefill_part(const std::int32_t* tokens, int n, const PrefillRun& ru
         I.pf_part_end = run.end;
         int got = 0;
         try {
-            got = prefill(tokens + done, m, last ? argmax_last : nullptr, want);
+            got = prefill(tokens + done, m, last ? argmax_last : nullptr, want, images);
         } catch (...) {
             I.pf_part_on = false;
             throw;

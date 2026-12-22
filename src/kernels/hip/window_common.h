@@ -263,6 +263,22 @@ __shared__ int s_ci[kWMax * 8];
 #ifndef M103_MS
 #define M103_MS 0
 #endif
+// M11.3b sequence with images (decode_window_img.hip, decode_window_spec_img.hip, decode_mtp_img.hip define M113_IMG = 1; every other code object compiles ROPE_POS(rank) as the rank,
+// unchanged). The rotary position of thread t's pair: a constant below the rank, except for the pooled key of the block in which the last image ends (PImagePos, window_params.h).
+#ifndef M113_IMG
+#define M113_IMG 0
+#endif
+#if M113_IMG
+__shared__ PImagePos s_img;
+__device__ __forceinline__ int img_rope_pos(int rank) { return rank == s_img.rank ? s_img.pos[M76_T % 3] : rank - s_img.shift; }
+#define ROPE_POS(rank) img_rope_pos(rank)
+#define IMG_PARAM , PImagePos img
+#define IMG_ARG , img
+#else
+#define ROPE_POS(rank) (rank)
+#define IMG_PARAM
+#define IMG_ARG
+#endif
 #if M103_MS
 __shared__ PTokMs s_ms;
 #ifndef MS_IL
@@ -1477,7 +1493,7 @@ __device__ __forceinline__ void qsa_prep_task(const PGlobalW* G, const PLayer& L
         const float v = G->Qf[(size_t)n * 8192 + b * 512 + t];
         xs_[t] = rms_block(v, Ly.q_norm[t], 256, eps, sh);
         __syncthreads();
-        rope_lds(xs_, n_rot, pos, ts);
+        rope_lds(xs_, n_rot, ROPE_POS(pos), ts);
         __syncthreads();
         G->Qn[(size_t)n * 4096 + b * 256 + t] = xs_[t];
     } else if (b < 18) {
@@ -1485,7 +1501,7 @@ __device__ __forceinline__ void qsa_prep_task(const PGlobalW* G, const PLayer& L
         const float v = G->Kp[(size_t)n * 512 + g * 256 + t];
         xs_[t] = rms_block(v, Ly.k_norm[t], 256, eps, sh);
         __syncthreads();
-        rope_lds(xs_, n_rot, pos, ts);
+        rope_lds(xs_, n_rot, ROPE_POS(pos), ts);
         __syncthreads();
         if (t == 0) KVG(1, pos);
         if (Ly.kv_i8) {   // M7.1: int8 rows with one F16 scale per (position, group): scale = f16(amax / 127), q = round(x / scale)
@@ -1526,7 +1542,7 @@ __device__ __forceinline__ void qsa_prep_task(const PGlobalW* G, const PLayer& L
         const float y = rms_block(v, t < 128 ? Ly.idx_q_norm[t] : 0.f, 128, eps, sh);
         xs_[t] = y;
         __syncthreads();
-        rope_lds(xs_, n_rot, pos, ts);
+        rope_lds(xs_, n_rot, ROPE_POS(pos), ts);
         __syncthreads();
         if (t < 128) G->IQn[(size_t)n * 512 + h * 128 + t] = xs_[t];
     } else if (b == 22) {
@@ -1562,7 +1578,7 @@ __device__ __forceinline__ void qsa_prep_task(const PGlobalW* G, const PLayer& L
         }
         xs_[t] = rms_block(m, t < 128 ? Ly.idx_k_norm[t] : 0.f, 128, eps, sh);
         __syncthreads();
-        rope_lds(xs_, n_rot, blk * 4, ts);
+        rope_lds(xs_, n_rot, ROPE_POS(blk * 4), ts);
         __syncthreads();
 #if M103_MS
         if (t < 128) reinterpret_cast<f16*>(kv.pooled)[(size_t)ms_vb(kv, blk) * 128 + t] = (f16)xs_[t];

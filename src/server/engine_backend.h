@@ -68,6 +68,7 @@ public:
     bool is_eog(std::int32_t id) const override { return tk_.is_eog(id); }
     GenResult generate(const std::vector<std::int32_t>& prompt, const GenOptions& opt, const TokenCallback& on_token, const CancelFn& cancel) override;
     bool supports_sampling() const override { return e_.exec_mode() == engine::ExecMode::Window; }
+    bool supports_images() const override { return e_.vision_config() && opt_.batched_prefill; }   // M11.3b: create() has compared the vision file with image_preprocessing()
     std::string describe() const override;
     ~EngineBackend() override;
     // M10.6a: the spill tier as set up (empty when off) and its note (file system, NOCOW, or the reason it is unavailable)

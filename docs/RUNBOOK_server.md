@@ -86,7 +86,7 @@ curl -s localhost:8081/v1/chat/completions -d '{"messages":[{"role":"user","cont
 - **Default sampling.** A request that omits a sampling parameter takes the GGUF's `general.sampling.*` value (temp 1.0, top_k 20, top_p 0.95 for this model); `temperature: 0` is greedy. `--no-default-sampling` restores greedy defaults.
 - **One request at a time.** Others wait in a FIFO queue (`/health` shows `queued`).
 - **Prefix reuse is off by default.** `--prefix-reuse` is experimental, plain decode only. See "Prefix reuse".
-- **Text only with the real engine.** Image, audio and video content parts are refused with 400. The server side of images exists, see "Images".
+- **Text and images.** Images need `--mmproj`, see "Images". Audio and video content parts are refused with 400.
 
 ## Pointing clients at it
 
@@ -161,9 +161,16 @@ Still refused with 400 (`unsupported_parameter`): `n > 1`, `best_of > 1`, `logpr
 
 `--allow-greedy-fallback` only matters when the backend cannot sample (the engine was not started with `--exec window`): such a server answers a request for `temperature > 0` or a penalty with 400 `unsupported_sampling`; with the flag it runs greedily instead and the response says so (`X-Maavo-Notes` header, `maavo.notes` array in JSON bodies, a log line). A window-mode server never uses it.
 
-## Images (M11.3a: not yet available with the real engine)
+## Images
 
-The real engine still answers a request with images with 400 `unsupported_content`; that changes with M11.3b. To try the server side, start `maavo-server --fake --fake-images`: images are checked, decoded, resized and counted, but nothing looks at them.
+`maavo start` turns images on for both models: `config/setups.tsv` names the vision file. If that file is missing, the server starts without images and `maavo start` says so. By hand: start the server with the vision file of the model, `--mmproj FILE` (`mmproj-BF16.gguf`, in the same Hugging Face repository as the model). Without it a request with an image gets 400 `unsupported_content` and everything else is as before.
+
+- **Memory:** nothing changes until the first image comes: same expert slots, same VRAM. The encoder works inside the expert slots that the prefill borrows anyway and gives them back with it. Its kernels and pinned staging memory are created with the first image and stay until the server stops; the numbers are in `docs/reports/task_m11.3b_report.md`.
+- **Follow-up questions** reuse the image's part of the session like any text, also after the session was parked or spilled. When a prompt has to be read again, the encoder's output of recent images is still in host memory (at most 64 MiB, about 8,000 image tokens), so they are not encoded again.
+- **Not with `--concurrent`:** the server refuses to start with both options. It also refuses to start when the vision file does not fit the model or the server's image preprocessing, when the model uses the UD-IQ3_XXS kernels (the regular UD-IQ4_XS file and the abliterated AD-IQ4_XS file both work), and when `--prefill-chunk` is so small that the largest image does not fit into the borrowed memory; the message says which.
+- **Cancelling** a request works between two images and between prefill chunks, not inside one image.
+
+`maavo-server --fake --fake-images` tries out the server side without a model: images are checked, decoded, resized and counted, but nothing looks at them.
 
 ```
 B64=$(base64 -w0 photo.jpg)
@@ -182,7 +189,7 @@ EOF
 - **Pixels:** transparency is put on white. The EXIF orientation of a JPEG is applied; if the EXIF data is broken, the image stays as stored and `X-Maavo-Notes` says so. EXIF data in a PNG is ignored. **Colour profiles are ignored:** a photo in Display P3 or Adobe RGB is read as if it were sRGB, so its colours are slightly off.
 - **Tokens:** an image is resized to 64 to 2,116 tokens, one per 32 x 32 pixels, and they count in `usage` and in `count_tokens`. `image_url.detail` has no effect (noted in `X-Maavo-Notes`).
 - **Error codes** (OpenAI format): `invalid_image`, `too_many_images`, `unsupported_content`.
-- **Log:** the timing line of a request with images ends with `images`, `image_bytes`, `image_pixels`, `image_tokens`, `image_wait_ms` (waiting for another image to be decoded), `image_decode_ms` and `image_resize_ms`. Image content is never logged.
+- **Log:** the timing line of a request with images ends with `images`, `image_bytes`, `image_pixels`, `image_tokens`, `image_wait_ms` (waiting for another image to be decoded), `image_decode_ms` and `image_resize_ms`. The engine adds `pf_encode_ms`, `pf_images_encoded` and `pf_image_tokens_encoded`: the images that this request really encoded. Image content is never logged.
 
 `build/maavo-image decode IN OUT.ppm` shows an image as the server sees it before the resize; `build/maavo-image time 5 FILE...` measures decoding and resizing.
 

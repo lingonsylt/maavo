@@ -5,7 +5,7 @@
 | command | what runs | wall time (measured, build_m75) |
 |---|---|---|
 | `ctest -L quick` | the 6 CPU tests plus `gpu_quick` | 112.7 s |
-| `ctest -L full` | the CPU tests plus every per-area GPU entry (`gpu_gemv`, `gpu_moe`, `gpu_ops`, `gpu_forward`, `gpu_persistent`, `gpu_window`, `gpu_spec`, `gpu_cache`, `gpu_prefill`, `gpu_sampling`, `gpu_spec_sampling`, `gpu_backend`) | see docs/reports/task_m7.5_report.md |
+| `ctest -L full` | the CPU tests plus every per-area GPU entry (`gpu_gemv`, `gpu_moe`, `gpu_ops`, `gpu_forward`, `gpu_persistent`, `gpu_window`, `gpu_spec`, `gpu_cache`, `gpu_prefill`, `gpu_sampling`, `gpu_spec_sampling`, `gpu_backend`, `gpu_images`) | see docs/reports/task_m7.5_report.md |
 
 `gpu_quick` is ONE `maavo_gpu_tests` process with a curated, ordered subtest list (`MAAVO_GPU_QUICK_FILTER` in CMakeLists.txt). It has at least one GPU test per subsystem
 (gemv, moe, ops, prefill kernels, sampling, persistent, window, spec, backend, forward, cache). It is a smoke tier, not a replacement for `full`: run `full` once on the final build.

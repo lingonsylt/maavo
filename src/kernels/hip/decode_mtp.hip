@@ -74,10 +74,14 @@ __device__ __forceinline__ void mtp_prologue(const PGlobalW* G, const PMtp* M, c
     }
 }
 
-__device__ __forceinline__ void mtp_kernel(const PGlobalW* __restrict__ G, const PMtp* __restrict__ M, PTokenM tk) {
+__device__ __forceinline__ void mtp_kernel(const PGlobalW* __restrict__ G, const PMtp* __restrict__ M, PTokenM tk IMG_PARAM) {
     constexpr int NT = 1;
     const int t = threadIdx.x, wg = blockIdx.x, nwg = gridDim.x;
     const int w = (t >> 5), lane = t & 31;
+#if M113_IMG
+    if (t == 0) s_img = img;
+    __syncthreads();
+#endif
     Sync S;
     S.c = G->ctl;
     S.G = nwg;
@@ -315,4 +319,4 @@ __device__ __forceinline__ void mtp_kernel(const PGlobalW* __restrict__ G, const
     }
 }
 
-extern "C" __global__ __launch_bounds__(256) void decode_mtp(const PGlobalW* __restrict__ G, const PMtp* __restrict__ M, PTokenM tk) { mtp_kernel(G, M, tk); }
+extern "C" __global__ __launch_bounds__(256) void decode_mtp(const PGlobalW* __restrict__ G, const PMtp* __restrict__ M, PTokenM tk IMG_PARAM) { mtp_kernel(G, M, tk IMG_ARG); }

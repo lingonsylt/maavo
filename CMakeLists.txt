@@ -231,6 +231,9 @@ if(MAAVO_GPU)
     add_executable(maavo-vision-gpu src/tools/vision/gpu_main.cpp)   # M11.2: the vision encoder on the GPU, standalone
     target_link_libraries(maavo-vision-gpu PRIVATE maavo_engine)
     target_compile_options(maavo-vision-gpu PRIVATE -O2 -Wall -Wextra)
+    add_executable(maavo-image-parity src/tools/vision/parity_main.cpp)   # M11.3b: prompts with images, GPU engine against the CPU reference
+    target_link_libraries(maavo-image-parity PRIVATE maavo_engine maavo_tokenizer)
+    target_compile_options(maavo-image-parity PRIVATE -O2 -Wall -Wextra)
     add_executable(maavo_gpu_tests
         tests/test_main_gpu.cpp
         tests/test_gpu_gemv.cpp
@@ -288,7 +291,7 @@ include(cmake/maavo_sampling.cmake)
 #   ctest -L full    everything: the CPU tests and every per-area GPU entry (gpu_quick is not part of it: its subtests are all inside the per-area entries)
 # The per-area entries stay separate processes (a failing area is named by ctest, and `ctest -R gpu_spec` still works).
 set(MAAVO_CPU_TESTS unit_tests tokenizer_parity chat_template_parity schema_validation sampling_cpu server_api dashboard)
-set(MAAVO_GPU_AREA_TESTS gpu_gemv gpu_moe gpu_ops gpu_forward gpu_persistent gpu_window gpu_spec gpu_cache gpu_prefill gpu_vision gpu_variant gpu_sampling gpu_spec_sampling gpu_backend)
+set(MAAVO_GPU_AREA_TESTS gpu_gemv gpu_moe gpu_ops gpu_forward gpu_persistent gpu_window gpu_spec gpu_cache gpu_prefill gpu_vision gpu_variant gpu_sampling gpu_spec_sampling gpu_backend gpu_images)
 foreach(t ${MAAVO_CPU_TESTS})
     if(TEST ${t})
         set_tests_properties(${t} PROPERTIES LABELS "quick;full")

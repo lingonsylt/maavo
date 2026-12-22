@@ -17,3 +17,6 @@ add_subdirectory(${LLAMA_SRC} llama)
 add_executable(mtmd_dump mtmd_dump.cpp)
 target_include_directories(mtmd_dump PRIVATE ${LLAMA_SRC}/tools/mtmd)
 target_link_libraries(mtmd_dump PRIVATE mtmd llama)
+# M11.3b: whole prompts with images through llama.cpp
+add_executable(image_logits EXCLUDE_FROM_ALL image_logits.cpp)
+target_link_libraries(image_logits PRIVATE mtmd llama)
