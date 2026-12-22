@@ -21,6 +21,7 @@
 
 #include "core/quant/dequant.h"
 #include "cpu/ref/layers.h"
+#include "engine/file_variant.h"
 #include "engine/prefill.h"
 #include "engine/sampler.h"
 #include "engine/sampler_history.h"
@@ -185,6 +186,9 @@ struct Engine::Impl {
     const gguf::TensorInfo* engram = nullptr;
     quant::DequantFn embd_deq = nullptr, engram_deq = nullptr;
     std::size_t embd_row_bytes = 0, engram_row_bytes = 0;
+    bool ple_quant = false;     // M12.1: the PLE projections are quantized (AD-IQ4_XS), not BF16
+    bool ple_variant = false;   // M12.1: the engram table is not IQ4_NL or ple_quant: the *_var code objects run
+    std::unique_ptr<gpu::OpsLauncher> evar;   // engram_var.co, loaded only for ple_variant files
     DeviceBuffer dense_arena, expert_vram, state, scratch, expert_tables;
     std::vector<void*> pinned;           // hipHostMalloc'd expert buffers (host-pinned mode; the cache mode's store is `store`)
     std::shared_ptr<PinnedStore> store;  // M7.5: cache mode: the pinned store, shared with other engines of this process that run the same model
@@ -266,6 +270,7 @@ struct Engine::Impl {
     int wall_khz = 0;
     // ---- window kernel (M3.4) -------------------------------------------------------------------
     std::unique_ptr<gpu::Module> wmod;
+    WindowObjects wobj{};                // M12.1: the code objects of this file's window kernels (setup_window)
     std::unique_ptr<gpu::Module> smod;   // M7.17: decode_window_spec (the N = 2..4 window kernels, conv epilogue in registers); null = N >= 2 from wmod
     hipFunction_t wfn[4] = {nullptr, nullptr, nullptr, nullptr};   // decode_window_n1 / n2 / n3 / n4
     hipFunction_t wfn_ns[4] = {nullptr, nullptr, nullptr, nullptr};   // M7.6: decode_window_ns1 / ns2 / ns3 / ns4 (no split-K code)
@@ -403,7 +408,8 @@ struct Engine::Impl {
     struct Mtp {
         bool on = false, full = false;
         int rows = 0;                              // rows of the draft head
-        int moe_kind = 5;                          // PLayer::moe_kind of block 40: 1 = Q5_K gate / up / down, 5 = Q4_K gate / up / down
+        int moe_kind = 5;                          // PLayer::moe_kind of block 40: 1 = Q5_K gate / up / down, 5 = Q4_K, 8 = Q8_0 (M12.1)
+        const char* object = "decode_mtp";          // the code object with that kind's kernel (file_variant.h)
         Lin eh_proj;
         const float *enorm = nullptr, *hnorm = nullptr;
         HcW head_hc;
@@ -546,7 +552,7 @@ struct Engine::Impl {
         if (t->n_elements() != n) throw std::runtime_error("tensor " + name + " has an unexpected size");
         if (t->type_id == 0) {
             plan.push_back({t->data, t->n_bytes, reinterpret_cast<const void**>(&dst)});
-        } else if (t->type_id == 1) {  // F16 -> F32 on the host
+        } else if (t->type_id == 1 || t->type_id == 30) {  // F16, BF16 (M12.1: ple_conv1d of the abliterated file) -> F32 on the host
             converted.emplace_back(n);
             quant::dequantize(t->type_id, t->data, converted.back().data(), n);
             plan.push_back({converted.back().data(), n * 4, reinterpret_cast<const void**>(&dst)});
@@ -604,11 +610,10 @@ struct Engine::Impl {
             shape(es.u, E, FF, cfg.n_expert);
             shape(es.d, FF, E, cfg.n_expert);
             if (is_mtp_block) {
-                // the MTP kernel instantiates two expert kinds: all Q5_K (UD-IQ4_XS) and all Q4_K (UD-IQ2_XXS)
-                if (es.g->type_id == 13 && es.u->type_id == 13 && es.d->type_id == 13) mtp.moe_kind = 1;
-                else if (es.g->type_id == 12 && es.u->type_id == 12 && es.d->type_id == 12) mtp.moe_kind = 5;
-                else throw std::runtime_error("unsupported: the MTP kernel has no MoE path for the expert types of block " + std::to_string(il) + " (gate " +
-                                              quant::type_name(es.g->type_id) + ", up " + quant::type_name(es.u->type_id) + ", down " + quant::type_name(es.d->type_id) + ")");
+                // all Q5_K (UD-IQ4_XS), all Q4_K (UD-IQ2_XXS, the standalone file) or, in a code object of its own, all Q8_0 (AD-IQ4_XS, M12.1); throws otherwise
+                const MtpKind mk = mtp_kind_of(es.g->type_id, es.u->type_id, es.d->type_id, il);
+                mtp.moe_kind = mk.moe_kind;
+                mtp.object = mk.object;
             } else if (!gpu::moe_kind_from_ggml(es.g->type_id, es.u->type_id, es.d->type_id, L.moe_kind))
                 throw std::runtime_error("unsupported: no MoE kernel for the expert types of block " + std::to_string(il) + " (gate " +
                                          quant::type_name(es.g->type_id) + ", up " + quant::type_name(es.u->type_id) + ", down " +
@@ -648,8 +653,9 @@ struct Engine::Impl {
                 bind_f32(L.ple_nq, blk(il, "ple_norm_query.weight"), HD);
                 bind_f32(L.ple_nc, blk(il, "ple_norm_conv.weight"), HD);
                 bind_f32(L.ple_conv, blk(il, "ple_conv1d.weight"), std::uint64_t(HD) * cfg.ple_conv_kernel);
-                if (L.ple_key.kind != Lin::BF16 || L.ple_value.kind != Lin::BF16)
-                    throw std::runtime_error("PLE projections of block " + std::to_string(il) + " are not BF16");
+                const bool q = ple_is_quantized(find(blk(il, "ple_key.weight"))->type_id, find(blk(il, "ple_value.weight"))->type_id);   // throws for a type without a kernel
+                if (q != (L.ple_key.kind == Lin::Quant) || q != (L.ple_value.kind == Lin::Quant)) throw std::logic_error("PLE projection kinds disagree with their types");
+                ple_quant = ple_quant || q;
             }
             if (is_mtp_block) {
                 if (L.has_ple || L.gdn) throw std::runtime_error("the MTP block is expected to be a QSA block without PLE");
@@ -678,10 +684,14 @@ struct Engine::Impl {
         if (engram->ne[0] != cfg.ple_head_dim || engram->n_dims != 2)
             throw std::runtime_error("per_layer_token_embd.weight has an unexpected shape");
         engram_deq = quant::dequant_fn(engram->type_id);
-        if (engram->type_id != 20 /* IQ4_NL */ || !engram_deq)
-            throw std::runtime_error("unsupported: per_layer_token_embd type " + quant::type_name(engram->type_id) + " (the engram kernel reads IQ4_NL)");
+        const std::size_t want_row = engram_row_bytes_of(engram->type_id, engram->ne[0]);   // IQ4_NL or Q4_1; throws for every other type
+        if (!engram_deq) throw std::runtime_error("unsupported: per_layer_token_embd type " + quant::type_name(engram->type_id) + " has no CPU dequantizer");
         engram_row_bytes = (engram->ne[0] / engram->type->block_elems) * engram->type->block_bytes;
-        if (engram_row_bytes != 72) throw std::runtime_error("unexpected engram row size");
+        if (engram_row_bytes != want_row) throw std::runtime_error("unexpected engram row size");
+        ple_variant = engram->type_id != quant::GGML_IQ4_NL || ple_quant;
+        if (ple_variant && opt.verbose)
+            std::fprintf(stderr, "engine: engram table %s, PLE projections %s: using the variant code objects (decode_window_var, engram_var)\n", quant::type_name(engram->type_id).c_str(),
+                         ple_quant ? "quantized" : "BF16");
     }
 
     // ---- ops -----------------------------------------------------------------------------------
@@ -729,7 +739,9 @@ struct Engine::Impl {
     }
 
     void ple(const LayerW& Lw) {
-        L("engram_dequant", E / 256, 256, static_cast<const std::uint8_t*>(eng_dev), Eg, static_cast<int>(engram_row_bytes));
+        if (engram->type_id == quant::GGML_Q4_1) evar->launch("engram_dequant_q4_1", E / 256, 256, stream, static_cast<const std::uint8_t*>(eng_dev), Eg, static_cast<int>(engram_row_bytes));
+        else L("engram_dequant", E / 256, 256, static_cast<const std::uint8_t*>(eng_dev), Eg, static_cast<int>(engram_row_bytes));
+        if (ple_quant) quantize(Eg, E);
         lin(Lw.ple_key, Eg, key);
         lin(Lw.ple_value, Eg, value);
         L("ple_inject", HC, 256, static_cast<const float*>(key), static_cast<const float*>(value), H, ple_hist, Lw.ple_nk,
@@ -1400,7 +1412,15 @@ void Engine::Impl::allocate(std::string&) {
     if (!reuse && (mode == ExpertMode::Cache || mode == ExpertMode::HostPinned)) {
         // M10.2b: the shard that holds the engram table (11.5 GB, not part of the pinned store) keeps its page cache, so a restarted server does not begin with a cold table
         // (M9.3: 578K major faults in the first session). EngineOptions::evict_engram_cache (default true) keeps the M7.5 behaviour.
-        if (opt.evict_engram_cache || !engram) file->evict_cache(); else file->evict_cache_except(engram->shard);
+        if (opt.evict_engram_cache || !engram) file->evict_cache();
+        else if (file->shards().size() == 1) {   // M12.1: a single-file model: "keep the engram table's shard" would keep the experts' page cache too, so drop everything around the table
+            const gguf::ShardInfo& sh = file->shards()[0];
+            const auto* m = static_cast<const std::uint8_t*>(sh.map.data);
+            const auto* eb = engram->data;
+            const auto* ee = engram->data + engram->n_bytes;
+            if (eb > m) file->evict_range(m, static_cast<std::uint64_t>(eb - m));
+            if (ee < m + sh.map.size) file->evict_range(ee, static_cast<std::uint64_t>(m + sh.map.size - ee));
+        } else file->evict_cache_except(engram->shard);
         if (mtp_gguf) mtp_gguf->evict_cache();
     }
     auto store_bytes = [&](int il) { return mode == ExpertMode::Cache ? 256 * store_geom(il).g.stride : expert_src[il].g->n_bytes + expert_src[il].u->n_bytes + expert_src[il].d->n_bytes; };
@@ -1696,6 +1716,7 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
         I.gemv = std::make_unique<gpu::GemvKernels>();
         I.moe = std::make_unique<gpu::MoeKernels>();
         I.ops = std::make_unique<gpu::OpsLauncher>();
+        if (I.ple_variant) I.evar = std::make_unique<gpu::OpsLauncher>("engram_var");
         phase("module load (gemv, moe, ops)");
         I.theta_scale = std::pow(I.cfg.rope_freq_base, -2.0f / static_cast<float>(I.cfg.n_rot));
         std::string why;
@@ -1826,6 +1847,8 @@ void Engine::Impl::setup_persistent() {
         for (const LayerW& L : layers)
             if (static_cast<int>(L.moe_kind) >= static_cast<int>(MoeKind::IQ3XXS_IQ3S))
                 throw std::runtime_error("unsupported: the M3.2 persistent kernel has no IQ3_S expert path (use --exec window or ops)");
+    if (opt.exec == ExecMode::Persistent && ple_variant)
+        throw std::runtime_error("unsupported: the M3.2 persistent kernel reads an IQ4_NL engram table and BF16 PLE projections only (use --exec window or ops)");
     auto ty = [&](const Lin& l, const char* what, int il, bool up, bool nt1 = false) {
         PLin p{l.w, 0, l.rows, l.cols};
         if (l.kind == Lin::F32) p.type = kF32;
@@ -2157,6 +2180,7 @@ void Engine::Impl::make_window_scratch(maavo_pk::PGlobalW& g, DeviceBuffer& buf,
     g.xq_O = xq_O; g.xm_O = xm_O; g.rlog = rlog_; g.shg = shg_; g.shu = shu_; g.moe_h = moe_h_;
     g.xq_hq = xq_hq; g.xm_hq = xm_hq; g.xq_sh = xq_sh; g.xm_sh = xm_sh; g.wts = wts_; g.ids = ids_;
     g.ple_eg = ple_eg; g.ple_key_out = ple_k; g.ple_val_out = ple_v; g.eng_dev = eng; g.engram_row_bytes = static_cast<int>(engram_row_bytes);
+    g.engram_type = static_cast<int>(engram->type_id);
     g.ple_hist = ple_hist;
     g.logits = lg; g.cand_i = cand_i; g.cand_v = cand_v; g.out_token = reply->tokens; g.prof = prof;
     g.route_log = mode == ExpertMode::Cache ? reply->routes : nullptr;
@@ -2168,18 +2192,15 @@ void Engine::Impl::setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::
     using namespace maavo_pk;
     {
         // the window kernel exists in two code objects: the default one (kinds 0..4) and decode_window_iq3 (kinds 0, 5, 6; UD-IQ3_XXS)
-        bool iq3 = false, other = false;
-        for (const LayerW& L : layers) {
-            const int k = static_cast<int>(L.moe_kind);
-            if (k >= static_cast<int>(MoeKind::IQ3XXS_IQ3S)) iq3 = true;
-            else if (k != static_cast<int>(MoeKind::IQ4XS_Q4K)) other = true;
-        }
-        if (iq3 && other) throw std::runtime_error("unsupported: the window kernel has no code object that combines the expert kinds of this file");
-        wmod = std::make_unique<gpu::Module>(iq3 ? "decode_window_iq3" : "decode_window");
+        // and, for a Q4_1 engram table or quantized PLE projections, decode_window_var (kinds 0 and 1; M12.1). file_variant.h throws for every other mix.
+        std::vector<int> kinds;
+        for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) kinds.push_back(static_cast<int>(layers[il].moe_kind));
+        wobj = window_objects_of(kinds, ple_variant);
+        wmod = std::make_unique<gpu::Module>(wobj.base);
         // M7.17: the speculative windows (N = 2..4) run the kernels of decode_window_spec.co (conv epilogue in registers; src/kernels/hip/decode_window_spec.hip). decode_window.co keeps the unchanged monolith: plain decode (N = 1) always runs it, and with
         // MAAVO_NO_SPEC_KERNELS=1 the windows do too (A/B switch). The UD-IQ3_XXS code object has no spec variant: its windows run decode_window_iq3.
         const char* nsk = std::getenv("MAAVO_NO_SPEC_KERNELS");
-        if (!iq3 && !(nsk && std::strcmp(nsk, "0") != 0)) smod = std::make_unique<gpu::Module>("decode_window_spec");
+        if (wobj.spec && !(nsk && std::strcmp(nsk, "0") != 0)) smod = std::make_unique<gpu::Module>(wobj.spec);
     }
     const gpu::Module& wm2 = smod ? *smod : *wmod;   // the module of the N >= 2 kernels
     wfn[0] = wmod->function("decode_window_n1");
@@ -2253,7 +2274,7 @@ void Engine::Impl::setup_mtp(const maavo_pk::PLayer& pl40, const maavo_pk::PLin&
     if (M.full) {
         // the whole output head, as it is (no copy); drafts are chained by the host (no device-side embedding table of the full vocabulary)
     }
-    M.mod = std::make_unique<gpu::Module>("decode_mtp");
+    M.mod = std::make_unique<gpu::Module>(M.object);   // decode_mtp, or decode_mtp_q8 for Q8_0 experts (M12.1)
     M.fn = M.mod->function("decode_mtp");
     {
         int dev = 0, nmp = 0, o = 0;
@@ -3096,6 +3117,7 @@ void Engine::Impl::setup_prefill() {
     pb.engram = engram->data;
     pb.engram_rows = engram->ne[1];
     pb.engram_row_bytes = engram_row_bytes;
+    pb.engram_type = engram->type_id;
     pb.engram_map = opt.engram_prefetch ? engram_map : nullptr;   // M9.3
     pb.engram_rd = engram_rd.handle ? &engram_rd : nullptr;
     pb.engram_foff = engram_foff;
@@ -4524,7 +4546,8 @@ void Engine::Impl::ms_setup(int S, int R, std::size_t pool_bytes) {
         throw std::runtime_error("unavailable: ms_configure needs " + std::to_string(need >> 20) + " MiB of VRAM (rings " + std::to_string(ms.ring_bytes >> 20) + " MiB, pool " +
                                  std::to_string((std::size_t(ms.npages) * ms.page_bytes) >> 20) + " MiB), " + std::to_string(free_b >> 20) + " MiB free");
     if (!ms.mod) {
-        ms.mod = std::make_unique<gpu::Module>("decode_window_ms");
+        if (!wobj.ms) throw std::runtime_error("unsupported: the multi-session window kernel has no code object for this file");
+        ms.mod = std::make_unique<gpu::Module>(wobj.ms);
         for (int k = 0; k < 4; ++k) { const std::string nm = "decode_window_ms" + std::to_string(k + 1); ms.fn[k] = ms.mod->function(nm.c_str()); }
         int dev = 0, nmp = 0;
         MAAVO_HIP(hipGetDevice(&dev));

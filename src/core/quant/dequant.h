@@ -4,7 +4,8 @@
 // Block decoding is ported from ggml/src/ggml-quants.c (llama.cpp, MIT License,
 // Copyright (c) 2023-2026 The ggml authors). Block layouts: core/quant/blocks.h.
 // Supported types (plan 4.4): F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS,
-// IQ4_NL, IQ3_XXS, IQ2_XXS. Any other type id is "unsupported": dequant_fn()
+// IQ4_NL, IQ3_XXS, IQ2_XXS; added later: IQ3_S, IQ2_XS, IQ2_S, and Q4_1 (M12.1, the engram
+// table of the abliterated file). Any other type id is "unsupported": dequant_fn()
 // returns nullptr and the caller must fail loudly (plan rule 7).
 #include <cstdint>
 #include <string>

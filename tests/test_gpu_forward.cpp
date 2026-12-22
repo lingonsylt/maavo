@@ -28,13 +28,19 @@ std::string find_model() {
     }
     return {};
 }
-} // namespace
+// M12.1: the abliterated AD-IQ4_XS file (Q4_1 engram table, Q8_0 PLE projections, Q5_K layers beside IQ4_XS ones)
+std::string find_ad_model() {
+    if (const char* e = std::getenv("MAAVO_AD_MODEL")) return e;
+    const char* home = std::getenv("HOME");
+    if (!home) return {};
+    const fs::path c = fs::path(home) / "ai/models/gguf/qwen4-uncensored/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf";
+    std::error_code ec;
+    return fs::exists(c, ec) ? c.string() : std::string();
+}
 
-MAAVO_TEST(forward_vs_ref_iq4xs) {
+void forward_vs_ref(const std::string& path) {
     gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     gputest::pool_release_store();   // the CPU reference model and this test's host-pinned engine need the host memory that a store of an earlier subtest holds
-    const std::string path = find_model();
-    if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing\n"); return; }
     std::string err;
     auto file = gguf::GgufFile::open(path, err);
     CHECK(file != nullptr);
@@ -94,4 +100,16 @@ MAAVO_TEST(forward_vs_ref_iq4xs) {
     CHECK(worst_layer < 0.12);   // two-term activations (M2.4); single-term gave 0.177
     CHECK(worst_logit < 0.25);   // single-term gave 0.243
     CHECK(same >= T - 3);
+}
+} // namespace
+
+MAAVO_TEST(forward_vs_ref_iq4xs) {
+    const std::string path = find_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing\n"); return; }
+    forward_vs_ref(path);
+}
+MAAVO_TEST(variant_forward_vs_ref_ad) {   // the per-operation path; the window kernels are checked with maavo-run (docs/reports/task_m12.1_report.md)
+    const std::string path = find_ad_model();
+    if (path.empty()) { std::printf("SKIPPED: AD-IQ4_XS model missing\n"); return; }
+    forward_vs_ref(path);
 }

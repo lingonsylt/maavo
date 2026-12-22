@@ -167,6 +167,21 @@ void deq_q6_k(const void* src, float* y, std::uint64_t n) {
     }
 }
 
+// ggml-quants.c dequantize_row_q4_1
+void deq_q4_1(const void* src, float* y, std::uint64_t n) {
+    const auto* x = static_cast<const maavo_block_q4_1*>(src);
+    const std::uint64_t nb = n / 32;
+    for (std::uint64_t i = 0; i < nb; ++i) {
+        const float d = h2f(x[i].d);
+        const float m = h2f(x[i].m);
+        for (int j = 0; j < 16; ++j) {
+            y[j + 0] = static_cast<float>(x[i].qs[j] & 0xf) * d + m;
+            y[j + 16] = static_cast<float>(x[i].qs[j] >> 4) * d + m;
+        }
+        y += 32;
+    }
+}
+
 // ggml-quants.c:2871 dequantize_row_iq4_nl
 void deq_iq4_nl(const void* src, float* y, std::uint64_t n) {
     const auto* x = static_cast<const maavo_block_iq4_nl*>(src);
@@ -380,6 +395,7 @@ DequantFn dequant_fn(std::uint32_t type_id) {
         case GGML_F16: return deq_f16;
         case GGML_BF16: return deq_bf16;
         case GGML_Q8_0: return deq_q8_0;
+        case GGML_Q4_1: return deq_q4_1;
         case GGML_Q4_K: return deq_q4_k;
         case GGML_Q5_K: return deq_q5_k;
         case GGML_Q6_K: return deq_q6_k;

@@ -106,7 +106,11 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
             switch (kind) {
             // ----------------------------------------------------------------------------- PLE
             case W_PLE0:
+#if M121_VAR
+                if (wg < ntok) ple_dequant_var(G, wg);
+#else
                 if (wg < ntok) ple_dequant(G, wg);
+#endif
                 break;
             case W_PLE1: break;
             case W_PLE2: {
@@ -257,6 +261,11 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
                     case 5: tab_init_if<PolIQ3_XXS>(tab0, 106, s_tab); moe_gu_run<PolIQ3_XXS, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
                     default: tab_init_if<PolIQ3_S>(tab0, 107, s_tab); moe_gu_run<PolIQ3_S, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
                 }
+#elif M121_VAR
+                switch (Ly->moe_kind) {   // M12.1: kinds 0 and 1 only (the host refuses the others)
+                    case 0: tab_init_if<PolIQ4_XS>(tab0, 100, s_tab); moe_gu_run<PolIQ4_XS, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
+                    default: tab_init_if<PolQ5_K>(tab0, 101, s_tab); moe_gu_run<PolQ5_K, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
+                }
 #else
                 switch (Ly->moe_kind) {
                     case 0: tab_init_if<PolIQ4_XS>(tab0, 100, s_tab); moe_gu_run<PolIQ4_XS, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
@@ -303,6 +312,11 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
                     case 0: tab_init_if<PolQ4_K>(tab0, 200, s_tab); moe_dn_run<PolQ4_K, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
                     case 5: tab_init_if<PolIQ3_S>(tab0, 206, s_tab); moe_dn_run<PolIQ3_S, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
                     default: tab_init_if<PolIQ4_XS>(tab0, 207, s_tab); moe_dn_run<PolIQ4_XS, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
+                }
+#elif M121_VAR
+                switch (Ly->moe_kind) {
+                    case 0: tab_init_if<PolQ4_K>(tab0, 200, s_tab); moe_dn_run<PolQ4_K, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
+                    default: tab_init_if<PolQ5_K>(tab0, 201, s_tab); moe_dn_run<PolQ5_K, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
                 }
 #else
                 switch (Ly->moe_kind) {

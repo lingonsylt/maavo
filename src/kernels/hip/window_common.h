@@ -746,6 +746,10 @@ __device__ __forceinline__ JobW get_job(const PGlobalW* G, const PLayer* Ly, int
     const XMeta* const xma = reinterpret_cast<const XMeta*>(G->xm_a);
     switch (kind) {
         case W_PLE1:
+#if M121_VAR
+            if (Ly->ple_key.type <= 4)   // quantized projections (the host accepts both quantized or both BF16): int8 activations of ple_dequant_var
+                return q == 0 ? mkjob(&Ly->ple_key, G->xq_a, xma, nullptr, 0, G->ple_key_out, 8192) : mkjob(&Ly->ple_value, G->xq_a, xma, nullptr, 0, G->ple_val_out, 2048);
+#endif
             return q == 0 ? mkjob(&Ly->ple_key, nullptr, nullptr, G->ple_eg, 2048, G->ple_key_out, 8192)
                           : mkjob(&Ly->ple_value, nullptr, nullptr, G->ple_eg, 2048, G->ple_val_out, 2048);
         case W_A1A: return mkjob(&Ly->hc_attn.down, G->xq_h, reinterpret_cast<const XMeta*>(G->xm_h), nullptr, 0, G->zb + 0 * kWMax * 272, 272);
@@ -2608,6 +2612,36 @@ __device__ __forceinline__ void ple_dequant(const PGlobalW* G, int n) {
         Eg[idx] = d * (float)kv_iq4nl_p[nib];
     }
 }
+#if M121_VAR
+// M12.1: engram rows in IQ4_NL or Q4_1 (PGlobalW::engram_type, a ggml type id the host has checked); the F32 values go to ple_eg (BF16 projections) and, two-term
+// quantized like every other activation, to xq_a / xm_a (quantized projections). xq_a is free here: the layer's own activations are written by the A2 phase
+// that follows, those of the previous layer were last read by its gate/up phase.
+__device__ __forceinline__ void ple_dequant_var(const PGlobalW* G, int n) {
+    const int t = M76_T, w = t >> 5;
+    const bool q41 = G->engram_type == 3;
+    const int bb = q41 ? 20 : 18;
+    float* Eg = G->ple_eg + (size_t)n * kE;
+    float v[8];
+#pragma unroll
+    for (int m2 = 0; m2 < 8; ++m2) {
+        const int idx = t + 256 * m2;
+        const int h = idx >> 7, j = idx & 127, blk = j >> 5, jj = j & 31;
+        const uint8_t* b = G->eng_dev + ((size_t)n * 16 + h) * G->engram_row_bytes + blk * bb;
+        const float d = (float)__builtin_bit_cast(f16, (uint16_t)((uint16_t)b[0] | ((uint16_t)b[1] << 8)));
+        const uint8_t q = b[bb - 16 + (jj & 15)];
+        const int nib = jj < 16 ? (q & 15) : (q >> 4);
+        if (q41) v[m2] = (float)nib * d + (float)__builtin_bit_cast(f16, (uint16_t)((uint16_t)b[2] | ((uint16_t)b[3] << 8)));
+        else v[m2] = d * (float)kv_iq4nl_p[nib];
+        Eg[idx] = v[m2];
+    }
+    QW qq[8];
+    quant_wave_n<8>(v, qq);
+    int8_t* xq = G->xq_a + (size_t)n * 2 * kE;
+    XMeta* xm = reinterpret_cast<XMeta*>(G->xm_a) + (size_t)n * 2 * (kE / 32);
+#pragma unroll
+    for (int m2 = 0; m2 < 8; ++m2) put_q(xq, xm, kE, t + 256 * m2, m2 * 8 + w, qq[m2]);
+}
+#endif
 __device__ __forceinline__ void ple_inject_stream(const PGlobalW* G, const PLayer& Ly, int s, int n, int pos0, int pend, int cur, float* sh) {
     constexpr int PER = 8, HD = 8192;
     const int t = M76_T;

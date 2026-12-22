@@ -83,3 +83,17 @@ for name, (qt, offs) in {"IQ3_S": (Q.IQ3_S, [0])}.items():
     blocks.tofile(os.path.join(outdir, name + ".blocks"))
     out.reshape(-1).astype("<f4").tofile(os.path.join(outdir, name + ".f32"))
     print("%-8s block_elems=%d block_bytes=%d blocks=%d" % (name, bs, ts, NB))
+
+# Q4_1 (the engram table of the abliterated file, task M12.1): again a separate generator so the fixtures above stay unchanged.
+rng4 = np.random.default_rng(20261222)
+for name, (qt, offs) in {"Q4_1": (Q.Q4_1, [0, 2])}.items():
+    bs, ts = quants.GGML_QUANT_SIZES[qt]
+    blocks = rng4.integers(0, 256, size=(NB, ts), dtype=np.uint8)
+    for off in offs:
+        scale = (rng4.standard_normal(NB) * np.exp(rng4.uniform(-6, 2, NB))).astype(np.float16)
+        blocks[:, off:off + 2] = scale.view(np.uint8).reshape(NB, 2)
+    out = quants.dequantize(blocks, qt).astype(np.float32)
+    assert out.shape == (NB, bs) and np.isfinite(out).all(), name
+    blocks.tofile(os.path.join(outdir, name + ".blocks"))
+    out.reshape(-1).astype("<f4").tofile(os.path.join(outdir, name + ".f32"))
+    print("%-8s block_elems=%d block_bytes=%d blocks=%d" % (name, bs, ts, NB))

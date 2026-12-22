@@ -86,6 +86,7 @@ struct Prefiller::Impl {
     bool prof;
     hipStream_t st;
     PfLauncher G{"prefill_gemm"}, O{"prefill_ops"};
+    std::unique_ptr<PfLauncher> EV;           // engram_var.co (M12.1), loaded only for a Q4_1 engram table or quantized PLE projections
     float eps;
     int n_layer;
 
@@ -237,6 +238,12 @@ struct Prefiller::Impl {
             if (!L.gdn && L.kpool != 4) throw std::runtime_error("unsupported: batched prefill needs the indexer pooling ratio 4 (layer has " + std::to_string(L.kpool) + ")");
         }
         if (n_ple > 1) throw std::runtime_error("unsupported: batched prefill supports one PLE block (the model has " + std::to_string(n_ple) + ")");
+        if (b.engram_type != 20 && b.engram_type != 3) throw std::runtime_error("unsupported: batched prefill reads IQ4_NL and Q4_1 engram rows (ggml type id " + std::to_string(b.engram_type) + ")");
+        for (const PfLayer& L : b.layers) {
+            if (!L.has_ple) continue;
+            if (L.ple_key.kind == PfLin::F32 || L.ple_key.kind != L.ple_value.kind) throw std::runtime_error("unsupported: batched prefill needs both PLE projections in BF16 or both quantized");
+            if (b.engram_type == 3 || L.ple_key.kind == PfLin::Quant) EV = std::make_unique<PfLauncher>("engram_var");
+        }
         Arena m;
         layout(m);
         total = align_up(m.peak, 256);
@@ -261,9 +268,10 @@ struct Prefiller::Impl {
         MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_tok), kHeadRows * 4, hipHostMallocDefault));
         if (b.stage_cap > 0 && b.cache_rng) {
             if (b.geom.size() < static_cast<std::size_t>(n_layer) || b.host_store.size() < static_cast<std::size_t>(n_layer)) throw std::runtime_error("prefill: staging needs the expert store geometry of every layer");
-            stage_stride = b.geom[0].stride;
-            for (int il = 0; il < n_layer; ++il)
-                if (b.geom[il].stride != stage_stride) throw std::runtime_error("prefill: staging needs one expert record size for every layer");
+            // M12.1: the expert record size may differ per layer (AD-IQ4_XS: Q5_K layers beside IQ4_XS ones). The two buffers are sized and spaced for the largest record
+            // (stage_stride); inside a buffer the records of layer il are b.geom[il].stride apart. With one record size for every layer nothing changes.
+            stage_stride = 0;
+            for (int il = 0; il < n_layer; ++il) stage_stride = std::max(stage_stride, static_cast<std::size_t>(b.geom[il].stride));
             stage_bytes = std::size_t(2) * b.stage_cap * stage_stride;
             if (!b.defer_mem) {
                 stage_mem.alloc(stage_bytes + 4096);
@@ -384,7 +392,7 @@ struct Prefiller::Impl {
         conv_tmp = m.take<float>(std::size_t(CD) * 3);
         hprev_mid = m.take<float>(HD);
         emb_dev = b.mtp_hprev ? m.take<float>(T * E) : nullptr;
-        eng_dev = m.take<std::uint8_t>(T * 16 * 72);
+        eng_dev = m.take<std::uint8_t>(T * 16 * b.engram_row_bytes);   // 72 (IQ4_NL) or 80 (Q4_1, M12.1) bytes per row
         route_log = m.take<int>(std::size_t(n_layer) * kRouteKeep * 8);
         bad = m.take<unsigned>(8);
         eptr = m.take<unsigned long long>(256 * 3);
@@ -558,7 +566,13 @@ struct Prefiller::Impl {
         float* hin = b.ple_hist + slot(pos0 - 1) * hist_slot;
         float* hout = b.ple_hist + slot(pos0 + T - 1) * hist_slot;
         MAAVO_HIP(hipMemcpyAsync(hist_tmp, hin, hist_slot * 4, hipMemcpyDeviceToDevice, st));
-        lo("pf_engram_deq", dim3(T * 8), 256, static_cast<const std::uint8_t*>(eng_dev), static_cast<int>(b.engram_row_bytes), Eg, Ebf);
+        // Ebf: the engram values as the A operand of the key / value GEMMs: BF16 for BF16 weights, F16 for quantized ones (M12.1; engram_var.co, loaded only for such files)
+        const bool pq = L.ple_key.kind == PfLin::Quant;
+        const std::uint8_t* er = eng_dev;
+        const int erb = static_cast<int>(b.engram_row_bytes);
+        if (b.engram_type == 3) EV->launch("pf_engram_deq_q4_1", dim3(T * 8), 256, st, er, erb, Eg, Ebf, pq ? 1 : 0);
+        else if (pq) EV->launch("pf_engram_deq_f16", dim3(T * 8), 256, st, er, erb, Eg, Ebf);
+        else lo("pf_engram_deq", dim3(T * 8), 256, er, erb, Eg, Ebf);
         gemm(L.ple_key, Ebf, E, T, key, HD);
         gemm(L.ple_value, Ebf, E, T, value, E);
         lo("pf_ple_gate", dim3(T * HC), 256, static_cast<const float*>(key), static_cast<const float*>(value), static_cast<const float*>(H), L.ple_nk, L.ple_nq, L.ple_nc, eps, Gp, Nn);
@@ -711,13 +725,13 @@ struct Prefiller::Impl {
             for (int i = 0; i < k;) {
                 int j = i + 1;
                 while (j < k && list[j] == list[j - 1] + 1) ++j;
-                MAAVO_HIP(hipMemcpyAsync(stage_buf + (std::size_t(buf) * b.stage_cap + i) * stage_stride, b.host_store[il] + std::size_t(list[i]) * stage_stride,
-                                         std::size_t(j - i) * stage_stride, hipMemcpyHostToDevice, cst));
+                MAAVO_HIP(hipMemcpyAsync(stage_buf + std::size_t(buf) * b.stage_cap * stage_stride + std::size_t(i) * g.stride, b.host_store[il] + std::size_t(list[i]) * g.stride,
+                                         std::size_t(j - i) * g.stride, hipMemcpyHostToDevice, cst));
                 i = j;
             }
         } else if (k > 0)
             O.launch("pf_stage_gather", dim3(stage_blocks), 256, cst, stage_buf + std::size_t(buf) * b.stage_cap * stage_stride, b.host_dev[il], static_cast<const int*>(d_stage_list + std::size_t(il) * 256),
-                     static_cast<unsigned long long>(stage_stride), static_cast<unsigned long long>(g.off[2] + g.len[2]), k);
+                     static_cast<unsigned long long>(g.stride), static_cast<unsigned long long>(g.off[2] + g.len[2]), k);
         O.launch("pf_copy_rows", dim3(1, 1), 256, cst, reinterpret_cast<std::uint8_t*>(stage_idx_dev + std::size_t(il) * 256), reinterpret_cast<const std::uint8_t*>(d_stage_idx + std::size_t(il) * 256),
                  1024ull, 1024ull, 1024ull);
         MAAVO_HIP(hipEventRecord(ev_copy[buf], cst));
@@ -796,7 +810,7 @@ struct Prefiller::Impl {
             if (rstage != 3) {
                 MAAVO_HIP(hipStreamWaitEvent(cst, ev_plan, 0));
                 O.launch("pf_stage_gather_n", dim3(stage_blocks), 256, cst, stage_at(il, true), b.host_dev[il], static_cast<const int*>(rs_list),
-                         static_cast<unsigned long long>(stage_stride), static_cast<unsigned long long>(gm->off[2] + gm->len[2]), static_cast<const int*>(rs_n));
+                         static_cast<unsigned long long>(gm->stride), static_cast<unsigned long long>(gm->off[2] + gm->len[2]), static_cast<const int*>(rs_n));
                 if (fail_gather) {
                     fail_gather = false;
                     throw std::runtime_error("injected failure after prefill gather");
@@ -807,7 +821,7 @@ struct Prefiller::Impl {
         }
         lo("pf_resolve", dim3(1), 256, L.experts, rng_il, il,
            (staged || rs) ? static_cast<const int*>(stage_idx_dev + std::size_t(il) * 256) : nullptr,
-           static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(stage_at(il, rs))), static_cast<unsigned long long>(stage_stride),
+           static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(stage_at(il, rs))), static_cast<unsigned long long>(gm ? gm->stride : 0),
            static_cast<unsigned>(gm ? gm->off[0] : 0), static_cast<unsigned>(gm ? gm->off[1] : 0), static_cast<unsigned>(gm ? gm->off[2] : 0), eptr, bad);
         tick("moe route+sort");
         if (const char* ts = std::getenv("MAAVO_PF_TILESTAT")) {   // debug: expert row-count histogram of this layer and chunk
@@ -857,8 +871,8 @@ struct Prefiller::Impl {
                 for (int i = 0; i < n;) {
                     int j = i + 1;
                     while (j < n && list[j] == list[j - 1] + 1) ++j;
-                    MAAVO_HIP(hipMemcpyAsync(stage_at(il, true) + std::size_t(i) * stage_stride, b.host_store[il] + std::size_t(list[i]) * stage_stride,
-                                             std::size_t(j - i) * stage_stride, hipMemcpyHostToDevice, cst));
+                    MAAVO_HIP(hipMemcpyAsync(stage_at(il, true) + std::size_t(i) * gm->stride, b.host_store[il] + std::size_t(list[i]) * gm->stride,
+                                             std::size_t(j - i) * gm->stride, hipMemcpyHostToDevice, cst));
                     i = j;
                 }
                 if (fail_gather) {
@@ -1176,6 +1190,7 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
     st.scratch_bytes = I.total;
     I.O.launches = 0;
     I.G.launches = 0;
+    if (I.EV) I.EV->launches = 0;
     if (I.b.defer_mem && !I.lending) throw std::logic_error("prefill: memory not attached");
     using Clock = std::chrono::steady_clock;
     auto since = [](Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); };
@@ -1276,7 +1291,7 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
         st.unlend_ms = since(t);
     }
     if (failure) std::rethrow_exception(failure);
-    st.launches = I.O.launches + I.G.launches;
+    st.launches = I.O.launches + I.G.launches + (I.EV ? I.EV->launches : 0);
     st.staged_experts = I.n_staged;
     st.zero_copy_experts = I.n_zero_copy;
     st.prep_ms = I.prep_ms;

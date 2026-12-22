@@ -140,6 +140,7 @@ add_executable(maavo_tests
     tests/test_probe_logic.cpp
     tests/test_quant_types.cpp
     tests/test_dequant.cpp
+    tests/test_file_variant.cpp
     tests/test_ref_ops.cpp
     tests/test_ref_modules.cpp
     tests/test_ref_kld.cpp
@@ -243,7 +244,8 @@ if(MAAVO_GPU)
         tests/test_gpu_cache.cpp
         tests/test_gpu_vmm.cpp
         tests/test_gpu_prefill.cpp
-        tests/test_gpu_vision.cpp)
+        tests/test_gpu_vision.cpp
+        tests/test_gpu_variant.cpp)
     target_link_libraries(maavo_gpu_tests PRIVATE maavo_engine maavo_gpu maavo_formats maavo_ref maavo_tokenizer)
     target_compile_options(maavo_gpu_tests PRIVATE -Wall -Wextra -Wpedantic -O2)
     # Registered as separate ctest entries (M7.5: a leading ^ in the filter means a prefix match, so that an area does not also run the tests whose names merely contain its prefix); each skips with a reason when no free gfx1101 is present.
@@ -267,7 +269,9 @@ if(MAAVO_GPU)
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME gpu_vision COMMAND maavo_gpu_tests ^vision_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(gpu_gemv gpu_moe gpu_ops gpu_forward gpu_persistent gpu_window gpu_spec gpu_cache gpu_prefill gpu_vision PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
+    add_test(NAME gpu_variant COMMAND maavo_gpu_tests ^variant_   # M12.1
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(gpu_gemv gpu_moe gpu_ops gpu_forward gpu_persistent gpu_window gpu_spec gpu_cache gpu_prefill gpu_vision gpu_variant PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
 endif()
 
 # HTTP inference server, task M9.1 (needs maavo_tests and, with the GPU build, maavo_engine: keep this last).
@@ -284,7 +288,7 @@ include(cmake/maavo_sampling.cmake)
 #   ctest -L full    everything: the CPU tests and every per-area GPU entry (gpu_quick is not part of it: its subtests are all inside the per-area entries)
 # The per-area entries stay separate processes (a failing area is named by ctest, and `ctest -R gpu_spec` still works).
 set(MAAVO_CPU_TESTS unit_tests tokenizer_parity chat_template_parity schema_validation sampling_cpu server_api dashboard)
-set(MAAVO_GPU_AREA_TESTS gpu_gemv gpu_moe gpu_ops gpu_forward gpu_persistent gpu_window gpu_spec gpu_cache gpu_prefill gpu_vision gpu_sampling gpu_spec_sampling gpu_backend)
+set(MAAVO_GPU_AREA_TESTS gpu_gemv gpu_moe gpu_ops gpu_forward gpu_persistent gpu_window gpu_spec gpu_cache gpu_prefill gpu_vision gpu_variant gpu_sampling gpu_spec_sampling gpu_backend)
 foreach(t ${MAAVO_CPU_TESTS})
     if(TEST ${t})
         set_tests_properties(${t} PROPERTIES LABELS "quick;full")

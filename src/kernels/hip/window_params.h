@@ -67,7 +67,7 @@ struct PGlobalW {
     float PK_AS * ple_eg;                // [W][2048]
     float PK_AS *ple_key_out, *ple_val_out;   // [W][8192], [W][2048]
     const uint8_t PK_AS * eng_dev;       // [W][16] IQ4_NL rows
-    int engram_row_bytes, pad1;
+    int engram_row_bytes, engram_type;   // engram_type: ggml type id of the rows (20 IQ4_NL, 3 Q4_1), read only by the M121_VAR kernels (M12.1)
     float PK_AS * ple_hist;              // [kRing][9][8192]
     float PK_AS * logits;                // [W][n_vocab]
     int PK_AS * cand_i; float PK_AS * cand_v; // [W][n_wg]

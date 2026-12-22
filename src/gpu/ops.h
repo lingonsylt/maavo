@@ -11,7 +11,7 @@ namespace maavo::gpu {
 
 class OpsLauncher {
 public:
-    OpsLauncher() : mod_("ops") {}
+    explicit OpsLauncher(const char* object = "ops") : mod_(object) {}   // M12.1: `object`: another code object with ops of the same launch form
 
     template <class... A>
     void launch(const char* kernel, unsigned grid, unsigned block, hipStream_t s, A... a) const {

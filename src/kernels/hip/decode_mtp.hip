@@ -214,10 +214,14 @@ __device__ __forceinline__ void mtp_kernel(const PGlobalW* __restrict__ G, const
             case W_GU: {
                 build_union(G, 1, Ly);
                 const int U = s_U;
+#if M121_MTP_Q8
+                moe_gu_run<PolQ8_0, NT, WRPW_GU>(G, *Ly, s_tab, 1, U);   // moe_kind 8: Q8_0 gate / up / down (no lookup table)
+#else
                 switch (Ly->moe_kind) {
                     case 1: tab_init_if<PolQ5_K>(tab0, 101, s_tab); moe_gu_run<PolQ5_K, NT, WRPW_GU>(G, *Ly, s_tab, 1, U); break;
                     default: tab_init_if<PolQ4_K>(tab0, 105, s_tab); moe_gu_run<PolQ4_K, NT, WRPW_GU>(G, *Ly, s_tab, 1, U); break;   // moe_kind 5: Q4_K gate / up / down
                 }
+#endif
                 break;
             }
             case W_GQ: {
@@ -244,10 +248,14 @@ __device__ __forceinline__ void mtp_kernel(const PGlobalW* __restrict__ G, const
                 build_union(G, 1);
                 const int U = s_U;
                 float* pr = reinterpret_cast<float*>(s_act);
+#if M121_MTP_Q8
+                moe_dn_run<PolQ8_0, NT, WRPW_DN>(G, *Ly, s_tab, 1, U, pr);
+#else
                 switch (Ly->moe_kind) {
                     case 1: tab_init_if<PolQ5_K>(tab0, 201, s_tab); moe_dn_run<PolQ5_K, NT, WRPW_DN>(G, *Ly, s_tab, 1, U, pr); break;
                     default: tab_init_if<PolQ4_K>(tab0, 205, s_tab); moe_dn_run<PolQ4_K, NT, WRPW_DN>(G, *Ly, s_tab, 1, U, pr); break;
                 }
+#endif
                 pend = 2;
                 break;
             }

@@ -68,6 +68,7 @@ struct PrefillBinding {
     const std::uint8_t* engram = nullptr;
     std::uint64_t engram_rows = 0;
     std::size_t engram_row_bytes = 0;
+    std::uint32_t engram_type = 20;    // ggml type id of the rows: 20 IQ4_NL, 3 Q4_1 (M12.1)
     const platform::MappedFile* engram_map = nullptr;   // M9.3: the mapping that holds the engram table: the gathers start the reads of a range's rows together (prefetch hint); null: no hint
     const platform::RandomReader* engram_rd = nullptr;  // M9.3: non-null: rows are read with platform::read_at at engram_foff + row * engram_row_bytes instead of copied from the mapping
     std::uint64_t engram_foff = 0;

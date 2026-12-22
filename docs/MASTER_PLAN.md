@@ -1314,3 +1314,11 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - **\[MEASURED\]** CPU: a 4032 x 3024 JPEG takes 55.347 ms to decode and 268.554 ms to resize; a 1920 x 1080 PNG 26.981 and 10.193 ms.
   - Merged into main: the seven CPU test groups pass and the GPU code objects are unchanged.
   - For M11.3b: `ConcurrentBackend` has to pass on `supports_images()`, rows are looked up by position and never by id, and a negative id outside the listed images is an error.
+- **2026-12-22: M12.1 accepted, the abliterated AD-IQ4_XS file runs in the engine and the server** (`docs/reports/task_m12.1_report.md`). It is the second entry of `config/setups.tsv` (`maavo start --model abliterated`, or the model choice on the dashboard). The regular model stays the default (D13).
+  - **\[MEASURED\]** Against the CPU reference on the same file, 10 chunks: mean KLD 0.014032, top-1 97.303 %, inside the gate of the regular file (0.021615, 96.590 %). This says nothing about the quality of the abliterated model itself.
+  - Pinned memory 18,192 MiB instead of 17,072; on the desktop 105 expert slots per layer.
+  - New file formats run in code objects of their own; any type or mix without a kernel is refused. All 26 earlier code objects are byte-identical in `build_release` before and after the merge, and the A/B with the regular model shows no difference.
+  - Merged into main: `ctest -N` gained only `gpu_variant`; `unit_tests`, `gpu_prefill`, `gpu_variant`, `server_api`, `dashboard` and `gpu_quick` pass (`bench/results/m12.1/merge_ctest.log`).
+  - Checked with the dashboard and the real engine: regular to abliterated and back, two prompts each. Every restart was ready within 10 s with both files in use shortly before; a start with a cold file was not timed.
+  - `--concurrent` with UD-IQ3_XXS is now refused; before, it loaded a kernel without a path for that file's experts.
+  - Open: headless with real use, contexts beyond 13,348 tokens, an expert profile of its own.
