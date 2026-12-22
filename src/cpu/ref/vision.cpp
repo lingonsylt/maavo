@@ -95,6 +95,12 @@ ImageSize vision_target_size(ImageSize in, int align, const PixelLimits& lim) {
     return o;
 }
 
+void check_aspect_ratio(ImageSize in) {
+    if (in.w <= 0 || in.h <= 0) throw std::runtime_error("image size " + std::to_string(in.w) + "x" + std::to_string(in.h) + " is not positive");
+    if (std::max(in.w, in.h) > std::int64_t(200) * std::min(in.w, in.h))
+        throw std::runtime_error("unsupported image: the aspect ratio of " + std::to_string(in.w) + "x" + std::to_string(in.h) + " is above 200:1");
+}
+
 namespace {
 
 // Filter weights of one dimension. The method is Pillow's (src/libImaging/Resample.c, HPND licence), as llama.cpp uses
@@ -205,24 +211,24 @@ std::vector<PatchPos> patch_order(int patches_w, int patches_h, int merge) {
     return o;
 }
 
-void interpolate_positions(const float* table, int side, int n, int patches_w, int patches_h, int merge, float* out) {
+std::vector<PosTap> position_taps(int count, int side) {
     // ggml_compute_forward_upscale_f32, bilinear with aligned corners (ggml/src/ggml-cpu/ops.cpp)
-    struct Tap { int i0, i1; float d; };
-    auto taps = [&](int count) {
-        std::vector<Tap> t(static_cast<std::size_t>(count));
-        const float sf = count > 1 && side > 1 ? static_cast<float>(count - 1) / static_cast<float>(side - 1) : static_cast<float>(count) / static_cast<float>(side);
-        for (int i = 0; i < count; ++i) {
-            const float x = static_cast<float>(i) / sf;
-            const int fl = static_cast<int>(std::floor(x));
-            const int i0 = std::clamp(fl, 0, side - 1), i1 = std::clamp(fl + 1, 0, side - 1);
-            t[static_cast<std::size_t>(i)] = {i0, i1, std::clamp(x - static_cast<float>(i0), 0.0f, 1.0f)};
-        }
-        return t;
-    };
-    const std::vector<Tap> tx = taps(patches_w), ty = taps(patches_h);
+    std::vector<PosTap> t(static_cast<std::size_t>(count));
+    const float sf = count > 1 && side > 1 ? static_cast<float>(count - 1) / static_cast<float>(side - 1) : static_cast<float>(count) / static_cast<float>(side);
+    for (int i = 0; i < count; ++i) {
+        const float x = static_cast<float>(i) / sf;
+        const int fl = static_cast<int>(std::floor(x));
+        const int i0 = std::clamp(fl, 0, side - 1), i1 = std::clamp(fl + 1, 0, side - 1);
+        t[static_cast<std::size_t>(i)] = {i0, i1, std::clamp(x - static_cast<float>(i0), 0.0f, 1.0f)};
+    }
+    return t;
+}
+
+void interpolate_positions(const float* table, int side, int n, int patches_w, int patches_h, int merge, float* out) {
+    const std::vector<PosTap> tx = position_taps(patches_w, side), ty = position_taps(patches_h, side);
     auto row = [&](int y, int x) { return table + (static_cast<std::size_t>(y) * static_cast<std::size_t>(side) + static_cast<std::size_t>(x)) * static_cast<std::size_t>(n); };
     for (const PatchPos& p : patch_order(patches_w, patches_h, merge)) {
-        const Tap &x = tx[static_cast<std::size_t>(p.x)], &y = ty[static_cast<std::size_t>(p.y)];
+        const PosTap &x = tx[static_cast<std::size_t>(p.x)], &y = ty[static_cast<std::size_t>(p.y)];
         const float *a = row(y.i0, x.i0), *b = row(y.i0, x.i1), *c = row(y.i1, x.i0), *d = row(y.i1, x.i1);
         for (int i = 0; i < n; ++i)
             out[i] = a[i] * (1 - x.d) * (1 - y.d) + b[i] * x.d * (1 - y.d) + c[i] * (1 - x.d) * y.d + d[i] * x.d * y.d;

@@ -114,6 +114,20 @@ MAAVO_TEST(vision_preprocess_normalizes_and_counts) {
     CHECK_EQ(p.pixels[51], (51.0f / 255.0f - 0.5f) / 0.5f);
 }
 
+MAAVO_TEST(vision_product_limits) {
+    const PixelLimits lim = PixelLimits::product(real_shape());
+    CHECK_EQ(lim.min_pixels, std::int64_t(64 * 1024));
+    CHECK_EQ(lim.max_pixels, std::int64_t(2116 * 1024));
+    check_size({40, 30}, {320, 224}, lim);   // b = sqrt(65536 / 1200) = 7.39: 295.6 x 221.7, rounded up
+    check_aspect_ratio({20000, 100});        // exactly 200:1
+    check_aspect_ratio({100, 20000});
+    for (const ImageSize s : {ImageSize{20001, 100}, ImageSize{1, 201}, ImageSize{0, 10}}) {
+        bool threw = false;
+        try { check_aspect_ratio(s); } catch (const std::exception&) { threw = true; }
+        CHECK(threw);
+    }
+}
+
 MAAVO_TEST(vision_patch_order_is_merge_blocks) {
     const auto o = patch_order(4, 4, 2);
     const int want[16][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {2, 0}, {3, 0}, {2, 1}, {3, 1}, {0, 2}, {1, 2}, {0, 3}, {1, 3}, {2, 2}, {3, 2}, {2, 3}, {3, 3}};

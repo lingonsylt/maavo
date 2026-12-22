@@ -52,11 +52,15 @@ struct PixelLimits {
     }
     static PixelLimits llama_cpp(const VisionConfig& c) { return from_tokens(c, 8, 46 * 46); }   // spec section 3.1
     static PixelLimits vendor(const VisionConfig& c) { return from_tokens(c, 64, 16384); }       // preprocessor_config.json
+    static PixelLimits product(const VisionConfig& c) { return from_tokens(c, 64, 46 * 46); }    // plan, entry M11.1: vendor's minimum, llama.cpp's maximum
 };
 
 // Size after the resize: both sides multiples of `align`, area inside the limits, aspect ratio kept approximately.
 // float32 arithmetic and round-half-even, as llama.cpp's calc_size_preserved_ratio. Throws on a non-positive size.
 ImageSize vision_target_size(ImageSize in, int align, const PixelLimits& lim);
+
+// Throws when one side is more than 200 times the other (the vendor's limit; plan, entry M11.1).
+void check_aspect_ratio(ImageSize in);
 
 // Bicubic resize of an interleaved RGB8 image: Pillow's separable resampler (a = -0.5, antialiased, 22-bit fixed
 // point weights, horizontal pass first, 8-bit intermediate). A dimension that does not change is not filtered.
@@ -75,6 +79,10 @@ PreprocessedImage preprocess_image(const VisionConfig& cfg, const std::uint8_t* 
 struct PatchPos { int x = 0, y = 0; };
 // Patch coordinates in encoder order: merge blocks row by row, inside a block row by row.
 std::vector<PatchPos> patch_order(int patches_w, int patches_h, int merge);
+
+// Bilinear interpolation of `side` table entries to `count` positions, corners aligned: out[i] = T[i0] (1 - d) + T[i1] d.
+struct PosTap { int i0 = 0, i1 = 0; float d = 0; };
+std::vector<PosTap> position_taps(int count, int side);
 
 // The learned position table (side x side rows of n) resampled to the patch grid (bilinear, corners aligned), in
 // encoder order. out: patches_w * patches_h rows of n.
