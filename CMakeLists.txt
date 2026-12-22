@@ -73,6 +73,7 @@ add_library(maavo_ref STATIC
     src/cpu/ref/model.cpp
     src/cpu/ref/kld.cpp
     src/cpu/ref/dflash.cpp
+    src/cpu/ref/vision.cpp
 )
 target_include_directories(maavo_ref PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(maavo_ref PUBLIC maavo_formats)
@@ -90,6 +91,8 @@ add_executable(maavo-ref src/tools/ref/main.cpp src/tools/ref/mtp_study.cpp src/
 target_link_libraries(maavo-ref PRIVATE maavo_ref)
 add_executable(maavo-headscreen-dump src/tools/headscreen/dump.cpp)   # M7.15 study
 target_link_libraries(maavo-headscreen-dump PRIVATE maavo_ref)
+add_executable(maavo-vision src/tools/vision/main.cpp)   # M11.1: CPU reference of the vision encoder
+target_link_libraries(maavo-vision PRIVATE maavo_ref)
 
 add_executable(maavo-inspect src/tools/inspect/main.cpp)
 target_link_libraries(maavo-inspect PRIVATE maavo_formats)
@@ -141,6 +144,7 @@ add_executable(maavo_tests
     tests/test_ref_modules.cpp
     tests/test_ref_kld.cpp
     tests/test_ref_config.cpp
+    tests/test_vision.cpp
     tests/test_gguf.cpp
     tests/test_pack.cpp
     tests/test_tokenizer.cpp
@@ -158,11 +162,11 @@ target_compile_definitions(maavo_tests PRIVATE
     MAAVO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 if(MSVC)
-    foreach(tgt maavo_core maavo_platform maavo_formats maavo_ref maavo-ref maavo-inspect maavo-pack doctor maavo_tests)
+    foreach(tgt maavo_core maavo_platform maavo_formats maavo_ref maavo-ref maavo-vision maavo-inspect maavo-pack doctor maavo_tests)
         target_compile_options(${tgt} PRIVATE /W4 /utf-8 /Zc:__cplusplus /EHsc)
     endforeach()
 else()
-    foreach(tgt maavo_core maavo_platform maavo_formats maavo_ref maavo-ref maavo-inspect maavo-pack doctor maavo_tests)
+    foreach(tgt maavo_core maavo_platform maavo_formats maavo_ref maavo-ref maavo-vision maavo-inspect maavo-pack doctor maavo_tests)
         target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wpedantic)
     endforeach()
 endif()
@@ -263,9 +267,6 @@ endif()
 # HTTP inference server, task M9.1 (needs maavo_tests and, with the GPU build, maavo_engine: keep this last).
 include(cmake/maavo_server.cmake)
 
-# Web dashboard (task M13.1).
-include(cmake/maavo_dashboard.cmake)
-
 # Token sampling, exact speculative sampling (task M5.3).
 include(cmake/maavo_sampling.cmake)
 
@@ -273,7 +274,7 @@ include(cmake/maavo_sampling.cmake)
 #   ctest -L quick   the CPU tests plus gpu_quick: ONE maavo_gpu_tests process that runs a curated subtest list, at least one GPU test per subsystem, about 3 minutes
 #   ctest -L full    everything: the CPU tests and every per-area GPU entry (gpu_quick is not part of it: its subtests are all inside the per-area entries)
 # The per-area entries stay separate processes (a failing area is named by ctest, and `ctest -R gpu_spec` still works).
-set(MAAVO_CPU_TESTS unit_tests tokenizer_parity chat_template_parity schema_validation sampling_cpu server_api dashboard)
+set(MAAVO_CPU_TESTS unit_tests tokenizer_parity chat_template_parity schema_validation sampling_cpu server_api)
 set(MAAVO_GPU_AREA_TESTS gpu_gemv gpu_moe gpu_ops gpu_forward gpu_persistent gpu_window gpu_spec gpu_cache gpu_prefill gpu_sampling gpu_spec_sampling gpu_backend)
 foreach(t ${MAAVO_CPU_TESTS})
     if(TEST ${t})
