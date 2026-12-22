@@ -27,7 +27,7 @@ scripts/dashboard.sh status | logs | uninstall
 Imported requests have no engine build, and only the detailed numbers their log line had. The build of a live request is the git commit of the server binary; `-dirty` means it had local changes.
 
 The graphs leave out replies under 32 tokens, and prefills under 512 processed tokens in "Prefill speed by prompt size". A request cancelled before its first token has no prefill speed, because part of its prompt was never processed.
-Dashed lines in "Generation speed" mark the first request of another engine build. The three graphics card graphs only reach back 7 days, whatever the chosen range.
+Dashed lines in "Generation speed" mark the first request of another engine build or model. The three graphics card graphs only reach back 7 days, whatever the chosen range.
 
 ## Controls
 

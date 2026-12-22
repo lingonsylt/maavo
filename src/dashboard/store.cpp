@@ -206,10 +206,10 @@ Value Store::graphs(double since_t, double now) {
                "SELECT * FROM (SELECT id, t, prompt, reused, generated, CASE WHEN decode_ms>0 THEN (generated-1)*1000.0/decode_ms END,"
                " CASE WHEN prefill_ms>0 AND prompt>reused THEN (prompt-reused)*1000.0/prefill_ms END,"
                " json_extract(timing,'$.dec_accepted')*100.0/nullif(json_extract(timing,'$.dec_drafted'),0),"
-               " json_extract(timing,'$.dec_expert_hits')*100.0/nullif(json_extract(timing,'$.dec_expert_selections'),0), build"
+               " json_extract(timing,'$.dec_expert_hits')*100.0/nullif(json_extract(timing,'$.dec_expert_selections'),0), build, model"
                " FROM requests WHERE t>=?1 AND generated>=?2 ORDER BY t DESC, id DESC LIMIT ?3) ORDER BY 2, 1");
         q.d(since_t).n(kMinTokensForAverages).n(kGraphRequests);
-        Value r = columns(q, {"id", "t", "prompt", "reused", "generated", "decode_tps", "prefill_tps", "accepted", "cache_hits", "build"});
+        Value r = columns(q, {"id", "t", "prompt", "reused", "generated", "decode_tps", "prefill_tps", "accepted", "cache_hits", "build", "model"});
         Stmt n(db_, "SELECT count(*) FROM requests WHERE t>=?1 AND generated>=?2");
         if (n.s) n.d(since_t).n(kMinTokensForAverages);
         r.set("total", n.step() == SQLITE_ROW ? Value::integer(sqlite3_column_int64(n.s, 0)) : Value::null());

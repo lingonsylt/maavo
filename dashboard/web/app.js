@@ -156,7 +156,7 @@ function requestRow(r) {
       ["Waited in queue", time(r.queue_ms)], ["Preparation", time(r.setup_ms)], ["Prefill", time(r.prefill_ms)], ["Generation", time(r.decode_ms)], ["Total", time(r.total_ms)],
       ["Prefill speed", has(r.prefill_tps) ? int(r.prefill_tps) + " tok/s" : "–"],
       ["Draft tokens accepted", ratio(r.timing, "dec_accepted", "dec_drafted")], ["Expert cache hits", ratio(r.timing, "dec_expert_hits", "dec_expert_selections")],
-      ["Session", r.session], ["Engine build", r.source === "import" ? "unknown (imported from the log)" : r.build],
+      ["Session", r.session], ["Model", modelName(r.model)], ["Engine build", r.source === "import" ? "unknown (imported from the log)" : r.build],
     ]);
     d.append(dl);
   });
@@ -207,7 +207,7 @@ const median = a => { const b = [...a].sort((x, y) => x - y), m = b.length >> 1;
 const AROUND = 4;   // the trend line: median of the request, the 4 before it and the 4 after it
 const views = {
   speed: card("Generation speed", { full: true, x: "time", y: {}, nearest: true, series: [{ color: "blue", kind: "dots", faint: true }, { color: "blue", kind: "line" }],
-    legend: [["blue", "One request", "box"], ["blue", "Median of 9 neighbouring requests"], ["muted", "Engine build changed", "dash"]] }),
+    legend: [["blue", "One request", "box"], ["blue", "Median of 9 neighbouring requests"], ["muted", "Engine build or model changed", "dash"]] }),
   context: card("Generation speed by context size", { x: "number", y: {}, nearest: true, series: [{ color: "blue", kind: "dots" }] }),
   prefill: card("Prefill speed by prompt size", { x: "number", y: {}, nearest: true, series: [{ color: "aqua", kind: "dots" }] }),
   hits: card("Drafts accepted and expert cache hits", { x: "time", y: { min: 0, max: 100 }, series: [{ color: "orange", kind: "line", span: true, lone: true }, { color: "aqua", kind: "line", span: true, lone: true }],
@@ -235,13 +235,16 @@ function everyDay(d) {   // days without requests get a zero, so that neighbours
 
 function drawGraphs(g) {
   const r = g.requests, n = r.t.length, all = r.t.map((_, i) => i), size = i => r.prompt[i] + r.generated[i];
-  const about = i => when(r.t[i]) + " · prompt " + int(r.prompt[i]) + ", wrote " + int(r.generated[i]) + " tokens" + (r.build[i] ? " · build " + r.build[i].slice(0, 7) : "");
+  const about = i => when(r.t[i]) + " · prompt " + int(r.prompt[i]) + ", wrote " + int(r.generated[i]) + " tokens" + (r.model[i] ? " · " + modelName(r.model[i]) : "") + (r.build[i] ? " · build " + r.build[i].slice(0, 7) : "");
   const e = extent(r.decode_tps), marks = [];
-  let build = "";   // "": imported from the log, not known
+  let build = "", model = "";   // "": imported from the log, not known
   for (let i = 0; i < n; i++) {
-    if (!r.build[i] || r.build[i] === build) continue;
-    if (build) marks.push({ x: r.t[i], label: r.build[i].replace(/^([0-9a-f]{7})[0-9a-f]*/, "$1") });
-    build = r.build[i];
+    const changes = [];
+    if (model && r.model[i] && r.model[i] !== model) changes.push(modelName(r.model[i]));
+    if (build && r.build[i] && r.build[i] !== build) changes.push(r.build[i].replace(/^([0-9a-f]{7})[0-9a-f]*/, "$1"));
+    if (changes.length) marks.push({ x: r.t[i], label: changes.join(" · ") });
+    build = r.build[i] || build;
+    model = r.model[i] || model;
   }
   const trend = all.map(i => median(r.decode_tps.slice(Math.max(0, i - AROUND), i + AROUND + 1).filter(has)));
   views.speed.set([r.t, r.decode_tps, trend], { marks, tip: i => [[["blue", one(r.decode_tps[i]) + " tok/s", "this request"], ["blue", one(trend[i]) + " tok/s", "median nearby"]], about(i)] },
@@ -349,6 +352,7 @@ $("active").addEventListener("click", async e => {
 
 let sure = null, unsure = false, sending = false, answer = "";   // sure: the action that waits for a second click because a request is running
 const running = s => s.engine.status !== "off" || (s.control && (s.control.unit === "running" || s.control.unit === "waiting"));
+const modelName = id => { const m = state && state.control && (state.control.models || []).find(m => m.id === id); return m ? m.label : id; };
 const picked = name => { const e = document.querySelector("input[name=" + name + "]:checked"); return e ? e.value : ""; };
 let offered = "";   // the models the choice was built from
 function showModels(c) {   // only worth asking when there are two tested models on the disk

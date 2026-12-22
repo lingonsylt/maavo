@@ -277,9 +277,9 @@ MAAVO_TEST(dash_metrics_refuses_web_pages) {
     const int port = e.web.http.port();
     for (const std::string what : {"GET /metrics", "POST /cancel?id=1"}) {
         auto ask = [&](const std::string& headers) { return raw(port, what + " HTTP/1.1\r\n" + headers + "Connection: close\r\nContent-Length: 0\r\n\r\n"); };
-        CHECK(ask("Host: 127.0.0.1:8081\r\n").find("403") == std::string::npos);
-        CHECK(ask("Host: evil.example\r\n").find("403") != std::string::npos);   // a name pointed at this machine
-        CHECK(ask("Host: 127.0.0.1:8081\r\nOrigin: https://example.com\r\n").find("403") != std::string::npos);
+        CHECK(ask("Host: 127.0.0.1:8081\r\n").find(" 403 ") == std::string::npos);
+        CHECK(ask("Host: evil.example\r\n").find(" 403 ") != std::string::npos);   // a name pointed at this machine
+        CHECK(ask("Host: 127.0.0.1:8081\r\nOrigin: https://example.com\r\n").find(" 403 ") != std::string::npos);
     }
 }
 
@@ -306,9 +306,9 @@ MAAVO_TEST(dash_cancel) {
         return raw(w.http.port(), "POST /api/control HTTP/1.1\r\nHost: localhost:8090\r\nConnection: close\r\n" + headers + "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
     };
     const std::string good = "Origin: http://localhost:8090\r\nContent-Type: application/json\r\n", body = "{\"action\":\"cancel\",\"id\":" + std::to_string(id) + "}";
-    CHECK(post(body, "").find("403") != std::string::npos);
-    CHECK(post(body, "Origin: https://evil.example\r\nContent-Type: application/json\r\n").find("403") != std::string::npos);
-    CHECK(post(body, "Origin: http://localhost:8090\r\nContent-Type: text/plain\r\n").find("403") != std::string::npos);
+    CHECK(post(body, "").find(" 403 ") != std::string::npos);
+    CHECK(post(body, "Origin: https://evil.example\r\nContent-Type: application/json\r\n").find(" 403 ") != std::string::npos);
+    CHECK(post(body, "Origin: http://localhost:8090\r\nContent-Type: text/plain\r\n").find(" 403 ") != std::string::npos);
     CHECK(post("{\"action\":\"stop\"}", good).find("501") != std::string::npos);   // no --control
     CHECK(post(body, good).find("200 OK") != std::string::npos);
     req.join();
@@ -348,6 +348,7 @@ MAAVO_TEST(dash_graphs) {
     RequestRow a = row(1000, 1, 101, 1000), b = row(2000, 2, 201, 4000), s = row(2100, 3, 5, 100), dead = row(2200, 4, 0, 0);
     a.build = "aaa";
     b.build = "bbb";
+    b.model = "other";
     b.timing = R"({"dec_drafted":200,"dec_accepted":150})";
     dead.finish = "cancelled";
     for (const RequestRow* r : {&a, &b, &s, &dead}) CHECK(t.s->add(*r, e));
@@ -360,6 +361,7 @@ MAAVO_TEST(dash_graphs) {
     CHECK(near(at(q, "decode_tps").items()[0].as_number(), 100) && near(at(q, "decode_tps").items()[1].as_number(), 50));
     CHECK(at(q, "accepted").items()[0].is_null() && near(at(q, "accepted").items()[1].as_number(), 75));
     CHECK_EQ(at(q, "build").items()[1].as_string(), std::string("bbb"));
+    CHECK_EQ(at(q, "model").items()[1].as_string(), std::string("other"));
     CHECK(at(p, "step").as_integer() >= 10);
     CHECK(at(p, "vram_used").items()[0].is_null());
     double top = 0;
@@ -393,7 +395,7 @@ MAAVO_TEST(dash_web) {
     CHECK(get("/api/graphs?hours=24").find("\"samples\"") != std::string::npos);
     CHECK(get("/api/live").find("\"tps\"") != std::string::npos);
     CHECK(get("/", "pc.example.ts.net:8444").find("200 OK") != std::string::npos);
-    CHECK(get("/api/state", "evil.example").find("403") != std::string::npos);
+    CHECK(get("/api/state", "evil.example").find(" 403 ") != std::string::npos);
     CHECK(get("/../secret").find("404") != std::string::npos);
     CHECK(raw(port, "POST /api/state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").find("405") != std::string::npos);
     const HttpReply list = http_get("127.0.0.1", port, "/api/requests?limit=5", 2000);

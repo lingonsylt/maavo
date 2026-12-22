@@ -19,7 +19,7 @@ public:
     // and also ends a start that is under way. `model`: a name of the last refresh()'s list, or "" for the script's choice. false: not done, `message` says why.
     bool run(const std::string& action, const std::string& mode, const std::string& model, std::string& message);
     void refresh();     // asks `maavo.sh state` (a few short processes)
-    mj::Value json();   // {"unit","mode","monitors","model","models":[{"name","label"}],"note","job":{"action","running","ok","message"}|null}
+    mj::Value json();   // {"unit","mode","monitors","model","models":[{"name","label","id"}],"note","job":{"action","running","ok","message"}|null}
     void wait() { if (th_.joinable()) th_.join(); }   // for tests
 
 private:
