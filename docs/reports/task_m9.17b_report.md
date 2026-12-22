@@ -33,6 +33,14 @@ This is the position where the old grid cuts. A follow-up that does not cross a 
 
 **Decode and long prompts**, old build against new, 24 greedy requests: decode -0.01 % [-0.64, +0.62], prefill -58.00 ms per request [-112.14, -3.86]. All replies identical to the old build's.
 
+## Several agents on the desktop, and reserving the park pool at start
+
+Replay of 3 agents x 5 turns in desktop mode (`bench/results/m9.17/desktop/`), pool grown on demand against `--park-prealloc`, two servers each, load at most 2.36 in the log:
+
+- Follow-ups with 1,071 to 6,591 new tokens reached the client after 0.690 to 2.546 s. The longest part is the prefill of the new tokens (`prefill` 584 to 2098 ms in the first server).
+- Growing the pool cost 14.6 to 154.8 ms on 6 of 15 requests. With the reservation these are 0, and the mean time to the first token is 23.8 ms shorter over the 15 requests.
+- **Not adopted.** The reservation pins 2 GiB of RAM from the start (117 ms), also for a single session that never uses it, and the gain is only in the first switches.
+
 ## Exactness
 
 - `sched_prefill_part_exact` cuts runs that start at 300 and 301 with chunks of 256: state, checkpoints and last token identical to the uncut run.
@@ -42,4 +50,3 @@ This is the position where the old grid cuts. A follow-up that does not cross a 
 ## Not tested
 
 - Headless with 178 or more slots. The 160-slot test points the same way.
-- Agent traffic with several sessions at once.
