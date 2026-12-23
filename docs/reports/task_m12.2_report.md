@@ -173,7 +173,7 @@ M7.21b used a preset limit of 10 % for accepting a lower-quality file. No design
 
 ## 6. Addendum: the two commands of section 4 were run
 
-2026-12-22, main at 13d701f plus the handoff commit. Raw data in `bench/results/m12.2/kl_iq3xxs.*` and `speed_iq3xxs/`.
+2026-12-22, main at 3115a44 plus the handoff commit. Raw data in `bench/results/m12.2/kl_iq3xxs.*` and `speed_iq3xxs/`.
 
 - **Quality of UD-IQ3_XXS against UD-IQ4_XS:** 20,470 scored positions, mean KLD 0.125786, p99 1.921849, top-1 agreement 91.8466 %.
 - **Speed on the desktop,** 11 prompts, order A B B A, 119 against 143 slots, prefill staging on for both: decode +4.52 % [+1.79, +7.26]; prefill of 13,348 and 13,343 tokens 3,889.6 and 3,902.8 against 3,624.7 and 3,739.7 tok/s. `scripts/bench/m121_models.sh` was used instead of the M7.21c queue. The third run ended at load 3.54; without it +4.46 % [+1.73, +7.20].

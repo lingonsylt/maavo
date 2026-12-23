@@ -5,7 +5,7 @@ A chat request with images is checked, decoded, resized and turned into a prompt
 ## 1. Result
 
 - **All three chat endpoints take images:** `/v1/chat/completions`, `/v1/messages` (also inside `tool_result`) and `/v1/messages/count_tokens`.
-- **Text-only requests are unchanged.** 157 requests to the server built from 2c339c9 and to the new one gave the same status, headers and bodies (ids and times left out). The 94 prompt hashes in the two logs are equal.
+- **Text-only requests are unchanged.** 157 requests to the server built from aae66db and to the new one gave the same status, headers and bodies (ids and times left out). The 94 prompt hashes in the two logs are equal.
 - **Decoder:** 18 PNG files are identical to the reference. JPEG differs from Pillow by at most 4 of 255.
 - **Damaged files:** no report from AddressSanitizer or UBSan, with 8,000 mutated files in the test and 400,000 in one longer run.
 - **CPU time for a 4032 x 3024 JPEG:** 55.347 ms to decode and 268.554 ms to resize (medians of 5).
@@ -96,8 +96,8 @@ A test with the real vocabulary checks that cutting there does not change the id
 
 | Run | Result |
 |---|---|
-| Complete CPU ctest | 7 of 7 passed; same list as 2c339c9, including `dashboard` |
-| `maavo_tests` | 261 ran, 0 failed (2c339c9: 248); only the 13 new tests are added |
+| Complete CPU ctest | 7 of 7 passed; same list as aae66db, including `dashboard` |
+| `maavo_tests` | 261 ran, 0 failed (aae66db: 248); only the 13 new tests are added |
 | ASan and UBSan, `srv_img` and the real-vocabulary test | 13 ran, 0 failed, no report |
 | Mutated files in that run | 8,000: 1,419 decoded, 6,581 refused |
 | Longer mutation run, same build | 400,000: 72,374 decoded, 327,626 refused, no report |

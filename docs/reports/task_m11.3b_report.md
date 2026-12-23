@@ -1,6 +1,6 @@
 # M11.3b: images through the engine and the server
 
-2026-12-22. Base: main 90e0fd4 (M12.1 merged). Target PC, UD-IQ4_XS unless "AD" (the abliterated AD-IQ4_XS file) is named. Vision file: `mmproj-BF16.gguf`. Logs: `bench/results/m11.3b/` (git-ignored, in the task's worktree).
+2026-12-22. Base: main c491e25 (M12.1 merged). Target PC, UD-IQ4_XS unless "AD" (the abliterated AD-IQ4_XS file) is named. Vision file: `mmproj-BF16.gguf`. Logs: `bench/results/m11.3b/` (git-ignored, in the task's worktree).
 
 ## 1. Result
 
