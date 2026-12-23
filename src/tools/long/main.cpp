@@ -48,8 +48,8 @@ struct Args {
     std::string save_state, load_state, state_dir, qprompts = "bench/prompts/chat_1.txt,bench/prompts/code_1.txt,bench/prompts/math_1.txt", summary_file;
     std::string ns = "1,2,3,4", lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script;
     double halflife = 125.0;
-    int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, cache_thread = 1, qprefill = 16384, qdepth = 32768;
-    bool spec = true, plain = true, mtp = true, prof = false;
+    int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, wgs = 0, coop = 1, cache_thread = 1, qprefill = 16384, qdepth = 32768;
+    bool spec = true, plain = true, mtp = true, prof = false, hash_logits = false;
 };
 
 bool parse(int argc, char** argv, Args& a) {
@@ -86,6 +86,8 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--runs") { if (!ni(a.runs)) return false; }
         else if (s == "--ctx") { if (!ni(a.ctx)) return false; }
         else if (s == "--cache-slots") { if (!ni(a.cache_slots)) return false; }
+        else if (s == "--wgs") { if (!ni(a.wgs)) return false; }     // workgroups of the persistent grid (0: the engine default)
+        else if (s == "--coop") { if (!ni(a.coop)) return false; }   // 0: plain launches
         else if (s == "--cache-reserve") { if (!ni(a.cache_reserve)) return false; }
         else if (s == "--cache-thread") { if (!ni(a.cache_thread)) return false; }   // 0: the cache policy runs inside cache_sync() (no refills concurrent with a kernel)
         else if (s == "--dump-n") { if (!ni(a.dump_n)) return false; }
@@ -99,6 +101,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--no-plain") a.plain = false;
         else if (s == "--no-mtp") a.mtp = false;
         else if (s == "--prof") a.prof = true;
+        else if (s == "--hash-logits") a.hash_logits = true;   // mode passes: hash of the logits of all replayed positions (the same set for every N); the times then include the logits
         else return false;
     }
     return !a.model.empty() || a.mode == "cmp";
@@ -171,7 +174,8 @@ bool open_all(Ctx& c, int max_ctx, bool want_mtp, std::string& err) {
     eo.max_ctx = max_ctx;
     eo.experts = engine::ExpertMode::Cache;
     eo.exec = engine::ExecMode::Window;
-    eo.persistent_coop = true;
+    eo.persistent_coop = a.coop != 0;
+    eo.persistent_wgs = a.wgs;
     eo.cache_slots = a.cache_slots;
     eo.cache_reserve_mib = a.cache_reserve;
     eo.cache_thread = a.cache_thread != 0;
@@ -229,7 +233,7 @@ int run_depth(Ctx& c) {
     e.reset();
     e.prefill(c.corpus.data(), 512, nullptr);
     for (int L : lens) {
-        std::vector<std::int32_t> prompt = build_prompt(c, L, 0, kQuestion, err);
+        std::vector<std::int32_t> prompt = build_prompt(c, L, a.text_off, kQuestion, err);
         if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         std::vector<double> pre_ms, plain_tps, spec_tps, spec_tpr;
         long vram_after = -1;
@@ -598,7 +602,7 @@ int run_prof(Ctx& c) {
     if (!open_all(c, a.ctx > 0 ? a.ctx : maxlen + a.n + 16, false, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     engine::Engine& e = *c.eng;
     for (int L : lens) {
-        std::vector<std::int32_t> prompt = build_prompt(c, L, 0, kQuestion, err);
+        std::vector<std::int32_t> prompt = build_prompt(c, L, a.text_off, kQuestion, err);
         if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         e.reset();
         std::int32_t next = -1;
@@ -724,7 +728,7 @@ int run_passes(Ctx& c) {
     e.reset();
     e.prefill(c.corpus.data(), 512, nullptr);
     for (int L : lens) {
-        std::vector<std::int32_t> prompt = build_prompt(c, L, 0, kQuestion, err);
+        std::vector<std::int32_t> prompt = build_prompt(c, L, a.text_off, kQuestion, err);
         if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         const std::string sf = a.save_state.empty() ? std::string() : a.save_state + "." + std::to_string(L);
         std::int32_t am = -1;
@@ -772,12 +776,21 @@ int run_passes(Ctx& c) {
                 int measured = 0;
                 int fed = 0;
                 const int warm_passes = (a.warm + N - 1) / N;
+                const int nhash = a.hash_logits ? total / 12 * 12 : 0;   // a multiple of every N
+                std::vector<float> hl(nhash > 0 ? static_cast<std::size_t>(N) * e.config().n_vocab : 0);
+                std::uint64_t lhash = 1469598103934665603ull;
+                long mism = 0;
                 for (int p = 0; fed + N <= total; ++p) {
                     if (p == warm_passes && e.has_expert_cache()) { e.cache_sync(); e.cache_reset_stats(); }
                     std::int32_t am4[4] = {};
                     const double t0 = now_s();
-                    e.eval_window(seq.data() + fed, N, e.n_past(), am4, nullptr);
+                    e.eval_window(seq.data() + fed, N, e.n_past(), am4, nhash > 0 ? hl.data() : nullptr);
                     const double dt = (now_s() - t0) * 1000.0;
+                    if (fed + N <= nhash) {
+                        const auto* b = reinterpret_cast<const std::uint8_t*>(hl.data());
+                        for (std::size_t q = 0; q < hl.size() * sizeof(float); ++q) { lhash ^= b[q]; lhash *= 1099511628211ull; }
+                        for (int i = 0; i < N; ++i) mism += am4[i] != seq[static_cast<std::size_t>(fed + i) + 1];
+                    }
                     fed += N;
                     if (p < warm_passes) continue;
                     ms.push_back(dt);
@@ -836,6 +849,7 @@ int run_passes(Ctx& c) {
                 run_means.push_back(mean);
                 std::vector<double> sorted = ms;
                 std::sort(sorted.begin(), sorted.end());
+                if (nhash > 0) std::printf("  HASH L=%d N=%d run %d: %016llx over %d positions, %ld argmax ids differ from the N=1 run\n", L, N, r + 1, static_cast<unsigned long long>(lhash), nhash, mism);
                 std::printf("  L=%d N=%d run %d: %d passes, mean %.3f ms, median %.3f, p10 %.3f, p90 %.3f", L, N, r + 1, measured, mean, sorted.empty() ? 0.0 : sorted[sorted.size() / 2],
                             sorted.empty() ? 0.0 : sorted[sorted.size() / 10], sorted.empty() ? 0.0 : sorted[sorted.size() * 9 / 10]);
                 if (e.has_expert_cache()) {

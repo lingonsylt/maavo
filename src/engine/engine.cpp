@@ -290,6 +290,7 @@ struct Engine::Impl {
     // ---- window kernel (M3.4) -------------------------------------------------------------------
     std::unique_ptr<gpu::Module> wmod;
     WindowObjects wobj{};                // M12.1: the code objects of this file's window kernels (setup_window)
+    bool shell_windows = false;          // VP26 V6: smod is the shell build
     std::unique_ptr<gpu::Module> smod;   // M7.17: decode_window_spec (the N = 2..4 window kernels, conv epilogue in registers); null = N >= 2 from wmod
     hipFunction_t wfn[4] = {nullptr, nullptr, nullptr, nullptr};   // decode_window_n1 / n2 / n3 / n4
     hipFunction_t wfn_ns[4] = {nullptr, nullptr, nullptr, nullptr};   // M7.6: decode_window_ns1 / ns2 / ns3 / ns4 (no split-K code)
@@ -2223,7 +2224,26 @@ void Engine::Impl::setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::
         // M7.17: the speculative windows (N = 2..4) run the kernels of decode_window_spec.co (conv epilogue in registers; src/kernels/hip/decode_window_spec.hip). decode_window.co keeps the unchanged monolith: plain decode (N = 1) always runs it, and with
         // MAAVO_NO_SPEC_KERNELS=1 the windows do too (A/B switch). The UD-IQ3_XXS code object has no spec variant: its windows run decode_window_iq3.
         const char* nsk = std::getenv("MAAVO_NO_SPEC_KERNELS");
-        if (wobj.spec && !(nsk && std::strcmp(nsk, "0") != 0)) smod = std::make_unique<gpu::Module>(wobj.spec);
+        const bool use_spec = wobj.spec && !(nsk && std::strcmp(nsk, "0") != 0);
+        // VP26 V6: MAAVO_SHELL_KERNELS=1 (default off) runs these windows from the shell build of the same source. Every case that keeps other kernels is logged.
+        const char* sk = std::getenv("MAAVO_SHELL_KERNELS");
+        const bool want_shell = sk && std::strcmp(sk, "0") != 0;
+        if (want_shell && !use_spec)
+            std::fprintf(stderr, "engine: MAAVO_SHELL_KERNELS: unavailable: %s; the N = 2..4 windows run %s\n",
+                         wobj.spec ? "MAAVO_NO_SPEC_KERNELS is set" : (std::string(wobj.base) + " has no spec object").c_str(), wobj.base);
+        if (use_spec) {
+            const char* obj = wobj.spec;   // wobj.spec keeps its name: the image kernels derive theirs from it
+            if (want_shell) {
+                if (const char* shell = shell_object_of(wobj.spec)) {
+                    std::fprintf(stderr, "engine: MAAVO_SHELL_KERNELS: the N = 2..4 windows run %s instead of %s\n", shell, wobj.spec);
+                    obj = shell;
+                    shell_windows = true;
+                } else {
+                    std::fprintf(stderr, "engine: MAAVO_SHELL_KERNELS: unavailable: %s has no shell build; the N = 2..4 windows run %s\n", wobj.spec, wobj.spec);
+                }
+            }
+            smod = std::make_unique<gpu::Module>(obj);
+        }
     }
     const gpu::Module& wm2 = smod ? *smod : *wmod;   // the module of the N >= 2 kernels
     wfn[0] = wmod->function("decode_window_n1");
@@ -3236,6 +3256,7 @@ void Engine::Impl::load_image_kernels() {
     if (ik.mfn || (ik.n1 && !mtp.on)) return;
     ik.n1 = std::make_unique<gpu::Module>(std::string(wobj.base) + "_img");
     ik.spec = std::make_unique<gpu::Module>(std::string(wobj.spec) + "_img");
+    if (shell_windows) std::fprintf(stderr, "engine: MAAVO_SHELL_KERNELS: unavailable: %s_img has no shell build; the N = 2..4 windows of sessions with an image run %s_img\n", wobj.spec, wobj.spec);
     for (int n = 1; n <= maavo_pk::kWMax; ++n) {
         const gpu::Module& m = n == 1 ? *ik.n1 : *ik.spec;
         ik.wfn[n - 1] = m.function(("decode_window_n" + std::to_string(n)).c_str());

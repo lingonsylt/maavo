@@ -71,6 +71,9 @@ MAAVO_TEST(variant_window_code_objects) {
     CHECK(same(window_objects_of({5, 0, 6}, false), "decode_window_iq3", nullptr, nullptr));
     CHECK(same(window_objects_of(ad, false), "decode_window", "decode_window_spec", "decode_window_ms"));
     CHECK(same(window_objects_of(ad, true), "decode_window_var", "decode_window_spec_var", "decode_window_ms_var"));
+    CHECK(shell_object_of("decode_window_spec") && std::string(shell_object_of("decode_window_spec")) == "decode_window_spec_shell");
+    CHECK(shell_object_of("decode_window_spec_var") == nullptr);   // no shell build: the engine keeps the object and says so
+    CHECK(shell_object_of(nullptr) == nullptr);
     CHECK(has(error_of([] { window_objects_of({5, 1}, false); }), "combines the expert kinds"));
     CHECK(has(error_of([] { window_objects_of({0, 2}, true); }), "holds only"));
     CHECK(has(error_of([] { window_objects_of({5, 0}, true); }), "holds only"));

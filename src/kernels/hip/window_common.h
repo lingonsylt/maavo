@@ -667,18 +667,42 @@ __device__ __forceinline__ void tile_bf16(const JobW& jb, int ntok, int tile) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// V6: phase classes (the thin shell compiles one function per class). JOB_ONLY prunes the kinds of other classes; CL = -1: all kinds in one body.
+__host__ __device__ constexpr int phase_class(int kind) {
+    switch (kind) {
+        case W_PLE0: case W_PLE1: case W_PLE2: return 0;
+        case W_A0A: case W_A0F: case W_A0H: return 1;
+        case W_A1A: case W_A1F: case W_A1H: return 2;
+        case W_A2A: case W_A2F: case W_A2H: return 3;
+        case W_G1: return 4;
+        case W_G2: return 5;
+        case W_G3: case W_Q6: return 6;
+        case W_Q1: return 7;
+        case W_Q2: return 8;
+        case W_Q3: case W_Q4: return 9;
+        case W_Q5: return 10;
+        case W_R: return 11;
+        case W_T: return 12;
+        case W_GU: return 13;
+        case W_GQ: return 14;
+        case W_DN: return 15;
+        default: return 16;
+    }
+}
+#define JOB_ONLY(k) if constexpr (CL >= 0 && phase_class(k) != CL) __builtin_unreachable();
 // Jobs of a phase kind, rebuilt on demand
+template <int CL = -1>
 __device__ __forceinline__ int n_jobs(int kind) {
     switch (kind) {
-        case W_PLE1: return 2;
-        case W_A1A: case W_A1F: case W_A1H: return 1;
-        case W_G1: return 2;
-        case W_G3: case W_Q6: return 1;
-        case W_Q1: return 5;
-        case W_R: return 1;
-        case W_T: return 2;
-        case W_DN: return 1;
-        case W_HEAD: return 1;
+        case W_PLE1: JOB_ONLY(W_PLE1) return 2;
+        case W_A1A: case W_A1F: case W_A1H: JOB_ONLY(W_A1A) return 1;
+        case W_G1: JOB_ONLY(W_G1) return 2;
+        case W_G3: case W_Q6: JOB_ONLY(W_G3) return 1;
+        case W_Q1: JOB_ONLY(W_Q1) return 5;
+        case W_R: JOB_ONLY(W_R) return 1;
+        case W_T: JOB_ONLY(W_T) return 2;
+        case W_DN: JOB_ONLY(W_DN) return 1;
+        case W_HEAD: JOB_ONLY(W_HEAD) return 1;
         default: return 0;
     }
 }
@@ -758,20 +782,21 @@ __device__ __forceinline__ int bal_rows(int kind, const PLin& L, int nw) {
     }
     return 0;
 }
+template <int CL = -1>
 __device__ __forceinline__ JobW get_job(const PGlobalW* G, const PLayer* Ly, int kind, int q, int pos0, int want_logits) {
     const XMeta* const xma = reinterpret_cast<const XMeta*>(G->xm_a);
     switch (kind) {
-        case W_PLE1:
+        case W_PLE1: JOB_ONLY(W_PLE1)
 #if M121_VAR
             if (Ly->ple_key.type <= 4)   // quantized projections (the host accepts both quantized or both BF16): int8 activations of ple_dequant_var
                 return q == 0 ? mkjob(&Ly->ple_key, G->xq_a, xma, nullptr, 0, G->ple_key_out, 8192) : mkjob(&Ly->ple_value, G->xq_a, xma, nullptr, 0, G->ple_val_out, 2048);
 #endif
             return q == 0 ? mkjob(&Ly->ple_key, nullptr, nullptr, G->ple_eg, 2048, G->ple_key_out, 8192)
                           : mkjob(&Ly->ple_value, nullptr, nullptr, G->ple_eg, 2048, G->ple_val_out, 2048);
-        case W_A1A: return mkjob(&Ly->hc_attn.down, G->xq_h, reinterpret_cast<const XMeta*>(G->xm_h), nullptr, 0, G->zb + 0 * kWMax * 272, 272);
-        case W_A1F: return mkjob(&Ly->hc_ffn.down, G->xq_h, reinterpret_cast<const XMeta*>(G->xm_h), nullptr, 0, G->zb + 1 * kWMax * 272, 272);
-        case W_A1H: return mkjob(&G->head_hc.down, G->xq_h, reinterpret_cast<const XMeta*>(G->xm_h), nullptr, 0, G->zb + 2 * kWMax * 272, 272);
-        case W_G1: {
+        case W_A1A: JOB_ONLY(W_A1A) return mkjob(&Ly->hc_attn.down, G->xq_h, reinterpret_cast<const XMeta*>(G->xm_h), nullptr, 0, G->zb + 0 * kWMax * 272, 272);
+        case W_A1F: JOB_ONLY(W_A1F) return mkjob(&Ly->hc_ffn.down, G->xq_h, reinterpret_cast<const XMeta*>(G->xm_h), nullptr, 0, G->zb + 1 * kWMax * 272, 272);
+        case W_A1H: JOB_ONLY(W_A1H) return mkjob(&G->head_hc.down, G->xq_h, reinterpret_cast<const XMeta*>(G->xm_h), nullptr, 0, G->zb + 2 * kWMax * 272, 272);
+        case W_G1: JOB_ONLY(W_G1) {
             if (q == 0) {
                 JobW j = mkjob(&Ly->qkvz, G->xq_a, xma, nullptr, 0, G->qkvz, 12288);
                 j.mode = 1;
@@ -782,9 +807,9 @@ __device__ __forceinline__ JobW get_job(const PGlobalW* G, const PLayer* Ly, int
             }
             return mkjob(&Ly->beta_alpha, G->xq_a, xma, nullptr, 0, G->ba, 64);
         }
-        case W_G3: return mkjob(&Ly->ssm_out, G->xq_og, reinterpret_cast<const XMeta*>(G->xm_og), nullptr, 0, G->ybuf, 2048);
-        case W_Q6: return mkjob(&Ly->o, G->xq_O, reinterpret_cast<const XMeta*>(G->xm_O), nullptr, 0, G->ybuf, 2048);
-        case W_Q1:
+        case W_G3: JOB_ONLY(W_G3) return mkjob(&Ly->ssm_out, G->xq_og, reinterpret_cast<const XMeta*>(G->xm_og), nullptr, 0, G->ybuf, 2048);
+        case W_Q6: JOB_ONLY(W_Q6) return mkjob(&Ly->o, G->xq_O, reinterpret_cast<const XMeta*>(G->xm_O), nullptr, 0, G->ybuf, 2048);
+        case W_Q1: JOB_ONLY(W_Q1)
             switch (q) {
                 case 0: return mkjob(&Ly->q, G->xq_a, xma, nullptr, 0, G->Qf, 8192);
                 case 1: return mkjob(&Ly->k, G->xq_a, xma, nullptr, 0, G->Kp, 512);
@@ -792,10 +817,10 @@ __device__ __forceinline__ JobW get_job(const PGlobalW* G, const PLayer* Ly, int
                 case 3: return mkjob(&Ly->idx_k, nullptr, nullptr, G->a_f32, 2048, G->Ik, 128);
                 default: return mkjob(&Ly->idx_q, nullptr, nullptr, G->a_f32, 2048, G->Iq, 512);
             }
-        case W_R: return mkjob(&Ly->router, nullptr, nullptr, G->a_f32, 2048, G->rlog, 256);
-        case W_T: return q == 0 ? mkjob(&Ly->sh_gate, G->xq_a, xma, nullptr, 0, G->shg, 512) : mkjob(&Ly->sh_up, G->xq_a, xma, nullptr, 0, G->shu, 512);
-        case W_DN: return mkjob(&Ly->sh_down, G->xq_sh, reinterpret_cast<const XMeta*>(G->xm_sh), nullptr, 0, G->shout, 2048);
-        default: {   // W_HEAD
+        case W_R: JOB_ONLY(W_R) return mkjob(&Ly->router, nullptr, nullptr, G->a_f32, 2048, G->rlog, 256);
+        case W_T: JOB_ONLY(W_T) return q == 0 ? mkjob(&Ly->sh_gate, G->xq_a, xma, nullptr, 0, G->shg, 512) : mkjob(&Ly->sh_up, G->xq_a, xma, nullptr, 0, G->shu, 512);
+        case W_DN: JOB_ONLY(W_DN) return mkjob(&Ly->sh_down, G->xq_sh, reinterpret_cast<const XMeta*>(G->xm_sh), nullptr, 0, G->shout, 2048);
+        default: { JOB_ONLY(W_HEAD)   // W_HEAD
             JobW j = mkjob(&G->output, G->xq_a, xma, nullptr, 0, nullptr, 0);
             j.mode = 2;
             j.logits = want_logits ? G->logits : nullptr;
@@ -905,17 +930,17 @@ __device__ __forceinline__ void wm_job(const JobW& jb, int ntok, int pos0, float
 
 constexpr int kMaxJobs = 5;
 // Runs all tiles of the jobs of a phase kind, round-robin over the workgroups [wg0, wg0 + nw).
-template <int NT, int RPW>
+template <int NT, int RPW, int CL = -1>
 __device__ __forceinline__ void run_jobs_t(const PGlobalW* G, const PLayer* Ly, int kind, int ntok, int pos0, int wg0, int nw, int want_logits,
                                            float (&bv)[NT], int (&bi)[NT]) {
-    const int nj = n_jobs(kind);
+    const int nj = n_jobs<CL>(kind);
     if constexpr ((M39_WMMA & 2) && NT >= M39_MINN_DENSE) {
         if ((int)blockIdx.x >= wg0) {
             const int slot = ((int)(M76_T >> 5)) * nw + ((int)blockIdx.x - wg0);
 #pragma unroll
             for (int q = 0; q < kMaxJobs; ++q) {
                 if (q < nj) {
-                    const JobW jb = get_job(G, Ly, kind, q, pos0, want_logits);
+                    const JobW jb = get_job<CL>(G, Ly, kind, q, pos0, want_logits);
                     if (wm_job_ok(*jb.L)) wm_job<NT>(jb, ntok, pos0, bv, bi, slot, 8 * nw);
                 }
             }
@@ -927,7 +952,7 @@ __device__ __forceinline__ void run_jobs_t(const PGlobalW* G, const PLayer* Ly, 
     for (int q = 0; q < kMaxJobs; ++q) {
         int nt = 0;
         if (q < nj) {
-            const PLin* L = get_job(G, Ly, kind, q, pos0, 0).L;
+            const PLin* L = get_job<CL>(G, Ly, kind, q, pos0, 0).L;
             if constexpr ((M39_WMMA & 2) && NT >= M39_MINN_DENSE) { if (wm_job_ok(*L)) { cum[q + 1] = cum[q]; continue; } }
             const int ov = bal_rows<NT, RPW>(kind, *L, nw);
             const int r = ov > 0 ? ov : job_rpt(*L, RPW);
@@ -940,7 +965,7 @@ __device__ __forceinline__ void run_jobs_t(const PGlobalW* G, const PLayer* Ly, 
 #pragma unroll
     for (int q = 0; q < kMaxJobs; ++q) {
         if (q < nj && tile < cum[q + 1]) {
-            JobW jb = get_job(G, Ly, kind, q, pos0, want_logits);
+            JobW jb = get_job<CL>(G, Ly, kind, q, pos0, want_logits);
             jb.trows = bal_rows<NT, RPW>(kind, *jb.L, nw);
             const int first = tile - cum[q], end = cum[q + 1] - cum[q];
             ST78(1);
@@ -950,9 +975,14 @@ __device__ __forceinline__ void run_jobs_t(const PGlobalW* G, const PLayer* Ly, 
         }
     }
 }
-template <int NT>
+template <int NT, int CL = -1>
 __device__ __forceinline__ void run_jobs(const PGlobalW* G, const PLayer* Ly, int kind, int ntok, int pos0, int wg0, int nw, int want_logits, float (&bv)[NT], int (&bi)[NT]) {
-    if (n_jobs(kind) == 0) return;
+    if (n_jobs<CL>(kind) == 0) return;
+    if constexpr (CL >= 0) {   // one tile height per class
+        constexpr int R = CL == 4 ? kind_rpw_c<NT>(W_G1) : CL == 6 ? kind_rpw_c<NT>(W_G3) : CL == 7 ? kind_rpw_c<NT>(W_Q1) : CL == 12 ? kind_rpw_c<NT>(W_T) : CL == 15 ? kind_rpw_c<NT>(W_DN) : CL == 16 ? kind_rpw_c<NT>(W_HEAD) : 1;
+        run_jobs_t<NT, R, CL>(G, Ly, kind, ntok, pos0, wg0, nw, want_logits, bv, bi);
+        return;
+    }
     const int rpw = kind_rpw<NT>(kind);
     if constexpr (rpw_used<NT, 5>()) if (rpw == 5) { run_jobs_t<NT, 5>(G, Ly, kind, ntok, pos0, wg0, nw, want_logits, bv, bi); return; }
     if constexpr (rpw_used<NT, 4>()) if (rpw == 4) { run_jobs_t<NT, 4>(G, Ly, kind, ntok, pos0, wg0, nw, want_logits, bv, bi); return; }

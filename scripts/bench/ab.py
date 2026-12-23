@@ -68,7 +68,7 @@ def competitors(child):
             pid = jobs[pid][0]
         return False
     return [(pid, name) for pid, (_, name) in jobs.items()
-            if (name in {"cmake", "ninja", "hipcc"} or name.startswith("maavo")) and not ours(pid)]
+            if (name in {"cmake", "ninja", "hipcc"} or name.startswith("maavo")) and name != "maavo-dashboard" and not ours(pid)]   # the dashboard service always runs and uses no GPU kernels
 
 
 def run_one(var, a, model, mtp, sample, arm):
@@ -79,7 +79,7 @@ def run_one(var, a, model, mtp, sample, arm):
     env.update(var["env"])
     cmd = ["scripts/bench/m73_wait_vram.sh", var["bin"], "--model", model, "--cache-profile", "bench/results/m2.3/expert_profile_iq4xs.bin", "--mtp-file", mtp,
            "--vram-file", "/sys/class/drm/card1/device/mem_info_vram_used", "--mode", "passes", "--lens", a.lens, "--ns", a.ns, "--runs", str(a.runs),
-           "--n", str(a.n), "--warm", str(a.warm), "--ctx", str(a.ctx)]
+           "--n", str(a.n), "--warm", str(a.warm), "--ctx", str(a.ctx)] + a.extra.split()
     fingerprint = hashes(var["bin"], env)
     if var.get("arms") and var["arms"][0]["hashes"] != fingerprint:
         sys.exit(f"unavailable: {arm} artifacts changed between rounds")
@@ -142,6 +142,7 @@ def main():
     ap.add_argument("--runs", type=int, default=2, help="timed runs inside one process")
     ap.add_argument("--warm", type=int, default=32)
     ap.add_argument("--ctx", type=int, default=40000)
+    ap.add_argument("--extra", default="", help='further maavo-long arguments for both arms, e.g. "--wgs 52 --cache-slots 119 --coop 0"')
     ap.add_argument("--out", default=None, help="JSON with every sample")
     ap.add_argument("--log-dir", default=None, help="keep each process' stdout here")
     ap.add_argument("--max-load", type=float, default=3.0, help="maximum starting load (may tighten the project limit of 3)")

@@ -77,5 +77,9 @@ inline WindowObjects window_objects_of(const std::vector<int>& kinds, bool ple_v
     if (iq3) return {"decode_window_iq3", nullptr, nullptr};
     return {"decode_window", "decode_window_spec", "decode_window_ms"};
 }
+// The shell build of a spec object (one function per phase class, the same tensor types and results; decode_window_spec_shell.hip). Null: the object has none.
+inline const char* shell_object_of(const char* spec) {
+    return spec && std::string(spec) == "decode_window_spec" ? "decode_window_spec_shell" : nullptr;
+}
 
 } // namespace maavo::engine
