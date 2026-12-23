@@ -76,7 +76,7 @@ inline std::string options_key(const maavo::engine::EngineOptions& o) {
     std::ostringstream s;
     s << o.max_ctx << '|' << static_cast<int>(o.experts) << '|' << static_cast<int>(o.exec) << '|' << o.persistent_wgs << o.persistent_coop << o.persistent_prof << '|' << o.mtp << '|' << o.mtp_vocab << '|'
       << o.mtp_file << '|' << o.mtp_vocab_list << '|' << o.cache_slots << '|' << o.cache_reserve_mib << '|' << o.cache_halflife << '|' << o.cache_profile << '|' << o.cache_dma << o.cache_dma_quiesce
-      << o.cache_audit << o.cache_thread << '|' << o.prefill_chunk << o.prefill_lend << '|' << o.prefill_stage_experts << o.prefill_prof << '|' << o.kv_int8 << '|' << o.kv_int8_auto_ctx << '|'
+      << o.cache_audit << o.cache_thread << '|' << o.cache_refill_wgs << '|' << o.cache_admit_margin << '|' << o.prefill_chunk << o.prefill_lend << '|' << o.prefill_stage_experts << o.prefill_prof << '|' << o.kv_int8 << '|' << o.kv_int8_auto_ctx << '|'
       << o.kv_initial_positions << '|' << o.kv_grow_step << '|' << o.prefix_cache_mib << '|' << o.prefix_interval << '|' << o.mmproj;
     return s.str();
 }

@@ -2599,6 +2599,21 @@ void Engine::Impl::setup_cache() {
     cc.thread = opt.cache_thread;
     cc.dma = opt.cache_dma;
     cc.dma_quiesce = opt.cache_dma_quiesce;
+    cc.refill_wgs = opt.cache_refill_wgs;
+    cc.admit_margin = opt.cache_admit_margin;
+    // The whole value must be a finite number: a typing error must not turn a switch off unseen. ExpertCache checks the ranges.
+    const auto env_number = [](const char* name, double fallback) {
+        const char* v = std::getenv(name);
+        if (!v || !*v) return fallback;
+        char* end = nullptr;
+        const double x = std::strtod(v, &end);
+        if (end == v || *end || !std::isfinite(x)) throw std::runtime_error(std::string(name) + ": expected a number, got '" + v + "'");
+        return x;
+    };
+    const double wgs = env_number("MAAVO_CACHE_REFILL_WGS", cc.refill_wgs);
+    if (wgs != std::floor(wgs) || wgs < 0 || wgs > 64) throw std::runtime_error("MAAVO_CACHE_REFILL_WGS: expected a whole number from 0 to 64");
+    cc.refill_wgs = static_cast<int>(wgs);
+    cc.admit_margin = env_number("MAAVO_CACHE_ADMIT_MARGIN", cc.admit_margin);
     cc.audit = opt.cache_audit;
     cc.profile = opt.cache_profile;
     cc.verbose = opt.verbose;

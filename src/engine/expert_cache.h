@@ -76,6 +76,9 @@ struct ExpertCacheCfg {
     int max_inflight = 64;        // concurrent refill operations
     bool dma = false;             // refill copies and table writes by hipMemcpyAsync (DMA engine) instead of by a shader kernel; kept for the coherence A/B (see the report)
     bool dma_quiesce = false;     // with dma: a table write is issued only while no pass is in flight and completes before the next pass starts (torn-pointer A/B)
+    int refill_wgs = 0;           // workgroups of one runtime refill copy; 0: up to 64. Every copy that runs beside a pass slows the pass down, a wide one more than a narrow one (task V3).
+                                  // The restores after unlend() always use the wide copy
+    double admit_margin = 0;      // a miss replaces the weakest resident only if its score is higher by this many current selections (0: any higher score)
     bool audit = false;           // debug: audit() after every pass (also done once at the end of seed())
     std::string profile;          // M2.3 expert profile (counts + ranks); empty: no seeding
     bool verbose = true;
@@ -180,14 +183,14 @@ private:
     void run_thread();
     void process_batch(std::vector<std::pair<int, std::array<int, 8>>>& batch);
     bool advance_ops();
-    void start_op(int il, int expert, int slot, int victim);
+    void start_op(int il, int expert, int slot, int victim, bool restore = false);
     void fail(const std::string& what);
     void ensure_ok();
     void pass_begin();
     void pass_end(const int* block, const int* ids, int nrec);
     void pass_abort();
     void zero_dev(void* p, std::size_t n);
-    void copy_shader(void* dst, const void* src, std::size_t n);
+    void copy_shader(void* dst, const void* src, std::size_t n, int wgs = 64);
     std::uint8_t* slot_ptr(const ExpertCacheLayer& L, int s) const { return L.arena + static_cast<std::size_t>(s) * L.pitch; }
     void write_rng();
     int retired_ = 0;
@@ -224,7 +227,7 @@ private:
     std::size_t seed_stage_bytes_ = 0;
     std::atomic<bool> in_pass_{false}, poisoned_{false};
     std::mutex tw_mu_;                            // dma_quiesce: serialises pass_begin with a DMA table write
-    void copy_bytes(void* dst, const void* src, std::size_t n);
+    void copy_bytes(void* dst, const void* src, std::size_t n, bool restore = false);
     void set_entry(gpu::ExpertPtrsHost* e, const void* g, const void* u, const void* d, int stage);
     std::vector<std::unique_ptr<Op>> ops_;
     std::atomic<int> ops_n_{0};

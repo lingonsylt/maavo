@@ -66,8 +66,10 @@ void run_trace(engine::Engine& e, Trace& t, bool manual) {
     for (int i = 0; i < 4; ++i) t.ids.push_back(am4[i]);
 }
 
-std::unique_ptr<engine::Engine> open_engine(const gguf::GgufFile& f, engine::ExpertMode m, int slots, bool thread, bool mtp, std::string& err) {
+std::unique_ptr<engine::Engine> open_engine(const gguf::GgufFile& f, engine::ExpertMode m, int slots, bool thread, bool mtp, std::string& err, int refill_wgs = 0, double margin = 0) {
     engine::EngineOptions eo;
+    eo.cache_refill_wgs = refill_wgs;
+    eo.cache_admit_margin = margin;
     eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
     eo.max_ctx = 1024;
     eo.verbose = false;
@@ -109,9 +111,9 @@ MAAVO_TEST(cache_miss_lane_bit_exact) {
         CHECK(e->expert_mode() == engine::ExpertMode::Vram);
         run_trace(*e, ref, false);
     }
-    for (const int variant : {0, 1, 2}) {   // 0: policy thread, 1: manual policy, 2: policy thread with the MTP block loaded
+    for (const int variant : {0, 1, 2, 3}) {   // 0: policy thread, 1: manual policy, 2: policy thread with the MTP block loaded, 3: as 0 with narrow refill copies and an admission margin
         const bool thread = variant != 1;
-        auto e = open_engine(*file, engine::ExpertMode::Cache, 6, thread, variant == 2, err);
+        auto e = open_engine(*file, engine::ExpertMode::Cache, 6, thread, variant == 2, err, variant == 3 ? 8 : 0, variant == 3 ? 1.0 : 0.0);
         if (!e) { std::printf("failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
         CHECK(e->expert_mode() == engine::ExpertMode::Cache);
         CHECK(e->stats().cache_slots == 6);
@@ -124,7 +126,7 @@ MAAVO_TEST(cache_miss_lane_bit_exact) {
         for (std::size_t i = 0; i < t.logits.size(); ++i) diff += std::memcmp(&t.logits[i], &ref.logits[i], 4) != 0;
         for (std::size_t i = 0; i < t.ids.size(); ++i) ids_diff += t.ids[i] != ref.ids[i];
         std::printf("tiny cache (6 slots/layer, policy %s%s): %llu selections, hit %.1f%%, %llu misses, %llu refills, %llu evictions, %llu table writes; %zu of %zu logits differ, %zu ids differ\n",
-                    thread ? "thread" : "manual", variant == 2 ? ", MTP loaded" : "", (unsigned long long)cs.selections, cs.selections ? 100.0 * double(cs.hits) / double(cs.selections) : 0.0, (unsigned long long)cs.misses,
+                    thread ? "thread" : "manual", variant == 2 ? ", MTP loaded" : variant == 3 ? ", refills with 8 workgroups, margin 1" : "", (unsigned long long)cs.selections, cs.selections ? 100.0 * double(cs.hits) / double(cs.selections) : 0.0, (unsigned long long)cs.misses,
                     (unsigned long long)cs.refills, (unsigned long long)cs.evictions, (unsigned long long)cs.table_writes, diff, t.logits.size(), ids_diff);
         CHECK(cs.misses > 1000);        // the miss lane really ran
         CHECK(cs.zero_copy_bytes > 0);

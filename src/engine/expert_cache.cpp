@@ -51,6 +51,9 @@ ExpertCache::ExpertCache(const ExpertCacheCfg& cfg, std::vector<ExpertCacheLayer
     if (cfg_.slots < 1 || cfg_.slots > cfg_.n_experts) throw std::runtime_error("expert cache: slot count " + std::to_string(cfg_.slots) + " out of range");
     if (cfg_.lend_slots < 0 || cfg_.lend_slots >= cfg_.slots) throw std::runtime_error("expert cache: lend_slots " + std::to_string(cfg_.lend_slots) + " out of range");
     if (cfg_.lend_slots > 0 && cfg_.dma) throw std::runtime_error("expert cache: slot lending needs shader table writes (not --cache-dma)");
+    if (cfg_.refill_wgs < 0 || cfg_.refill_wgs > 64 || !(cfg_.admit_margin >= 0) || !std::isfinite(cfg_.admit_margin))
+        throw std::runtime_error("expert cache: refill settings out of range (workgroups 0 to 64, admission margin at least 0)");
+    if (cfg_.dma && cfg_.refill_wgs > 0) throw std::runtime_error("expert cache: a refill width needs shader refills (not --cache-dma)");
     for (auto& b : resident_bits_) b.store(0);
     snap_.assign(L_.size() * 4, 0);
     for (std::size_t i = 0; i < L_.size(); ++i) {
@@ -127,20 +130,21 @@ void ExpertCache::upload_words(void* dst, const void* src, std::size_t n) {
 }
 
 // Slot fill. Shader copy by default (through L2); dma: the DMA engine (runtime refills only; seed() always uses the shader).
-void ExpertCache::copy_bytes(void* dst, const void* src, std::size_t n) {
+void ExpertCache::copy_bytes(void* dst, const void* src, std::size_t n, bool restore) {
     ensure_ok();
     if (cfg_.dma) {
         MAAVO_HIP(hipMemcpyAsync(dst, src, n, hipMemcpyHostToDevice, static_cast<hipStream_t>(copy_stream_)));
         return;
     }
-    copy_shader(dst, src, n);
+    if (cfg_.refill_wgs > 0 && !restore) copy_shader(dst, src, n, cfg_.refill_wgs);
+    else copy_shader(dst, src, n);
 }
 
-void ExpertCache::copy_shader(void* dst, const void* src, std::size_t n) {
+void ExpertCache::copy_shader(void* dst, const void* src, std::size_t n, int wgs) {
     hipStream_t s = static_cast<hipStream_t>(copy_stream_);
     unsigned long long n16 = n / 16;
     void* args[3] = {&dst, &src, &n16};
-    const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(64, (n + 4095) / 4096));
+    const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(static_cast<std::size_t>(wgs), (n + 4095) / 4096));
     MAAVO_HIP(hipModuleLaunchKernel(static_cast<hipFunction_t>(fn_copy_), grid, 1, 1, 256, 1, 1, 0, s, args, nullptr));
 }
 
@@ -307,6 +311,8 @@ void ExpertCache::seed() {
         std::fprintf(stderr, "expert cache: %d slots per layer x %zu layers, seeded %.0f MiB in %.0f ms (%s), policy LFU with decay (half-life %.0f), %s\n", cfg_.slots, L_.size(),
                      bytes / 1048576.0, now_ms() - t0, cfg_.profile.empty() ? "no profile: slots fill on demand" : cfg_.profile.c_str(), cfg_.halflife,
                      cfg_.thread ? "policy thread" : "manual policy (sync)");
+    if (cfg_.verbose && (cfg_.refill_wgs > 0 || cfg_.admit_margin > 0))
+        std::fprintf(stderr, "expert cache: refill copies with %d workgroups, admission margin %.2f\n", cfg_.refill_wgs > 0 ? cfg_.refill_wgs : 64, cfg_.admit_margin);
     if (cfg_.thread) th_ = std::thread([this] { run_thread(); });
 }
 
@@ -399,7 +405,7 @@ void ExpertCache::process_batch(std::vector<std::pair<int, std::array<int, 8>>>&
                     const double v = S.score[S.expert_of[s]];
                     if (v < best) { best = v; slot = s; }
                 }
-                if (slot < 0 || !(S.score[x] > best)) {
+                if (slot < 0 || !(S.score[x] > best + cfg_.admit_margin * S.w)) {
                     std::lock_guard<std::mutex> lk(mu_);
                     ++st_.rejected;
                     continue;
@@ -416,7 +422,7 @@ void ExpertCache::process_batch(std::vector<std::pair<int, std::array<int, 8>>>&
     }
 }
 
-void ExpertCache::start_op(int il, int expert, int slot, int victim) {
+void ExpertCache::start_op(int il, int expert, int slot, int victim, bool restore) {
     ExpertCacheLayer& L = L_[il];
     LayerState& S = *S_[il];
     auto op = std::make_unique<Op>();
@@ -440,7 +446,7 @@ void ExpertCache::start_op(int il, int expert, int slot, int victim) {
         std::lock_guard<std::mutex> lk(mu_);
         ++st_.evictions; ++st_.table_writes;
     } else {
-        copy_bytes(slot_ptr(L, slot), L.host_dev + static_cast<std::size_t>(expert) * L.geom.stride, L.geom.stride);
+        copy_bytes(slot_ptr(L, slot), L.host_dev + static_cast<std::size_t>(expert) * L.geom.stride, L.geom.stride, restore);
         MAAVO_HIP(hipEventRecord(op->ev, static_cast<hipStream_t>(copy_stream_)));
         op->stage = Op::FillWait;
         std::lock_guard<std::mutex> lk(mu_);
@@ -818,7 +824,7 @@ bool ExpertCache::pump_restore() {
                 if (!S.slot_busy[s] && S.expert_of[s] < 0) { slot = s; break; }
             if (slot < 0) continue;
         }
-        start_op(r.layer, r.expert, slot, -1);
+        start_op(r.layer, r.expert, slot, -1, true);
     }
     restore_.erase(restore_.begin(), restore_.begin() + static_cast<std::ptrdiff_t>(i));
     restore_n_.store(static_cast<int>(restore_.size()));

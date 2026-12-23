@@ -52,6 +52,8 @@ struct EngineOptions {
     std::string cache_profile;          // expert usage profile (bench/results/m2.3/expert_profile_iq4xs.bin); empty: slots fill on demand
     bool cache_dma = false;             // refill copies by the DMA engine instead of a shader kernel (coherence A/B only: see the M4.1 report)
     bool cache_dma_quiesce = false;     // with cache_dma: table writes only while no pass runs (torn-pointer A/B, M4.1c)
+    int cache_refill_wgs = 0;           // ExpertCacheCfg::refill_wgs; environment MAAVO_CACHE_REFILL_WGS
+    double cache_admit_margin = 0;      // ExpertCacheCfg::admit_margin; environment MAAVO_CACHE_ADMIT_MARGIN
     bool cache_audit = false;           // debug: compare the device tables with the policy's view after every pass (slow; off by default)
     bool cache_thread = true;           // false: the policy runs inside cache_sync() (deterministic tests)
     // M6.1 / M6.2 batched prefill (Engine::prefill): prompt tokens per chunk (default 4096 since M6.3; 0: no prefill scratch, prefill() throws and the caller evaluates teacher-forced). The scratch
