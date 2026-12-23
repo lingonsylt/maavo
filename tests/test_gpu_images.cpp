@@ -162,10 +162,14 @@ MAAVO_TEST(image_session_reuse_exact) {
     add_text(p1, *tk, "Describe the picture.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
     ask(*be, p1, 32, true);
     CHECK(e->prefill_info().images_encoded == 1 && e->prefill_info().image_tokens_encoded == 81);
+    const auto encoder_scratch = e->prefill_info().scratch_bytes;
     const std::vector<std::int32_t> first = out;
     ask(*plain, p1, 32, true);
     CHECK(out == first);                                  // speculation changes nothing
     CHECK(e->prefill_info().images_encoded == 0);         // its rows are still in host memory
+
+    // With cached rows the same prompt fits the small layout, even with image positions.
+    if (!std::getenv("MAAVO_PF_SHORT_LEND")) CHECK(e->prefill_info().scratch_bytes < encoder_scratch);
 
     Prompt p2 = p1;
     p2.ids.insert(p2.ids.end(), first.begin(), first.end());

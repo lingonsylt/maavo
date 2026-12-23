@@ -1348,3 +1348,8 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - The launcher passes `--profile` to the server, which reports it in `/metrics` and its log; the history has a `profile` column (schema 2, an older dashboard refuses the file). Older requests got theirs from the server log by workgroups: 161 Monitors, 3 Headless, 108 other settings, 157 not known.
   - The 24-hour averages and the medians are a table: models by profiles, with the profiles as columns on a phone and as rows on a wider screen.
   - Engine code unchanged: all 38 code objects in `build_release/hip` are byte-identical. `unit_tests`, `server_api` and `dashboard` pass.
+- **2026-12-23: short follow-ups borrow fewer expert slots; optional reuse of preprocessed images** (`docs/reports/pi_short_workspace.md`, `docs/reports/pi_image_reuse.md`). Task: end-to-end latency for Pi.
+  - A whole prefill run of one chunk of at most 1,024 tokens uses a smaller scratch layout and borrows only the slot rows it needs. On by default, `MAAVO_PF_SHORT_LEND=0` restores the old behavior.
+  - **\[MEASURED\]** Headless, regular model, three pairs, outputs identical: a fixed three-tool Pi task took 1,371.6 to 1,375.7 ms instead of 1,598.6 to 1,635.1 ms, and a four-turn HTTP replay was 3.1% to 3.5% faster. The saving per short request is roughly fixed, so longer replies gain a smaller share. Monitors mode and the abliterated model were not timed.
+  - `MAAVO_IMAGE_REUSE=1` keeps decoded and resized images in the server. Off by default: it skipped 14 to 18 ms of CPU work per repeat of one chart, and no whole-session gain was established.
+  - All 23 test groups, the reference check, the prefix replay and the needle check (6 of 6) pass. The 38 GPU code objects are unchanged.

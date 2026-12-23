@@ -111,7 +111,7 @@ struct PrefillImages {
 struct PrefillStats {
     int chunks = 0;
     double ms_total = 0;                     // host wall time of the call
-    std::size_t scratch_bytes = 0;
+    std::size_t scratch_bytes = 0;           // of the layout this call used (MAAVO_PF_SHORT_LEND: smaller for a short call)
     std::vector<std::pair<std::string, double>> phase_ms;   // GPU time per phase label (only with profiling)
     std::uint64_t launches = 0;
     std::uint64_t staged_experts = 0, zero_copy_experts = 0;   // MoE (layer, chunk) expert records copied to the staging area / left to the zero-copy path (cache mode)
@@ -133,9 +133,10 @@ public:
     ~Prefiller();
     std::size_t scratch_bytes() const;
     std::size_t required_bytes() const;                     // scratch + staging (what attach() must be given)
-    void attach(void* mem, std::size_t bytes);              // defer_mem only
+    void attach(void* mem, std::size_t bytes);              // defer_mem only; `mem` is the whole lendable block of the expert cache (run() may borrow only its top rows, MAAVO_PF_SHORT_LEND)
     void bind_cache(ExpertCache* c);
     // Checked before every chunk (not inside one): true stops run() after the chunks done so far (PrefillStats::cancelled, tokens_done).
+    void set_short_lend(bool on);
     void debug_fail_gather();
     bool poll_cancel() const;
     void set_cancel(std::function<bool()> f);

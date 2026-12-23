@@ -85,7 +85,7 @@ curl -s localhost:8081/v1/chat/completions -d '{"messages":[{"role":"user","cont
 - **Prefill** is batched (`Engine::prefill`, `--prefill batched`, the default; `--prefill-chunk 2048`, `--prefill-stage 96`); `--prefill teacher` selects teacher-forced windows of 4. Batched has a fixed cost of about 0.2 to 0.3 s per request and is slower than teacher-forced at 38 prompt tokens and faster at 200 (the crossover in between was not located; M9.2 report). A sampled request draws its first token on the host from the last position's logits.
 - **Default sampling.** A request that omits a sampling parameter takes the GGUF's `general.sampling.*` value (temp 1.0, top_k 20, top_p 0.95 for this model); `temperature: 0` is greedy. `--no-default-sampling` restores greedy defaults.
 - **One request at a time.** Others wait in a FIFO queue (`/health` shows `queued`).
-- **Prefix reuse is off by default.** `--prefix-reuse` is experimental, plain decode only. See "Prefix reuse".
+- **Prefix reuse is off by default.** The production launcher enables it with engine checkpoints. See "Prefix reuse".
 - **Text and images.** Images need `--mmproj`, see "Images". Audio and video content parts are refused with 400.
 
 ## Model name
@@ -124,7 +124,7 @@ Add this entry under `providers` in `~/.pi/agent/models.json`. Preserve any exis
 ```
 Set `contextWindow` to the server's `--ctx` (a window larger than the engine's context only produces 400s).
 
-Things to check on the first pi session, because they depend on what pi sends and I could not run it:
+For a repeatable check with the installed Pi CLI, see [Pi follow-up measurements](reports/pi_short_workspace.md). Its isolated provider uses greedy tool calls and disables thinking. Check the following settings for your normal session.
 1. Omit `temperature`, `top_p` and `top_k` to use the GGUF defaults. Test with `pi --provider maavo --model auto -p "..."`.
 2. pi reads thinking from `reasoning_content` (what the server sends); if it expects another field name it will show no thinking. The server's `--thinking on|off` sets the default for requests that do not say.
 3. Tool calls: the model's `<tool_call>` text is turned into `tool_calls` (non-streaming and streaming). A call that cannot be parsed comes back as content text and the log line ends with `MALFORMED-TOOL-CALL`.
@@ -205,9 +205,19 @@ EOF
 
 `build/maavo-image decode IN OUT.ppm` shows an image as the server sees it before the resize; `build/maavo-image time 5 FILE...` measures decoding and resizing.
 
+## Short follow-ups and repeated screenshots
+
+A whole prefill run that fits one chunk of at most 1,024 tokens now borrows fewer expert slots when the smaller layout fits in fewer rows. This count includes any tokens replayed after restoring a checkpoint. The configured chunk size, checkpoint boundaries and staging capacity stay the same. A call that needs the image encoder still borrows the full block. The timing field `pf_scratch_bytes` reports the layout used for the call, excluding expert staging. It was timed in headless mode with the regular model only; monitors mode and the abliterated model were not timed ([report](reports/pi_short_workspace.md)).
+
+To restore full borrowing, run `MAAVO_PF_SHORT_LEND=0 maavo restart`. This drops all sessions. The next start or restart without the variable, including one from the dashboard, returns to the default.
+
+For a **trusted single-user server**, `MAAVO_IMAGE_REUSE=1 maavo restart` also caches successful CPU preprocessing. All clients of the process share this cache, including across sessions. A hit is visible in timing. It retains the exact base64 and normalized pixels in RAM until eviction or server exit, even if the request later fails or disconnects. The limit is 16 entries and 64 MiB of payload, separate from the engine's encoded rows. At the largest image sizes only two images fit, and later ones are processed again on every request. In the one measured chart a hit skipped 14 to 18 ms of CPU work, and no whole-session speedup was established ([report](reports/pi_image_reuse.md)). The default is off. When enabled, check `image_reuse_hits`, `image_reuse_ms` and `image_reuse_held_bytes`. Decode and resize times exclude hits.
+
+`maavo start` refuses the switches when the server already runs in the requested mode; `maavo restart` applies them. A shell override applies to that launch only. Both switches accept 0 or 1. With a direct `systemd-run`, pass `--setenv=NAME=VALUE`.
+
 ## Prefix reuse
 
-The engine keeps one sequence. It can continue it, and in window mode roll back to a position inside the last window (`Engine::rollback`); it cannot rewind to an arbitrary earlier position (the recurrent state is not invertible and there are no per-position checkpoints until M7). `src/server/prefix_plan.cpp` decides per request: **Continue** when the new prompt starts with exactly the tokens already evaluated, **Rollback** when it diverges inside the last window, **Reset** otherwise. In practice an agent that resends the conversation will usually hit Reset, because the chat template re-renders earlier assistant turns differently from how they were generated (reasoning moved into `<think>…</think>`, tool calls re-serialised). Therefore it is off by default; `--prefix-reuse` enables it for plain decode, and `usage.prompt_tokens_details.cached_tokens` and the log line show how many prompt tokens were reused. With `--spec` it is not available (the MTP cache would need the matching hidden states): the server refuses to start with both. The logic is unit tested; the engine calls are not.
+The production launcher enables `--prefix-reuse` with engine checkpoints. These also support MTP speculation. The server compares token IDs and restores a usable prefix before evaluating the suffix. In the timing log, compare `restore_lcp` (common prefix) with `restore_kept` (positions kept). The usage field `prompt_tokens_details.cached_tokens` reports the reuse visible to the client. A changed tool serialization or reasoning block can shorten the common prefix. Without engine checkpoints the live-state path in `src/server/prefix_plan.cpp` is limited to plain decode.
 
 ## Log lines
 

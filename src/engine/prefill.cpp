@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -152,6 +153,13 @@ struct Prefiller::Impl {
     unsigned long long prep_major = 0, prep_minor = 0, touch_major = 0, touch_minor = 0;   // M9.3: process page faults during the gathers / the page-in
     std::size_t total = 0, stage_bytes = 0;
     std::uint8_t* ext_mem = nullptr;           // defer_mem: the attached memory (scratch, then staging)
+    std::size_t ext_bytes = 0;
+    // Unless disabled by MAAVO_PF_SHORT_LEND=0, a call that is a whole run of one chunk of at most kShortTokens tokens lays its scratch out for that many tokens and borrows only
+    // the top slot rows that it needs. The chunk grid, the kernels and their launch grids, and the staging area (2 x stage_cap experts) are those of the full layout.
+    static constexpr int kShortTokens = 1024;
+    bool short_lend = true;
+    std::optional<bool> short_lend_override;   // engine-local parity tests
+    std::size_t short_total = 0;               // scratch bytes of the short layout (0: the configured chunk is not larger than kShortTokens)
     bool lending = false;
     bool fail_gather = false;
     // common
@@ -246,13 +254,18 @@ struct Prefiller::Impl {
             if (b.engram_type == 3 || L.ple_key.kind == PfLin::Quant) EV = std::make_unique<PfLauncher>("engram_var");
         }
         Arena m;
-        layout(m);
+        layout(m, C);
         total = align_up(m.peak, 256);
+        if (b.defer_mem && C > kShortTokens) {
+            Arena s;
+            layout(s, kShortTokens);
+            short_total = align_up(s.peak, 256);
+        }
         if (!b.defer_mem) {
             scratch.alloc(total + 4096);
             Arena a;
             a.base = scratch.as<std::uint8_t>();
-            layout(a);
+            layout(a, C);
             MAAVO_HIP(hipMemset(scratch.data(), 0, total));
         }
         MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_H), std::size_t(C) * HD * 4, hipHostMallocDefault));
@@ -359,6 +372,7 @@ struct Prefiller::Impl {
         g2x = flag("MAAVO_PF_G2X", false);
         score2 = flag("MAAVO_PF_SCORE2", true);
         packed_topk = flag("MAAVO_PF_PACKED_TOPK", true);
+        short_lend = short_lend_override.value_or(flag("MAAVO_PF_SHORT_LEND", true));
         const bool m68 = flag("MAAVO_PF_M68", true);
         router = flag("MAAVO_PF_ROUTER", m68);
         sort2 = flag("MAAVO_PF_SORT2", m68);
@@ -373,12 +387,14 @@ struct Prefiller::Impl {
         std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note), "; M6.7 g2d %d g2h %d g2g %d g2n %d g2x %d", int(g2d), int(g2h), int(g2g), int(g2n), int(g2x));
         std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note), "; M6.8 router %d rtm %d sort2 %d convn %d attnp %d", int(router), router_tm, int(sort2), int(convn), int(attnp && attns));
         std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note), "; packed_topk %d score2 %d", int(topk2 && packed_topk), int(score_w && score2));
+        std::snprintf(note + std::strlen(note), sizeof note - std::strlen(note), "; short_lend %d", int(short_lend));
         if (env_note != note) { std::fprintf(stderr, "%s\n", note); env_note = note; }
     }
 
     // ---- memory layout (spec section 5) --------------------------------------------------------------------------------------------------------------
-    void layout(Arena& m) {
-        const std::size_t T = C;
+    // cap: tokens of the largest chunk the buffers hold (C, or kShortTokens for a short call). max_tiles and score_stride do not depend on it.
+    void layout(Arena& m, int cap) {
+        const std::size_t T = cap;
         H = m.take<float>(T * HD);
         xn16 = m.take<std::uint16_t>(T * HD);
         gate32 = m.take<float>(T * HD);
@@ -480,6 +496,30 @@ struct Prefiller::Impl {
         }
         m.off = mark + align_up(peak - mark, 256);
         m.peak = std::max(m.peak, m.off);
+    }
+
+    // defer_mem: points every buffer into the memory at `base`: the scratch of a layout for `cap` tokens (`bytes` = its size), then the staging area
+    void place(std::uint8_t* base, int cap, std::size_t bytes) {
+        Arena a;
+        a.base = base;
+        layout(a, cap);
+        if (stage_bytes) stage_buf = base + bytes;
+    }
+    // Slot rows a short call borrows; 0: it gains nothing over the full block (or the short layout is unavailable)
+    int short_rows() const {
+        if (!short_total || !b.cache) return 0;
+        const std::size_t pitch = b.cache->layer_info(0).pitch;
+        const std::size_t rows = (short_total + stage_bytes + pitch - 1) / pitch;
+        return rows < static_cast<std::size_t>(b.cache->lend_slots()) ? static_cast<int>(rows) : 0;
+    }
+    // The top `rows` rows of the attached block, which is what ExpertCache::lend(rows) hands out. The block must be the cache's current lendable block: KV growth and reset() move it and
+    // attach() it again; anything else would put the scratch on live expert slots or on KV rows.
+    std::uint8_t* short_base(int rows) const {
+        const ExpertCacheLayer& L = b.cache->layer_info(0);
+        const std::uint8_t* top = L.arena_base + std::size_t(b.cache->active_slots()) * L.pitch;
+        if (ext_mem + ext_bytes != top || ext_bytes != std::size_t(b.cache->lend_slots()) * L.pitch)
+            throw std::logic_error("prefill: the attached memory is not the lendable block of the expert cache");
+        return ext_mem + (ext_bytes - std::size_t(rows) * L.pitch);
     }
 
     // ---- profiling -------------------------------------------------------------------------------------------------------------------------------------
@@ -1193,10 +1233,8 @@ void Prefiller::attach(void* mem, std::size_t bytes) {
     if (!I.b.defer_mem) throw std::logic_error("prefill: attach() on a prefiller that owns its memory");
     if (bytes < I.total + I.stage_bytes) throw std::runtime_error("prefill: attached memory of " + std::to_string(bytes >> 20) + " MiB is smaller than the " + std::to_string((I.total + I.stage_bytes) >> 20) + " MiB needed");
     I.ext_mem = static_cast<std::uint8_t*>(mem);
-    Arena a;
-    a.base = I.ext_mem;
-    I.layout(a);
-    if (I.stage_bytes) I.stage_buf = I.ext_mem + I.total;
+    I.ext_bytes = bytes;
+    I.place(I.ext_mem, I.C, I.total);
     I.lending = true;
 }
 void Prefiller::bind_cache(ExpertCache* c) { p_->b.cache = c; }
@@ -1207,6 +1245,7 @@ int Prefiller::cut_grid() const {
 
 bool Prefiller::run_grid() const { return p_->gdnc && p_->run_grid; }
 int Prefiller::cut_base(int run0) const { return run_grid() ? run0 & ~63 : 0; }
+void Prefiller::set_short_lend(bool on) { p_->short_lend_override = on; }
 void Prefiller::debug_fail_gather() { p_->fail_gather = true; }
 bool Prefiller::poll_cancel() const { return p_->cancel && p_->cancel(); }
 void Prefiller::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
@@ -1246,7 +1285,6 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
     I.phase.clear();
     I.phase_order.clear();
     st = PrefillStats{};
-    st.scratch_bytes = I.total;
     I.O.launches = 0;
     I.G.launches = 0;
     if (I.EV) I.EV->launches = 0;
@@ -1254,12 +1292,44 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
     if (I.b.defer_mem && !I.lending) throw std::logic_error("prefill: memory not attached");
     using Clock = std::chrono::steady_clock;
     auto since = [](Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); };
+    // The cuts of the run
+    const int G = I.gdnc ? I.cut_grid_() : 0;   // M6.6c: chunk ends on a grid (base + multiples of G, G a multiple of 64)
+    const int base = cut_base(run0 < 0 ? pos0 : run0);   // M9.17: a follow-up is not cut where it happens to cross an absolute multiple of G (each chunk copies its missing experts again)
+    const int pos_end = pos0 + n;
+    // The aligned checkpoint position A = the last multiple of 64 of an unaligned run end: when it lies inside the last chunk (p = its start) the chunk records the recurrent state there
+    // on the way (mid_M, into a spare ring slot) instead of splitting off a tail chunk; without ring slots to spare (ring 1) the tail chunk is split off (split, tail_cut = A).
+    int mid_M = -1, tail_cut = pos_end;
+    if (G > 0 && final_piece && I.chunk_hook && (pos_end & 63) != 0 && (pos_end & ~63) > pos0) {
+        const int A = pos_end & ~63, p = std::max(pos0, base + ((pos_end - 1 - base) / G) * G);
+        if (A > p) { if (I.b.ring > 1) mid_M = A; else tail_cut = A; }
+    }
+    auto grid_end = [&](int p) { return std::min(pos_end, p < tail_cut ? std::min(tail_cut, base + ((p - base) / G + 1) * G) : pos_end); };
+    // M6.3: the attention kernels evaluate tokens in pairs (2k, 2k + 1 of the chunk) that share their K/V tiles, so the rounding of a token depends on its partner. With the
+    // prefix cache on, a run that ends on an odd position evaluates its last token as a chunk of its own: the chunk hook (the engine's checkpoint) then sees the even position
+    // n - 1, and a later run resumed from that checkpoint pairs the tokens exactly as one uninterrupted run does.
+    const bool lone_last = G == 0 && final_piece && I.chunk_hook && ((pos0 + n) & 1) != 0 && n > 1;   // M10.4: not for a piece that a later call continues
+    // MAAVO_PF_SHORT_LEND: only a call that is a whole run (no piece of prefill_part), is evaluated as one chunk and does not run the image encoder.
+    // Cached image rows and rotary positions live outside the loan. The encoder, when needed, still gets the entire original block.
+    const bool one_chunk = (G > 0 ? grid_end(pos0) - pos0 : std::min(I.C, n)) == n && !lone_last;
+    const bool whole_run = final_piece && (run0 < 0 || run0 == pos0);
+    const int short_rows = I.short_lend && I.lending && (!images || !images->encode) && whole_run && one_chunk && n <= Impl::kShortTokens ? I.short_rows() : 0;
+    std::uint8_t* const mem = short_rows > 0 ? I.short_base(short_rows) : I.ext_mem;
+    const std::size_t mem_total = short_rows > 0 ? I.short_total : I.total;
+    st.scratch_bytes = mem_total;
+    struct FullLayout {   // the full layout is back in place however the call ends
+        Impl* i = nullptr;
+        ~FullLayout() { if (i) i->place(i->ext_mem, i->C, i->total); }
+    } full_layout;
+    if (short_rows > 0) {
+        full_layout.i = &I;
+        I.place(mem, Impl::kShortTokens, mem_total);
+    }
     bool lent = false;
     auto work = [&] {
         if (I.lending) {   // M6.2: the scratch lives in lent expert cache slots
             if (!I.b.cache) throw std::logic_error("prefill: lent memory needs the expert cache");
             auto t = Clock::now();
-            I.b.cache->lend();
+            I.b.cache->lend(short_rows);   // 0: the whole block
             st.lend_ms = since(t);
             st.lend_sync_ms = I.b.cache->last_lend_sync_ms();
             lent = true;
@@ -1270,25 +1340,10 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
         }
         if (I.lending) {
             const auto t = Clock::now();
-            MAAVO_HIP(hipMemsetAsync(I.ext_mem, 0, I.total, I.st));
+            MAAVO_HIP(hipMemsetAsync(mem, 0, mem_total, I.st));
             st.zero_ms = since(t);
         }
-        // M6.3: the attention kernels evaluate tokens in pairs (2k, 2k + 1 of the chunk) that share their K/V tiles, so the rounding of a token depends on its partner. With the
-        // prefix cache on, a run that ends on an odd position evaluates its last token as a chunk of its own: the chunk hook (the engine's checkpoint) then sees the even position
-        // n - 1, and a later run resumed from that checkpoint pairs the tokens exactly as one uninterrupted run does.
         if (I.stage_on) MAAVO_HIP(hipMemsetAsync(I.rs_acc, 0, 4 * sizeof(int), I.st));   // (after lend(): in lending mode rs_acc lives in lent slots)
-        const int G = I.gdnc ? I.cut_grid_() : 0;   // M6.6c: chunk ends on a grid (base + multiples of G, G a multiple of 64)
-        const int base = cut_base(run0 < 0 ? pos0 : run0);   // M9.17: a follow-up is not cut where it happens to cross an absolute multiple of G (each chunk copies its missing experts again)
-        const int pos_end = pos0 + n;
-        // The aligned checkpoint position A = the last multiple of 64 of an unaligned run end: when it lies inside the last chunk (p = its start) the chunk records the recurrent state there
-        // on the way (mid_M, into a spare ring slot) instead of splitting off a tail chunk; without ring slots to spare (ring 1) the tail chunk is split off (split, tail_cut = A).
-        int mid_M = -1, tail_cut = pos_end;
-        if (G > 0 && final_piece && I.chunk_hook && (pos_end & 63) != 0 && (pos_end & ~63) > pos0) {
-            const int A = pos_end & ~63, p = std::max(pos0, base + ((pos_end - 1 - base) / G) * G);
-            if (A > p) { if (I.b.ring > 1) mid_M = A; else tail_cut = A; }
-        }
-        auto grid_end = [&](int p) { return std::min(pos_end, p < tail_cut ? std::min(tail_cut, base + ((p - base) / G + 1) * G) : pos_end); };
-        const bool lone_last = G == 0 && final_piece && I.chunk_hook && ((pos0 + n) & 1) != 0 && n > 1;   // M10.4: not for a piece that a later call continues
         for (int c0 = 0, T = 0; c0 < n; c0 += T) {
             if (c0 > 0 && poll_cancel()) { st.cancelled = true; break; }
             T = G > 0 ? grid_end(pos0 + c0) - (pos0 + c0) : std::min(I.C, n - c0);

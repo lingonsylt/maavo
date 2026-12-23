@@ -3195,6 +3195,11 @@ void Engine::set_prefill_tap(std::function<void(int, int, int, const float*)> f)
 }
 const Engine::PrefillInfo& Engine::prefill_info() const { return impl_->pf_info; }
 
+void Engine::debug_set_short_lend(bool on) {
+    if (!impl_->pf) throw std::logic_error("prefill unavailable");
+    impl_->pf->set_short_lend(on);
+}
+
 void Engine::debug_fail_prefill_gather() {
     if (!impl_->pf) throw std::logic_error("prefill unavailable");
     impl_->pf->debug_fail_gather();

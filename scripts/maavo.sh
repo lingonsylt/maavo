@@ -99,11 +99,24 @@ start() {
     fi
     echo "Monitors on the graphics card: ${mons:-none}. Mode: $mode. Model: $label. Images: $images."
 
+    # A transient user service does not inherit the invoking shell's environment.
+    # Check overrides before stopping an existing service.
+    local key
+    local -a overrides=()
+    for key in MAAVO_PF_SHORT_LEND MAAVO_IMAGE_REUSE; do
+        [[ -v $key ]] || continue
+        [[ ${!key} == 0 || ${!key} == 1 ]] || die "$key must be 0 or 1"
+        overrides+=("--setenv=$key=${!key}")
+        if [[ $dry == 1 ]]; then echo "$key=${!key}"; fi
+    done
     local wgs floor room park
     if [[ $mode == monitors ]]; then wgs=52 floor=5120 room=3072 park=2048; else wgs=60 floor=512 room=320 park=4096; fi
 
     if running; then
-        if [[ $again == 0 && $(running_mode) == "$mode" && $(running_model) == "$model" ]] && healthy; then echo "Already running in $mode mode: ${health%/health}/v1"; return; fi
+        if [[ $again == 0 && $(running_mode) == "$mode" && $(running_model) == "$model" ]] && healthy; then
+            [[ ${#overrides[@]} == 0 ]] || die "already running, so ${overrides[*]#--setenv=} was not applied. Use 'maavo restart' with the same variables."
+            echo "Already running in $mode mode: ${health%/health}/v1"; return
+        fi
         if [[ $dry == 1 ]]; then echo "Dry run: would restart the server that is running in $(running_mode) mode."; return; fi
         echo "Stopping the server running in $(running_mode) mode..."
         systemctl --user stop "$unit"
@@ -118,7 +131,7 @@ start() {
     systemctl --user reset-failed "$unit" 2>/dev/null || true
     local serve=("$root/scripts/serve.sh" build_release --model "$file")
     [[ ! -x $root/maavo-server ]] || serve=("$root/serve.sh" "$file")   # an installed release (install.sh): the programs are in $root
-    systemd-run --user --quiet --unit="$unit" --collect --working-directory="$root" \
+    systemd-run --user --quiet --unit="$unit" --collect --working-directory="$root" "${overrides[@]}" \
         "${serve[@]}" --model-id "$id" --profile "$mode" --cache-reserve "$reserve" --wgs "$wgs" --park-mib "$park" ${vision:+--mmproj "$vision"}
     local i
     for i in {1..120}; do

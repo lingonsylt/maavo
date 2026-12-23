@@ -603,6 +603,7 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
             const engine::Engine::PrefixInfo px1 = e_.prefix_info();
             T("pf_engine_ms", pf.ms);
             T("pf_chunks", pf.chunks);
+            T("pf_scratch_bytes", static_cast<double>(pf.scratch_bytes));
             T("pf_staged", static_cast<double>(pf.staged_experts));
             T("pf_zero_copy", static_cast<double>(pf.zero_copy_experts));
             T("pf_resume_inexact", pf.resume_inexact ? 1 : 0);

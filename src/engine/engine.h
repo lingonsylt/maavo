@@ -204,6 +204,7 @@ public:
     const cpu::ref::VisionConfig* vision_config() const;    // null: no encoder loaded
     std::vector<ImageSpan> sequence_images() const;         // images of the live sequence
     int prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr, const std::vector<ImageInput>* images = nullptr);
+    void debug_set_short_lend(bool on);   // test both layouts on one engine without changing the process environment
     void debug_fail_prefill_gather();
     void set_prefill_cancel(std::function<bool()> f);
     // M13.1: f(position after the chunk) after every finished prefill chunk, on the calling thread. Empty: off.

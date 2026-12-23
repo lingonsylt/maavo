@@ -590,9 +590,11 @@ void ExpertCache::sync() {
 }
 
 // ---- slot lending (M6.2) -----------------------------------------------------------------------------------------------------------------------
-void ExpertCache::lend() {
+void ExpertCache::lend(int rows) {
     ensure_ok();
     if (cfg_.lend_slots <= 0) throw std::logic_error("expert cache: lend() without lendable slots");
+    if (rows < 0 || rows > cfg_.lend_slots) throw std::logic_error("expert cache: lend(" + std::to_string(rows) + ") outside the lendable block of " + std::to_string(cfg_.lend_slots) + " rows");
+    if (rows == 0) rows = cfg_.lend_slots;
     if (lent_.load()) throw std::logic_error("expert cache: lend() while slots are already lent");
     if (in_pass_.load()) throw std::logic_error("expert cache: lend() while a pass is in flight");
     const double t_sync0 = now_ms();
@@ -603,12 +605,22 @@ void ExpertCache::lend() {
     sync();   // the policy is idle and stays idle (no record arrives while no pass ends): its state may be edited from this thread
     drop_restore_.store(false);
     lend_sync_ms_ = now_ms() - t_sync0;
-    const int first = lend_first();
+    const int first = active_slots() - rows, last = active_slots();
     lent_saved_.assign(L_.size(), {});
+    lent_reserved_.clear();
     {
         std::lock_guard<std::mutex> lk(mu_);
-        for (const Restore& r : restore_carry_)
-            if (S_[r.layer]->slot_of[r.expert] < 0) lent_saved_[r.layer].emplace_back(r.slot, r.expert);
+        for (const Restore& r : restore_carry_) {
+            LayerState& S = *S_[r.layer];
+            if (S.slot_of[r.expert] >= 0) continue;
+            lent_saved_[r.layer].emplace_back(r.slot, r.expert);
+            // A larger loan before this one left the slot empty and it lies below this loan: keep the policy from filling it meanwhile (unlend() would wait for that copy and the
+            // carried expert would lose its slot).
+            if (rows < cfg_.lend_slots && r.slot < first && !S.slot_busy[r.slot] && S.expert_of[r.slot] < 0) {
+                S.slot_busy[r.slot] = 1;
+                lent_reserved_.emplace_back(r.layer, r.slot);
+            }
+        }
         restore_carry_.clear();
     }
     std::uint64_t ev = 0;
@@ -616,7 +628,7 @@ void ExpertCache::lend() {
     for (std::size_t il = 0; il < L_.size(); ++il) {
         ExpertCacheLayer& L = L_[il];
         LayerState& S = *S_[il];
-        for (int s = first; s < first + cfg_.lend_slots; ++s) {
+        for (int s = first; s < last; ++s) {
             if (S.slot_busy[s]) throw std::logic_error("expert cache: lend() found a busy slot after the policy drained");
             const int x = S.expert_of[s];
             if (x >= 0) {   // demote: the table entry goes back to the pinned host copy (shader store), exactly as the demote step of an eviction
@@ -649,6 +661,7 @@ void ExpertCache::lend() {
     MAAVO_HIP(hipStreamSynchronize(static_cast<hipStream_t>(copy_stream_)));   // every table write is complete
     // epoch: no pass is in flight and every earlier pass has ended (pass_end ran after its stream synchronised), so no kernel can still hold a pointer into a lent slot
     if (pass_done_.load() != launch_seq_.load()) throw std::logic_error("expert cache: lend() with an unfinished pass");
+    lent_rows_ = rows;
     lent_.store(true);
     std::lock_guard<std::mutex> lk(mu_);
     st_.evictions += ev;
@@ -758,14 +771,17 @@ void ExpertCache::unlend() {
     if (!lent_.load()) throw std::logic_error("expert cache: unlend() without lend()");
     if (in_pass_.load()) throw std::logic_error("expert cache: unlend() while a pass is in flight");
     sync();   // the routing records of the lending period are processed with the reduced slot count
-    const int first = lend_first();
+    const int first = active_slots() - lent_rows_, last = active_slots();   // retire() / unretire() refuse to run during a loan
+    for (const auto& r : lent_reserved_) S_[r.first]->slot_busy[r.second] = 0;
+    lent_reserved_.clear();
     std::vector<Restore> rs;
     for (std::size_t il = 0; il < L_.size(); ++il) {
         LayerState& S = *S_[il];
-        for (int s = first; s < first + cfg_.lend_slots; ++s) S.slot_busy[s] = 0;
+        for (int s = first; s < last; ++s) S.slot_busy[s] = 0;
         for (auto& pr : lent_saved_[il]) rs.push_back({static_cast<int>(il), pr.first, pr.second});
     }
     lent_saved_.clear();
+    lent_rows_ = 0;
     lent_.store(false);
     {
         std::lock_guard<std::mutex> lk(mu_);

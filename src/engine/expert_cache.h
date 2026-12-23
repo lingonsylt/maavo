@@ -115,7 +115,9 @@ public:
     // the pinned host copy, written by a shader and completed before return; no pass is in flight, so the epoch condition holds trivially) and excludes those slots from the
     // policy. The caller may then use the memory. unlend(): drains the policy (it processes the routing records of the lending period with the reduced slot count), returns the
     // slots to the policy and asks it to refill them with the experts they held before (a promote needs no epoch: the slot was not referenced by any table entry).
-    void lend();
+    // lend(rows): only the topmost `rows` active slot rows (1..lend_slots; 0: the whole lendable block), so the loan covers [arena row active_slots() - rows, active_slots()). The rows
+    // of the block below keep their experts. A slot below a partial loan that still waits for its expert from an earlier loan stays reserved for it until unlend().
+    void lend(int rows = 0);
     void unlend();
     double last_lend_sync_ms() const { return lend_sync_ms_; }
     bool lent() const { return lent_.load(); }
@@ -195,6 +197,8 @@ private:
     std::atomic<int> restore_n_{0};
     std::vector<std::vector<std::pair<int, int>>> lent_saved_;   // per layer: (slot, expert) pairs held when lend() ran
     std::atomic<bool> lent_{false};
+    int lent_rows_ = 0;                                          // rows of the running loan
+    std::vector<std::pair<int, int>> lent_reserved_;             // (layer, slot) below a partial loan that lend() reserved for a carried restore
     void table_write_dma(gpu::ExpertPtrsHost* e, const void* g, const void* u, const void* d, int stage);
 
     ExpertCacheCfg cfg_;

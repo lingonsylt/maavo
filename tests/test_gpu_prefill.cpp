@@ -1749,3 +1749,131 @@ MAAVO_TEST(prefill_score_tiles) {
         }
     }
 }
+
+// A whole run of one chunk of at most 1024 tokens borrows fewer cache slots, with a smaller scratch layout. Memory placement and expert residency change, the
+// results must not: last-row logits, window passes, and MTP drafts are compared bit for bit with the feature off. One UD-IQ4_XS cache-mode engine, chunk 4096. The calls alternate between full
+// and short loans without waiting for the restores of the loan before, start at aligned and unaligned positions, include a run cancelled after its first chunk, and grow the KV over the
+// slot rows that the lendable block used before. cache_audit compares the device tables with the policy's view after every window pass and MTP draft.
+MAAVO_TEST(prefill_short_lend_exact) {
+    gputest::pool_close();
+    const std::string path = gputest::find_iq4xs_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing (set MAAVO_IQ4XS_MODEL)\n"); return; }
+    std::string err;
+    auto file = gguf::GgufFile::open(path, err);
+    CHECK(file != nullptr);
+    engine::EngineOptions eo;
+    eo.verbose = false;
+    eo.exec = engine::ExecMode::Window;
+    eo.persistent_coop = true;
+    eo.experts = engine::ExpertMode::Cache;
+    eo.cache_audit = true;
+    eo.max_ctx = 16384;
+    eo.kv_initial_positions = 2048;   // automatic slot count: every growth beyond this retires slot rows and moves the lendable block
+    eo.prefill_chunk = 4096;
+    eo.prefix_cache_mib = 512;        // checkpoints inside the last chunk and the re-run of an unaligned tail
+    eo.mtp = true;
+    eo.mtp_vocab_list = "config/draft_vocab_corpus.i32";
+    auto e = gputest::open_engine(*file, eo, err);
+    if (!e) { std::printf("failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
+    const std::size_t V = e->config().n_vocab;
+    struct Step { int n; bool cancel, decode; };
+    const std::vector<Step> steps = {
+        {4544, false, false},   // two chunks, ends on a multiple of 64
+        {700, false, false},    // short, right after a full loan
+        {300, false, true},     // short after short, from an unaligned tail
+        {5000, true, false},    // cancelled after one chunk of 4096; the rest is a short run
+        {976, false, false},    // with the re-run tail up to 1024 tokens
+        {1025, false, false},   // one chunk, one token too long
+        {1, false, false},
+        {62, false, true},
+        {37, false, true},
+    };
+    int total = 0;
+    for (const Step& s : steps) total += s.n;
+    std::vector<std::int32_t> ids(total);
+    std::mt19937 g(23);
+    for (auto& v : ids) v = std::int32_t(1000 + g() % 20000);
+    struct Out {
+        std::vector<std::vector<float>> logits;
+        std::vector<std::int32_t> tokens;
+        std::vector<int> cuts;
+        int small = 0, full = 0, retired = 0;
+        std::uint64_t staged = 0;
+    };
+    std::size_t full_bytes = 0;
+    auto run = [&](bool on) {
+        e->debug_set_short_lend(on);
+        e->reset();
+        Out o;
+        int pos = 0;
+        std::int32_t next = -1;
+        for (const Step& s : steps) {
+            const int end = pos + s.n;
+            bool cancel = s.cancel;
+            while (pos < end) {
+                engine::Engine::PrefillLogits w;
+                w.lo = end - 1;
+                w.hi = end;
+                w.fn = [&](int, const float* l) { o.logits.emplace_back(l, l + V); };
+                int asked = 0;
+                if (cancel) e->set_prefill_cancel([&] { return ++asked == 2; });   // asked before the call, then between its chunks
+                const int done = e->prefill(ids.data() + pos, end - pos, &next, &w);
+                e->set_prefill_cancel(nullptr);
+                const auto& pi = e->prefill_info();
+                CHECK(pi.cancelled == cancel);
+                CHECK(done > 0 && (cancel ? done < end - pos : done == end - pos));
+                if (full_bytes == 0) full_bytes = pi.scratch_bytes;   // the first call has two chunks
+                const bool expect = on && !cancel && pi.chunks == 1 && done + pi.rerun_tokens <= 1024;
+                CHECK(expect ? pi.scratch_bytes < full_bytes : pi.scratch_bytes == full_bytes);
+                ++(expect ? o.small : o.full);
+                o.staged += pi.staged_experts;
+                o.cuts.push_back(pi.chunks);
+                o.cuts.push_back(done);
+                o.cuts.push_back(pi.rerun_tokens);
+                pos += done;
+                cancel = false;
+            }
+            CHECK(e->n_past() == pos);
+            o.tokens.push_back(next);
+            if (s.decode) {   // a window pass reads the KV and the experts the loans left behind; then back to the end of the prefill
+                const std::int32_t win[4] = {next, 13, 198, 2000};
+                std::int32_t am[4] = {-1, -1, -1, -1};
+                std::vector<float> l(4 * V);
+                e->eval_window(win, 4, pos, am, l.data());
+                o.tokens.insert(o.tokens.end(), am, am + 4);
+                o.logits.push_back(std::move(l));
+                e->rollback(pos);
+            }
+        }
+        // The prefill also filled the MTP cache and left the hidden state of the last position
+        std::int32_t drafts[3] = {-1, -1, -1};
+        const int hs = -1;
+        CHECK(e->mtp_past() == pos);
+        e->mtp_draft(pos, &next, &hs, 1, 3, drafts);
+        o.tokens.insert(o.tokens.end(), drafts, drafts + 3);
+        o.retired = e->stats().cache_slots_retired;
+        e->cache_sync();
+        CHECK(e->cache_stats().audit_bad == 0 && e->cache_stats().device_bad_ptr == 0);
+        return o;
+    };
+    const Out off = run(false);
+    CHECK(off.small == 0 && off.full == 10);
+    CHECK(off.staged > 0);
+    CHECK(off.retired > 0);   // the KV really took slot rows, so the lendable block moved
+    CHECK(off.logits.size() == steps.size() + 3);
+    for (int r = 0; r < 2; ++r) {   // twice: the second time from the cache state that short loans left
+        const Out on = run(true);
+        std::size_t bad = 0;
+        CHECK(on.logits.size() == off.logits.size());
+        for (std::size_t i = 0; i < on.logits.size(); ++i) {
+            CHECK(on.logits[i].size() == off.logits[i].size());
+            bad += std::memcmp(on.logits[i].data(), off.logits[i].data(), off.logits[i].size() * sizeof(float)) != 0;
+        }
+        std::printf("  round %d: %d short and %d full loans (off: %d full), scratch of a full loan %zu bytes, %d slot rows retired, staged %llu (off %llu); %zu of %zu logit blocks differ, tokens %s\n", r, on.small,
+                    on.full, off.full, full_bytes, on.retired, (unsigned long long)on.staged, (unsigned long long)off.staged, bad, on.logits.size(), on.tokens == off.tokens ? "equal" : "DIFFERENT");
+        CHECK(on.small == 7 && on.full == 3);
+        CHECK(on.cuts == off.cuts);
+        CHECK(on.tokens == off.tokens);
+        CHECK(bad == 0);
+    }
+}
