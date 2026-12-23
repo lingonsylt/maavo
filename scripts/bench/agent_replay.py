@@ -12,9 +12,11 @@ The session is built from this repository's own files, so it is the same on ever
     (the file goes to the first, "ok" to the rest); a reply without tool calls gets the file as a user message.
 The session runs until --turns turns are done (and reports whether the prompt passed --min-final-tokens).
 
-Per turn the client records TTFT (first streamed delta of any kind), the wall time, usage (prompt, cached, completion tokens) and the
+Per turn the client records TTFT (first nonempty text, reasoning or tool delta), first tool delta, wall time through stream EOF,
+usage (prompt, cached, completion tokens) and the
 generated text. With --server-log the server's "[req N] ..." and "[req N] timing ..." lines are joined per turn (prefill / decode ms,
 the full time accounting, page faults per phase). Output: one JSON object per turn in --out (jsonl) and a summary table on stdout.
+For a single agent, MAAVO_M95B_ROUNDS=1 on the server adds the first eight draft and verification timings to the record.
 
 Multi-agent mode (task M10.2): --agents N (2..4) runs N such sessions against one server. Agent 0 is the single-agent session above; agent i > 0
 gets its own first task and its own tool-result file sequence (RNG seeded with --seed + 7919 * i), and the same system prompt (several instances of
@@ -27,6 +29,8 @@ Cold / warm: the page cache of the model files is a property of the machine, not
 that no process maps are dropped, so run it before the server starts).
 """
 import argparse
+import base64
+from contextlib import closing
 import http.client
 import json
 import os
@@ -122,16 +126,20 @@ def drop_cache(paths):
 
 def stream_chat(url, body, timeout, session=None):
     u = urllib.parse.urlparse(url)
-    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
-    t0 = time.monotonic()
     hdr = {"Content-Type": "application/json"}
     if session is not None:
         hdr["X-Maavo-Session"] = f"agent{session}"
-    conn.request("POST", "/v1/chat/completions", json.dumps(body), hdr)
-    resp = conn.getresponse()
+    with closing(http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)) as conn:
+        t0 = time.monotonic()
+        conn.request("POST", "/v1/chat/completions", json.dumps(body), hdr)
+        return read_stream(conn.getresponse(), t0)
+
+
+def read_stream(resp, t0):
     if resp.status != 200:
         raise RuntimeError(f"HTTP {resp.status}: {resp.read()[:500]!r}")
-    ttft = None
+    ttft = first_tool = None
+    done = False
     content, reasoning = [], []
     calls = {}
     usage = None
@@ -148,15 +156,22 @@ def stream_chat(url, body, timeout, session=None):
                 if not line.startswith(b"data: "):
                     continue
                 data = line[6:]
+                if done:
+                    raise ValueError("unexpected SSE data after [DONE]")
                 if data == b"[DONE]":
+                    done = True
                     continue
                 j = json.loads(data)
+                if "error" in j:
+                    raise ValueError("server returned a streaming error")
                 if j.get("usage"):
                     usage = j["usage"]
                 for ch in j.get("choices", []):
                     d = ch.get("delta", {})
+                    if d.get("tool_calls") and first_tool is None:
+                        first_tool = time.monotonic() - t0
                     if ttft is None and (d.get("content") or d.get("reasoning_content") or d.get("tool_calls")):
-                        ttft = time.monotonic() - t0
+                        ttft = first_tool if first_tool is not None else time.monotonic() - t0
                     if d.get("content"):
                         content.append(d["content"])
                     if d.get("reasoning_content"):
@@ -173,8 +188,9 @@ def stream_chat(url, body, timeout, session=None):
                     if ch.get("finish_reason"):
                         finish = ch["finish_reason"]
     wall = time.monotonic() - t0
-    conn.close()
-    return {"ttft_s": ttft, "wall_s": wall, "content": "".join(content), "reasoning": "".join(reasoning),
+    if not done or not finish or not usage or buf.strip():
+        raise ValueError("incomplete chat stream (expected finish, usage and [DONE])")
+    return {"ttft_s": ttft, "first_tool_s": first_tool, "wall_s": wall, "content": "".join(content), "reasoning": "".join(reasoning),
             "tool_calls": [calls[k] for k in sorted(calls)], "usage": usage, "finish": finish}
 
 
@@ -182,12 +198,19 @@ REQ_RE = re.compile(r"^\[req (\d+)\] POST /v1/chat/completions .*prompt=(\d+) \(
 TIM_RE = re.compile(r"^\[req (\d+)\] timing (.*)$")
 
 
-def parse_server_log(path):
+def parse_server_log(path, offset=0, *, capture_rounds=False):
     reqs, tim = {}, {}
+    rounds = []
     if not path or not os.path.exists(path):
         return reqs, tim
     with open(path, errors="replace") as f:
+        f.seek(offset)
         for line in f:
+            if capture_rounds and line.startswith("M95R "):
+                fields = dict(item.split("=", 1) for item in line.split()[1:])
+                rounds.append({"k": int(fields["k"]), "draft_ms": float(fields["draft_ms"]),
+                               "verify_ms": float(fields["verify_ms"])})
+                continue
             m = REQ_RE.match(line)
             if m:
                 reqs[int(m.group(1))] = {"prompt": int(m.group(2)), "reused": int(m.group(3)), "gen": int(m.group(4)), "setup_ms": int(m.group(5)),
@@ -205,7 +228,14 @@ def parse_server_log(path):
                             d[k] = float(v)
                         except ValueError:
                             d[k] = v.strip('"')
+                if rounds:
+                    if len(rounds) != d.get("dec_rounds"):
+                        raise ValueError(f"request {m[1]}: round trace count disagrees with server")
+                    d["first_rounds"] = rounds[:8]
+                    rounds.clear()
                 tim[int(m.group(1))] = d
+    if rounds:
+        raise ValueError("unmatched round trace at end of server log")
     return reqs, tim
 
 
@@ -217,6 +247,7 @@ def main():
     ap.add_argument("--sys-tokens", type=int, default=20000)
     ap.add_argument("--tool-min", type=int, default=1000)
     ap.add_argument("--tool-max", type=int, default=8000)
+    ap.add_argument("--tool-image", help="attach a local PNG/JPEG after the first tool result and require a repeat in history (requires vision)")
     ap.add_argument("--max-tokens", type=int, default=512, help="max_tokens per assistant turn")
     ap.add_argument("--temperature", type=float, default=None, help="M9.5: send this temperature (0 = greedy); default: send nothing (server default sampling)")
     ap.add_argument("--presence-penalty", type=float, help="send an explicit presence penalty")
@@ -237,6 +268,18 @@ def main():
     a = ap.parse_args()
     if a.penalty_last_n is not None and a.penalty_last_n < -1:
         ap.error("--penalty-last-n must be >= -1")
+    if a.tool_image:
+        if a.turns < 3:
+            ap.error("--tool-image needs at least 3 turns")
+        with open(a.tool_image, "rb") as f:
+            data = f.read()
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime = "image/png"
+        elif data.startswith(b"\xff\xd8\xff"):
+            mime = "image/jpeg"
+        else:
+            ap.error("--tool-image needs a PNG or JPEG")
+        a.tool_image = f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
 
     if a.drop_cache:
         drop_cache(a.drop_cache)
@@ -272,20 +315,24 @@ def main():
                 for ag in agents:
                     one(ag, out)
     turns = order
+    if len(turns) != a.turns * a.agents:
+        sys.exit("unavailable: incomplete agent replay")
+    if a.tool_image and any(ag.pending_image for ag in agents):
+        sys.exit("unavailable: expected a tool call followed by at least two requests per agent")
     # join the server log
     if a.server_log:
         time.sleep(0.5)
-        reqs, tim = parse_server_log(a.server_log)
+        # M95R has no request ID, so only join it with a single outstanding request.
+        reqs, tim = parse_server_log(a.server_log, log_start, capture_rounds=a.agents == 1)
         ids = sorted(reqs)
+        if len(ids) != len(turns) or any(rid not in tim for rid in ids):
+            sys.exit("unavailable: server log does not match the replay batch")
         if a.agents == 1:
-            # the requests of this session are the last len(turns) chat requests in the log
-            ids = ids[-len(turns):]
             for rec, rid in zip(turns, ids):
                 rec["server"] = reqs[rid]
-                rec["timing"] = tim.get(rid, {})
+                rec["timing"] = tim[rid]
         else:
             # several agents: match each turn to the first unused request with the same prompt and completion token counts (in log order)
-            ids = ids[-len(turns):]
             used = set()
             for rec in turns:
                 u = rec["usage"] or {}
@@ -295,8 +342,10 @@ def main():
                         used.add(rid)
                         rec["req"] = rid
                         rec["server"] = q
-                        rec["timing"] = tim.get(rid, {})
+                        rec["timing"] = tim[rid]
                         break
+                else:
+                    sys.exit("unavailable: cannot match agent response to a server request")
             # switch: the previous request the server handled was another agent's
             by_req = sorted((r for r in turns if "req" in r), key=lambda r: r["req"])
             prev = None
@@ -326,6 +375,7 @@ class Agent:
         system = (f"Session {salt}.\n" if salt else "") + build_system(a.sys_tokens)
         self.messages = [{"role": "system", "content": system}, {"role": "user", "content": AGENT_TASKS[idx]}]
         self.t = 0
+        self.pending_image = a.tool_image
 
     def step(self, a):
         t = self.t
@@ -339,7 +389,7 @@ class Agent:
         t_send = time.monotonic()
         r = stream_chat(a.url, body, a.timeout, self.idx if a.session_header else None)
         rec = {"label": a.label, "agent": self.idx, "turn": t, "t_send": t_send, "ttft_s": r["ttft_s"], "wall_s": r["wall_s"], "finish": r["finish"], "usage": r["usage"],
-               "n_tool_calls": len(r["tool_calls"]), "content": r["content"], "reasoning": r["reasoning"],
+               "n_tool_calls": len(r["tool_calls"]), "first_tool_s": r["first_tool_s"], "content": r["content"], "reasoning": r["reasoning"],
                "tool_calls": r["tool_calls"], "sampling": {**sampling, "seed": body["seed"]}}
         u = r["usage"] or {}
         tag = f"agent {self.idx} " if a.agents > 1 else ""
@@ -362,6 +412,13 @@ class Agent:
         if tcs:
             for i, tc in enumerate(tcs):
                 self.messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result if i == 0 else "ok"})
+            if self.pending_image and r["finish"] == "tool_calls" and t + 2 < a.turns:
+                # Pi's OpenAI adapter sends image parts in a user message after all tool results.
+                self.messages.append({"role": "user", "content": [
+                    {"type": "text", "text": "Attached image(s) from tool result:"},
+                    {"type": "image_url", "image_url": {"url": self.pending_image}},
+                ]})
+                self.pending_image = None
         else:
             self.messages.append({"role": "user", "content": f"Tool output:\n{result}\n\nContinue with the task."})
         rec["next_tool_file"] = path

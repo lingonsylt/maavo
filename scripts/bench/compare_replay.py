@@ -2,6 +2,9 @@
 
 python3 scripts/bench/compare_replay.py bench/results/m9.7/replay --sessions 3
 Each process supplies one observation. Check for competing jobs separately.
+With --end-to-end the verdict uses summed client wall time over identical replies,
+including request serialization and streaming. It excludes tool execution and time
+between requests. TTFT and the first tool delta are diagnostics only.
 """
 import argparse
 import json
@@ -41,9 +44,45 @@ def check_batch(root, labels, sessions):
     return loads[0], max(loads)
 
 
-def read_arm(root, label, sessions, turns, reference):
+def client_reply(r, where, totals):
+    wall, first, tool = r["wall_s"], r["ttft_s"], r["first_tool_s"]
+    calls = r["tool_calls"]
+    require(isinstance(calls, list) and len(calls) == r["n_tool_calls"]
+            and (r["finish"] == "tool_calls") == bool(calls), f"{where}: incomplete or inconsistent tool calls")
+    require(isinstance(r["content"], str) and isinstance(r["reasoning"], str)
+            and (calls or r["content"] or r["reasoning"]), f"{where}: missing reply")
+    require(all(type(v) in (float, int) and math.isfinite(v) for v in (first, wall))
+            and 0 < first <= wall, f"{where}: invalid client timing")
+    totals["wall_s"] += wall
+    totals["ttft_s"] += first
+    totals["length_stops"] += int(r["finish"] == "length")
+    if r["turn"]:
+        totals["followup_wall_s"] += wall
+        totals["followup_ttft_s"] += first
+    if calls:
+        require(type(tool) in (float, int) and first <= tool <= wall, f"{where}: invalid tool time")
+        totals["tool_turns"] += 1
+        totals["first_tool_s"] += tool
+        totals["tool_turn_wall_s"] += wall
+    else:
+        require(tool is None, f"{where}: spurious tool time")
+    # Call IDs are generated per request. Preserve order and compare the actual
+    # argument strings, including whitespace, since the client sees those bytes.
+    ids = set()
+    payloads = []
+    for call in calls:
+        require(all(isinstance(call[k], str) and call[k] for k in ("id", "name", "arguments"))
+                and call["id"] not in ids, f"{where}: invalid tool call")
+        ids.add(call["id"])
+        payloads.append((call["name"], call["arguments"]))
+    return r["content"], r["reasoning"], payloads
+
+
+def read_arm(root, label, sessions, turns, reference, end_to_end=False):
     tokens = 0
     elapsed = 0.0
+    client = dict(wall_s=0.0, ttft_s=0.0, followup_wall_s=0.0, followup_ttft_s=0.0, length_stops=0,
+                  tool_turns=0, first_tool_s=0.0, tool_turn_wall_s=0.0)
     for session in sessions:
         name = f"{label}_s{session}"
         rows = (root / f"{name}.jsonl").read_text().splitlines()
@@ -65,20 +104,27 @@ def read_arm(root, label, sessions, turns, reference):
             identity = {k: s[k] for k in ("prompt", "gen", "reused")}
             identity["sampling"] = r.get("sampling")
             identity.update({k: t[k] for k in ("prompt_hash", "generated_hash", "dec_rounds")}, finish=r["finish"])
+            if end_to_end:
+                identity["client_reply"] = client_reply(r, where, client)
             first = reference.setdefault((session, turn), identity)
             for key, value in identity.items():
                 require(first[key] == value, f"{where}: {key} mismatch against a1")
             tokens += s["gen"] - 1
             elapsed += t["decode"]
-    return {"decode_ms": elapsed, "decode_tokens": tokens, "ms_per_token": elapsed / tokens}
+    result = {"decode_ms": elapsed, "decode_tokens": tokens, "ms_per_token": elapsed / tokens}
+    if end_to_end:
+        result["client_totals"] = client
+    return result
 
 
-def compare(root, sessions, turns=1, pairs=2):
+def compare(root, sessions, turns=1, pairs=2, end_to_end=False):
     require(min(sessions, turns, pairs) > 0, "sessions, turns and pairs must be positive")
     rounds = range(1, pairs + 1)
     labels = [f"{arm}{i}" for i in rounds for arm in ("ab" if i % 2 else "ba")]
     session_ids = range(1, sessions + 1)
     load, peak = check_batch(root, labels, session_ids)
+    if end_to_end:
+        require(peak <= 3, f"invalid end-to-end batch: peak logged load {peak} exceeds 3")
     manifests, arms, reference = {}, {}, {}
     for label in labels:
         manifest = json.loads((root / f"{label}.arm.json").read_text())
@@ -86,11 +132,17 @@ def compare(root, sessions, turns=1, pairs=2):
                 and all(v["path"] and re.fullmatch("[0-9a-f]{64}", v["sha256"]) for v in manifest.values()),
                 f"{label}: invalid arm manifest")
         require(manifests.setdefault(label[0], manifest) == manifest, f"{label}: build manifest changed")
-        arms[label] = read_arm(root, label, session_ids, turns, reference)
-    d = [arms[f"b{i}"]["ms_per_token"] - arms[f"a{i}"]["ms_per_token"] for i in rounds]
+        arms[label] = read_arm(root, label, session_ids, turns, reference, end_to_end)
+    metric = "wall_s" if end_to_end else "ms_per_token"
+
+    def value(label):
+        arm = arms[label]
+        return arm["client_totals"][metric] if end_to_end else arm[metric]
+
+    d = [value(f"b{i}") - value(f"a{i}") for i in rounds]
     result = {"start_load": load, "peak_logged_load": peak, "competing_jobs": "not recorded by agent_replay.sh",
               "sessions_per_arm": sessions, "turns_per_session": turns, "arms": arms,
-              "paired_B_minus_A_ms_per_token": d, "mean_delta": statistics.mean(d)}
+              "metric": metric, f"paired_B_minus_A_{metric}": d, "mean_delta": statistics.mean(d)}
     if pairs < 2:
         result["note"] = "unavailable: paired CI requires at least two complete pairs"
     else:
@@ -106,6 +158,7 @@ if __name__ == "__main__":
     parser.add_argument("--sessions", type=int, required=True)
     parser.add_argument("--turns", type=int, default=1)
     parser.add_argument("--pairs", type=int, default=2)
+    parser.add_argument("--end-to-end", action="store_true", help="compare total client seconds and verify streamed replies")
     args = parser.parse_args()
     try:
         print(json.dumps(compare(**vars(args)), indent=2, allow_nan=False))

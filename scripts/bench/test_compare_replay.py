@@ -62,6 +62,32 @@ class ReplayTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(self.root, 2)
 
+    def test_wall_can_regress_while_decode_improves(self):
+        self.batch()
+        log = self.root / "batch.log"
+        with self.assertRaisesRegex(ValueError, "peak logged load"):
+            compare(self.root, 2, end_to_end=True)
+        log.write_text(log.read_text().replace("load 4", "load 2"))
+        for path in self.root.glob("*.jsonl"):
+            r = json.loads(path.read_text())
+            r.update(wall_s=2 if path.name.startswith("a") else 3, ttft_s=0.25, first_tool_s=1,
+                     n_tool_calls=1, content="", reasoning="thinking",
+                     tool_calls=[{"id": path.name, "name": "read", "arguments": "{}"}])
+            path.write_text(json.dumps(r) + "\n")
+        self.assertEqual(compare(self.root, 2)["verdict"], "B faster")
+        result = compare(self.root, 2, end_to_end=True)
+        self.assertEqual(result["verdict"], "B slower")
+        self.assertEqual(result["paired_B_minus_A_wall_s"], [2, 2])
+        self.assertEqual(result["arms"]["b1"]["client_totals"]["first_tool_s"], 2)
+        path = self.root / "b1_s2.jsonl"
+        row = json.loads(path.read_text())
+        for change in (dict(content="changed"), dict(reasoning=""), dict(ttft_s=None), dict(first_tool_s=4), dict(finish="length"),
+                       dict(wall_s=float("nan")), dict(n_tool_calls=0),
+                       dict(tool_calls=[dict(row["tool_calls"][0], arguments='{"different":true}')])):
+            path.write_text(json.dumps({**row, **change}) + "\n")
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                compare(self.root, 2, end_to_end=True)
+
     def test_bad_batch(self):
         self.batch()
         for file, old, new in [("batch.log", "load 3 ", "load 3.01 "),
