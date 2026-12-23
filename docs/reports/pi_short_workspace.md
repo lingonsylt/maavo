@@ -42,6 +42,18 @@ The tool, token, reuse and round checks passed. Pi returned `maple river stone` 
 
 [DERIVED] The three HTTP follow-ups together saved 94.166, 93.632 and 93.990 ms of engine prefill and 114.0, 86.7 and 90.0 ms of decode in pairs 1, 2 and 3. The reduction in decode includes time waiting for the GPU. These measurements do not separate the cost of restoring the borrowed rows from other work on the GPU. No generated token was removed to obtain the improvement.
 
+### Monitors mode
+
+[MEASURED] `bench/results/pi23/monitors1`, the installed binary (SHA-256 `172595644a6d079ef6f20e916c29cfa6d31dd891bb8d1bbaad11ca19eecf5475`) with the launcher's monitors settings: 52 workgroups, 5,120 MiB reserve, 2,048 MiB parking, 119 slots per layer. Same order and workload type, peak logged one-minute load 1.75, all identity checks passed. No monitor was connected and no desktop session drew on the card, so the load of a real desktop is missing.
+
+| Pair | Pi A, ms | Pi B, ms | Pi saved | HTTP replay saved, seconds | Share of the replay |
+|---|---:|---:|---:|---:|---:|
+| 1 | 2143.631297 | 1893.319154 | 11.7% | 0.21842802700302855 | 3.2% |
+| 2 | 2142.509302 | 1897.563601 | 11.4% | 0.1884998489949794 | 2.7% |
+| 3 | 2136.045864 | 1885.228329 | 11.7% | 0.2057817620025162 | 3.0% |
+
+The nine HTTP follow-ups were 63.3 to 73.5 ms faster. Their replies had 81 to 157 tokens. The paired 95% t intervals for time saved were [240607663.62375325, 256775922.37624675] ns for Pi and [0.1669123321779932, 0.24156075982235622] s for the replay.
+
 ### Checks and exclusions
 
 The GPU parity test compared the full layout with two short-layout runs on the same engine. Each run made seven short and three full loans. KV growth retired five rows. All 12 logit blocks per run were byte-identical, and greedy tokens, MTP drafts, cuts and replay lengths matched. The test also checks the pointer audit. The scheduler, cancellation, park, spill and image suites passed. A separate `maavo-run --prefill-ab MAAVO_PF_SHORT_LEND:0:1` check with a 1,536-token chunk exercised both switch values. Both arms selected token 748 at 1,024 tokens and token 10016 at 1,025.

@@ -207,7 +207,7 @@ EOF
 
 ## Short follow-ups and repeated screenshots
 
-A whole prefill run that fits one chunk of at most 1,024 tokens now borrows fewer expert slots when the smaller layout fits in fewer rows. This count includes any tokens replayed after restoring a checkpoint. The configured chunk size, checkpoint boundaries and staging capacity stay the same. A call that needs the image encoder still borrows the full block. The timing field `pf_scratch_bytes` reports the layout used for the call, excluding expert staging. It was timed in headless mode with the regular model only; monitors mode and the abliterated model were not timed ([report](reports/pi_short_workspace.md)).
+A whole prefill run that fits one chunk of at most 1,024 tokens now borrows fewer expert slots when the smaller layout fits in fewer rows. This count includes any tokens replayed after restoring a checkpoint. The configured chunk size, checkpoint boundaries and staging capacity stay the same. A call that needs the image encoder still borrows the full block. The timing field `pf_scratch_bytes` reports the layout used for the call, excluding expert staging. It was timed with the headless and the monitors settings and the regular model, without a desktop running; the abliterated model was not timed ([report](reports/pi_short_workspace.md)).
 
 To restore full borrowing, run `MAAVO_PF_SHORT_LEND=0 maavo restart`. This drops all sessions. The next start or restart without the variable, including one from the dashboard, returns to the default.
 
