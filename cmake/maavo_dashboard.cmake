@@ -22,6 +22,7 @@ add_library(maavo_dashboard STATIC
     src/dashboard/log_import.cpp
     src/dashboard/collector.cpp
     src/dashboard/control.cpp
+    src/dashboard/mcp.cpp
     src/dashboard/app.cpp
     ${MAAVO_WEB_CPP}
 )

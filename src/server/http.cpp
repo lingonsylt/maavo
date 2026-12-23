@@ -15,6 +15,7 @@ std::string http_reason(int status) {
     switch (status) {
         case 100: return "Continue";
         case 200: return "OK";
+        case 202: return "Accepted";
         case 204: return "No Content";
         case 400: return "Bad Request";
         case 401: return "Unauthorized";

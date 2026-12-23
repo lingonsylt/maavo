@@ -2,6 +2,7 @@
 // Starting and stopping maavo-server from the page (task M13.2). All decisions stay in scripts/maavo.sh (mode, memory reserve, the refusal of headless mode while a monitor
 // is connected): this only runs it and keeps its last answer.
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -9,6 +10,19 @@
 #include "core/json.h"
 
 namespace maavo::dashboard {
+
+// Who uses the engine right now, from its /metrics. An agent that runs a tool between two replies has no request here, but its session still lives in the engine: that is what
+// the last finished request is for.
+struct EngineUse {
+    bool answers = false;            // something listens on the port
+    bool known = false;              // and says what it is doing
+    int running = 0, queued = 0;
+    std::optional<double> last_s;    // seconds since the last request finished; nothing: none since the engine started
+    std::string last_session;
+    long long context = 0;
+    int busy() const { return !answers ? 0 : known ? running + queued : -1; }   // requests running or waiting; -1: it does not say
+};
+EngineUse engine_use(int port);
 
 class Control {
 public:

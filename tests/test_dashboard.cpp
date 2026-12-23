@@ -1,4 +1,6 @@
 // maavo-dashboard (task M13.1): CPU only, fake engine, loopback sockets, history in a temp file.
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <sstream>
 #include <string>
@@ -10,6 +12,7 @@
 #include "dashboard/control.h"
 #include "dashboard/http_client.h"
 #include "dashboard/log_import.h"
+#include "dashboard/mcp.h"
 #include "dashboard/sensors.h"
 #include "dashboard/store.h"
 #include "platform/platform.h"
@@ -132,6 +135,43 @@ RequestRow row(double t, long long req, int gen, double ms) {
     r.t = t; r.pid = 7; r.req = req; r.api = "chat"; r.finish = "stop"; r.prompt = 100; r.reused = 40; r.generated = gen; r.prefill_ms = 30; r.decode_ms = ms;
     return r;
 }
+
+struct FakeLauncher {   // stands in for scripts/maavo.sh: keeps its state in files, logs what it was asked, starts nothing
+    std::string path;
+    FakeLauncher() {
+        static int n = 0;
+        path = platform::temp_dir() + "/maavo_dash_launcher_" + std::to_string(platform::spill_process_id()) + "_" + std::to_string(++n);
+        set("unit", "stopped");
+        set("mode", "");
+        set("model", "");
+        set("monitors", "");
+        set("log", "");
+        std::ofstream(path) << R"SH(#!/bin/sh
+g() { cat "$0.$1"; }
+p() { printf %s "$2" >"$0.$1"; }
+case $1 in
+state) printf '{"unit":"%s","mode":"%s","monitors":"%s","model":"%s","models":[{"name":"regular","label":"Regular","id":"r","file":"r.gguf"},{"name":"other","label":"Other","id":"o","file":"o.gguf"}]}' "$(g unit)" "$(g mode)" "$(g monitors)" "$(g model)"; exit ;;
+esac
+echo "$*" >>"$0.log"
+[ ! -e "$0.slow" ] || sleep 1
+[ ! -e "$0.fail" ] || { echo "no luck"; exit 1; }
+if [ "$1" = stop ]; then p unit stopped; echo Stopped.; exit; fi
+shift
+while [ $# -gt 0 ]; do case $1 in --model) p model "$2"; shift ;; *) p mode "$1" ;; esac; shift; done
+p unit running
+echo Ready
+)SH";
+        std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+    }
+    ~FakeLauncher() { for (const char* x : {"", ".unit", ".mode", ".model", ".monitors", ".log", ".slow", ".fail"}) std::filesystem::remove(path + x); }
+    void set(const std::string& what, const std::string& v) { std::ofstream(path + "." + what) << v; }
+    void clear(const std::string& what) { std::filesystem::remove(path + "." + what); }
+    std::string asked() {   // since the last call
+        std::string t = platform::read_file_text(path + ".log").text;
+        set("log", "");
+        return t;
+    }
+};
 
 } // namespace
 
@@ -429,6 +469,140 @@ MAAVO_TEST(dash_control) {   // scripts/maavo.sh replaced by an echo: which argu
     CHECK_EQ(m, std::string("unknown model"));
     Control bad("/nonexistent/maavo.sh");
     CHECK(!bad.run("stop", "", "", m));
+}
+
+MAAVO_TEST(dash_mcp_protocol) {
+    TempStore t;
+    FakeFs fs = gpu_fs();
+    FakeLauncher l;
+    Collector c(*t.s, fs, "127.0.0.1", 1);
+    Control control(l.path);
+    App app(c, *t.s, {"pc.example.ts.net"}, "", &control, 1);
+    Web w([&](const server::HttpRequest& q, server::ResponseWriter& r) { app.handle(q, r); }, false);
+    auto post = [&](const std::string& body, const std::string& headers = "Host: 127.0.0.1:8090\r\n", const std::string& method = "POST") {
+        return raw(w.http.port(), method + " /mcp HTTP/1.1\r\n" + headers + "Connection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+    };
+    auto json = [&](const std::string& body) { const std::string r = post(body); return parsed(r.substr(r.find("\r\n\r\n") + 4)); };
+
+    mj::Value r = json(R"({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}})");
+    CHECK_EQ(at(r, "id").as_integer(), 0LL);
+    CHECK_EQ(at(at(r, "result"), "protocolVersion").as_string(), std::string("2025-06-18"));
+    CHECK(at(at(at(r, "result"), "capabilities"), "tools").is_object());
+    r = json(R"({"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"1999-01-01"}})");
+    CHECK_EQ(at(r, "id").as_string(), std::string("a"));
+    CHECK_EQ(at(at(r, "result"), "protocolVersion").as_string(), std::string("2025-11-25"));
+    const std::string note = post(R"({"jsonrpc":"2.0","method":"notifications/initialized"})");
+    CHECK(note.find(" 202 ") != std::string::npos && note.find("Content-Length: 0") != std::string::npos);
+    r = json(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})");
+    CHECK_EQ(at(at(r, "result"), "tools").items().size(), std::size_t(4));
+    r = json(R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"engine_status"}})");
+    CHECK(!at(at(r, "result"), "isError").as_bool());
+    const mj::Value status = parsed(at(at(at(r, "result"), "content").items()[0], "text").as_string());
+    CHECK_EQ(at(status, "state").as_string(), std::string("off"));
+    r = json(R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rm"}})");
+    CHECK_EQ(at(at(r, "error"), "code").as_integer(), -32602LL);
+    CHECK_EQ(at(at(json(R"({"jsonrpc":"2.0","id":5,"method":"server/discover"})"), "error"), "code").as_integer(), -32601LL);
+    CHECK(post("{").find(" 400 ") != std::string::npos);
+    CHECK(post("[]").find(" 400 ") != std::string::npos);
+    const std::string stop = R"({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"engine_stop"}})", here = "Host: 127.0.0.1:8090\r\n";
+    CHECK(post("", here, "GET").find(" 405 ") != std::string::npos);
+    CHECK(post(stop, here + "MCP-Protocol-Version: 2025-11-25\r\n").find("200 OK") != std::string::npos);
+    CHECK(post(stop, here + "MCP-Protocol-Version: 2099-01-01\r\n").find(" 400 ") != std::string::npos);
+    // a web page, a name pointed at this PC, the tailnet address (allowed for the page), a proxy
+    for (const std::string& h : {here + "Origin: http://127.0.0.1:8090\r\n", std::string("Host: evil.example\r\n"), std::string("Host: pc.example.ts.net:8444\r\n"), here + "X-Forwarded-For: 100.64.0.9\r\n"})
+        CHECK(post(stop, h).find(" 403 ") != std::string::npos);
+    CHECK_EQ(l.asked(), std::string());   // the engine was off: nothing to stop
+}
+
+MAAVO_TEST(dash_mcp_controls) {
+    TempStore t;
+    FakeFs fs = gpu_fs();
+    FakeLauncher l;
+    auto args = [](const char* s) { return parsed(s); };
+    auto says = [](const Mcp::Result& r, const char* what) { return r.text.find(what) != std::string::npos; };
+    {   // nothing answers on the port
+        Collector c(*t.s, fs, "127.0.0.1", 1);
+        Control control(l.path);
+        Mcp m(c, *t.s, &control, 1, 400);
+        CHECK(m.call("engine_stop", args("{}")).ok);
+        for (const char* bad : {R"({"mode":"headless"})", R"({"profile":"--force"})", R"({"model":1})", R"({"interrupt":"yes"})", R"({"model":"nope"})", "[]"}) {
+            const Mcp::Result r = m.call("engine_start", args(bad));
+            CHECK(!r.ok && says(r, "Nothing was done"));
+        }
+        CHECK_EQ(l.asked(), std::string());
+        l.set("fail", "");
+        Mcp::Result r = m.call("engine_start", args("{}"));
+        CHECK(!r.ok && says(r, "no luck"));
+        CHECK_EQ(l.asked(), std::string("start\n"));
+        l.clear("fail");
+        r = m.call("engine_start", args(R"({"model":"other","profile":"monitors"})"));   // launched, but it does not answer in time
+        CHECK(r.ok && says(r, "Not ready yet") && says(r, "\"starting\""));
+        CHECK_EQ(l.asked(), std::string("start monitors --model other\n"));
+        r = m.call("engine_start", args("{}"));   // still the same start
+        CHECK(r.ok && says(r, "Not ready yet"));
+        CHECK_EQ(l.asked(), std::string());
+        l.set("unit", "waiting");
+        CHECK(says(m.call("engine_status", args("{}")), "GPU lock"));
+        CHECK(m.call("engine_stop", args("{}")).ok);
+        CHECK_EQ(l.asked(), std::string("stop\n"));
+        // two at once: one start, the other is told so
+        l.set("slow", "");
+        Mcp::Result a, b;
+        std::thread one([&] { a = m.call("engine_start", mj::Value::object()); });
+        platform::sleep_ms(300);
+        b = m.call("engine_start", args("{}"));
+        one.join();
+        CHECK(a.ok && !b.ok && says(b, "already being started"));
+        CHECK_EQ(l.asked(), std::string("start\n"));
+        l.clear("slow");
+        control.wait();
+        Mcp none(c, *t.s, nullptr, 1);
+        CHECK(says(none.call("engine_status", args("{}")), "unavailable"));
+        Control broken("/nonexistent/maavo.sh");
+        Mcp lost(c, *t.s, &broken, 1);
+        CHECK(!lost.call("engine_start", args("{}")).ok);
+    }
+    l.set("unit", "running");
+    l.set("mode", "headless");
+    l.set("model", "other");
+    Engine e(std::string(3000, 'z'));
+    const int port = e.web.http.port();
+    Collector c(*t.s, fs, "127.0.0.1", port);
+    Control control(l.path);
+    Mcp m(c, *t.s, &control, port, 5000);
+    // what is not given stays: the launcher alone would go back to the first model
+    for (const char* same : {"{}", R"({"model":"other"})", R"({"profile":"auto"})", R"({"profile":"headless","model":"other"})"}) {
+        const Mcp::Result r = m.call("engine_start", args(same));
+        CHECK(r.ok && says(r, "already runs"));
+    }
+    CHECK_EQ(l.asked(), std::string());
+    CHECK(m.call("engine_start", args(R"({"profile":"monitors"})")).ok);   // never used: no interrupt needed
+    CHECK_EQ(l.asked(), std::string("start monitors --model other\n"));
+    CHECK(m.call("engine_start", args(R"({"model":"regular"})")).ok);
+    CHECK_EQ(l.asked(), std::string("start monitors --model regular\n"));
+    CHECK(m.call("engine_restart", args("{}")).ok);   // the launcher keeps both itself
+    CHECK_EQ(l.asked(), std::string("restart\n"));
+    CHECK(says(m.call("engine_status", args("{}")), "\"in_use\": false"));
+
+    e.be.set_token_delay_ms(1);
+    std::thread req([&] { chat(port); });
+    for (int i = 0; i < 200 && engine_use(port).running == 0; ++i) platform::sleep_ms(10);
+    CHECK_EQ(engine_use(port).running, 1);
+    const Mcp::Result busy = m.call("engine_stop", args("{}"));
+    CHECK(!busy.ok && says(busy, "1 request(s) running"));
+    req.join();
+    const EngineUse u = engine_use(port);   // between two steps of an agent
+    CHECK(u.known && u.running == 0 && u.last_s && *u.last_s < 60);
+    for (const char* tool : {"engine_stop", "engine_restart"}) CHECK(!m.call(tool, args("{}")).ok);
+    CHECK(!m.call("engine_start", args(R"({"model":"other"})")).ok);
+    CHECK(m.call("engine_start", args("{}")).ok);   // changes nothing, so it is never refused
+    CHECK(!m.call("engine_stop", args(R"({"interrupt":false})")).ok);
+    CHECK_EQ(l.asked(), std::string());
+    CHECK(m.call("engine_stop", args(R"({"interrupt":true})")).ok);
+    CHECK_EQ(l.asked(), std::string("stop\n"));
+    const Mcp::Result foreign = m.call("engine_stop", args(R"({"interrupt":true})"));   // answers, but the launcher says it is off
+    CHECK(!foreign.ok && says(foreign, "not started by the launcher"));
+    CHECK_EQ(l.asked(), std::string());
 }
 
 MAAVO_TEST(dash_graphs) {

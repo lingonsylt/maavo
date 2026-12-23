@@ -42,6 +42,33 @@ The time range belongs to the three speed graphs. The graphics card graph always
 - The states: off, starting, waiting (another job holds the GPU lock), loading, ready, preparing, reading, writing, stopping, did not start (with what the launcher printed).
 - The model choice lists the models of `config/setups.tsv` whose files are on the disk. The first two have a colour of their own (`m1`, `m2` in `style.css`), others are grey. Only models that were tested with the engine belong in that file. `scripts/maavo.sh models` prints the list.
 
+## Agents (MCP)
+
+The dashboard is also an MCP server, so agents can control the engine: `http://127.0.0.1:8090/mcp` (Streamable HTTP, no login).
+
+| Tool | What it does |
+| --- | --- |
+| `engine_status` | State, model, profile, monitors, the models it can load, requests, last use, writing speed of the last 24 hours |
+| `engine_start` | Starts the engine or switches it (`model`, `profile`: `auto`, `monitors`, `headless`). What is not given stays as it is; nothing happens when it already runs like that |
+| `engine_restart` | Restarts with the same model and profile, or the given ones |
+| `engine_stop` | Stops it |
+
+- **In use:** stop, restart and switch are refused while a request runs or waits, and for 10 minutes after the last one, because an agent between two steps has no running request. `interrupt: true` overrides it; the tools tell agents to do that only when the user asked. A `maavo stop` in a terminal has no such check.
+- **Waiting:** start and restart answer when the engine is ready, or after 45 s with "Not ready yet"; the start then goes on by itself. In the state `waiting` another job holds the GPU lock. The engine takes the lock as soon as it is free, also between two parts of a test batch; `engine_stop` withdraws the start.
+- **Rules:** those of the launcher. Headless is refused while a monitor is connected, and there is no "force".
+- **Access:** programs on this PC only. The tailnet address and web pages get 403.
+- **Who did it:** `journalctl --user -u maavo-dashboard | grep mcp:`
+
+To connect a client, use the appropriate command or configuration entry below.
+
+```
+claude mcp add --transport http --scope user maavo http://127.0.0.1:8090/mcp
+codex mcp add maavo --url http://127.0.0.1:8090/mcp
+~/.pi/agent/mcp.json:  "maavo": { "url": "http://127.0.0.1:8090/mcp" }
+```
+
+It speaks the protocol revisions 2025-03-26, 2025-06-18 and 2025-11-25, not the stateless 2026-07-28.
+
 ## How it asks
 
 The dashboard polls `GET /metrics` on port 8081: every 5 s with no page open, every second with one, twice a second while a request runs. A page in a hidden browser tab disconnects.

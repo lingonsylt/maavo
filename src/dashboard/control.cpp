@@ -1,10 +1,42 @@
 #include "dashboard/control.h"
 
+#include <algorithm>
+#include <chrono>
+
+#include "dashboard/http_client.h"
 #include "platform/platform.h"
 
 namespace maavo::dashboard {
 
 using mj::Value;
+
+EngineUse engine_use(int port) {
+    EngineUse u;
+    Value v;
+    auto ask = [&](unsigned long long since) {
+        const HttpReply r = http_get("127.0.0.1", port, "/metrics?since=" + std::to_string(since), 2000);
+        u.answers = r.connected;
+        std::string err;
+        return r.status == 200 && mj::parse(r.body, v, err) && v.is_object();
+    };
+    auto num = [](const Value& o, const char* k) { const Value* f = o.find(k); return f && f->is_number() ? f->as_number() : 0.0; };
+    if (!ask(9000000000000000000ULL)) return u;
+    // The newest finished request costs a second question: the first one tells its number. Without the first, all 256 kept ones would come.
+    if (const double seq = num(v, "seq"); seq >= 1 && !ask(static_cast<unsigned long long>(seq) - 1)) return u;
+    const Value *a = v.find("active"), *q = v.find("queued"), *f = v.find("finished");
+    if (!a || !a->is_array() || !q || !q->is_number()) return u;
+    u.known = true;
+    u.running = static_cast<int>(a->items().size());
+    u.queued = static_cast<int>(q->as_number());
+    u.context = static_cast<long long>(num(v, "context"));
+    if (f && f->is_array() && !f->items().empty()) {
+        const Value& last = f->items().back();
+        const double now = static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()) * 1e-3;
+        u.last_s = std::max(0.0, now - num(last, "t"));
+        if (const Value* s = last.find("session"); s && s->is_string()) u.last_session = s->as_string();
+    }
+    return u;
+}
 
 bool Control::call(const std::vector<std::string>& args, std::string& text) {
     const platform::CommandResult r = platform::run_command(script_, args);

@@ -42,18 +42,6 @@ bool from_this_page(const server::HttpRequest& req) {
     return p != std::string::npos && origin.substr(p + 3) == req.header("host") && type.rfind("application/json", 0) == 0;
 }
 
-// Requests running or waiting right now; -1: something answers but does not say.
-int engine_busy(int port) {
-    const HttpReply r = http_get("127.0.0.1", port, "/metrics?since=9000000000000000000", 2000);
-    if (!r.connected) return 0;
-    mj::Value v;
-    std::string err;
-    if (r.status != 200 || !mj::parse(r.body, v, err)) return -1;
-    const mj::Value *a = v.find("active"), *q = v.find("queued");
-    if (!a || !a->is_array() || !q || !q->is_number()) return -1;
-    return static_cast<int>(a->items().size()) + static_cast<int>(q->as_number());
-}
-
 void answer(server::ResponseWriter& w, int status, const std::string& message) {
     mj::Value v = mj::Value::object();
     v.set("message", mj::Value::string(message));
@@ -99,7 +87,7 @@ void App::control(const server::HttpRequest& req, server::ResponseWriter& w) {
     if (!control_) return answer(w, 501, "unavailable: started without --control");
     const mj::Value* yes = v.find("confirm");
     if (!(yes && yes->is_bool() && yes->as_bool()))
-        if (const int busy = engine_busy(engine_port_); busy != 0) return answer(w, 409, busy > 0 ? "busy" : "unknown");
+        if (const int busy = engine_use(engine_port_).busy(); busy != 0) return answer(w, 409, busy > 0 ? "busy" : "unknown");
     std::string message;
     const bool ok = control_->run(action, text("mode"), text("model"), message);
     control_->refresh();
@@ -110,6 +98,7 @@ void App::control(const server::HttpRequest& req, server::ResponseWriter& w) {
 void App::handle(const server::HttpRequest& req, server::ResponseWriter& w) {
     w.set_extra_headers(kHeaders);
     if (!host_ok(req.header("host"))) { w.send(403, "text/plain", "this name is not allowed (see --allow-host)"); return; }
+    if (req.path == "/mcp") { mcp_.handle(req, w); return; }
     if (req.path == "/api/control" && req.method == "POST") { control(req, w); return; }
     if (req.method != "GET") { w.send(405, "text/plain", "use GET"); return; }
     if (req.path == "/api/state") { w.send(200, "application/json", c_.state()); return; }

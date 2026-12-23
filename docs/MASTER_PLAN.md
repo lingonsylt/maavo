@@ -1353,3 +1353,10 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - **\[MEASURED\]** Headless, regular model, three pairs, outputs identical: a fixed three-tool Pi task took 1,371.6 to 1,375.7 ms instead of 1,598.6 to 1,635.1 ms, and a four-turn HTTP replay was 3.1% to 3.5% faster. The saving per short request is roughly fixed, so longer replies gain a smaller share. Monitors mode and the abliterated model were not timed.
   - `MAAVO_IMAGE_REUSE=1` keeps decoded and resized images in the server. Off by default: it skipped 14 to 18 ms of CPU work per repeat of one chart, and no whole-session gain was established.
   - All 23 test groups, the reference check, the prefix replay and the needle check (6 of 6) pass. The 38 GPU code objects are unchanged.
+- **2026-12-23: M13.4 accepted, agents control the engine over MCP** **\[DECISION\]**. `maavo-dashboard` serves `http://127.0.0.1:8090/mcp` with `engine_status`, `engine_start` (also switches), `engine_restart` and `engine_stop` (`src/dashboard/mcp.*`, `docs/RUNBOOK_dashboard.md`).
+  - It is part of the dashboard because that runs while the engine is off and already keeps two starts apart. The rules of `scripts/maavo.sh` hold.
+  - **An engine that was used in the last 10 minutes counts as in use:** an agent between two steps has no running request, and stopping the engine drops its session. Agents may override this with `interrupt: true` when the user asked for it.
+  - Local access only. The tailnet address gets 403.
+  - Checked with the real engine, headless: start, both models, refusals, restart, stop; pi running on maavo was refused when it tried to stop its own engine. Claude Code 2.1.353 and Codex 0.180.0 connect. Not tried: with monitors connected. Waiting for the GPU lock was only tried with a stand-in for the launcher.
+  - Not supported: the stateless protocol revision 2026-07-28. Known: a start that waits for the GPU lock can take it between two parts of another job's test batch.
+  - Engine code unchanged; in the server code only the text of HTTP status 202 is new. `dashboard` and `server_api` pass.
