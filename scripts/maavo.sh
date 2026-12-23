@@ -119,7 +119,7 @@ start() {
     local serve=("$root/scripts/serve.sh" build_release --model "$file")
     [[ ! -x $root/maavo-server ]] || serve=("$root/serve.sh" "$file")   # an installed release (install.sh): the programs are in $root
     systemd-run --user --quiet --unit="$unit" --collect --working-directory="$root" \
-        "${serve[@]}" --model-id "$id" --cache-reserve "$reserve" --wgs "$wgs" --park-mib "$park" ${vision:+--mmproj "$vision"}
+        "${serve[@]}" --model-id "$id" --profile "$mode" --cache-reserve "$reserve" --wgs "$wgs" --park-mib "$park" ${vision:+--mmproj "$vision"}
     local i
     for i in {1..120}; do
         if healthy; then

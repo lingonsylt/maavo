@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -40,6 +41,24 @@ bool num(const std::string* s, double& out) {   // "8221ms" and "8221.4" alike
     return true;
 }
 
+// The lines a server prints at its start that tell its profile: (process id, profile). Servers from before --profile only print their workgroups, which scripts/maavo.sh
+// chose by profile: 52 with monitors, 60 without. The line of --profile comes later and wins.
+std::optional<std::pair<long, std::string>> profile_line(const std::string& line) {
+    const std::string said = "]: maavo-server: profile ", engine = "]: engine: window decode kernel";
+    std::size_t tag = line.find(said);
+    std::string profile;
+    if (tag != std::string::npos) profile = line.substr(tag + said.size());
+    else if ((tag = line.find(engine)) != std::string::npos) {
+        const std::size_t end = line.find(" workgroups", tag), start = end == std::string::npos ? end : line.rfind(' ', end - 1);
+        if (start == std::string::npos) return std::nullopt;
+        const std::string wgs = line.substr(start + 1, end - start - 1);
+        profile = wgs == "52" ? "monitors" : wgs == "60" ? "headless" : "custom";
+    } else return std::nullopt;
+    const std::size_t br = line.rfind('[', tag);
+    if (br == std::string::npos) return std::nullopt;
+    return std::make_pair(std::strtol(line.c_str() + br + 1, nullptr, 10), profile);
+}
+
 } // namespace
 
 ImportCounts read_log(std::istream& in, const std::function<void(const RequestRow&)>& on_request) {
@@ -50,9 +69,11 @@ ImportCounts read_log(std::istream& in, const std::function<void(const RequestRo
         ++n.requests;
         return open.erase(it);
     };
+    std::map<long, std::string> profiles;   // of the server processes; a process id can come back, then its first lines say it anew
     std::string line;
     while (std::getline(in, line)) {
         ++n.lines;
+        if (const auto p = profile_line(line)) profiles[p->first] = p->second;
         const std::size_t tag = line.find("]: [req ");
         if (tag == std::string::npos) continue;
         const std::size_t br = line.rfind('[', tag);
@@ -73,6 +94,7 @@ ImportCounts read_log(std::istream& in, const std::function<void(const RequestRo
             r.pid = pid;
             r.req = req;
             r.source = "import";
+            if (const auto p = profiles.find(pid); p != profiles.end()) r.profile = p->second;
             const std::string path = rest.substr(6, rest.find(' ', 6) - 6);
             r.api = path.find("/messages") != std::string::npos ? "anthropic" : path.find("/chat/") != std::string::npos ? "chat" : "completion";
             r.stream = get(f, "stream") && *get(f, "stream") == "1";

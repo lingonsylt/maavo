@@ -40,18 +40,19 @@ int usage() {
 
 int import_log(dashboard::Store& store) {
     std::string err;
-    long added = 0, known = 0, failed = 0;
+    long added = 0, known = 0, filled = 0, failed = 0;
     std::vector<dashboard::RequestRow> rows;   // read everything first: the running dashboard must not wait for a slow pipe
     const dashboard::ImportCounts n = dashboard::read_log(std::cin, [&](const dashboard::RequestRow& r) { rows.push_back(r); });
     if (!store.begin(err)) { std::fprintf(stderr, "history: %s\n", err.c_str()); return 1; }
     for (const dashboard::RequestRow& r : rows) {
         std::string e;
         if (store.add(r, e)) ++added;
+        else if (e.empty() && store.set_profile(r, e)) { ++known; ++filled; }
         else if (e.empty()) ++known;
         else { ++failed; std::fprintf(stderr, "history: %s\n", e.c_str()); }
     }
     if (!store.commit(err)) { std::fprintf(stderr, "history: %s\n", err.c_str()); return 1; }
-    std::printf("%ld log lines, %ld finished requests: %ld added, %ld already there, %ld failed\n", n.lines, n.requests, added, known, failed);
+    std::printf("%ld log lines, %ld finished requests: %ld added, %ld already there (%ld of them got their profile), %ld failed\n", n.lines, n.requests, added, known, filled, failed);
     return failed ? 1 : 0;
 }
 } // namespace

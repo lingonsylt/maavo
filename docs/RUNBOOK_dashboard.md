@@ -22,15 +22,17 @@ scripts/dashboard.sh status | logs | uninstall
 | Reading speed | Prompt tokens really processed (without the reused ones) / prefill time. The time the image encoder took is left out and shown on its own in the request's details. Marked "few tokens" under 512 tokens, where the fixed cost dominates. |
 | First token after | Total time without the decode time. |
 | Context | Prompt and reply of the running (or last) request: reused, read and written tokens. With the engine off, the limit is the one this browser saw during that request; if it saw none, only the split is shown. |
-| 24-hour average | All tokens over all decode time, replies with at least 32 tokens only. Imported requests count. |
+| 24-hour averages | A table by model (with its quantization) and profile, like the medians under "Writing speed"; below each number, how many replies count of all requests. Each is all tokens over all decode time, replies with at least 32 tokens only. Imported requests count. |
 | Draft tokens accepted | Accepted / drafted tokens of the request. |
 | Expert cache hits | Hits / selections of the trunk layers during decode. The cache counts a pass shortly after it ran, so the edges of a request are approximate. |
 
 Imported requests have no engine build, and only the detailed numbers their log line had. The build of a live request is the git commit of the server binary; `-dirty` means it had local changes.
 
 The graphs leave out replies under 32 tokens, and prefills under 512 processed tokens in "Reading prompts". A request cancelled before its first token has no reading speed, because part of its prompt was never processed.
-A **run** is a series of requests of one model and one engine build without a pause of more than 10 minutes. "Writing speed" and the request list are grouped by run; a dashed line marks a new engine build. A click on a dot opens its request in the list.
-The time range belongs to the three speed graphs. The graphics card graph always shows 24 hours, "Tokens per day" the last 30 days. (Samples are kept for 7 days; `/api/graphs?part=samples&hours=168` returns them.)
+Speeds are never averaged over different models or profiles. In the graphs the colour of a mark is the model and its shape the profile: a dot for Monitors, a ring for Headless, a cross for neither or not known.
+The engine reports its profile in `/metrics` (`--profile`, given by `scripts/maavo.sh`). "Other settings" is an engine started without the launcher, "Profile not recorded" a request from before 2026-12-23 that no log explains. `import` also fills in the profile of requests that are already in the history: from the server's `profile` line, or in older logs from its workgroups (52: Monitors, 60: Headless).
+A **run** is a series of requests of one model, one profile and one engine build without a pause of more than 10 minutes. "Writing speed" and the request list are grouped by run; a dashed line marks a new engine build. A click on a dot opens its request in the list.
+The time range belongs to the three speed graphs. The graphics card graph always shows 24 hours, with a bar for each time the engine ran (filled: Monitors, outlined: Headless, dark: others) and the average memory use per profile while it ran. Its hotspot and power averages cover all 24 hours, because they depend on the work more than on the profile. "Tokens per day" shows the last 30 days. (Samples are kept for 7 days; `/api/graphs?part=samples&hours=168` returns them.)
 
 ## Controls
 

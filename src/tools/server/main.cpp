@@ -35,7 +35,7 @@ extern "C" void on_signal(int) { g_stop = true; }
 struct Args {
     std::string host = "127.0.0.1";
     int port = 8081;
-    std::string api_key, model_id, model;
+    std::string api_key, model_id, profile, model;
     bool fake = false;
     bool fake_images = false; // M11.3a: --fake that accepts images
     bool fake_slow = false;   // M13.1: --fake that takes its time (for trying out maavo-dashboard)
@@ -91,6 +91,7 @@ void usage() {
     std::fprintf(stderr,
         "usage: maavo-server (--fake | --model <gguf shard1>) [options]\n"
         "  --host ADDR (127.0.0.1)   --port N (8081)   --api-key KEY   --model-id NAME   --quiet\n"
+        "  --profile NAME            name of the settings it was started with (scripts/maavo.sh: monitors, headless); only reported in /metrics and the log, changes nothing\n"
         "  --fake-slow               --fake with a longer reply, a delay per token and a chunked prefill (to try out maavo-dashboard)\n"
         "  --fake-images             --fake that accepts images: they are checked, decoded and counted, but nothing looks at them\n"
         "  --allow-greedy-fallback   only matters when the engine cannot sample (not --exec window): run requests that ask for temperature > 0 / penalties\n"
@@ -151,6 +152,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--port") { if (!next_int(a.port)) return false; }
         else if (s == "--api-key") { if (!next(a.api_key)) return false; }
         else if (s == "--model-id") { if (!next(a.model_id)) return false; }
+        else if (s == "--profile") { if (!next(a.profile)) return false; }
         else if (s == "--model") { if (!next(a.model)) return false; }
         else if (s == "--fake") a.fake = true;
         else if (s == "--fake-slow") a.fake = a.fake_slow = true;
@@ -404,6 +406,7 @@ int main(int argc, char** argv) {
 #endif
     so.api_key = a.api_key;
     so.model_id = a.model_id;
+    so.profile = a.profile;
     so.default_thinking = a.default_thinking;
     so.allow_greedy_fallback = a.allow_greedy_fallback;
     so.max_tokens_cap = a.max_tokens_cap;
@@ -416,6 +419,7 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
     std::fprintf(stderr, "maavo-server: listening on http://%s:%d  (%s)\n", a.host.c_str(), http.port(), serving.describe().c_str());
+    std::fprintf(stderr, "maavo-server: profile %s\n", a.profile.empty() ? "custom" : a.profile.c_str());   // read by maavo-dashboard --import-log
     std::fprintf(stderr, "  OpenAI: /v1/models /v1/chat/completions /v1/completions   Anthropic: /v1/messages   health: /health\n");
     std::fprintf(stderr, "  sampling: %s; thinking default %s%s\n",
                  backend->supports_sampling() ? "temperature / top_p / top_k / min_p / penalties / seed (absent parameters: GGUF defaults unless --no-default-sampling, then greedy)"

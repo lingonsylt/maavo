@@ -18,13 +18,29 @@ const modelOf = id => models().find(m => m.id === id);
 const modelName = id => !id ? "Model not recorded" : (modelOf(id) || { label: id }).label;
 const colour = id => { const i = models().findIndex(m => m.id === id); return "m" + (i === 0 || i === 1 ? i + 1 : 0); };
 const labelOf = name => (models().find(m => m.name === name) || { label: name || "the engine" }).label;
+// Speeds are kept apart by model and profile: one average over both says nothing about either.
+const PROFILES = { monitors: "Monitors", headless: "Headless" };
+const profileName = p => PROFILES[p] || (p ? "Other settings" : "Profile not recorded");
+const setupName = r => r.model || r.profile ? modelName(r.model) + ", " + (PROFILES[r.profile] || profileName(r.profile).toLowerCase()) : "Model and profile not recorded";
 // "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" -> "UD-IQ4_XS"
 const quant = file => { const m = /((?:[A-Z]{2}-)?(?:I?Q\d\w*|BF16|F16|F32))(?:-\d+-of-\d+)?\.gguf$/.exec(file || ""); return m ? m[1] : (file || "").replace(/\.gguf$/, ""); };
+
+// One number per model and profile. Profiles are the rows on a wide screen and the columns on a phone. Both profiles and the tested models always have their place;
+// others only when there is something to show. cells: [{ model, profile, value, note, key (show the mark the graphs use) }]
+const phone = matchMedia("(max-width: 620px)");
+phone.addEventListener("change", () => { if (state) showReadings(state); showHistory(); });
+function setupTable(cells, corner) {
+  const order = (known, found) => [...new Set([...known, ...found.filter(Boolean), ...found])];   // what was not recorded comes last
+  const ids = order(models().map(m => m.id), cells.map(c => c.model)), profiles = order(Object.keys(PROFILES), cells.map(c => c.profile));
+  const head = scope => ({ model: id => h("th", { scope }, modelName(id), modelOf(id) ? h("small", { text: quant(modelOf(id).file) }) : null), profile: p => h("th", { scope, text: p ? profileName(p) : "Not recorded" }) });
+  const cell = (id, p) => { const c = cells.find(c => c.model === id && c.profile === p); return h("td", null, !c ? h("b", { class: "dim", text: "–" }) : [h("b", { text: has(c.value) ? one(c.value) : "–" }), h("small", null, c.key ? markKey("write " + colour(id), p) : null, c.note)]); };
+  const [cols, rows, colHead, rowHead, at] = phone.matches ? [profiles, ids, head("col").profile, head("row").model, (r, c) => cell(r, c)] : [ids, profiles, head("col").model, head("row").profile, (r, c) => cell(c, r)];
+  return h("table", { class: "setups" }, h("thead", null, h("tr", null, h("td", { class: "dim", text: corner }), cols.map(colHead))), h("tbody", null, rows.map(r => h("tr", null, rowHead(r), cols.map(c => at(r, c))))));
+}
 
 // ---- the engine: what it does now, and what is chosen for it ----
 // "maavo: the server stopped while starting (log above)" -> "The server stopped while starting."
 const sentence = text => { const t = text.replace(/^maavo: /, "").replace(/ \(log above\)$/, ""); return t.charAt(0).toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? "" : "."); };
-const PROFILES = { monitors: "Monitors", headless: "Headless" };
 const want = { model: null, prof: null };   // null: not touched
 let lastRun = null, runStarted = null;      // of the engine this page saw running
 let asking = null, unsure = false;          // "stop" | "restart": waits for a second click
@@ -231,8 +247,8 @@ function contextOf(s) {   // reused + read + written tokens of the running reque
     h("div", { class: "scale" }, part("again", reused), part("read", read), part("write", wrote)), h("dd", { class: "keys" }, key("again", reused, "reused"), key("read", read, "read"), key("write", wrote, "written")));
 }
 function showReadings(s) {
-  const g = s.gpu, why = g.note || "unavailable", free = has(g.vram_used_mib) && has(g.vram_total_mib) ? g.vram_total_mib - g.vram_used_mib : null, day = s.day, num = (v, f) => has(v) ? f(v) : "–";
-  const average = reading("24-hour average", num(day.decode_tps, one), "tok/s", int(day.counted) + " of " + many(day.requests, "request"));
+  const g = s.gpu, why = g.note || "unavailable", free = has(g.vram_used_mib) && has(g.vram_total_mib) ? g.vram_total_mib - g.vram_used_mib : null;
+  const average = h("div", { class: "avg" }, h("dt", { text: "24-hour averages, tok/s" }), h("dd", null, setupTable(s.day.map(d => ({ ...d, value: d.decode_tps, note: int(d.counted) + " of " + int(d.requests) })), "")));
   average.title = "Replies under " + s.min_tokens + " tokens are left out";
   $("#readings").replaceChildren(average, contextOf(s),
     has(free) ? reading("Graphics memory", gib(g.vram_used_mib), "of " + gib(g.vram_total_mib) + " GiB", gib(free) + " GiB free", g.vram_used_mib / g.vram_total_mib, free < 512) : reading("Graphics memory", "–", "", why),
@@ -289,7 +305,7 @@ function showRequests() {
     if (r.run.start !== run) {
       run = r.run.start;
       const g = runs.get(run), day = dm(g.start) === dm(g.end) ? hm(g.end) : when(g.end);
-      out.push(h("tr", { class: "grp " + cls }, h("td", { colspan: 8 }, h("b", { text: when(g.start) + (day !== hm(g.start) ? " to " + day : "") }), h("span", { class: "name" }, h("i", { class: "key write" }), modelName(r.model)), h("span", { class: "dim", text: many(g.requests, "request") + (has(g.median) ? ", median " + one(g.median) + " tok/s" : "") }))));
+      out.push(h("tr", { class: "grp " + cls }, h("td", { colspan: 8 }, h("b", { text: when(g.start) + (day !== hm(g.start) ? " to " + day : "") }), h("span", { class: "name" }, markKey("write", r.profile), setupName(r)), h("span", { class: "dim", text: many(g.requests, "request") + (has(g.median) ? ", median " + one(g.median) + " tok/s" : "") }))));
     }
     const open = opened.has(r.id), began = r.generated > 0;
     out.push(h("tr", { class: "r " + cls + (open ? " open" : ""), "data-id": r.id, onclick: () => { if (!opened.delete(r.id)) opened.add(r.id); showRequests(); } },
@@ -322,12 +338,12 @@ async function reveal(id) {   // from a dot in a graph to its request in the tab
 // ---- history ----
 const RANGES = [[24, "24 hours"], [168, "7 days"], [720, "30 days"], [0, "All"]];
 let hours = Number(store.get("range") || 24), points = null, card = null, days = null, allDays = false, graphRound = 0, graphsAt = 0;
-const about = r => [when(r.t) + ", " + int(r.prompt) + " token prompt, " + int(r.generated) + " written", r.model ? modelName(r.model) : "", r.build ? "build " + r.build.slice(0, 7) : ""].filter(Boolean).join(", ");
-const pick = r => reveal(r.id), written = r => [[["write " + r.cls, one(r.dt) + " tok/s", "writing"]], about(r)];
+const about = r => [when(r.t) + ", " + int(r.prompt) + " token prompt, " + int(r.generated) + " written", setupName(r), r.build ? "build " + r.build.slice(0, 7) : ""].filter(Boolean).join(", ");
+const pick = r => reveal(r.id), dot = r => markKey("write " + r.cls, r.profile), written = r => [[[dot(r), one(r.dt) + " tok/s", "writing"]], about(r)];
 const graphs = [
   speedByRun($("#byrun"), { rows: () => points, say: written, pick }),
-  scatter($("#byctx"), { rows: () => points, x: r => r.prompt + r.generated, y: r => r.dt, cls: r => "write " + r.cls, label: "Writing speed by context size", say: r => [[["write " + r.cls, one(r.dt) + " tok/s", "at " + int(r.prompt + r.generated) + " tokens"]], about(r)], pick }),
-  scatter($("#bypre"), { rows: () => points && points.filter(r => r.fresh >= SHORT_PROMPT && has(r.pt)), x: r => r.fresh, y: r => r.pt, cls: () => "read", label: "Reading speed by prompt size", say: r => [[["read", int(r.pt) + " tok/s", "for " + int(r.fresh) + " tokens"]], about(r)], pick }),
+  scatter($("#byctx"), { rows: () => points, x: r => r.prompt + r.generated, y: r => r.dt, label: "Writing speed by context size", say: r => [[[dot(r), one(r.dt) + " tok/s", "at " + int(r.prompt + r.generated) + " tokens"]], about(r)], pick }),
+  scatter($("#bypre"), { rows: () => points && points.filter(r => r.fresh >= SHORT_PROMPT && has(r.pt)), x: r => r.fresh, y: r => r.pt, label: "Reading speed by prompt size", say: r => [[[dot(r), int(r.pt) + " tok/s", "for " + int(r.fresh) + " tokens"]], about(r)], pick }),
 ];
 const drawCard = hardware($("#hw"), () => card);
 
@@ -339,7 +355,7 @@ function readPoints(q) {   // columns -> one object per request, with the run it
     const known = q.build[i], newBuild = !!known && !!build && known !== build;
     if (known) build = known;
     if (newBuild) builds = true;
-    if (has(q.decode_tps[i])) out.push({ id: q.id[i], t, prompt: q.prompt[i], fresh: q.prompt[i] - q.reused[i], generated: q.generated[i], dt: q.decode_tps[i], pt: q.prefill_tps[i], model: q.model[i], build: known, cls: colour(q.model[i]), run, start: q.runs.start[run], newBuild });
+    if (has(q.decode_tps[i])) out.push({ id: q.id[i], t, prompt: q.prompt[i], fresh: q.prompt[i] - q.reused[i], generated: q.generated[i], dt: q.decode_tps[i], pt: q.prefill_tps[i], model: q.model[i], profile: q.profile[i], build: known, cls: colour(q.model[i]), run, start: q.runs.start[run], newBuild });
   });
   out.total = q.total;
   out.builds = builds;
@@ -348,9 +364,11 @@ function readPoints(q) {   // columns -> one object per request, with the run it
 function showHistory() {
   if (!points) return;
   const n = points.length;
-  put("#sum", n ? "Median " + one(median(points.map(r => r.dt))) + " tok/s over " + (points.total > n ? "the newest " + int(n) + " of " : "") + many(Math.max(points.total, n), "request") + " of at least " + (state ? state.min_tokens : 32) + " tokens" : "");
-  const ids = [...models().map(m => m.id), ""], found = [...new Set(points.map(r => r.model))].sort((a, b) => (ids.indexOf(a) + 99) % 99 - (ids.indexOf(b) + 99) % 99);
-  $("#legend").replaceChildren(...found.map(id => h("span", null, h("i", { class: "key write " + colour(id) }), modelName(id))), n ? h("span", null, h("i", { class: "key median" }), "Median of the run") : "", points.builds ? h("span", null, h("i", { class: "key build" }), "New engine build") : "");
+  put("#sum", n ? "Replies of at least " + (state ? state.min_tokens : 32) + " tokens" + (points.total > n ? ", the newest " + int(n) + " of " + int(points.total) : "") : "");
+  const groups = new Map();
+  for (const r of points) { const k = r.model + "\n" + r.profile; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
+  $("#medians").replaceChildren(n ? setupTable([...groups.values()].map(g => ({ model: g[0].model, profile: g[0].profile, value: median(g.map(r => r.dt)), note: int(g.length), key: true })), "Median tok/s, replies") : "");
+  $("#legend").replaceChildren(n ? h("span", null, h("i", { class: "key median" }), "Median of the run") : "", points.builds ? h("span", null, h("i", { class: "key build" }), "New engine build") : "");
   graphs.forEach(draw => draw());
 }
 function showDays() {
@@ -366,9 +384,12 @@ function showDays() {
 function readCard(q) {
   const g = state ? state.gpu : {}, to = Date.now() / 1000, high = v => most(v.filter(has).concat(0));
   card = { t: q.t, step: q.step, from: to - 86400, to, panes: [
-    { name: "Memory used", unit: "GiB", top: Math.max(1024, g.vram_total_mib || high(q.vram_used_max)), format: gib, v: q.vram_used, high: q.vram_used_max },
+    { name: "Memory used", unit: "GiB", top: Math.max(1024, g.vram_total_mib || high(q.vram_used_max)), format: gib, v: q.vram_used, high: q.vram_used_max, only: true },
     { name: "Hotspot", unit: "°C", top: Math.max(100, high(q.junction_max)), format: int, v: q.junction, high: q.junction_max },
     { name: "Power", unit: "W", top: Math.max(g.power_cap_w || 1, high(q.power)), format: int, v: q.power, high: q.power_max }] };
+  card.periods = q.periods.start.map((start, i) => ({ start, end: q.periods.end[i], profile: q.periods.profile[i] }));
+  card.profileName = profileName;
+  $("#hw-memory").replaceChildren(...q.memory.profile.map((p, i) => h("span", null, h("i", { class: "key period " + periodClass(p) }), profileName(p) + ": " + gib(q.memory.average[i]) + " GiB used on average")));
   drawCard();
 }
 async function loadPoints() {

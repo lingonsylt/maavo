@@ -35,9 +35,18 @@ const s = (tag, props, ...kids) => build(document.createElementNS("http://www.w3
 const put = (q, text) => { const e = $(q); if (e.textContent !== String(text)) e.textContent = text; };
 
 const tipBox = $("#tip");
-function tip(ev, rows, note) {   // rows: [class of the colour, value, what it is]; without rows: hide
+// The mark of a request: its colour is the model, its shape the profile (filled: monitors, ring: headless, cross: neither, or not known).
+function mark(cx, cy, r, cls, profile) {
+  if (profile === "monitors") return s("circle", { class: "dot " + cls, cx, cy, r });
+  if (profile === "headless") return s("circle", { class: "dot open " + cls, cx, cy, r: r - .2 });
+  const a = r * .8;
+  return s("path", { class: "dot cross " + cls, d: `M${cx - a} ${cy - a}L${cx + a} ${cy + a}M${cx - a} ${cy + a}L${cx + a} ${cy - a}` });
+}
+const markKey = (cls, profile) => s("svg", { class: "mark", width: 11, height: 11, "aria-hidden": "true" }, mark(5.5, 5.5, 4.5, cls, profile));
+
+function tip(ev, rows, note) {   // rows: [class of the colour or a mark, value, what it is]; without rows: hide
   if (!rows) { tipBox.hidden = true; return; }
-  tipBox.replaceChildren(...rows.map(([cls, value, name]) => h("p", null, h("i", { class: "key " + cls }), h("b", { text: value }), " " + name)), note ? h("p", { class: "dim", text: note }) : "");
+  tipBox.replaceChildren(...rows.map(([cls, value, name]) => h("p", null, typeof cls === "string" ? h("i", { class: "key " + cls }) : cls, h("b", { text: value }), " " + name)), note ? h("p", { class: "dim", text: note }) : "");
   tipBox.hidden = false;
   const w = tipBox.offsetWidth, x = ev.clientX, y = ev.clientY;
   tipBox.style.left = Math.max(8, x + 16 + w > innerWidth - 8 ? x - 16 - w : x + 16) + "px";
@@ -82,13 +91,13 @@ function hover(svg, spots, say, pick) {
 }
 
 // Writing speed with one slot per request: a run of work is a group, and idle hours take no room.
-// o: { rows(): [{ dt, run, start (of its run), cls, newBuild }], say(row), pick(row) }
+// o: { rows(): [{ dt, run, start (of its run), cls, profile, newBuild }], say(row), pick(row) }
 function speedByRun(el, o) {
   return plot(el, W => {
     const rows = o.rows();
     if (!rows) return nothing("Loading…");
     if (!rows.length) return nothing("No requests in this time range.");
-    const H = 270, L = 34, B = 48, svg = s("svg", { width: W, height: H, role: "img", "aria-label": "Writing speed of each request, grouped by run and coloured by model" });
+    const H = 270, L = 34, B = 48, svg = s("svg", { width: W, height: H, role: "img", "aria-label": "Writing speed of each request, grouped by run, coloured by model and marked by profile" });
     const runs = [];
     for (const r of rows) { if (!runs.length || runs[runs.length - 1][0].run !== r.run) runs.push([]); runs[runs.length - 1].push(r); }
     const GAP = Math.min(26, (W - L) * .25 / runs.length), room = W - L - GAP * (runs.length - 1), low = Math.min(66, room * .6 / runs.length), extra = room - low * runs.length, weight = sum(runs.map(r => Math.sqrt(r.length)));
@@ -99,8 +108,8 @@ function speedByRun(el, o) {
       const w = low + extra * Math.sqrt(run.length) / weight, at = lin(-.5, run.length - .5, x, x + w), m = median(run.map(r => r.dt)), first = run[0];
       levels.forEach(t => svg.append(across(x, x + w, y(t))));
       if (first.newBuild && x > L) svg.append(s("line", { class: "build-line", x1: x - GAP / 2, x2: x - GAP / 2, y1: 0, y2: H - B }));
-      run.forEach((r, i) => { const cx = at(i), cy = y(r.dt); svg.append(s("circle", { class: "dot write " + r.cls, cx, cy, r: w / run.length < 4 ? 2.6 : 3.6 })); spots.push([cx, cy, r]); });
-      if (run.length > 1) for (const c of ["med halo", "med"]) svg.append(s("line", { class: c, x1: x + 2, x2: x + w - 2, y1: y(m), y2: y(m) }));
+      if (run.length > 1) svg.append(s("line", { class: "med", x1: x + 2, x2: x + w - 2, y1: y(m), y2: y(m) }));
+      run.forEach((r, i) => { const cx = at(i), cy = y(r.dt); svg.append(mark(cx, cy, w / run.length < 4 ? 2.6 : 3.6, "write " + r.cls, r.profile)); spots.push([cx, cy, r]); });
       if (x > free) {   // with many runs only every few of them fit a label
         const roomy = w > 96, day = today(first.start) ? "" : dm(first.start);
         svg.append(label(x, H - B + 20, !day ? hm(first.start) : roomy ? day + ", " + hm(first.start) : day, "lab"), label(x, H - B + 37, (roomy ? "median " : "") + one(m)));
@@ -113,7 +122,7 @@ function speedByRun(el, o) {
   });
 }
 
-// o: { rows(), x(r), y(r), cls(r), label, say(row), pick(row) }
+// o: { rows(), x(r), y(r), label, say(row), pick(row) }; a row has cls and profile
 function scatter(el, o) {
   return plot(el, W => {
     const rows = o.rows();
@@ -124,21 +133,24 @@ function scatter(el, o) {
     ticks(0, top, 4).forEach(v => svg.append(across(L, W, y(v)), label(L - 8, y(v) + 4, kilo(v), "tick", "end")));
     ticks(0, right, W < 420 ? 3 : 5).forEach(v => svg.append(label(x(v), H - 5, kilo(v), "tick", v ? "middle" : "start")));
     const spots = rows.map(r => [x(o.x(r)), y(o.y(r)), r]);
-    spots.forEach(([cx, cy, r]) => svg.append(s("circle", { class: "dot " + o.cls(r), cx, cy, r: 3 })));
+    spots.forEach(([cx, cy, r]) => svg.append(mark(cx, cy, 3, "write " + r.cls, r.profile)));
     hover(svg, spots, o.say, o.pick);
     return svg;
   });
 }
 
+const periodClass = profile => profile === "monitors" ? "full" : profile === "headless" ? "open" : "";
+
 // The graphics card: readings under one another on one time axis, read with one line.
-// get(): { t, step, from, to, panes: [{ name, unit, top, format, v, high }] } or null
+// get(): { t, step, from, to, panes: [{ name, unit, top, format, v, high, only }], periods: [{ start, end, profile }], profileName(profile) } or null
+// only: the heading gives the highest value alone. periods: when the engine ran, drawn as a bar per period under the panes.
 function hardware(el, get) {
   return plot(el, W => {
     const d = get();
     if (!d) return nothing("Loading…");
     if (!d.t.length) return nothing("Nothing recorded in the last 24 hours.");
-    const PANE = 66, R = W - 34, H = d.panes.length * (PANE + 30) + 22, x = lin(d.from, d.to, 0, R), heads = [];
-    const svg = s("svg", { width: W, height: H, role: "img", "aria-label": "Graphics card memory, hotspot and power over the last 24 hours" });
+    const PANE = 66, R = W - 34, BAR = d.panes.length * (PANE + 30) + 24, H = BAR + 34, x = lin(d.from, d.to, 0, R), heads = [];
+    const svg = s("svg", { width: W, height: H, role: "img", "aria-label": "Graphics card memory, hotspot, power and the engine’s profile over the last 24 hours" });
     d.panes.forEach((p, k) => {
       const top = k * (PANE + 30) + 22, y = lin(0, p.top, top + PANE, top), known = p.v.filter(has);
       let path = "", pen = false;
@@ -146,13 +158,16 @@ function hardware(el, get) {
         if (!has(p.v[i]) || (i && t - d.t[i - 1] > 2.5 * d.step)) pen = false;
         if (has(p.v[i])) { path += (pen ? "L" : "M") + x(t).toFixed(1) + " " + y(p.v[i]).toFixed(1) + (pen ? "" : "h.1"); pen = true; }
       });
-      const text = known.length ? "average " + p.format(sum(known) / known.length) + ", highest " + p.format(most(p.high.filter(has))) + " " + p.unit : "unavailable", head = label(R, top - 8, text, "tick", "end");
+      const text = known.length ? (p.only ? "" : "average " + p.format(sum(known) / known.length) + ", ") + "highest " + p.format(most(p.high.filter(has))) + " " + p.unit : "unavailable", head = label(R, top - 8, text, "tick", "end");
       heads.push([head, text]);
       svg.append(across(0, R, top + PANE), across(0, R, top), label(R + 6, top + 4, p.format(p.top).replace(".0", "")), label(R + 6, top + PANE + 4, "0"), label(0, top - 8, p.name, "lab"), head, s("path", { class: "line", d: path }));
     });
+    const ran = label(R, BAR - 8, "", "tick", "end");
+    svg.append(label(0, BAR - 8, "Engine profile", "lab"), ran, across(0, R, BAR + 4));
+    for (const p of d.periods) { const a = Math.max(0, x(p.start)); svg.append(s("rect", { class: "period " + periodClass(p.profile), x: a + .5, y: BAR + .5, width: Math.max(2, x(p.end) - a - 1), height: 7, rx: 2 })); }
     const st = W < 520 ? 21600 : 10800, off = new Date(d.from * 1000).getTimezoneOffset() * 60;
     for (let t = Math.ceil((d.from - off) / st) * st + off; t < d.to; t += st) if (x(t) > 14 && x(t) < W - 50) svg.append(label(x(t), H - 4, hm(t), "tick", "middle"));
-    const cur = s("line", { class: "cursor", y1: 20, y2: H - 20, visibility: "hidden" });
+    const cur = s("line", { class: "cursor", y1: 20, y2: BAR + 10, visibility: "hidden" });
     svg.append(cur);
     svg.addEventListener("pointermove", e => {
       const px = Math.max(0, Math.min(R, e.clientX - svg.getBoundingClientRect().left)), t = lin(0, R, d.from, d.to)(px);
@@ -161,8 +176,10 @@ function hardware(el, get) {
       const ok = Math.abs(d.t[b] - t) < d.step * 1.5;
       cur.setAttribute("visibility", "visible"); cur.setAttribute("x1", px); cur.setAttribute("x2", px);
       heads.forEach(([n], k) => { const p = d.panes[k]; n.textContent = hm(t) + "  " + (ok && has(p.v[b]) ? p.format(p.v[b]) + " " + p.unit : "not recorded"); });
+      const run = d.periods.find(p => t >= p.start - d.step / 2 && t <= p.end + d.step / 2);
+      ran.textContent = hm(t) + "  " + (run ? d.profileName(run.profile) : "engine off");
     });
-    svg.addEventListener("pointerleave", () => { cur.setAttribute("visibility", "hidden"); heads.forEach(([n, text]) => { n.textContent = text; }); });
+    svg.addEventListener("pointerleave", () => { cur.setAttribute("visibility", "hidden"); ran.textContent = ""; heads.forEach(([n, text]) => { n.textContent = text; }); });
     return svg;
   });
 }

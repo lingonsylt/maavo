@@ -20,6 +20,8 @@
 #include "server/http.h"
 #include "test_framework.h"
 
+#include <sqlite3.h>
+
 using namespace maavo;
 using namespace maavo::dashboard;
 
@@ -92,7 +94,7 @@ struct Engine {   // maavo-server with the fake backend
     server::FakeBackend be;
     server::ApiServer api;
     Web web;
-    explicit Engine(std::string reply) : be([reply](const std::string&) { return reply; }), api(be, [] { server::ServerOptions o; o.log_requests = false; return o; }()),
+    explicit Engine(std::string reply, std::string profile = "") : be([reply](const std::string&) { return reply; }), api(be, [&] { server::ServerOptions o; o.log_requests = false; o.profile = profile; return o; }()),
                                          web([this](const server::HttpRequest& q, server::ResponseWriter& w) { api.handle(q, w); }, true) {}
     ~Engine() { api.shutdown(); }
 };
@@ -186,11 +188,12 @@ MAAVO_TEST(dash_store) {
     auto page = t.s->recent(2, all[1].rowid);
     CHECK_EQ(page.size(), std::size_t(2));
     CHECK(near(page[0].t, 1000) && near(page[1].t, 500));
-    const Summary s = t.s->summary(900);
-    CHECK_EQ(s.requests, 3LL);
-    CHECK_EQ(s.counted, 2LL);
-    CHECK(near(*s.decode_tps, 300 * 1000.0 / 5000));
-    CHECK(!t.s->summary(9000).decode_tps);
+    const auto s = t.s->summary(900);
+    CHECK_EQ(s.size(), std::size_t(1));
+    CHECK_EQ(s[0].requests, 3LL);
+    CHECK_EQ(s[0].counted, 2LL);
+    CHECK(near(*s[0].decode_tps, 300 * 1000.0 / 5000));
+    CHECK(t.s->summary(9000).empty());
     const mj::Value v = to_json(all[1]);
     CHECK(near(at(v, "decode_tps").as_number(), 50));
     CHECK(near(at(v, "prefill_tps").as_number(), 2000));   // 60 processed tokens, the 40 reused ones do not count
@@ -198,6 +201,76 @@ MAAVO_TEST(dash_store) {
     rows[0].t = 10; rows[1].t = 20; rows[1].live_tps = 99.5;
     CHECK(t.s->add_samples(rows, e));
     CHECK(t.s->purge_samples(15, e));
+}
+
+MAAVO_TEST(dash_profiles_are_kept_apart) {
+    TempStore t;
+    std::string e;
+    RequestRow a = row(1000, 1, 101, 1000), b = row(1100, 2, 101, 500), c = row(1200, 3, 101, 2000), d = row(1300, 4, 5, 10);
+    for (RequestRow* r : {&a, &b, &c, &d}) { r->model = "one"; r->build = "aaa"; r->total_ms = 100; }
+    a.profile = c.profile = "monitors";
+    b.profile = d.profile = "headless";
+    for (const RequestRow* r : {&a, &b, &c, &d}) CHECK(t.s->add(*r, e));
+    const auto g = t.s->summary(0);   // the newest first
+    CHECK_EQ(g.size(), std::size_t(2));
+    CHECK(g[0].profile == "headless" && g[0].requests == 2 && g[0].counted == 1 && near(*g[0].decode_tps, 200));
+    CHECK(g[1].profile == "monitors" && g[1].requests == 2 && near(*g[1].decode_tps, 200 * 1000.0 / 3000));
+    const auto runs = t.s->runs(0);   // same model and build, no pause: only the profile divides them
+    CHECK_EQ(runs.size(), std::size_t(4));
+    CHECK(!runs[0].median && near(*runs[2].median, 200));
+    const mj::Value points = t.s->graphs(0, 2000), newest = to_json(t.s->recent(1, 0)[0]);
+    CHECK_EQ(at(at(points, "requests"), "profile").items()[1].as_string(), std::string("headless"));
+    CHECK_EQ(at(newest, "profile").as_string(), std::string("headless"));
+
+    // the engine runs twice with a pause, then with another profile; memory while it is off does not count
+    std::vector<SampleRow> rows;
+    auto sample = [&](long long at, const char* profile, double mib) { SampleRow s; s.t = at; s.engine_up = mib > 0; s.profile = profile; s.r.vram_used_mib = mib > 0 ? mib : 50; rows.push_back(s); };
+    for (int i = 0; i < 3; ++i) sample(2000 + i * 10, "monitors", 1000);
+    for (int i = 0; i < 10; ++i) sample(2030 + i * 10, "", 0);
+    sample(2130, "monitors", 2200);
+    sample(2140, "headless", 5000);
+    CHECK(t.s->add_samples(rows, e));
+    const mj::Value graph = t.s->graphs(0, 3000, "samples"), &p = at(at(graph, "samples"), "periods"), &m = at(at(graph, "samples"), "memory");
+    CHECK_EQ(at(p, "start").items().size(), std::size_t(3));
+    CHECK(at(p, "end").items()[0].as_integer() == 2020 && at(p, "start").items()[1].as_integer() == 2130 && at(p, "profile").items()[2].as_string() == "headless");
+    CHECK_EQ(at(m, "profile").items().size(), std::size_t(2));
+    CHECK(near(at(m, "average").items()[0].as_number(), 5000) && near(at(m, "average").items()[1].as_number(), 1300) && near(at(m, "highest").items()[1].as_number(), 2200));
+
+    // a profile that is known only later, from the log
+    RequestRow old = row(500, 9, 101, 1000);
+    CHECK(t.s->add(old, e));
+    CHECK(!t.s->set_profile(old, e) && e.empty());   // nothing to say
+    old.t = 501;
+    old.profile = "monitors";
+    CHECK(t.s->set_profile(old, e));
+    old.profile = "headless";
+    CHECK(!t.s->set_profile(old, e) && e.empty());   // what is known stays
+    CHECK_EQ(t.s->recent(10, 0).back().profile, std::string("monitors"));
+}
+
+MAAVO_TEST(dash_store_from_schema_1) {
+    TempStore t;
+    std::string e;
+    CHECK(t.s->add(row(1000, 1, 101, 1000), e));
+    std::vector<SampleRow> rows(1);
+    rows[0].t = 10;
+    CHECK(t.s->add_samples(rows, e));
+    t.s.reset();
+    sqlite3* db = nullptr;   // back to how schema 1 looked
+    CHECK_EQ(sqlite3_open(t.path.c_str(), &db), SQLITE_OK);
+    CHECK_EQ(sqlite3_exec(db, "ALTER TABLE requests DROP COLUMN profile; ALTER TABLE samples DROP COLUMN profile; PRAGMA user_version=1", nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(db);
+    t.reopen();
+    t.reopen();   // done once
+    CHECK_EQ(t.s->recent(10, 0).size(), std::size_t(1));
+    CHECK_EQ(t.s->recent(10, 0)[0].profile, std::string());
+    RequestRow b = row(2000, 2, 101, 1000);
+    b.profile = "headless";
+    CHECK(t.s->add(b, e));
+    CHECK_EQ(t.s->recent(10, 0)[0].profile, std::string("headless"));
+    rows[0].t = 20;
+    rows[0].profile = "headless";
+    CHECK(t.s->add_samples(rows, e));
 }
 
 MAAVO_TEST(dash_log_import) {
@@ -225,6 +298,20 @@ MAAVO_TEST(dash_log_import) {
     CHECK_EQ(got[1].finish, std::string("cancelled"));
     CHECK_EQ(got[1].api, std::string("anthropic"));
     CHECK(near(got[1].decode_ms, 70));
+    CHECK_EQ(a.profile, std::string());   // this log does not say
+}
+
+MAAVO_TEST(dash_log_import_profile) {
+    const std::string wgs = "engine: window decode kernel (1..4 tokens per pass), ", req = "[req 1] POST /v1/messages stream=0 prompt=32 (reused 0) gen=3 finish=stop prefill=397ms decode=70ms (28.52 tok/s) total=468ms\n";
+    std::istringstream in("1000 pc serve.sh[1]: " + wgs + "52 workgroups (occupancy 2 per multiprocessor x 30), scratch 14.2 MiB\n1001 pc serve.sh[1]: " + req +
+                          "2000 pc serve.sh[2]: " + wgs + "60 workgroups (occupancy 2)\n2001 pc serve.sh[2]: " + req +
+                          "3000 pc serve.sh[3]: " + wgs + "40 workgroups (occupancy 2)\n3001 pc serve.sh[3]: " + req +
+                          "4000 pc serve.sh[4]: " + wgs + "60 workgroups (occupancy 2)\n4000 pc serve.sh[4]: maavo-server: profile monitors\n4001 pc serve.sh[4]: " + req +
+                          "5000 pc serve.sh[1]: " + wgs + "60 workgroups (occupancy 2)\n5001 pc serve.sh[1]: " + req);   // the first process id again
+    std::map<int, std::string> got;
+    read_log(in, [&](const RequestRow& r) { got[static_cast<int>(r.t)] = r.profile; });
+    CHECK_EQ(got.size(), std::size_t(5));
+    CHECK(got[1001] == "monitors" && got[2001] == "headless" && got[3001] == "custom" && got[4001] == "monitors" && got[5001] == "headless");
 }
 
 MAAVO_TEST(dash_follows_the_engine) {
@@ -232,7 +319,7 @@ MAAVO_TEST(dash_follows_the_engine) {
     FakeFs fs = gpu_fs();
     int port = 0;
     {
-        Engine e(std::string(150, 'z'));
+        Engine e(std::string(150, 'z'), "headless");
         port = e.web.http.port();
         Collector c(*t.s, fs, "127.0.0.1", port);
         c.tick();
@@ -255,6 +342,8 @@ MAAVO_TEST(dash_follows_the_engine) {
         CHECK_EQ(at(at(s, "last"), "generated").as_integer(), 150LL);
         CHECK(at(at(s, "last"), "decode_tps").as_number() > 0);
         CHECK(at(s, "active").items().empty());
+        CHECK_EQ(at(at(s, "last"), "profile").as_string(), std::string("headless"));
+        CHECK_EQ(at(at(s, "day").items()[0], "profile").as_string(), std::string("headless"));
         CHECK_EQ(t.s->recent(10, 0).size(), std::size_t(1));
         CHECK(c.state().find("secret") == std::string::npos);   // numbers only
 

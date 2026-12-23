@@ -1323,6 +1323,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             if (req.query.rfind("since=", 0) == 0) since = std::strtoull(req.query.c_str() + 6, nullptr, 10);
             Value r = metrics_.json(since);
             r.set("model", S(opt_.model_id.empty() ? be_.model_name() : opt_.model_id));
+            r.set("profile", S(opt_.profile.empty() ? "custom" : opt_.profile));
             r.set("backend", S(be_.describe()));
             r.set("context", I(be_.context_length()));
             r.set("queued", I(waiting_.load()));

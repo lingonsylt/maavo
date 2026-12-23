@@ -71,6 +71,7 @@ private:
     std::uint64_t seq_ = 0;
     mj::Value engine_ = mj::Value::object(), active_ = mj::Value::array();
     bool up_ = false;
+    std::string profile_;   // of the running engine; "": off, or it does not say
     std::map<long long, LiveRate> rates_;
     std::optional<double> live_tps_;
     Readings readings_;
@@ -80,7 +81,7 @@ private:
     bool control_up_ = false;   // whether the engine answered when control_ was last asked
     std::vector<SampleRow> pending_;   // samples are written in batches of 6 (one minute)
     std::vector<RequestRow> last_;     // the newest request, if any
-    Summary day_;
+    std::vector<Group> day_;           // the last 24 hours
     std::string store_error_;
 
     std::mutex mu_;

@@ -20,13 +20,14 @@ double num(const Value& o, const char* key, double none = 0) { const Value* v = 
 std::string text(const Value& o, const char* key) { const Value* v = o.find(key); return v && v->is_string() ? v->as_string() : std::string(); }
 Value opt(const std::optional<double>& v) { return v ? Value::number(*v) : Value::null(); }
 
-RequestRow row_of(const Value& f, long pid, const std::string& build, const std::string& model) {
+RequestRow row_of(const Value& f, long pid, const std::string& build, const std::string& model, const std::string& profile) {
     RequestRow r;
     r.t = num(f, "t");
     r.pid = pid;
     r.req = static_cast<long long>(num(f, "id"));
     r.build = build;
     r.model = model;
+    r.profile = profile;
     r.api = text(f, "api");
     r.finish = text(f, "finish");
     r.session = text(f, "session");
@@ -61,6 +62,7 @@ std::optional<double> LiveRate::tps() const {
 
 void Collector::ask_engine() {
     up_ = false;
+    profile_.clear();
     live_tps_.reset();
     active_ = Value::array();
     engine_ = Value::object();
@@ -84,6 +86,7 @@ void Collector::ask_engine() {
             if (seq_ != 0) { seq_ = 0; continue; }
         }
         up_ = true;
+        profile_ = text(m, "profile");
         const std::string build = text(m, "build"), model = text(m, "model");
         engine_.set("status", Value::string("on"));
         engine_.set("model", Value::string(model));
@@ -110,7 +113,7 @@ void Collector::ask_engine() {
 
         if (const Value* f = m.find("finished"); f && f->is_array())
             for (const Value& v : f->items()) {
-                RequestRow r = row_of(v, static_cast<long>(num(m, "pid")), build, model);
+                RequestRow r = row_of(v, static_cast<long>(num(m, "pid")), build, model, profile_);
                 std::string e;
                 const bool added = store_.add(r, e);
                 store_error_ = e;
@@ -139,6 +142,7 @@ void Collector::sample(double now, double mono, bool watched) {
     s.t = static_cast<long long>(now);
     s.r = readings_;
     s.engine_up = up_;
+    s.profile = profile_;
     s.live_tps = live_tps_;
     pending_.push_back(std::move(s));
     std::string e;
@@ -179,10 +183,16 @@ void Collector::tick() {
     s.set("active", active_);
     s.set("live_tps", opt(live_tps_));
     s.set("last", last_.empty() ? Value::null() : to_json(last_[0]));
-    Value d = Value::object();
-    d.set("requests", Value::integer(day_.requests));
-    d.set("counted", Value::integer(day_.counted));
-    d.set("decode_tps", opt(day_.decode_tps));
+    Value d = Value::array();   // one entry per model and profile
+    for (const Group& q : day_) {
+        Value v = Value::object();
+        v.set("model", Value::string(q.model));
+        v.set("profile", Value::string(q.profile));
+        v.set("requests", Value::integer(q.requests));
+        v.set("counted", Value::integer(q.counted));
+        v.set("decode_tps", opt(q.decode_tps));
+        d.push_back(std::move(v));
+    }
     s.set("day", d);
     Value g = Value::object();
     g.set("vram_total_mib", opt(readings_.vram_total_mib));
