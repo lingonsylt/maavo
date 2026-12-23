@@ -1,0 +1,3 @@
+# Model files that were tested with this engine; `maavo start --model NAME` offers those that are on the disk. The first one is the default.
+# name <TAB> label <TAB> model id (shown by the server) <TAB> first file (~ is the home folder, * is allowed) <TAB> vision file for images (- = none)
+regular	Regular	qwen4-35b-a3b	~/.local/share/maavo/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	~/.local/share/maavo/models/mmproj-BF16.gguf

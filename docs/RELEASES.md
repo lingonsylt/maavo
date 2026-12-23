@@ -1,5 +1,29 @@
 # GitHub releases
 
+## Install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lingonsylt/maavo/main/install.sh | sh
+```
+
+[install.sh](../install.sh) checks the hardware, installs the newest release and
+the ROCm runtime in the home folder, offers the model download and links the
+`maavo` command. `--help` lists its options.
+
+- **This works for everyone only when the repository is public.** While it is
+  private, people with access can use the GitHub CLI, which the installer then
+  also uses for the release:
+  `gh api repos/lingonsylt/maavo/contents/install.sh -H 'Accept: application/vnd.github.raw' | sh`
+- It needs a release made after 2026-12-22. v0.1.0-rc.2 and older do not
+  contain the `maavo` launcher and are refused.
+- The model files are pinned by revision and sha256 in install.sh, because
+  Unsloth replaced the tested UD-IQ4_XS file under the same name. Change the
+  pins only after the engine passed its checks on the new file.
+- Linux only. The Windows platform layer has no file mapping and no sockets
+  yet, and the GPU build is off there, so there is nothing to install.
+
+## Download by hand
+
 Download the Linux archive from [Releases](https://github.com/lingonsylt/maavo/releases). Save the
 `.tar.gz` and `SHA256SUMS` from the same release into an empty directory.
 

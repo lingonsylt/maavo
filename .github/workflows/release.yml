@@ -42,6 +42,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check the installer
+        run: shellcheck install.sh
+
       - name: Test CPU code on the runner's instruction set
         run: |
           cmake -S . -B build/cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAAVO_GPU=OFF -DMAAVO_REF_MARCH=
@@ -70,6 +73,8 @@ jobs:
           cd "$RUNNER_TEMP"/maavo-"$VERSION"-*
           test -x serve.sh
           test -x scripts/gpu_run.sh
+          test -x scripts/maavo.sh
+          test -s config/setups.tsv
           test -s config/draft_vocab_corpus.i32
           export LD_LIBRARY_PATH="$HOME/.local/opt/rocm-sdk-7.13/lib"
           for tool in maavo-server maavo-run; do
@@ -111,5 +116,5 @@ jobs:
           flags=()
           if [[ $tag == *-* ]]; then flags+=(--prerelease --latest=false); fi
           gh release create "$tag" --verify-tag --title "maavo $tag" --generate-notes "${flags[@]}" \
-            --notes 'Linux x86-64 • Zen 4 • Radeon RX 7800 XT (gfx1101). Download the .tar.gz and SHA256SUMS, run `sha256sum -c SHA256SUMS`, then extract and follow README.md. Includes a user-level ROCm 7.13 installer. Model weights are separate. CI checks CPU tests and offline GPU compilation. Inference requires the target hardware.' \
+            --notes 'Linux x86-64 • Zen 4 • Radeon RX 7800 XT (gfx1101). Install with `curl -fsSL https://raw.githubusercontent.com/lingonsylt/maavo/main/install.sh | sh` (user-level, includes ROCm 7.13, offers the model download), or download the .tar.gz and SHA256SUMS, run `sha256sum -c SHA256SUMS`, extract and follow README.md. CI checks CPU tests and offline GPU compilation. Inference requires the target hardware.' \
             ./*.tar.gz SHA256SUMS

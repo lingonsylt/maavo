@@ -116,8 +116,10 @@ start() {
     [[ $dry == 0 ]] || { echo "Dry run: nothing started."; return; }
 
     systemctl --user reset-failed "$unit" 2>/dev/null || true
+    local serve=("$root/scripts/serve.sh" build_release --model "$file")
+    [[ ! -x $root/maavo-server ]] || serve=("$root/serve.sh" "$file")   # an installed release (install.sh): the programs are in $root
     systemd-run --user --quiet --unit="$unit" --collect --working-directory="$root" \
-        "$root/scripts/serve.sh" build_release --model "$file" --model-id "$id" --cache-reserve "$reserve" --wgs "$wgs" --park-mib "$park" ${vision:+--mmproj "$vision"}
+        "${serve[@]}" --model-id "$id" --cache-reserve "$reserve" --wgs "$wgs" --park-mib "$park" ${vision:+--mmproj "$vision"}
     local i
     for i in {1..120}; do
         if healthy; then
