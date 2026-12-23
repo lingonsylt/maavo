@@ -5,6 +5,7 @@ Each process supplies one observation. Check for competing jobs separately.
 With --end-to-end the verdict uses summed client wall time over identical replies,
 including request serialization and streaming. It excludes tool execution and time
 between requests. TTFT and the first tool delta are diagnostics only.
+PI_TOOL_LOOP=1 adds a separate verdict for the Pi process including its tools.
 """
 import argparse
 import json
@@ -143,12 +144,42 @@ def compare(root, sessions, turns=1, pairs=2, end_to_end=False):
     result = {"start_load": load, "peak_logged_load": peak, "competing_jobs": "not recorded by agent_replay.sh",
               "sessions_per_arm": sessions, "turns_per_session": turns, "arms": arms,
               "metric": metric, f"paired_B_minus_A_{metric}": d, "mean_delta": statistics.mean(d)}
-    if pairs < 2:
+    intervals(result, d)
+    if end_to_end and (any(root.glob("*.pi.json")) or "after Pi:" in (root / "batch.log").read_text()):
+        result["pi_tool_loop"] = compare_pi(root, labels, rounds)
+    return result
+
+
+def intervals(result, d):
+    if len(d) < 2:
         result["note"] = "unavailable: paired CI requires at least two complete pairs"
     else:
         lo, hi = ab["ci_t"](d)
         result.update(t_ci95=[lo, hi], bootstrap_ci95=ab["ci_boot"](d),
                       verdict="B faster" if hi < 0 else "B slower" if lo > 0 else "no difference resolved")
+
+
+def compare_pi(root, labels, rounds):
+    require({p.name for p in root.glob("*.pi.json")} == {f"{label}.pi.json" for label in labels},
+            "missing or unexpected Pi runs")
+    wall, reference = {}, []
+    for label in labels:
+        run = json.loads((root / f"{label}.pi.json").read_text())
+        require(type(run["wall_ns"]) is int and run["wall_ns"] > 0, f"{label}: invalid Pi wall time")
+        require(run["answer"] == "maple river stone" and len(run["turns"]) == 4, f"{label}: incomplete Pi run")
+        identity = []
+        for t in run["turns"]:
+            require(all(re.fullmatch(r"u[0-9]+", t[k]) for k in ("prompt_hash", "generated_hash"))
+                    and 0 <= t["reused"] < t["prompt"] and 0 < t["dec_rounds"] <= t["gen"],
+                    f"{label}: invalid Pi turn")
+            identity.append(tuple(t[k] for k in ("prompt", "reused", "gen", "prompt_hash", "generated_hash", "dec_rounds")))
+        if not reference:
+            reference = identity
+        require(reference == identity, f"{label}: Pi token or round mismatch")
+        wall[label] = run["wall_ns"]
+    d = [wall[f"b{i}"] - wall[f"a{i}"] for i in rounds]
+    result = {"wall_ns": wall, "paired_B_minus_A_ns": d, "mean_delta_ns": statistics.mean(d)}
+    intervals(result, d)
     return result
 
 

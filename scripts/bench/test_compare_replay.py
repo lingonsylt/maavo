@@ -5,9 +5,11 @@ import tempfile
 import unittest
 
 if __package__:
-    from .compare_replay import compare
+    from .compare_replay import compare, compare_pi
+    from .pi_tool_loop import validate
 else:
-    from compare_replay import compare
+    from compare_replay import compare, compare_pi
+    from pi_tool_loop import validate
 
 
 class ReplayTest(unittest.TestCase):
@@ -87,6 +89,41 @@ class ReplayTest(unittest.TestCase):
             path.write_text(json.dumps({**row, **change}) + "\n")
             with self.subTest(change=change), self.assertRaises(ValueError):
                 compare(self.root, 2, end_to_end=True)
+
+    def test_pi_replies(self):
+        events = []
+        for i in range(1, 4):
+            events.append({"type": "message_end", "message": {"role": "assistant", "stopReason": "toolUse"}})
+            events.append({"type": "tool_execution_end", "toolName": "next_page", "isError": False,
+                           "result": {"details": {"page": i}}})
+        events.append({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
+                       "content": [{"type": "text", "text": "maple river stone"}]}})
+        events.append({"type": "agent_settled", "aborted": False})
+        self.assertEqual(len(validate(events)), 4)
+        for bad in (events[:-1], events[:-2] + events[-1:], events[:1] + events[2:],
+                    events[:1] + [dict(events[1], isError=True)] + events[2:],
+                    events[:1] + [events[3]] + events[2:]):
+            with self.assertRaises(ValueError):
+                validate(bad)
+
+    def test_pi_paired(self):
+        labels = ["a1", "b1", "b2", "a2"]
+        row = dict(prompt=500, reused=200, gen=20, prompt_hash="u44", generated_hash="u45", dec_rounds=8)
+        def result():
+            return compare_pi(self.root, labels, range(1, 3))
+        for label in labels:
+            data = dict(answer="maple river stone", wall_ns=10 if label[0] == "a" else 7, turns=[row] * 4)
+            (self.root / f"{label}.pi.json").write_text(json.dumps(data))
+        self.assertEqual(result()["paired_B_minus_A_ns"], [-3, -3])
+        path = self.root / "a2.pi.json"
+        for change in (dict(answer="no"), dict(wall_ns=0), dict(turns=[row] * 3),
+                       dict(turns=[row] * 3 + [dict(row, generated_hash="u11")])):
+            path.write_text(json.dumps({**data, **change}))
+            with self.assertRaises(ValueError):
+                result()
+        path.unlink()
+        with self.assertRaises(ValueError):
+            result()
 
     def test_bad_batch(self):
         self.batch()

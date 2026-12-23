@@ -11,6 +11,8 @@
 # M10.2: AGENTS (1): agents per session (agent_replay.py --agents), CONCURRENT=1 (--concurrent), AGENT_SALT=1 (--agent-salt), SESSION_HEADER=1 (--session-header).
 # session 1 starts with the page cache the engine open left (open evicts the model files' page cache, engram shard included), later ones find the rows the earlier ones read.
 # Logs uptime and MemAvailable at the start and end of the batch and around every run.
+# ARM_START_LOAD (optional): allow up to 120 s for load to settle before each fresh server. Keep all load samples, including those after shutdown.
+# PI_TOOL_LOOP=1: after the synthetic sessions, run the installed Pi CLI with just the fixed next_page tool. See pi_tool_loop.py.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 OUT=$1; B=$2; shift 2
@@ -30,11 +32,25 @@ SHARD2=${MODEL%00001-of-00002.gguf}00002-of-00002.gguf
 MTPF="$HOME/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf"
 state() { echo "[$(date +%T)] $1: load $(cut -d' ' -f1-3 /proc/loadavg), MemAvailable $(awk '/MemAvailable/{print $2}' /proc/meminfo) kB, model page cache: $(fincore -n -b "$(readlink -f "$MODEL")" "$(readlink -f "$SHARD2")" 2>/dev/null | awk '{s+=$1} END{print s}') B" | tee -a "$OUT/batch.log"; }
 state "batch start"
+if [[ -n ${ARM_START_LOAD:-} ]]; then
+    [[ $ARM_START_LOAD =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "unavailable: invalid ARM_START_LOAD" >&2; exit 1; }
+fi
 failed=0
 git rev-parse HEAD > "$OUT/commit.txt" 2>/dev/null; git status --short >> "$OUT/commit.txt" 2>/dev/null
 for spec in "$@"; do
     IFS='|' read -r label mode extra envs bdir <<< "$spec"
     BIN="${bdir:-$B}/maavo-server"
+    if [[ -n ${ARM_START_LOAD:-} ]]; then
+        deadline=$((SECONDS + 120))
+        while ! awk -v max="$ARM_START_LOAD" 'NR == 1 {exit $1 > max}' /proc/loadavg; do
+            state "$label waiting"
+            if (( SECONDS >= deadline )) || awk 'NR == 1 {exit $1 <= 3}' /proc/loadavg; then
+                echo "unavailable: load too high before $label" >&2
+                exit 1
+            fi
+            sleep 2
+        done
+    fi
     if [ "$mode" = cold ]; then
         python3 -I -c 'import os,sys
 for p in sys.argv[1:]:
@@ -64,6 +80,10 @@ for p in sys.argv[1:]:
             if [ "$status" -ne 0 ]; then failed=1; break; fi
             state "$label ($mode) after session $sess"
         done
+        if [[ $failed == 0 && ${PI_TOOL_LOOP:-0} == 1 ]]; then
+            python3 -I scripts/bench/pi_tool_loop.py "$PORT" "$OUT/$label.server.log" "$OUT/$label.pi.json" || failed=1
+            state "$label ($mode) after Pi"
+        fi
     else
         failed=1
         echo "[$(date +%T)] $label: server did not become ready (see $label.server.log)" | tee -a "$OUT/batch.log"
