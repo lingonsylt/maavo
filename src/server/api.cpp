@@ -629,21 +629,36 @@ void prepare_anthropic(const Value& body, const ServerOptions& o, Prepared& p, b
 // ---------------------------------------------------------------------------------------------------------------------
 
 // Decodes and resizes the images of a request, in its own thread and before it queues for the engine. False: `gone` said that the client left.
-bool load_images(Prepared& p, const std::function<bool()>& gone) {
+// `reuse` (null: off) keeps the results for later requests.
+bool load_images(Prepared& p, ImageReuse* reuse, const std::function<bool()>& gone) {
     if (p.image_sources.empty()) return true;
     if (p.image_sources.size() > static_cast<std::size_t>(kMaxImagesPerRequest))
         fail(400, "the request has " + std::to_string(p.image_sources.size()) + " images, the limit is " + std::to_string(kMaxImagesPerRequest), "too_many_images");
     static std::mutex one_at_a_time;   // a large image needs hundreds of MB while it is decoded, and the cores are shared with a running generation
-    double wait = 0, bytes = 0, pixels = 0, tokens = 0, decode = 0, resize = 0;
+    double wait = 0, bytes = 0, pixels = 0, tokens = 0, decode = 0, resize = 0, hits = 0, reuse_ms = 0, held = 0;
     for (std::size_t i = 0; i < p.image_sources.size(); ++i) {
         const std::string name = "image " + std::to_string(i + 1);
         const std::uint64_t t0 = platform::now_ns();
         std::lock_guard<std::mutex> lk(one_at_a_time);
         wait += static_cast<double>(platform::now_ns() - t0) * 1e-6;
         if (gone()) return false;
+        std::optional<LoadedImage> kept;
+        if (reuse) {
+            const std::uint64_t t = platform::now_ns();
+            if (i == 0) reuse->next_request();
+            kept = reuse->find(p.image_sources[i]);
+            hits += kept ? 1 : 0;
+            reuse_ms += static_cast<double>(platform::now_ns() - t) * 1e-6;
+        }
         LoadedImage im;
-        try { im = load_image(p.image_sources[i]); }
+        try { im = kept ? std::move(*kept) : load_image(p.image_sources[i]); }
         catch (const std::runtime_error& e) { fail(400, name + ": " + e.what(), "invalid_image"); }
+        if (reuse) {
+            const std::uint64_t t = platform::now_ns();
+            if (!kept) reuse->add(p.image_sources[i], im);
+            held = static_cast<double>(reuse->bytes());
+            reuse_ms += static_cast<double>(platform::now_ns() - t) * 1e-6;
+        }
         if (im.broken_exif) p.notes.push_back(name + ": its EXIF data cannot be read, the image was not rotated");
         bytes += static_cast<double>(im.file_bytes);
         pixels += static_cast<double>(im.w) * im.h;
@@ -654,6 +669,8 @@ bool load_images(Prepared& p, const std::function<bool()>& gone) {
     }
     p.image_timing = {{"images", static_cast<double>(p.images.size())}, {"image_bytes", bytes}, {"image_pixels", pixels}, {"image_tokens", tokens},
                       {"image_wait_ms", wait}, {"image_decode_ms", decode}, {"image_resize_ms", resize}};
+    // Decode and resize count this request only. Reuse includes the search and copying new base64 text.
+    if (reuse) p.image_timing.insert(p.image_timing.end(), {{"image_reuse_hits", hits}, {"image_reuse_ms", reuse_ms}, {"image_reuse_held_bytes", held}});
     return true;
 }
 
@@ -1404,7 +1421,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             p.sampling = sampling::Params{};
         }
 
-        if (!load_images(p, [&] { return w.peer_closed(); })) {
+        if (!load_images(p, opt_.image_reuse ? &image_reuse_ : nullptr, [&] { return w.peer_closed(); })) {
             if (opt_.log_requests) std::fprintf(stderr, "[req %s] client went away\n", log_id.c_str());
             return;
         }

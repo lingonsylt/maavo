@@ -157,8 +157,10 @@ std::string text_block(const std::string& t) { return R"({"type":"text","text":"
 std::string oa_user(const std::string& parts) { return R"({"enable_thinking":false,"messages":[{"role":"user","content":[)" + parts + "]}]}"; }
 std::string an_user(const std::string& blocks) { return R"({"max_tokens":20,"messages":[{"role":"user","content":[)" + blocks + "]}]}"; }
 
+// `reuse` is always set here, so that MAAVO_IMAGE_REUSE in the environment does not change what a test checks.
 struct ImageServer : TestServer {
-    explicit ImageServer(int ctx = 100000) : TestServer([](const std::string&) { return std::string("ok"); }, ServerOptions(), ctx) { backend.set_supports_images(true); }
+    explicit ImageServer(int ctx = 100000, bool reuse = false)
+        : TestServer([](const std::string&) { return std::string("ok"); }, [&] { ServerOptions o; o.image_reuse = reuse; return o; }(), ctx) { backend.set_supports_images(true); }
 };
 
 bool wait_for(const std::function<bool()>& f) {
@@ -626,4 +628,192 @@ MAAVO_TEST(srv_img_text_only_is_unchanged) {
         CHECK(s.backend.last_options().images.empty());
         CHECK(parse_json(r.body).find("maavo")->find("timing") == nullptr);
     }
+}
+
+// ---- reuse (MAAVO_IMAGE_REUSE=1) ----------------------------------------------------------------------------------------
+
+MAAVO_TEST(srv_img_reuse_entries) {
+    std::vector<std::string> text;
+    std::vector<LoadedImage> im;
+    std::vector<std::size_t> size;
+    auto load = [&](const Bytes& f) {
+        text.push_back(b64(f));
+        im.push_back(load_image(text.back()));
+        size.push_back(text.back().size() + im.back().image->pixels.capacity() * sizeof(float));
+    };
+    for (int seed = 1; seed <= 3; ++seed) load(rgb_png(256, 256, seed));
+    load(with_app1(fixture("base.jpg"), exif(9, false)));   // with a flag to remember
+    load(rgb_png(512, 512, 1));
+    CHECK(size[4] > size[0]);
+    CHECK(size[0] == size[1] && size[1] == size[2]);
+
+    {   // the same bytes give the same result, and nothing else does
+        ImageReuse r;
+        r.next_request();
+        CHECK(!r.find(text[0]));
+        {
+            const std::string request = text[0];   // the entry must not point into it
+            r.add(request, im[0]);
+        }
+        r.add(text[3], im[3]);
+        CHECK(r.entries() == 2 && r.bytes() == size[0] + size[3]);
+        for (const std::size_t i : {std::size_t(0), std::size_t(3)}) {
+            const std::optional<LoadedImage> hit = r.find(text[i]);
+            CHECK(hit.has_value());
+            const LoadedImage fresh = load_image(text[i]);
+            CHECK(hit->image->pixels == fresh.image->pixels && hit->image->size.w == fresh.image->size.w && hit->image->size.h == fresh.image->size.h);
+            CHECK(hit->image->grid_w == fresh.image->grid_w && hit->image->grid_h == fresh.image->grid_h && hit->hash == fresh.hash);
+            CHECK(hit->w == fresh.w && hit->h == fresh.h && hit->file_bytes == fresh.file_bytes && hit->broken_exif == fresh.broken_exif);
+            CHECK(hit->broken_exif == (i == 3));
+            CHECK(hit->decode_ms == 0 && hit->resize_ms == 0);
+        }
+        CHECK(!r.find(text[1]));   // same size, other picture
+        CHECK(!r.find("") && !r.find(std::string_view(text[0]).substr(0, text[0].size() - 1)) && !r.find(text[0] + "\n"));
+        for (const std::size_t at : {std::size_t(0), text[0].size() / 2, text[0].size() - 1}) {   // one character
+            std::string t = text[0];
+            t[at] = t[at] == 'A' ? 'B' : 'A';
+            CHECK(!r.find(t));
+        }
+        CHECK(r.entries() == 2 && r.bytes() == size[0] + size[3]);
+    }
+    {   // the byte limit is exact, and the longest unused image goes
+        ImageReuse r(2 * size[0]);
+        r.next_request();
+        r.add(text[0], im[0]);
+        r.add(text[1], im[1]);
+        CHECK(r.entries() == 2 && r.bytes() == 2 * size[0]);
+        r.next_request();
+        CHECK(r.find(text[0]).has_value());
+        r.add(text[2], im[2]);
+        CHECK(r.entries() == 2 && r.bytes() == 2 * size[0]);
+        CHECK(r.find(text[0]).has_value() && r.find(text[2]).has_value() && !r.find(text[1]));
+        // an image that does not fit at all drops nothing
+        ImageReuse one(size[0]);
+        one.next_request();
+        one.add(text[0], im[0]);
+        one.next_request();
+        one.add(text[4], im[4]);
+        CHECK(one.entries() == 1 && one.bytes() == size[0] && one.find(text[0]).has_value());
+        ImageReuse none(size[0] - 1);
+        none.add(text[0], im[0]);
+        CHECK(none.entries() == 0 && none.bytes() == 0);
+        ImageReuse no_entries(kImageReuseBytes, 0);
+        no_entries.add(text[0], im[0]);
+        CHECK(no_entries.entries() == 0 && no_entries.bytes() == 0);
+    }
+    {   // a conversation with more images than fit: the first ones are found again in every request, instead of none
+        ImageReuse r(2 * size[0]);
+        for (int request = 0; request < 3; ++request) {
+            r.next_request();
+            for (std::size_t i = 0; i < 3; ++i) {
+                const bool hit = r.find(text[i]).has_value();
+                CHECK_EQ(hit, request > 0 && i < 2);
+                if (!hit) r.add(text[i], im[i]);
+                CHECK(r.bytes() <= 2 * size[0]);
+            }
+        }
+    }
+    {   // the number of images is limited too
+        ImageReuse r(kImageReuseBytes, 2);
+        for (std::size_t i = 0; i < 3; ++i) {
+            r.next_request();
+            r.add(text[i], im[i]);
+        }
+        CHECK(r.entries() == 2 && r.bytes() == size[1] + size[2]);
+        CHECK(!r.find(text[0]) && r.find(text[1]).has_value() && r.find(text[2]).has_value());
+    }
+}
+
+MAAVO_TEST(srv_img_reuse_requests) {
+    ImageServer on(100000, true), off;
+    const std::string chat = "/v1/chat/completions", anth = "/v1/messages";
+    const Bytes a = rgb_png(320, 256, 1), b = rgb_png(320, 256, 2), c = rgb_png(256, 256, 3);
+    // Both servers must hand the same prompt to the backend. Returns the timing of the one with reuse.
+    auto both = [&](const std::string& path, const std::string& body) {
+        const Response r = on.post(path, body), q = off.post(path, body);
+        CHECK(r.status == 200 && q.status == 200);
+        CHECK(on.backend.last_prompt_ids() == off.backend.last_prompt_ids());
+        CHECK_EQ(r.headers.count("x-maavo-notes") ? r.headers.at("x-maavo-notes") : "", q.headers.count("x-maavo-notes") ? q.headers.at("x-maavo-notes") : "");
+        const std::vector<PromptImage> x = on.backend.last_options().images, y = off.backend.last_options().images;
+        CHECK_EQ(x.size(), y.size());
+        for (std::size_t i = 0; i < x.size(); ++i) CHECK(x[i].hash == y[i].hash && x[i].first == y[i].first && x[i].nx == y[i].nx && x[i].ny == y[i].ny);
+        const mj::Value rv = parse_json(r.body), qv = parse_json(q.body);
+        const mj::Value &t = at(at(rv, "maavo"), "timing"), &u = at(at(qv, "maavo"), "timing");
+        for (const char* key : {"images", "image_bytes", "image_pixels", "image_tokens"}) CHECK_EQ(at(t, key).as_integer(), at(u, key).as_integer());   // what the request holds, reused or not
+        // switched off: every image is decoded each time, and no new number appears
+        CHECK(at(u, "image_decode_ms").as_number() > 0 && at(u, "image_resize_ms").as_number() > 0);
+        CHECK(!u.find("image_reuse_hits") && !u.find("image_reuse_ms") && !u.find("image_reuse_held_bytes"));
+        CHECK(at(t, "image_reuse_ms").as_number() >= 0 && at(t, "image_reuse_held_bytes").as_integer() <= static_cast<long long>(kImageReuseBytes));
+        return mj::Value(t);
+    };
+    auto hits = [](const mj::Value& t) { return at(t, "image_reuse_hits").as_integer(); };
+    auto held = [](const mj::Value& t) { return at(t, "image_reuse_held_bytes").as_integer(); };
+    auto worked = [](const mj::Value& t) { return at(t, "image_decode_ms").as_number() > 0 && at(t, "image_resize_ms").as_number() > 0; };
+    auto idle = [](const mj::Value& t) { return at(t, "image_decode_ms").as_number() == 0 && at(t, "image_resize_ms").as_number() == 0; };
+
+    mj::Value t = both(chat, oa_user(oa_image(a)));
+    CHECK(hits(t) == 0 && worked(t) && held(t) > 0);
+    const long long one = held(t);
+    t = both(chat, oa_user(oa_image(a)));
+    CHECK(hits(t) == 1 && idle(t) && held(t) == one);
+    t = both(anth, an_user(text_block("the other API") + "," + an_image(a)));
+    CHECK(hits(t) == 1 && idle(t) && held(t) == one);
+    // another picture of the same size
+    t = both(chat, oa_user(oa_image(b)));
+    CHECK(hits(t) == 0 && worked(t) && held(t) == 2 * one);
+    // old and new ones in one request, one of them twice
+    t = both(chat, oa_user(oa_image(b) + "," + text_block("x") + "," + oa_image(a) + "," + oa_image(c) + "," + oa_image(c)));
+    CHECK(hits(t) == 3 && worked(t));
+    // the note belongs to the request's image number
+    const Bytes tilted = with_app1(fixture("base.jpg"), exif(9, false));
+    both(chat, oa_user(oa_image(tilted)));
+    t = both(chat, oa_user(oa_image(a) + "," + oa_image(tilted)));
+    CHECK(hits(t) == 2 && idle(t));
+    CHECK(on.post(chat, oa_user(oa_image(a) + "," + oa_image(tilted))).headers["x-maavo-notes"].find("image 2: its EXIF data cannot be read") != std::string::npos);
+
+    // refused images are refused every time and leave nothing behind; the limits hold for known images too
+    const long long before = held(both(chat, oa_user(oa_image(a))));
+    const std::string bad = oa_user(oa_image(a) + "," + oa_image(Bytes(a.begin(), a.end() - 9)));
+    const int calls = on.backend.generate_calls();
+    for (int i = 0; i < 2; ++i) {
+        const Response r = on.post(chat, bad);
+        CHECK(r.status == 400 && r.body.find("image 2: the PNG file is truncated") != std::string::npos);
+    }
+    std::string many = oa_image(a);
+    for (int i = 1; i < 17; ++i) many += "," + oa_image(a);
+    CHECK(on.post(chat, oa_user(many)).body.find("17 images, the limit is 16") != std::string::npos);
+    CHECK_EQ(on.backend.generate_calls(), calls);
+    t = both(chat, oa_user(oa_image(a)));
+    CHECK(hits(t) == 1 && held(t) == before);
+
+    // text-only requests carry nothing of this
+    const Response r = on.post(chat, oa_user(text_block("only text")));
+    CHECK(r.status == 200 && r.body.find("image_") == std::string::npos && on.backend.last_options().images.empty());
+}
+
+MAAVO_TEST(srv_img_reuse_memory) {
+    std::weak_ptr<const cpu::ref::PreprocessedImage> ref;
+    {
+        ImageServer s(100000, true);
+        s.backend.set_script([](const std::string&) { return std::string(2000, 'z'); });
+        s.backend.set_token_delay_ms(2);
+        const std::string body = "{\"stream\":true," + oa_user(oa_image(rgb_png(320, 256, 1))).substr(1);
+        for (int i = 0; i < 2; ++i) {   // the client leaves in the middle of the reply: with a new image, then with a known one
+            {
+                Client c(s.port);
+                c.send(make_request("POST", "/v1/chat/completions", body));
+                CHECK(c.fill());
+            }
+            CHECK(wait_for([&] { return s.backend.last_image_refs().size() == 1 && s.backend.last_image_refs()[0].use_count() == 1; }));   // only the server's copy is left
+            const auto now = s.backend.last_image_refs()[0];
+            if (i) CHECK(now.lock() == ref.lock());
+            ref = now;
+        }
+        CHECK(!ref.expired());
+        // what one server keeps is unknown to another
+        ImageServer other(100000, true);
+        const mj::Value v = parse_json(other.post("/v1/chat/completions", oa_user(oa_image(rgb_png(320, 256, 1)))).body);
+        CHECK_EQ(at(at(at(v, "maavo"), "timing"), "image_reuse_hits").as_integer(), 0);
+    }
+    CHECK(ref.expired());
 }

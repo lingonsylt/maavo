@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -251,6 +252,33 @@ LoadedImage load_image(std::string_view base64) {
     r.decode_ms = static_cast<double>(t1 - t0) * 1e-6;
     r.resize_ms = static_cast<double>(platform::now_ns() - t1) * 1e-6;
     return r;
+}
+
+std::optional<LoadedImage> ImageReuse::find(std::string_view base64) {
+    const auto it = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.base64 == base64; });
+    if (it == entries_.end()) return std::nullopt;
+    it->request = request_;
+    std::rotate(it, it + 1, entries_.end());
+    return entries_.back().image;
+}
+
+void ImageReuse::add(std::string_view base64, const LoadedImage& im) {
+    const std::size_t size = base64.size() + im.image->pixels.capacity() * sizeof(float);
+    std::size_t drop = 0, freed = 0;
+    while (bytes_ - freed + size > max_bytes_ || entries_.size() - drop >= max_entries_) {
+        if (drop == entries_.size() || entries_[drop].request == request_) return;
+        freed += entries_[drop++].bytes;
+    }
+    entries_.erase(entries_.begin(), entries_.begin() + static_cast<std::ptrdiff_t>(drop));
+    bytes_ -= freed;
+    entries_.push_back({std::string(base64), im, size, request_});
+    entries_.back().image.decode_ms = entries_.back().image.resize_ms = 0;
+    bytes_ += size;
+}
+
+bool image_reuse_from_env() {
+    const char* v = std::getenv("MAAVO_IMAGE_REUSE");
+    return v && std::string_view(v) == "1";
 }
 
 } // namespace maavo::server

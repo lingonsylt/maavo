@@ -4,6 +4,7 @@
 // GenerateBackend, and formats the result (JSON or SSE). One generation runs at a time; other requests wait in FIFO order.
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <mutex>
 #include <string>
 
@@ -11,6 +12,7 @@
 
 #include "server/backend.h"
 #include "server/http.h"
+#include "server/image_input.h"
 #include "server/metrics.h"
 
 namespace maavo::server {
@@ -31,11 +33,15 @@ struct ServerOptions {
     std::string default_sampling_source;
     int max_tokens_cap = 0;                 // 0: only the context limits generation
     bool log_requests = true;               // one line per request on stderr
+    bool image_reuse = image_reuse_from_env();   // experiment: keep preprocessed images for the next request that sends the same bytes (ImageReuse)
 };
 
 class ApiServer {
 public:
-    ApiServer(GenerateBackend& backend, ServerOptions opt) : be_(backend), opt_(std::move(opt)) {}
+    ApiServer(GenerateBackend& backend, ServerOptions opt) : be_(backend), opt_(std::move(opt)) {
+        if (opt_.image_reuse && opt_.log_requests)
+            std::fprintf(stderr, "images: preprocessed images are kept for reuse, up to %zu MiB (MAAVO_IMAGE_REUSE=1)\n", kImageReuseBytes >> 20);
+    }
     // The HttpHandler: ApiServer::handle bound to this object.
     void handle(const HttpRequest& req, ResponseWriter& w);
     // Shutdown: running generations see cancel() true.
@@ -56,6 +62,7 @@ private:
     std::atomic<bool> shutting_down_{false};
     std::atomic<std::uint64_t> request_counter_{0};
     Metrics metrics_;   // M13.1: GET /metrics
+    ImageReuse image_reuse_;   // server-wide when enabled. Accessed under the decode lock in load_images()
 };
 
 } // namespace maavo::server
