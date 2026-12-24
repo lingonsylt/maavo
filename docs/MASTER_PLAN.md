@@ -1,5 +1,12 @@
 # Qwen4 design decisions and experiment log
 
+Historical record through December 2026. Section numbers match the original reports. For current guidance see [status](../STATUS.md).
+- ***\[VERIFIED\]***: checked against a primary source (listed at the end).
+- ***\[MEASURED\]***: measured on the reference system; the result file is cited.
+- ***\[ESTIMATE\]***: derived by reasoning; must be replaced by measurement.
+- ***\[DECISION\]***: architectural choice; change only with written rationale.
+- ***\[OPEN\]***: not yet known.
+
 ## 2. Mission
 
 Build a custom, bare-metal inference engine for one GPU, the **AMD Radeon RX 7800 XT (16 GB, gfx1101)**, running **Qwen4-35B-A3B**. The goal is the **highest possible single-stream text-generation speed** on the Linux reference system, with a context window of **at least 128K tokens**, and no optimization skipped.
@@ -56,9 +63,25 @@ The bar is the **best measured competitor on the reference system**: Strata or t
 
   Stretch: whatever the roofline analysis of M3 to M6 shows is reachable.
 
-## 3. Hardware target
+## 3. Hardware targets
 
-Radeon RX 7800 XT, 16 GB of VRAM.
+| Item | Linux benchmark system |
+| --- | --- |
+| GPU | RX 7800 XT, Navi 32, gfx1101, 60 CUs (30 WGPs), 16 GB GDDR6 (17,163,091,968 B), max engine clock 2124 MHz, PCI id 1002:747e \[MEASURED\]; about 624 GB/s, 64 MB Infinity Cache \[VERIFIED vendor spec\] |
+| GPU power | cap 212 W default (max 244, min 190); performance level "auto" \[MEASURED\] |
+| GPU link | PCIe 4.0 x16 on every hop to the root port \[MEASURED\] |
+| CPU | Ryzen 5 7600X, 6 cores / 12 threads, Zen 4. AVX-512 F/DQ/BW/VL/IFMA/VBMI/VBMI2/VNNI/BITALG/VPOPCNTDQ/BF16; no AVX-VNNI (VEX) \[MEASURED, CPUID\] |
+| RAM | 32 GB DDR5 (30.4 GiB visible). Read 59.0 GB/s (2 threads; 55.6 with 1); write about 29 GB/s \[MEASURED\]. Speed and channels unreadable without root |
+| Host-to-GPU | pinned: 1.78 MB in 73.1 µs (24.4 GB/s); 256 MiB at 28.4 GB/s; 4 KiB in 10.1 µs \[MEASURED\] |
+| Pinned memory | hipHostMalloc and hipHostRegister both succeed up to 20 GiB (the probe's maximum) although memlock is 8 MiB. Pinning 16 GiB takes 1.0 to 1.2 s \[MEASURED\] |
+| NVMe | Samsung 990 Pro 2 TB, PCIe 4.0 x4, btrfs (/home). O_DIRECT at queue depth 1: sequential 3.49 GB/s; 4 KiB random 39.7 µs p50 / 50.4 p99; 1.78 MB random 620 µs p50 \[MEASURED\]. Higher queue depths: not measured |
+| OS | CachyOS, kernel 7.3.7-2-cachyos. ROCm is user-level only: HIP 7.13 SDK in the uv cache, and the HIP 7.18 runtime from the llama.cpp build \[MEASURED\] |
+| Display | The desktop used 378.9 MiB VRAM on the discrete GPU during profiling. |
+
+Measurement source for every \[MEASURED\] entry in this table:
+The Linux hardware diagnostic ran in real mode with the model server stopped.
+
+**Display modes \[DECISION\].** The engine computes its VRAM budget at startup from the measured free VRAM, so both "display on dGPU" and headless or iGPU work without configuration. Headless is the tuned and benchmarked mode. Display-on-dGPU only has to work correctly.
 
 ## 4. The model
 
@@ -538,7 +561,6 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
 
 **Sequencing and parallel work.**
 - M3 and M4 hold most of the risk. Prefill kernels (M6) may start in parallel once M2 is correct.
-
 ## 11. Validation and benchmarking protocol
 
 - **Parity \[DECISION 2026-12-11, revised after M2.1\]:**
@@ -924,7 +946,7 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
 - **2026-12-16 09:20: M9.3 accepted** (`docs/reports/task_m9.3_report.md`). Full ctest 19/19.
   - **Per-request time accounting.** A `[req N] timing` line now accounts for the whole request, with page faults per phase. The 2–5 s outside time seen in production did not reproduce in about 15 replayed sessions; the new line will show its source if it happens again.
   - **Engram prefetch.** Engine open evicts the model page cache, so every server start began with a cold engram table, and decode fetched rows one fault at a time. `MADV_WILLNEED` row prefetch is now the default. Cold session: gather 3.3 s → 0.48 s, major faults 578K → 15K, decode +8.4% (session 1) and +3.1% (session 2).
-  - **`MADV_RANDOM` is worse under MGLRU** (random-advised pages are reclaimed first), so the advice stays normal. The pread path and the prestage helper also lost.
+  - **`MADV_RANDOM` is worse under MGLRU** (random-advised pages are reclaimed first), so the advice stays normal. The pread path and the prestage helper also lost. (The prestage result came from a cold table at a load near 4. Repeated on 2026-12-23 under the load rule: below 0.05 ms per round, still rejected.)
   - **Short turns are about 2× faster.** Chunks under 128 tokens used to read every non-resident expert over PCIe. The new `prefill_stage_min` defaults to 48: a 98-token turn went 769 → 296 ms, 56-token turns about 570 → 290 ms. Staged output is identical to the unstaged path (new test).
   - **`--hip-sched` option added;** its A/B is inconclusive under load, so the default is unset.
   - **Agent-replay benchmark** added: `scripts/bench/agent_replay*`, 16 turns growing from 23.7K to 86.1K tokens.
@@ -1108,7 +1130,7 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - **Tests on the merged tree:** quick 7/7, `prefill` 20/20, `cache_` 8/8. The `cache_` filter must run from the repo root (relative `config/` path); from the build dir 6 of 8 fail on the missing draft vocabulary file, not on code.
 - **2026-12-17 01:50: M7.18 study accepted** (`docs/reports/task_m7.18_report.md`). The cost of a kernel boundary on one stream; GPU-clock microbenchmarks, interleaved, load 2.1–4.1 (relative numbers).
   - **Plain dependent launch: 2.2 µs** on the GPU, for every HIP launch API and for hipGraph. The design's 2–3 µs was right.
-  - **Cooperative launch: 11.7–11.9 µs** (+9.5 µs). HIP sends cooperative kernels to a second hardware queue with barrier-AND handoffs; no knob changes it, and graph capture makes it 16.3 µs. `maavo-long` always launches cooperatively, and the M7.17 segments were cooperative, so part of M7.17's 19 µs was this. The engine's default (`persistent_coop = false`, used by maavo-server) is the plain launch.
+  - **Cooperative launch: 11.7–11.9 µs** (+9.5 µs). HIP sends cooperative kernels to a second hardware queue with barrier-AND handoffs; no knob changes it, and graph capture makes it 16.3 µs. `maavo-long` always launches cooperatively, and the M7.17 segments were cooperative, so part of M7.17's 19 µs was this. The engine's default (`persistent_coop = false`) is the plain launch. **Correction 2026-12-24:** production does not use it, `scripts/serve.sh` passes `--coop`. For the window kernel the plain launch was 0.82 (headless) and 0.92 ms per round slower.
   - **Direct AQL with acquire none / release agent: 1.32 µs.** It needs a ROCr queue in the platform layer, a raw code object and explicit invalidates; about 0.9 µs over a plain launch, so not worth it now.
   - **Executed code size adds to the gap:** 64 KB 6.4 µs, 256 KB 22.9 µs, 1 MB 62.7–79.1 µs (mechanism not attributed). The window code object is 1.2 MB, a likely part of the rest of the 19 µs.
   - **Side finding:** 256-thread kernels without scratch place WGs on only 18 of 30 WGPs at first; with scratch all 30 are used. M7.17's class kernels had no scratch, a possible cause of their MoE-down +70 µs per layer (not confirmed).
@@ -1361,3 +1383,12 @@ Each milestone ends with a written report in `docs/reports/`, not a claim of com
   - Checked with the real engine, headless: start, both models, refusals, restart, stop; pi running on maavo was refused when it tried to stop its own engine. Claude Code 2.1.353 and Codex 0.180.0 connect. Not tried: with monitors connected. Waiting for the GPU lock was only tried with a stand-in for the launcher.
   - Not supported: the stateless protocol revision 2026-07-28. Known: a start that waits for the GPU lock can take it between two parts of another job's test batch.
   - Engine code unchanged; in the server code only the text of HTTP status 202 is new. `dashboard` and `server_api` pass.
+- **2026-12-24: faster long replies accepted** (`docs/reports/round_2026-12.md`; tasks V1 to V9, each accepted change with an independent review). Goal — cut the cost of a decode round, above all the verify pass.
+  - **\[MEASURED\]** Before and after with the server's default sampling, regular model, load at most 2.30: agent sessions 103.43 to 141.04 tok/s with the monitors settings (ms per token -26.52 % [-29.16, -23.87]) and 120.66 to 162.35 headless (-25.73 % [-27.73, -23.72]); long replies 113.14 to 145.84 and 132.86 to 171.06. The abliterated model, monitors settings: 93.67 to 111.27 in agent sessions; it has no shell or fused kernels.
+  - **Accepted:** shell kernels for the windows of 2 to 4 tokens (V6), narrower refills and an admission margin (V3), a confidence gate for drafts (V1), a new draft list with rows for the request's own tokens (V7), sampled rounds as one GPU chain (V2), fused hyper-connection phases (V4, the only one that is not bit-exact).
+  - **\[DECISION\]** `scripts/serve_env.sh` switches them on for production; the engine's own defaults stay off. Turn one off with `NAME=0 maavo restart`.
+  - **Rejected:** block verification (V9), engram prestage, plain launches of the window, lookup drafts, other gate thresholds. **\[OPEN\]** SDMA refills (hung the GPU once; `bench/sdma_litmus` not run, approval required), 56 or 60 workgroups with monitors (needs somebody at the screen), recurrent-state snapshots (V5, stopped without a result), a 4th draft.
+  - **The KL gate only ever tested the batched prefill.** `maavo-run --kl-base` sends every chunk through it. A change of the decode kernels needs `--prefill teacher --kl-window 4` for the old and the new kernels: 0.007287 / 98.1681 % before V4, 0.005586 / 98.4270 % after. The older KL entries in this plan say nothing about decode kernels.
+  - Corrections found by the audit (V8): M7.18 and M7.19 assumed plain launches in production. M7.7's final table compares int8 against F16 KV, not two F16 runs, and its -0.6 ms at N=4 is not all from the top-k change.
+  - The argmax hash at 32K differs between 52 and 60 workgroups, before and after this work; not traced. The table audit (`MAAVO_CACHE_AUDIT=1`) makes refills finish before the next pass, so it cannot find errors of copies that run beside a pass.
+  - Not verified: a run with a screen attached.
