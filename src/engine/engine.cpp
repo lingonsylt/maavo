@@ -36,6 +36,7 @@
 #include "gpu/ops.h"
 #include "kernels/hip/persistent_params.h"
 #include "kernels/hip/window_params.h"
+#include "kernels/hip/draft_rows_params.h"
 #include "kernels/hip/mtp_params.h"
 
 namespace maavo::engine {
@@ -438,6 +439,19 @@ struct Engine::Impl {
         DeviceBuffer head_rows, embv, idmap, ps, misc, pg_dev, pm_dev;
         DeviceBuffer lg;                           // M5.3: logits row of the draft head (reduced head only), the sampler reads it
         std::vector<std::int32_t> idmap_h;         // M5.3: token id of every draft head row
+        // V7: rows [rows - req_rows, rows) follow the request (Engine::mtp_request_rows)
+        int req_rows = 0;
+        int emb_row = 0;                           // bytes of one row of the embedding table (F32 or the file's type)
+        int head_row = 0;                          // bytes of one row of the head
+        const std::uint8_t* head_src = nullptr;    // the full output head on the device
+        std::vector<std::int32_t> fill;            // list entries for request rows the prompt does not need, best first
+        std::vector<std::uint8_t> fixed;           // [n_vocab] 1: the token has a permanent row
+        std::vector<std::uint32_t> mark;           // [n_vocab] stamp of the last call that saw the token
+        std::uint32_t stamp = 0;
+        std::unique_ptr<gpu::Module> rows_mod;
+        hipFunction_t rows_fn = nullptr;
+        std::uint8_t* h_rows = nullptr;            // pinned staging: ids, rows, gone, embedding rows
+        std::uint64_t rows_epoch = 0, draft_epoch = 0;   // spec_verify: the drafts were drawn with the rows the head has now
         maavo_pk::PGlobalW pg{};
         maavo_pk::PMtp pm{};
         float* emb_cat = nullptr;                  // device [kMaxCatch][2048]
@@ -452,8 +466,11 @@ struct Engine::Impl {
             if (h_emb) (void)hipHostFree(h_emb);
             if (reply) (void)hipHostFree(reply);
             if (h_prof) (void)hipHostFree(h_prof);
+            if (h_rows) (void)hipHostFree(h_rows);
         }
     } mtp;
+    void mtp_request_rows(const std::int32_t* prompt, int n);
+    void mtp_emb_row(std::int32_t id, std::uint8_t* dst) const;
     // ---- sampling (M5.3) ----
     std::unique_ptr<GpuSampler> smp;
     bool keep_dev_logits = false;                  // eval_window: store the logits of the window on the device (no host copy)
@@ -2339,10 +2356,18 @@ void Engine::Impl::setup_mtp(const maavo_pk::PLayer& pl40, const maavo_pk::PLin&
         f.read(reinterpret_cast<char*>(ids.data()), static_cast<std::streamsize>(ids.size() * 4));
         if (static_cast<std::size_t>(f.gcount()) != ids.size() * 4)
             throw std::runtime_error("unavailable: the draft vocabulary list " + opt.mtp_vocab_list + " has fewer than " + std::to_string(M.rows) + " entries");
-        std::sort(ids.begin(), ids.end());
-        for (std::size_t i = 0; i < ids.size(); ++i)
-            if (ids[i] < 0 || static_cast<std::size_t>(ids[i]) >= V || (i && ids[i] == ids[i - 1]))
+        if (opt.mtp_request_rows < 0 || opt.mtp_request_rows > M.rows) throw std::runtime_error("mtp_request_rows must be 0.." + std::to_string(M.rows));
+        M.req_rows = opt.mtp_request_rows;
+        M.fixed.assign(V, 0);
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (ids[i] < 0 || static_cast<std::size_t>(ids[i]) >= V || M.fixed[static_cast<std::size_t>(ids[i])])
                 throw std::runtime_error("unavailable: the draft vocabulary list has an out-of-range or duplicate token id");
+            M.fixed[static_cast<std::size_t>(ids[i])] = 1;
+        }
+        M.fill.assign(ids.end() - M.req_rows, ids.end());
+        for (std::int32_t t : M.fill) M.fixed[static_cast<std::size_t>(t)] = 0;
+        std::sort(ids.begin(), ids.end() - M.req_rows);
+        std::sort(ids.end() - M.req_rows, ids.end());
         const gguf::TensorInfo* ot = find("output.weight");
         const std::size_t orb = (E / ot->type->block_elems) * ot->type->block_bytes;
         std::vector<std::uint8_t> rows(ids.size() * orb);
@@ -2351,16 +2376,28 @@ void Engine::Impl::setup_mtp(const maavo_pk::PLayer& pl40, const maavo_pk::PLin&
         M.head_rows.upload(rows.data(), rows.size());
         head.w = M.head_rows.data();
         head.rows = M.rows;
-        std::vector<float> emb(ids.size() * E);
-        for (std::size_t i = 0; i < ids.size(); ++i) embd_deq(tok_embd->data + std::size_t(ids[i]) * embd_row_bytes, emb.data() + i * E, E);
-        M.embv.alloc(emb.size() * 4);
-        M.embv.upload(emb.data(), emb.size() * 4);
+        if (opt.mtp_quant_emb && tok_embd->type_id != quant::GGML_Q5_K && tok_embd->type_id != quant::GGML_Q8_0)
+            throw std::runtime_error("unsupported: mtp_quant_emb with token_embd type " + quant::type_name(tok_embd->type_id) + " (Q5_K and Q8_0 have a kernel path)");
+        M.emb_row = static_cast<int>(opt.mtp_quant_emb ? embd_row_bytes : E * 4);
+        std::vector<std::uint8_t> emb(ids.size() * static_cast<std::size_t>(M.emb_row));
+        for (std::size_t i = 0; i < ids.size(); ++i) mtp_emb_row(ids[i], emb.data() + i * static_cast<std::size_t>(M.emb_row));
+        M.embv.alloc(emb.size());
+        M.embv.upload(emb.data(), emb.size());
+        M.head_row = static_cast<int>(orb);
+        M.head_src = static_cast<const std::uint8_t*>(output_p.w);
+        if (M.req_rows > 0) {
+            if (M.head_row % 16 || M.emb_row % 16) throw std::runtime_error("unsupported: request rows of the draft head need row sizes that are multiples of 16 bytes");
+            M.mark.assign(V, 0);
+            M.rows_mod = std::make_unique<gpu::Module>("draft_rows");
+            M.rows_fn = M.rows_mod->function("draft_rows");
+            MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_rows), std::size_t(M.req_rows) * (12 + static_cast<std::size_t>(M.emb_row)) + 64, hipHostMallocDefault));
+        }
         M.idmap.alloc(ids.size() * 4);
         M.idmap.upload(ids.data(), ids.size() * 4);
         M.idmap_h = ids;
         M.lg.alloc(std::size_t(M.rows) * 4);     // M5.3: one row of draft logits for the sampler
         M.lg.zero();
-        vram_extra += rows.size() + emb.size() * 4 + ids.size() * 4 + std::size_t(M.rows) * 4;
+        vram_extra += rows.size() + emb.size() + ids.size() * 4 + std::size_t(M.rows) * 4;
     }
     // scratch of the MTP launch context (own control block) + MTP-only buffers
     make_window_scratch(M.pg, M.ps, 1);
@@ -2389,7 +2426,10 @@ void Engine::Impl::setup_mtp(const maavo_pk::PLayer& pl40, const maavo_pk::PLin&
         M.pm.eh_proj = eh;
         M.pm.enorm = M.enorm;
         M.pm.hnorm = M.hnorm;
-        M.pm.embv = M.full ? nullptr : M.embv.as<float>();
+        M.pm.embv = M.full || opt.mtp_quant_emb ? nullptr : M.embv.as<float>();
+        M.pm.embq = M.full || !opt.mtp_quant_emb ? nullptr : M.embv.as<std::uint8_t>();
+        M.pm.embq_type = M.pm.embq ? static_cast<int>(tok_embd->type_id) : 0;
+        M.pm.embq_row = M.emb_row;
         M.pm.idmap = M.full ? nullptr : M.idmap.as<int>();
         static_assert(kMaxDraft <= kWMax);
         M.d_tok = M.pg.out_token;   // the MTP kernel writes PMtp::d_tok instead of the window argmax
@@ -2414,6 +2454,71 @@ void Engine::Impl::setup_mtp(const maavo_pk::PLayer& pl40, const maavo_pk::PLin&
     if (opt.verbose)
         std::fprintf(stderr, "engine: MTP draft kernel, head %s %d rows (%s), VRAM about %.0f MiB (dense %.0f MiB + experts + head + embedding rows + scratch)\n", M.full ? "full vocabulary" : "reduced,", M.rows,
                      M.full ? "host-driven chaining" : "device-side chaining", st.vram_mtp_bytes / 1048576.0, M.dense_bytes / 1048576.0);
+}
+
+// One row of the draft embedding table as the kernel reads it.
+void Engine::Impl::mtp_emb_row(std::int32_t id, std::uint8_t* dst) const {
+    const std::uint8_t* src = tok_embd->data + static_cast<std::size_t>(id) * embd_row_bytes;
+    if (opt.mtp_quant_emb) std::memcpy(dst, src, embd_row_bytes);
+    else embd_deq(src, reinterpret_cast<float*>(dst), E);
+}
+
+void Engine::Impl::mtp_request_rows(const std::int32_t* prompt, int n) {
+    Mtp& M = mtp;
+    if (!M.on || M.full || M.req_rows == 0) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::size_t R = static_cast<std::size_t>(M.req_rows), S = static_cast<std::size_t>(M.rows) - R;
+    if (++M.stamp == 0) { std::fill(M.mark.begin(), M.mark.end(), 0u); M.stamp = 1; }
+    std::vector<std::int32_t> want;
+    want.reserve(R);
+    auto take = [&](std::int32_t t) {
+        if (t < 0 || static_cast<std::uint32_t>(t) >= cfg.n_vocab) return;   // image positions have no vocabulary id
+        const std::size_t u = static_cast<std::size_t>(t);
+        if (M.fixed[u] || M.mark[u] == M.stamp) return;
+        M.mark[u] = M.stamp;
+        want.push_back(t);
+    };
+    for (int i = n - 1; i >= 0 && want.size() < R; --i) take(prompt[i]);
+    ++st.mtp_rows_calls;
+    st.mtp_rows_prompt = static_cast<int>(want.size());
+    for (std::size_t i = 0; i < R && want.size() < R; ++i) take(M.fill[i]);   // R entries, so the rows always fill up
+    std::sort(want.begin(), want.end());   // the row order decides ties and the sampler's draws: it must not depend on what the rows held before
+    MAAVO_HIP(hipStreamSynchronize(stream));   // the staging of the previous call and the host maps are free
+    int* ids = reinterpret_cast<int*>(M.h_rows);
+    int *row = ids + R, *gone = row + R;
+    std::uint8_t* emb = M.h_rows + align_up(R * 12, 16);
+    int k = 0, ng = 0;
+    for (std::size_t i = 0; i < R; ++i) {
+        const std::int32_t old = M.idmap_h[S + i];
+        if (old == want[i]) continue;
+        if (!std::binary_search(want.begin(), want.end(), old)) gone[ng++] = old;
+        ids[k] = want[i];
+        row[k] = static_cast<int>(S + i);
+        mtp_emb_row(want[i], emb + std::size_t(k) * static_cast<std::size_t>(M.emb_row));
+        ++k;
+    }
+    if (k) {
+        ++M.rows_epoch;
+        for (int i = 0; i < k; ++i) M.idmap_h[static_cast<std::size_t>(row[i])] = ids[i];
+        maavo_dr::RowFill a{};
+        a.head_src = M.head_src;
+        a.head_dst = M.head_rows.as<std::uint8_t>();
+        a.emb_src = emb;
+        a.emb_dst = M.embv.as<std::uint8_t>();
+        a.idmap = M.idmap.as<int>();
+        a.inv = smp ? smp->remap_rows(gone, ng, ids, row, k) : nullptr;   // a sampler made later reads idmap_h
+        a.ids = ids;
+        a.row = row;
+        a.gone = gone;
+        a.n = k;
+        a.n_gone = ng;
+        a.head_row = M.head_row;
+        a.emb_row = M.emb_row;
+        void* argv[1] = {&a};
+        MAAVO_HIP(hipModuleLaunchKernel(M.rows_fn, static_cast<unsigned>(std::min(k, 480)), 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
+    }
+    st.mtp_rows_changed = k;
+    st.mtp_rows_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 void Engine::Impl::mtp_draft(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, std::int32_t* drafts) {
@@ -2648,6 +2753,32 @@ void Engine::cache_sync() { if (impl_->cache) impl_->cache->sync(); }
 bool Engine::mtp_enabled() const { return impl_->mtp.on; }
 int Engine::n_vocab() const { return impl_->cfg.n_vocab; }
 int Engine::mtp_head_rows() const { return impl_->mtp.rows; }
+void Engine::mtp_request_rows(const std::int32_t* prompt, int n) { impl_->mtp_request_rows(prompt, n); }
+std::vector<std::int32_t> Engine::mtp_row_tokens() const { return impl_->mtp.idmap_h; }
+long Engine::mtp_rows_audit() {
+    Impl& I = *impl_;
+    auto& M = I.mtp;
+    if (!M.on || M.full) throw std::runtime_error("mtp_rows_audit: no reduced draft head");
+    MAAVO_HIP(hipStreamSynchronize(I.stream));
+    const std::size_t R = static_cast<std::size_t>(M.rows), hb = static_cast<std::size_t>(M.head_row), eb = static_cast<std::size_t>(M.emb_row);
+    std::vector<std::uint8_t> head(R * hb), emb(R * eb), want(eb);
+    std::vector<std::int32_t> ids(R);
+    M.head_rows.download(head.data(), head.size());
+    M.embv.download(emb.data(), emb.size());
+    M.idmap.download(ids.data(), R * 4);
+    const gguf::TensorInfo* ot = I.find("output.weight");
+    long bad = 0;
+    std::vector<std::int32_t> inv(I.cfg.n_vocab, -1);
+    for (std::size_t i = 0; i < R; ++i) {
+        const std::int32_t t = M.idmap_h[i];
+        if (inv[static_cast<std::size_t>(t)] >= 0) ++bad;   // a token with two rows
+        inv[static_cast<std::size_t>(t)] = static_cast<std::int32_t>(i);
+        I.mtp_emb_row(t, want.data());
+        bad += ids[i] != t || std::memcmp(head.data() + i * hb, ot->data + static_cast<std::size_t>(t) * hb, hb) || std::memcmp(emb.data() + i * eb, want.data(), eb);
+    }
+    if (I.smp) bad += I.smp->audit_rows(inv.data());
+    return bad;
+}
 int Engine::mtp_past() const { return impl_->mtp.n; }
 void Engine::mtp_keep_hidden(int i) {
     Impl& I = *impl_;
@@ -2697,6 +2828,7 @@ int Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const i
             throw std::runtime_error("mtp_draft_sampled: hidden state selector " + std::to_string(hsel[i]) + " is not available");
     }
     GpuSampler& S = sampler();
+    M.draft_epoch = M.rows_epoch;
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < ncatch; ++i) embd_deq(tok_embd->data + std::size_t(ctoks[i]) * embd_row_bytes, M.h_emb + std::size_t(i) * E, E);
     MAAVO_HIP(hipMemcpyAsync(M.emb_cat, M.h_emb, std::size_t(ncatch) * E * 4, hipMemcpyHostToDevice, stream));
@@ -2847,6 +2979,7 @@ int Engine::mtp_draft_gated(int pos0, const std::int32_t* ctoks, const int* hsel
 Engine::VerifyResult Engine::spec_verify(int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0) {
     Impl& I = *impl_;
     if (!I.win_logits_valid || I.win_n != k + 1) throw std::runtime_error("spec_verify: the last window pass must be an eval_window_keep of " + std::to_string(k + 1) + " positions");
+    if (k > 0 && I.mtp.draft_epoch != I.mtp.rows_epoch) throw std::runtime_error("spec_verify: the rows of the draft head changed after the drafts were drawn (mtp_request_rows)");
     if (I.win_was_ms) throw std::runtime_error("spec_verify: the last window pass was a multi-session pass (eval_ms); verification of its rows is not implemented");
     const GpuSampler::Verify v = I.sampler().verify(k, I.wlogits, sp, hist, n_hist, drafts, seed, index0);
     return {v.accepted, v.token, v.residual_empty};

@@ -188,6 +188,8 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     ctoks[0] = pend;
     hsel[0] = -1;
     if (!skip_emit && emit(pend)) return finish();
+    // V7: before the first draft and never again in this call. A resumed request passes prompt + delivered tokens; only its prompt counts, so it drafts as without the pause.
+    e.mtp_request_rows(prompt.data(), static_cast<int>(prompt.size() - (gp.resume ? std::min<std::size_t>(prompt.size(), static_cast<std::size_t>(gp.resume_done)) : 0)));
     // M9.5b: leaves the engine where plain decode would be when the request ends at the token that sits at position tgt (that token is not evaluated), with the MTP cache in step.
     // Without this, a request ending mid-window leaves evaluated positions the plain run does not have, and the MTP cache lags: the next turn then cannot continue the live state
     // (and the end-of-turn checkpoint is declined), so it re-prefills the previous turn's tokens from an older checkpoint and sees prefill-computed KV rows where plain decode has

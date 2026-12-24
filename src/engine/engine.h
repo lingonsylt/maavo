@@ -45,6 +45,10 @@ struct EngineOptions {
     std::string mtp_file;               // M5.4: GGUF holding block 40 (dense weights, experts, nextn tensors) used instead of the main model's MTP block; empty: the main model's. Checked tensor by tensor (shape, type), nothing is rewritten
     std::string mmproj;                 // M11.3b: GGUF of the vision encoder (mmproj-BF16.gguf); empty: no images. Read at open; device and pinned memory of the encoder are taken with the first image
     std::string mtp_vocab_list;         // little-endian int32 token ids, most frequent first (config/draft_vocab_*.i32); required unless the full head is used
+    int mtp_request_rows = 0;           // V7: of the mtp_vocab rows, this many follow the request: decode() gives them to tokens of its prompt that are not among the first
+                                        // mtp_vocab - mtp_request_rows entries of the list (see Engine::mtp_request_rows). 0: the whole head is the list. Multiple of 4 not required
+    bool mtp_quant_emb = false;         // V7: keep the draft vocabulary's embedding rows in the file's type (Q5_K, Q8_0) and dequantize them in the kernel to the same F32 bits
+                                        // (32768 rows: 44 or 68 MiB instead of 256 MiB). Throws for any other type
     // M4.1 expert cache (ExpertMode::Cache)
     int cache_slots = 0;                // slots per layer; 0: as many as the free VRAM allows after everything else (minus cache_reserve_mib)
     int cache_reserve_mib = 512;        // VRAM left free for the driver, the desktop and the engram / logits staging
@@ -121,6 +125,9 @@ struct EngineStats {
     unsigned mtp_barriers_last = 0;
     int mtp_steps_last = 0;
     std::vector<std::pair<int, double>> mtp_phase_us_last;
+    long mtp_rows_calls = 0;                         // V7: mtp_request_rows calls that did something (0 with the switch off)
+    int mtp_rows_prompt = 0, mtp_rows_changed = 0;   // V7, last mtp_request_rows call: rows given to prompt tokens, rows rewritten
+    double mtp_rows_ms = 0;                          // its host time (the copy itself runs on the stream)
     std::size_t vram_mtp_bytes = 0;     // dense MTP weights + experts + draft head + embedding rows + scratch
     std::size_t vram_cache_bytes = 0;   // M4.1: slot arena
     int cache_slots = 0;                // M4.1: slots per layer
@@ -460,6 +467,14 @@ public:
     // cache; otherwise drafts[0] is the greedy token of the draft head after the last catch-up token and drafts[1..nd) come from further steps chained
     // on the device (no host round trip; with the full head each chained step is a separate launch). mtp_past() becomes pos0 + ncatch.
     void mtp_draft(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, std::int32_t* drafts);
+
+    // V7 (EngineOptions::mtp_request_rows > 0, otherwise a no-op): gives the request rows of the draft head to the tokens of prompt[0..n) that have no row of their own yet,
+    // latest use first; rows that are left keep the next entries of the list. The rows are a function of the list and of these tokens only, not of what the head held before.
+    // decode() calls it once, before its first draft. Drafts of an earlier call cannot be verified afterwards: spec_verify throws.
+    void mtp_request_rows(const std::int32_t* prompt, int n);
+    std::vector<std::int32_t> mtp_row_tokens() const;   // token id of every row of the reduced draft head
+    // Debug: compares every row of the reduced draft head on the device (head, embedding, both token maps) with the model file. Returns the number of wrong rows or map entries.
+    long mtp_rows_audit();
 
     // ---- sampling (M5.3, window mode; semantics: core/sampling.h, kernels/hip/sampler.hip) ------------------------------------------------------------
     // The window logits of the last eval_window_keep pass stay on the device (row i = the distribution of the token after position start_pos + i).

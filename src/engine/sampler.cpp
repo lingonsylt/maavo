@@ -176,6 +176,23 @@ void GpuSampler::sample_rows(const Row* rows, int n, std::int32_t* out) {
     for (int i = 0; i < n; ++i) out[i] = I.reply_h->values[i];
 }
 
+std::int32_t* GpuSampler::remap_rows(const int* gone, int n_gone, const int* id, const int* row, int n) {
+    Impl& I = *impl_;
+    if (I.c.draft_rows <= 0) throw std::runtime_error("sampler: no draft vocabulary");
+    for (int i = 0; i < n_gone; ++i) I.inv[static_cast<std::size_t>(gone[i])] = -1;
+    for (int i = 0; i < n; ++i) I.inv[static_cast<std::size_t>(id[i])] = row[i];
+    return I.inv_d.as<std::int32_t>();
+}
+
+long GpuSampler::audit_rows(const std::int32_t* want) {
+    Impl& I = *impl_;
+    std::vector<std::int32_t> d(I.inv.size());
+    I.inv_d.download(d.data(), d.size() * 4);
+    long bad = 0;
+    for (std::size_t i = 0; i < d.size(); ++i) bad += (d[i] != want[i]) + (I.inv[i] != want[i]);
+    return bad;
+}
+
 void GpuSampler::draft_step(int di, float* z, const sampling::Params& p, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index) {
     Impl& I = *impl_;
     if (I.c.draft_rows <= 0) throw std::runtime_error("sampler: no draft vocabulary");

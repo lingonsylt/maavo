@@ -12,12 +12,32 @@
 #include "window_common.h"
 #include "mtp_params.h"
 
+// V7: element e (0..2047) of a quantized embedding row, bit-identical to core/quant/dequant.cpp (no FMA there: the file is built for baseline x86-64).
+__device__ __forceinline__ float emb_q5_k(const uint8_t* row, int e) {
+#pragma clang fp contract(off)
+    const maavo_block_q5_K* b = reinterpret_cast<const maavo_block_q5_K*>(row) + (e >> 8);
+    const int i = e & 255, sb = i >> 5, l = i & 31, g = i >> 6;
+    const uint8_t* s = b->scales;
+    int sc, mn;
+    if (sb < 4) { sc = s[sb] & 63; mn = s[sb + 4] & 63; }
+    else { sc = (s[sb + 4] & 0xF) | ((s[sb - 4] >> 6) << 4); mn = (s[sb + 4] >> 4) | ((s[sb] >> 6) << 4); }
+    const int lo = (b->qs[g * 32 + l] >> (4 * (sb & 1))) & 0xF, hi = (b->qh[l] >> sb) & 1;
+    const float d1 = maavo_dev::h2f(b->d) * (float)sc, m1 = maavo_dev::h2f(b->dmin) * (float)mn;
+    return d1 * (float)(lo + 16 * hi) - m1;
+}
+__device__ __forceinline__ float emb_q8_0(const uint8_t* row, int e) {
+    const maavo_block_q8_0* b = reinterpret_cast<const maavo_block_q8_0*>(row) + (e >> 5);
+    return (float)b->qs[e & 31] * maavo_dev::h2f(b->d);
+}
+
 __device__ __forceinline__ void mtp_prologue(const PGlobalW* G, const PMtp* M, const PTokenM& tk, int step, int cur, int s) {
     const int t = threadIdx.x, w = t >> 5, lane = t & 31;
     const float* emb;
     const float* hp;
+    int qrow = -1;   // V7: >= 0: the embedding is row qrow of the quantized table
     if (step < tk.ncatch) {
-        emb = tk.chain_row ? M->embv + (size_t)(*tk.chain_row) * kE : tk.emb_cat + (size_t)step * kE;   // M5.3: sampled draft token (row of the draft vocabulary)
+        if (tk.chain_row && M->embq_type) { qrow = *tk.chain_row; emb = nullptr; }
+        else emb = tk.chain_row ? M->embv + (size_t)(*tk.chain_row) * kE : tk.emb_cat + (size_t)step * kE;   // M5.3: sampled draft token (row of the draft vocabulary)
         hp = tk.hsrc[step];
     } else {
         // chained step: the previous step's head argmax (candidates of every workgroup, lowest row on ties) selects the embedding row
@@ -33,14 +53,19 @@ __device__ __forceinline__ void mtp_prologue(const PGlobalW* G, const PMtp* M, c
             const int oi = xs(ix, mm);
             if (ov > v || (ov == v && oi < ix)) { v = ov; ix = oi; }
         }
-        emb = M->embv + (size_t)ix * kE;
+        if (M->embq_type) { qrow = ix; emb = nullptr; }
+        else emb = M->embv + (size_t)ix * kE;
         hp = G->Hb + (size_t)cur * kWMax * kHD;
     }
     float ev[8], hs[8];
     float sqe = 0.f, sqh = 0.f;
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
-        ev[m] = emb[t + 256 * m];
+        if (qrow < 0) ev[m] = emb[t + 256 * m];
+        else {
+            const uint8_t* qr = M->embq + (size_t)qrow * M->embq_row;
+            ev[m] = M->embq_type == 13 ? emb_q5_k(qr, t + 256 * m) : emb_q8_0(qr, t + 256 * m);
+        }
         sqe = __builtin_fmaf(ev[m], ev[m], sqe);
     }
 #pragma unroll

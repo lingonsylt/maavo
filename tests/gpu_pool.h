@@ -47,6 +47,12 @@ inline std::string find_iq4xs_model() {
 
 // The canonical UD-IQ2_XXS window-mode engine with the MTP block: every subtest that does not need anything special uses exactly these options, so they all share one open engine.
 // (Window tests, spec_ exactness with the reduced draft head, spec-sampling tests, the quick tier.) mtp_vocab 0 selects the full draft head (its own engine).
+// V7: MAAVO_TEST_REQUEST_ROWS=N and MAAVO_TEST_QUANT_EMB=1 run the speculation, session, scheduler, image and variant tests with these forms of the draft head.
+inline void draft_head_env(maavo::engine::EngineOptions& eo, bool quant_emb_ok) {
+    if (const char* e = std::getenv("MAAVO_TEST_REQUEST_ROWS")) eo.mtp_request_rows = std::atoi(e);
+    if (const char* e = std::getenv("MAAVO_TEST_QUANT_EMB"); e && quant_emb_ok) eo.mtp_quant_emb = std::atoi(e) != 0;
+}
+
 inline maavo::engine::EngineOptions iq2w_options(int mtp_vocab = 8192) {
     maavo::engine::EngineOptions eo;
     eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
@@ -57,6 +63,7 @@ inline maavo::engine::EngineOptions iq2w_options(int mtp_vocab = 8192) {
     eo.mtp = true;
     eo.mtp_vocab = mtp_vocab;
     eo.mtp_vocab_list = "config/draft_vocab_corpus.i32";
+    draft_head_env(eo, false);   // the IQ2_XXS file's token_embd is IQ4_NL
     return eo;
 }
 
@@ -74,7 +81,7 @@ inline Pool& pool() { static Pool p; return p; }
 // Every field a test may vary (the string is compared, so a field missing here would make two different engines look equal: add new EngineOptions fields).
 inline std::string options_key(const maavo::engine::EngineOptions& o) {
     std::ostringstream s;
-    s << o.max_ctx << '|' << static_cast<int>(o.experts) << '|' << static_cast<int>(o.exec) << '|' << o.persistent_wgs << o.persistent_coop << o.persistent_prof << '|' << o.mtp << '|' << o.mtp_vocab << '|'
+    s << o.max_ctx << '|' << static_cast<int>(o.experts) << '|' << static_cast<int>(o.exec) << '|' << o.persistent_wgs << o.persistent_coop << o.persistent_prof << '|' << o.mtp << '|' << o.mtp_vocab << '|' << o.mtp_request_rows << o.mtp_quant_emb << '|'
       << o.mtp_file << '|' << o.mtp_vocab_list << '|' << o.cache_slots << '|' << o.cache_reserve_mib << '|' << o.cache_halflife << '|' << o.cache_profile << '|' << o.cache_dma << o.cache_dma_quiesce
       << o.cache_audit << o.cache_thread << '|' << o.cache_refill_wgs << '|' << o.cache_admit_margin << '|' << o.prefill_chunk << o.prefill_lend << '|' << o.prefill_stage_experts << o.prefill_prof << '|' << o.kv_int8 << '|' << o.kv_int8_auto_ctx << '|'
       << o.kv_initial_positions << '|' << o.kv_grow_step << '|' << o.prefix_cache_mib << '|' << o.prefix_interval << '|' << o.mmproj;

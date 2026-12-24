@@ -70,7 +70,8 @@ struct Args {
     std::string prefill_ab;            // M6.4: VAR:A:B: paired in-process A/B, the environment variable VAR is set to A / B for alternating runs (order ABBA...), paired differences with a 95% CI
     std::string bench_text;            // M6.4: corpus text of --prefill-bench (default bench/corpus/parity_all.txt)
     int study_from = 0;
-    int mtp_vocab = 32768, runs = 3;
+    int mtp_vocab = 32768, mtp_request_rows = 0, runs = 3;
+    bool mtp_quant_emb = false;
     int bench_window = 0, bench_pre = 3;
     std::string phase_bench;   // M3.8: MODE,REPS,HOT,U,FLUSH_MB (ntok = --bench-window N, run after the replay)
     int cache_slots = 0, cache_reserve = 512;
@@ -91,7 +92,7 @@ void usage() {
                  "                 [--n N] [--raw] [--no-think] [--experts auto|vram|host|cache] [--ctx N] [--chunks N] [--chunk-start K]\n"
                  "                 [--report FILE] [--kld-out FILE] [--ids] [--quiet]\n"
                  "                 [--exec ops|persistent|window] [--wgs N] [--prof] [--coop]   (persistent decode kernel, M3.2 / window kernel M3.4)\n"
-                 "                 [--spec 1,2,3,a] [--mtp-vocab V] [--mtp-list FILE] [--mtp-file GGUF] [--runs N]   (window mode: plain vs speculative with the MTP draft, exactness check, tok/s)\n"
+                 "                 [--spec 1,2,3,a] [--mtp-vocab V] [--mtp-request-rows N] [--mtp-quant-emb] [--mtp-list FILE] [--mtp-file GGUF] [--runs N]   (window mode: plain vs speculative with the MTP draft, exactness check, tok/s)\n"
                  "                 [--temp T --top-p P --top-k K --min-p P --presence X --frequency X --repeat X --repeat-last-n N --seed S]   (with --spec: sampled plain vs\n"
                  "                 sampled speculative, tok/s and acceptance; no exactness comparison, the outputs differ by design)\n"
                  "                 [--prefill teacher|batched] [--prefill-chunk N] [--prefill-prof] [--prefill-bench N1,N2,..] [--cmp-prefill N]   (M6.1 batched prefill)\n"
@@ -151,6 +152,8 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--mtp-study") { if (!next(a.study)) return false; }   // M5.2: teacher-forced MTP acceptance over a token file (int32 little endian), scored from --study-from
         else if (s == "--study-from") { if (!next_int(a.study_from)) return false; }
         else if (s == "--mtp-vocab") { if (!next_int(a.mtp_vocab)) return false; }
+        else if (s == "--mtp-request-rows") { if (!next_int(a.mtp_request_rows)) return false; }
+        else if (s == "--mtp-quant-emb") a.mtp_quant_emb = true;
         else if (s == "--mtp-list") { if (!next(a.mtp_list)) return false; }
         else if (s == "--mtp-file") { if (!next(a.mtp_file)) return false; }   // M5.4: block 40 from this GGUF
         else if (s == "--runs") { if (!next_int(a.runs)) return false; }
@@ -546,7 +549,7 @@ int main(int argc, char** argv) {
         eo.prefill_chunk = a.prefill_chunk;
         eo.prefill_stage_experts = a.prefill_stage;
         eo.prefill_lend = a.prefill_lend != 0;
-        if (!a.spec.empty()) { eo.mtp = true; eo.mtp_vocab = a.mtp_vocab; eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file; }
+        if (!a.spec.empty()) { eo.mtp = true; eo.mtp_vocab = a.mtp_vocab; eo.mtp_request_rows = a.mtp_request_rows; eo.mtp_quant_emb = a.mtp_quant_emb; eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file; }
         auto eng = engine::Engine::open(*file, eo, err);
         if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
         if (!a.spec.empty()) {   // MTP cache fill: windowed prefill + mtp_draft catch-up (what spec.cpp does) vs Engine::prefill, then three drafts from each state
@@ -920,7 +923,7 @@ int main(int argc, char** argv) {
         if (ids.size() < 16) { std::fprintf(stderr, "cannot read token file %s\n", a.study.c_str()); return 1; }
         eo.exec = engine::ExecMode::Window;
         eo.mtp = true;
-        eo.mtp_vocab = a.mtp_vocab;
+        eo.mtp_vocab = a.mtp_vocab; eo.mtp_request_rows = a.mtp_request_rows; eo.mtp_quant_emb = a.mtp_quant_emb;
         eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file;
         eo.max_ctx = std::max<int>(eo.max_ctx, static_cast<int>(ids.size()) + 8);
         auto eng = engine::Engine::open(*file, eo, err);
@@ -981,7 +984,7 @@ int main(int argc, char** argv) {
     eo.max_ctx = std::max<int>(eo.max_ctx, static_cast<int>(prompt_ids.size()) + a.n + 8);
     if (!a.spec.empty()) {
         eo.mtp = true;
-        eo.mtp_vocab = a.mtp_vocab;
+        eo.mtp_vocab = a.mtp_vocab; eo.mtp_request_rows = a.mtp_request_rows; eo.mtp_quant_emb = a.mtp_quant_emb;
         eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file;
     }
     auto eng = engine::Engine::open(*file, eo, err);

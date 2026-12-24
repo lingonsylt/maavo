@@ -27,7 +27,10 @@ struct PMtp {
     int PK_AS * d_tok;                     // [kMaxDraft] draft token ids (output)
     int PK_AS * d_row;                     // [kMaxDraft] draft head rows (output)
     int8_t PK_AS * xq_m; void PK_AS * xm_m;   // [4][2][4096] int8, [4][2][128] XMeta: the quantized eh_proj inputs of the 4 streams
-    int n_rows, pad;
+    int n_rows;
+    int embq_type;                         // V7: 0: embv holds F32 rows; else embv is null and embq holds the rows in this ggml type (13 = Q5_K, 8 = Q8_0)
+    const uint8_t PK_AS * embq;            // [n_rows][embq_row bytes]: the file's own rows (row i = token idmap[i]), dequantized by the kernel to the same F32 bits as on the host
+    int embq_row, pad;
 };
 
 struct PTokenM {

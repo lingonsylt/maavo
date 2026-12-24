@@ -670,6 +670,11 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
             T("dec_rounds", static_cast<double>(ss.rounds));
             T("dec_draft_ms", ss.draft_ms);
             T("dec_verify_ms", ss.verify_ms);
+            if (sd1.mtp_rows_calls > sd0.mtp_rows_calls) {   // V7: request rows of the draft head, only when this request set them
+                T("dec_draft_rows_ms", sd1.mtp_rows_ms);
+                T("dec_draft_rows_prompt", sd1.mtp_rows_prompt);
+                T("dec_draft_rows_changed", sd1.mtp_rows_changed);
+            }
             T("dec_rollback_ms", ss.rollback_ms);
             T("dec_windows", static_cast<double>(sd1.win_calls - sd0.win_calls));
             T("dec_win_ms", sd1.win_total_ms - sd0.win_total_ms);

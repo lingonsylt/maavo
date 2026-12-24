@@ -1,6 +1,7 @@
 // Speculative greedy decoding with the native MTP block (M5.2) must reproduce plain greedy decoding token for token: 9 maavo-run prompts
 // (bench/prompts) plus 3 multilingual prompts of the M5.1 study, chat template with thinking on, fixed k = 1, 2, 3 and adaptive k.
 // A second case runs the full-vocabulary draft head (one launch per draft step). Skips with a reason when the model file is missing.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -288,4 +289,75 @@ MAAVO_TEST(quick_spec_end_state) {
     }
     std::printf("quick spec end state: %d runs, %d mismatching\n", runs, bad);
     CHECK(bad == 0);
+}
+
+// V7: the rows of the draft head that follow the request. Every row must hold the model file's bytes for its token after any sequence of requests, the rows must depend on the request only,
+// quantized embedding rows must give the drafts of the F32 table, and the greedy output must stay the plain one.
+static void request_rows_case(const std::string& path) {
+    std::vector<std::vector<std::int32_t>> drafts[2], rows[2];
+    for (int q = 0; q < 2; ++q) {
+        engine::EngineOptions eo = gputest::iq2w_options(8192);
+        eo.mtp_request_rows = 512;
+        eo.mtp_quant_emb = q == 1;
+        std::string err;
+        Fx f;
+        f.eng = gputest::pool_engine(path, eo, err);
+        if (!f.eng) std::printf("open failed: %s\n", err.c_str());
+        CHECK(f.eng != nullptr);
+        f.tk = gputest::pool_tokenizer(err);
+        engine::Engine& e = *f.eng;
+        CHECK(e.mtp_rows_audit() == 0);
+        const auto base = e.mtp_row_tokens();
+        auto eog = [&](std::int32_t t) { return f.tk->is_eog(t); };
+        for (int pass = 0; pass < 2; ++pass)                    // the second pass meets rows left by other requests
+            for (std::size_t pi : {std::size_t(3), std::size_t(10), std::size_t(11), std::size_t(3)}) {
+                const auto ids = prompt_ids(f, kPrompts[pi]);
+                const auto ref = engine::generate_plain(e, ids, 48, eog);
+                engine::SpecConfig sc;
+                sc.k = 3;
+                engine::SpecStats st;
+                CHECK(engine::generate_spec(e, ids, 48, eog, sc, st) == ref);
+                CHECK(e.mtp_rows_audit() == 0);
+                rows[q].push_back(e.mtp_row_tokens());
+                drafts[q].push_back({static_cast<std::int32_t>(st.rounds), static_cast<std::int32_t>(st.accepted[1]), static_cast<std::int32_t>(st.accepted[2]), static_cast<std::int32_t>(st.accepted[3])});
+                for (std::int32_t t : ids) CHECK(std::find(rows[q].back().begin(), rows[q].back().end(), t) != rows[q].back().end());   // fewer than 512 new tokens: all have a row
+                engine::GenParams gp;                          // sampled: creates the sampler's maps on the first pass, updates them later
+                gp.max_new = 24;
+                gp.sampling.temperature = 1.0f;
+                gp.seed = 5;
+                std::vector<std::int32_t> a, b;
+                engine::generate(e, ids, gp, eog, &sc, nullptr, {}, &a);
+                CHECK(e.mtp_rows_audit() == 0);
+                e.mtp_request_rows(nullptr, 0);                // back to the plain list
+                CHECK(e.mtp_row_tokens() == base && e.mtp_rows_audit() == 0);
+                engine::generate(e, ids, gp, eog, &sc, nullptr, {}, &b);
+                CHECK(a == b);
+            }
+        for (std::size_t i = 0; i < 4; ++i) CHECK(rows[q][i] == rows[q][i + 4] && drafts[q][i] == drafts[q][i + 4]);
+        CHECK(rows[q][0] == rows[q][3]);
+        // ids outside the vocabulary (image positions) are skipped; more new tokens than rows: the latest ones win
+        std::vector<std::int32_t> many;
+        for (std::int32_t t = 100000; t < 101000; ++t) many.push_back(t);
+        many.push_back(-1);
+        many.push_back(static_cast<std::int32_t>(e.config().n_vocab));
+        e.mtp_request_rows(many.data(), static_cast<int>(many.size()));
+        const auto r = e.mtp_row_tokens();
+        CHECK(e.mtp_rows_audit() == 0 && std::count_if(r.begin(), r.end(), [](std::int32_t t) { return t >= 100488 && t < 101000; }) == 512);
+    }
+    CHECK(rows[0] == rows[1] && drafts[0] == drafts[1]);
+}
+
+MAAVO_TEST(spec_request_rows) {   // token_embd Q5_K; the IQ2_XXS file has IQ4_NL there, which mtp_quant_emb refuses
+    const std::string path = find_iq4xs_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing (set MAAVO_IQ4XS_MODEL)\n"); return; }
+    request_rows_case(path);
+}
+MAAVO_TEST(spec_request_rows_q8) {   // the abliterated file: token_embd and output Q8_0, its own MTP block
+    std::string path;
+    if (const char* e = std::getenv("MAAVO_AD_MODEL")) path = e;
+    else if (const char* h = std::getenv("HOME")) path = std::string(h) + "/ai/models/gguf/qwen4-uncensored/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf";
+    std::error_code ec;
+    if (!fs::exists(path, ec)) path.clear();
+    if (path.empty()) { std::printf("SKIPPED: the abliterated AD-IQ4_XS model is missing (set MAAVO_AD_MODEL)\n"); return; }
+    request_rows_case(path);
 }
