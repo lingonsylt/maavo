@@ -6,3 +6,4 @@ Token ids (little-endian int32), best first; the first V entries are the reduced
 - The rest are the first 32,763 entries of the list called `prior10` in `docs/reports/task_v7_report.md`: public text on the development machine and text the model wrote, plus a prior of total weight 10 proportional to 1 / (token id + 1000). The prior keeps everyday and mathematical words. Its weight was chosen with the replies to the 12 prompts in `bench/prompts`.
 - Command: `scripts/bench/draft_vocab_rank.py --prior 10 --front 248069 248058 248059 248046 248068` with the sources and replies named in the report. This file was made from the stored `prior10` list, not by a new run.
 - 25,593 ids are shared with `draft_vocab_corpus.i32`.
+- Timing with `--mtp-request-rows 2048` against `draft_vocab_corpus.i32`: end of `docs/reports/task_v7_report.md`.

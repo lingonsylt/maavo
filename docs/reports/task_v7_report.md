@@ -1,6 +1,6 @@
 # Task V7: draft vocabulary that covers agent work
 
-Note at the merge: neither `draft_vocab_mix.i32` nor `draft_vocab_prior10.i32` is in the repository. The review found that `mix` had lost basic tokens and that every list lacked the control tokens. `config/draft_vocab_agent.i32` is `prior10` with five control tokens in front. It has not been timed in this report.
+Note at the merge: neither `draft_vocab_mix.i32` nor `draft_vocab_prior10.i32` is in the repository. The review found that `mix` had lost basic tokens and that every list lacked the control tokens. `config/draft_vocab_agent.i32` is `prior10` with five control tokens in front. It was timed after the merge, see section "Timing of the merged list" at the end.
 
 Raw files: `bench/results/vp26/V7/` (V7/ below). Commands, order and failed runs: V7/NOTES.md. Baseline: `bin_head`, built at 38d73dc. All timing is greedy, with paired arms in one lock hold.
 
@@ -151,3 +151,16 @@ Also passed (V7/t2.log, t_rows.log):
 - Other numbers of request rows, other head sizes, quantized embedding rows: no timing.
 - The stored replays used for ranking are mostly about this repository; X and Y contain one session each on it, Z none.
 - The final build differs from the timed one (`bin_a`) in one line, the exemption in section 6.
+
+## Timing of the merged list (2026-12-24)
+
+`draft_vocab_agent.i32` with `--mtp-request-rows 2048` against `draft_vocab_corpus.i32` without request rows. Both arms used the merged build with the shell kernels, the narrower refills and the fused round (mask 12) switched on. Greedy, 8 agent sessions with 24 turns, order A E E A in one lock hold per mode. The rule was written before the run: ms per token lower, with a 95% interval that excludes zero, in both modes, and identical text.
+
+| settings | ms per token, mean over sessions | tokens/s before | after | text |
+|---|---|---|---|---|
+| monitors (119 slots, 52 workgroups, no screen attached) | -5.62% [-8.03, -3.21] | 125.62 | 131.46 | identical, 24 of 24 turns |
+| headless (185 slots, 60 workgroups) | -7.35% [-10.13, -4.56] | 142.56 | 151.09 | identical, 24 of 24 turns |
+
+The rule is met. Load average: at most 2.80 headless. With the monitors settings the reading just after the last run (an A run) was 3.05, over the limit of 3. Without that run, the first pair alone gives -5.78% [-8.19, -3.36]. Not covered here: sampled replies (temperature 1).
+
+Raw files: `bench/results/vp26/merge/list_m`, `list_h`; script `merge/chk_list.py`.
