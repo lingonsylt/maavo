@@ -9,6 +9,8 @@
 #include "gpu/device.h"
 #include "gpu/module.h"
 
+namespace maavo_smp { struct State; struct Prm; }
+
 namespace maavo::engine {
 
 class GpuSampler {
@@ -50,7 +52,13 @@ public:
     // Verify round: target logits rows z + j * n_vocab (j = 0..k), draft tokens d_tok[0..k) (host copy `drafts`), draft states of steps 0..k-1 of the last chain (a gated chain may have computed more).
     // hist[0..n_hist) = committed tokens including the pending one; row j also sees drafts[0..j). Synchronises.
     Verify verify(int k, float* z, const sampling::Params& p, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0);
+    // Device buffers of the draft distributions, for the kernels that draw and verify inside the round (engine.cpp, task V2). They hold what draft_step would have left there.
+    struct DraftBuffers { maavo_smp::State* qst = nullptr; float* qbuf = nullptr; const int* inv = nullptr; };
+    DraftBuffers draft_buffers() const;
+    static void fill_params(const sampling::Params& p, maavo_smp::Prm& out);
+    void set_coop(bool on);   // launch call of the following launches (task V2)
     unsigned long long residual_empty_total() const { return resid_empty_; }
+    void count_residual_empty() { ++resid_empty_; }   // of a fused round (Engine::sampled_round)
 
 private:
     struct Impl;

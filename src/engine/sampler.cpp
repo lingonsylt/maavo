@@ -112,6 +112,9 @@ struct GpuSampler::Impl {
 
 GpuSampler::GpuSampler(const Config& c) : impl_(new Impl(c)) {}
 GpuSampler::~GpuSampler() = default;
+void GpuSampler::set_coop(bool on) { impl_->c.coop = on; }
+GpuSampler::DraftBuffers GpuSampler::draft_buffers() const { return {impl_->qst.as<State>(), impl_->qbuf.as<float>(), impl_->inv_d.as<int>()}; }
+void GpuSampler::fill_params(const sampling::Params& p, Prm& out) { out = Impl::make_prm(p); }
 
 std::int32_t GpuSampler::sample_row(float* z, const sampling::Params& p, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index) {
     Impl& I = *impl_;

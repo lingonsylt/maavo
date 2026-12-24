@@ -224,7 +224,9 @@ MAAVO_TEST(specsmp_spec_distribution_equals_plain) {
 
 // V1: the confidence gate (SpecConfig::gate) leaves the distribution alone. The thresholds are low, because the draft distributions of this prompt are flat, so that rounds of one and of
 // three verified drafts both occur. Negative control at the end: a rule that decides after looking at the drawn token must be rejected.
-MAAVO_TEST(specsmp_gate_distribution) {
+// fused (task V2): the same test with the gate inside the fused round (EngineOptions::round_opts). That round exists only with a top-k and without penalties, so it has a setting of its own, and the
+// test fails when a round ran on the ordinary path. The controls keep the ordinary path.
+static void gate_distribution_case(bool fused) {
     Fx f;
     std::string err;
     if (!open_fx(f, err)) {
@@ -237,6 +239,7 @@ MAAVO_TEST(specsmp_gate_distribution) {
     const int n = sample_count();
     sampling::Params A;
     A.temperature = 1.0f;
+    if (fused) A.top_k = 40;
     sampling::Params B = A;
     B.temperature = 0.8f;
     B.top_k = 40;
@@ -246,15 +249,26 @@ MAAVO_TEST(specsmp_gate_distribution) {
     sc.adaptive = true;
     sc.kmax = 3;
     sc.static_cost = true;
-    const Sample pA = collect(f, prompt, A, false, sc, n, 11000000), pB = collect(f, prompt, B, false, sc, n, 13000000);
+    const Sample pA = collect(f, prompt, A, false, sc, n, fused ? 21000000 : 11000000), pB = fused ? Sample{} : collect(f, prompt, B, false, sc, n, 13000000);
     sc.gate = {0.15, 0.05};
-    const Sample gA = collect(f, prompt, A, true, sc, n, 12000000), gB = collect(f, prompt, B, true, sc, n, 14000000);
+    const std::uint64_t f0 = e.stats().round_fused, b0 = e.stats().round_fallbacks;
+    if (fused) e.debug_set_round_opts(engine::kRoundChain | engine::kRoundCutCatch);
+    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); } } off{e};
+    const Sample gA = collect(f, prompt, A, true, sc, n, fused ? 22000000 : 12000000), gB = fused ? Sample{} : collect(f, prompt, B, true, sc, n, 14000000);
+    if (fused) {
+        std::printf("fused rounds: %llu of %ld, %llu of them repeated on the ordinary path\n", static_cast<unsigned long long>(e.stats().round_fused - f0), gA.rounds,
+                    static_cast<unsigned long long>(e.stats().round_fallbacks - b0));
+        CHECK(e.stats().round_fused - f0 == static_cast<std::uint64_t>(gA.rounds));
+        CHECK((e.stats().round_fallbacks - b0) * 100 < static_cast<std::uint64_t>(gA.rounds));
+        e.debug_set_round_opts(0);
+    }
     for (const Sample* s : {&gA, &gB}) {
+        if (fused && s == &gB) continue;
         std::printf("gated: %ld rounds with %ld / %ld / %ld verified drafts, %ld computed, %.3f tokens per round\n", s->rounds, s->by_k[1], s->by_k[2], s->by_k[3], s->steps,
                     static_cast<double>(s->committed) / static_cast<double>(s->rounds));
         CHECK(s->by_k[1] > n / 20 && s->by_k[3] > n / 20);
     }
-    const double zA = compare("A gated vs plain", pA, gA), zB = compare("B gated vs plain", pB, gB);
+    const double zA = compare("A gated vs plain", pA, gA), zB = fused ? 0.0 : compare("B gated vs plain", pB, gB);
     CHECK(zA < 3.5);
     CHECK(zB < 3.5);
     // Controls on the same loop, one draft per round. The peeking rule verifies the draft only when its id is even: it must be rejected. The same loop with a coin that does not
@@ -314,18 +328,21 @@ MAAVO_TEST(specsmp_gate_distribution) {
         std::printf("%s: %ld rounds, draft verified in %ld, accepted in %ld\n", peek ? "peeking rule" : "coin rule", s.rounds, s.drafted, s.drafted_accepted);
         return s;
     };
-    const double zg = parity("A gated vs plain", gA), zcoin = parity("coin rule vs plain", controlled(false, 16000000)), zpeek = parity("peeking rule vs plain", controlled(true, 17000000));
+    const double zg = parity("A gated vs plain", gA), zcoin = fused ? 0.0 : parity("coin rule vs plain", controlled(false, 16000000)), zpeek = parity("peeking rule vs plain", controlled(true, fused ? 27000000 : 17000000));
     std::printf("parity z: gated %+.2f, coin %+.2f (both below 3.5), peeking %+.2f (must exceed 3.5 from 1500 runs on)\n", zg, zcoin, zpeek);
     CHECK(zg < 3.5);
     CHECK(zcoin < 3.5);
     if (n >= 1500) CHECK(zpeek > 3.5);   // measured z +2.98 at 500 runs: too few for this control, so there it is printed only
     else std::printf("control not checked: it needs MAAVO_SPECSMP_N=1500 or more\n");
 }
+MAAVO_TEST(specsmp_gate_distribution) { gate_distribution_case(false); }
+MAAVO_TEST(specsmp_gate_fused_distribution) { gate_distribution_case(true); }
 
 // V1: a gated round must be the ungated round of the same length. Every decode runs twice with the same seed: gated, recording how many drafts each round kept, then with
 // mtp_draft_sampled at exactly those lengths. Drafts, accept counts and final tokens must be identical in every round, which fails if a computed and dropped draft leaves anything
 // behind (sampler states, MTP cache rows, catch-up, penalty history, the RNG). Also: a context limit cuts the gated round, and the request ends where plain sampling ends.
-MAAVO_TEST(specsmp_gate_replays_ungated) {
+// fused (task V2): the gated decode runs in fused rounds (the kernel decides), the ungated one on the ordinary path without any round option, so the two also check the fused round itself.
+static void gate_replays_ungated_case(bool fused) {
     Fx f;
     std::string err;
     if (!open_fx(f, err)) {
@@ -334,9 +351,13 @@ MAAVO_TEST(specsmp_gate_replays_ungated) {
         return;
     }
     engine::Engine& e = *f.eng;
+    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); } } off{e};
+    const unsigned mask = fused ? engine::kRoundChain | engine::kRoundCutCatch : 0u;
+    const std::uint64_t fused0 = e.stats().round_fused;
     struct Round { int k = 0, steps = 0, m = 0; std::int32_t d[3] = {-1, -1, -1}, token = -1; };
     auto run = [&](const std::vector<std::int32_t>& prompt, const sampling::Params& sp, std::uint64_t seed, int kmax, const sampling::DraftGate* gate, const std::vector<Round>* schedule) {
         std::vector<Round> rs;
+        e.debug_set_round_opts(gate ? mask : 0u);
         e.reset();
         std::vector<std::int32_t> hist = prompt;
         const int n0 = static_cast<int>(prompt.size());
@@ -347,12 +368,21 @@ MAAVO_TEST(specsmp_gate_replays_ungated) {
             const std::uint64_t index = hist.size() - prompt.size();
             const int nh = static_cast<int>(hist.size());
             Round r;
-            if (gate) r.k = e.mtp_draft_gated(cpos, ctoks, hsel, nc, kmax, sp, hist.data(), nh, seed, index, *gate, d, &r.steps);
+            engine::Engine::VerifyResult v;
+            const bool whole = gate && fused;
+            if (whole) {
+                const auto rr = e.sampled_round(cpos, ctoks, hsel, nc, kmax, sp, hist.data(), nh, seed, index, hist.back(), P, d, am, gate);
+                r.k = rr.k;
+                r.steps = rr.steps;
+                v = rr.v;
+            } else if (gate) r.k = e.mtp_draft_gated(cpos, ctoks, hsel, nc, kmax, sp, hist.data(), nh, seed, index, *gate, d, &r.steps);
             else { r.k = r.steps = (*schedule)[rs.size()].k; e.mtp_draft_sampled(cpos, ctoks, hsel, nc, r.k, sp, hist.data(), nh, seed, index, d); }
             std::int32_t win[4] = {hist.back()};
             for (int j = 0; j < r.k; ++j) win[1 + j] = r.d[j] = d[j];
-            e.eval_window_keep(win, r.k + 1, P, am);
-            const auto v = e.spec_verify(r.k, sp, hist.data(), nh, d, seed, index);
+            if (!whole) {
+                e.eval_window_keep(win, r.k + 1, P, am);
+                v = e.spec_verify(r.k, sp, hist.data(), nh, d, seed, index);
+            }
             if (v.accepted < r.k) e.rollback(P + v.accepted + 1);
             r.m = v.accepted;
             r.token = v.token;
@@ -374,6 +404,13 @@ MAAVO_TEST(specsmp_gate_replays_ungated) {
     C.repeat_penalty = 1.1f;
     C.presence_penalty = 0.5f;
     C.penalty_last_n = 8;   // the window slides inside a round
+    if (fused) {   // the fused round needs a top-k and has no penalties
+        A.top_k = 40;
+        C = B;
+        C.temperature = 1.5f;
+        C.top_k = 5;
+        C.min_p = 0.05f;
+    }
     const sampling::Params* sets[3] = {&A, &B, &C};
     const char* texts[2] = {"The best way to spend a rainy afternoon is", "for (int i = 0; i < 10; ++i) { sum += i; }\nfor (int i = 0; i < 10; ++i) { sum += i; }\nfor (int i = 0;"};
     long rounds = 0, bad = 0, kept[4] = {}, dropped = 0, rejected_after_drop = 0, bad_state = 0;
@@ -406,6 +443,7 @@ MAAVO_TEST(specsmp_gate_replays_ungated) {
     CHECK(bad == 0);
     CHECK(bad_state == 0);
     CHECK(kept[1] > 0 && kept[2] > 0 && kept[3] > 0 && dropped > 0 && rejected_after_drop > 0);
+    CHECK(e.stats().round_fused - fused0 == static_cast<std::uint64_t>(fused ? rounds : 0));
     // context limit: k is cut to 2, 1 and 0 near it
     const std::vector<std::int32_t> prompt = f.tk->encode(texts[1], false, false);
     engine::SpecConfig sc;
@@ -420,7 +458,9 @@ MAAVO_TEST(specsmp_gate_replays_ungated) {
         gp.seed = 22000000 + static_cast<std::uint64_t>(space);
         gp.ctx_limit = static_cast<int>(prompt.size()) + space;
         std::vector<std::int32_t> op, og;
+        e.debug_set_round_opts(0);
         const auto pl = engine::generate(e, prompt, gp, never, nullptr, nullptr, {}, &op);
+        e.debug_set_round_opts(mask);
         const int np = e.n_past();
         const auto ga = engine::generate(e, prompt, gp, never, &sc, nullptr, {}, &og);
         if (!(ga.stop == pl.stop && ga.context_limited == pl.context_limited && og.size() == op.size() && e.n_past() == np && e.mtp_past() == np))
@@ -429,6 +469,8 @@ MAAVO_TEST(specsmp_gate_replays_ungated) {
         CHECK(e.n_past() == np && e.mtp_past() == np);
     }
 }
+MAAVO_TEST(specsmp_gate_replays_ungated) { gate_replays_ungated_case(false); }
+MAAVO_TEST(specsmp_gate_fused_replays_ungated) { gate_replays_ungated_case(true); }
 
 // Diagnostic: the rows of a 4-position window pass (eval_window_keep) drawn with the GPU sampler must follow the model's own distribution, which is taken from
 // sequential N = 1 passes (host logits, softmax in double). Isolates the window logits rows and the sampler on real data from the speculative loop.

@@ -361,3 +361,294 @@ MAAVO_TEST(spec_request_rows_q8) {   // the abliterated file: token_embd and out
     if (path.empty()) { std::printf("SKIPPED: the abliterated AD-IQ4_XS model is missing (set MAAVO_AD_MODEL)\n"); return; }
     request_rows_case(path);
 }
+
+// The sampling settings of the fused-round tests. [0]: greedy, [5] and [6]: settings the fused round leaves to the ordinary path (no top-k, penalties).
+static std::vector<sampling::Params> round_settings() {
+    std::vector<sampling::Params> sps(7);
+    sps[1].temperature = 1.f; sps[1].top_k = 20; sps[1].top_p = 0.95f;
+    sps[2].temperature = 0.7f; sps[2].top_k = 40; sps[2].top_p = 1.f;
+    sps[3].temperature = 1.5f; sps[3].top_k = 5; sps[3].top_p = 0.5f; sps[3].min_p = 0.05f;
+    sps[4].temperature = 1.f; sps[4].top_k = 1; sps[4].top_p = 0.95f;
+    sps[5].temperature = 1.f; sps[5].top_k = 0; sps[5].top_p = 0.95f;
+    sps[6] = sps[1]; sps[6].repeat_penalty = 1.1f; sps[6].penalty_last_n = 64;
+    return sps;
+}
+
+// Task V2: every EngineOptions::round_opts mask must give the tokens of mask 0, greedy and sampled (same seed), for several filter settings and draft lengths, and leave the same end state.
+MAAVO_TEST(quick_spec_round_opts) {
+    Fx f;
+    std::string err;
+    if (!open_fx(f, 8192, err)) {
+        if (!err.empty()) std::printf("SKIPPED or failed: %s\n", err.c_str());
+        CHECK(err.empty());
+        return;
+    }
+    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); } } off{*f.eng};
+    auto eog = [&](std::int32_t t) { return f.tk->is_eog(t); };
+    const std::vector<sampling::Params> sps = round_settings();
+    const std::uint64_t fb0 = f.eng->stats().round_fallbacks;
+    int runs = 0, bad = 0;
+    long rounds = 0, fused = 0;
+    for (std::size_t pi : {std::size_t(0), std::size_t(3), std::size_t(9)}) {
+        const std::vector<std::int32_t> ids = prompt_ids(f, kPrompts[pi]);
+        for (std::size_t s = 0; s < sps.size(); ++s)
+            for (int k : {1, 2, 3, 0}) {
+                engine::SpecConfig sc;
+                if (k) sc.k = k; else { sc.adaptive = true; sc.static_cost = true; }
+                engine::GenParams gp;
+                gp.max_new = 49 + k;
+                gp.sampling = sps[s];
+                gp.seed = 77 + pi;
+                std::vector<std::int32_t> ref;
+                int np = 0;
+                for (unsigned mask : {0u, engine::kRoundCutCatch, engine::kRoundChain, engine::kRoundChain | engine::kRoundCutCatch, engine::kRoundCutCatch | engine::kRoundPlainDraft,
+                                      engine::kRoundChain | engine::kRoundCutCatch | engine::kRoundDbgOverflow}) {
+                    f.eng->debug_set_round_opts(mask);
+                    std::vector<std::int32_t> out;
+                    engine::SpecStats st;
+                    engine::generate(*f.eng, ids, gp, eog, &sc, &st, {}, &out);
+                    ++runs;
+                    rounds += st.rounds;
+                    if (f.eng->round_ready(gp.sampling)) fused += st.rounds;
+                    if (!mask) { ref = out; np = f.eng->n_past(); }
+                    else if (out != ref || f.eng->n_past() != np || f.eng->mtp_past() != np) {
+                        ++bad;
+                        std::size_t i = 0;
+                        while (i < out.size() && i < ref.size() && out[i] == ref[i]) ++i;
+                        std::printf("MISMATCH prompt %zu sampling %zu k=%d mask %u: first difference at token %zu, n_past %d (reference %d), mtp_past %d\n", pi, s, k, mask, i, f.eng->n_past(), np,
+                                    f.eng->mtp_past());
+                    }
+                }
+            }
+    }
+    std::printf("round options: %d runs, %ld rounds, %ld fused, %llu fallbacks, %d mismatching\n", runs, rounds, fused,
+                static_cast<unsigned long long>(f.eng->stats().round_fallbacks - fb0), bad);
+    CHECK(fused > 500);
+    CHECK(f.eng->stats().round_fallbacks > fb0);   // the forced overflows
+    CHECK(bad == 0);
+}
+
+// The confidence gate inside the fused round (the kernel decides) against the gate of the ordinary path (the host decides between two launches): same tokens, same rounds, same numbers of
+// computed and verified drafts at the same seed, and the same end state. request_rows / quant_emb: the draft head of V7, which the sampled chain must read like the ordinary draft.
+static void round_gate_case(const std::string& path, int request_rows, bool quant_emb, const std::vector<std::size_t>& prompts) {
+    engine::EngineOptions eo = gputest::iq2w_options(8192);
+    eo.mtp_request_rows = request_rows;
+    eo.mtp_quant_emb = quant_emb;
+    std::string err;
+    Fx f;
+    f.eng = gputest::pool_engine(path, eo, err);
+    if (!f.eng) std::printf("open failed: %s\n", err.c_str());
+    CHECK(f.eng != nullptr);
+    f.tk = gputest::pool_tokenizer(err);
+    engine::Engine& e = *f.eng;
+    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); } } off{e};
+    auto eog = [&](std::int32_t t) { return f.tk->is_eog(t); };
+    const std::vector<sampling::Params> sps = round_settings();
+    struct G { sampling::DraftGate gate; int kmax; };
+    const G gates[] = {{{0.9, 0.7}, 3}, {{0.5, 0.25}, 3}, {{0.5, 0.25}, 2}};   // the default; one that computes the third draft more often; the second draft's own decision is the last one
+    const engine::EngineStats s0 = e.stats();
+    int runs = 0, bad = 0;
+    long rounds = 0, by_k[4] = {}, steps = 0;
+    for (std::size_t pi : prompts) {
+        const std::vector<std::int32_t> ids = prompt_ids(f, kPrompts[pi]);
+        for (std::size_t s = 0; s < sps.size(); ++s)
+            for (const G& g : gates) {
+                engine::SpecConfig sc;
+                sc.adaptive = sc.static_cost = true;
+                sc.kmax = g.kmax;
+                sc.gate = g.gate;
+                engine::GenParams gp;
+                gp.max_new = 50;
+                gp.sampling = sps[s];
+                gp.seed = 177 + pi;
+                std::vector<std::int32_t> ref;
+                engine::SpecStats rs;
+                int np = 0;
+                for (unsigned mask : {0u, engine::kRoundCutCatch, engine::kRoundChain | engine::kRoundCutCatch, engine::kRoundChain | engine::kRoundCutCatch | engine::kRoundDbgOverflow}) {
+                    e.debug_set_round_opts(mask);
+                    const std::uint64_t f0 = e.stats().round_fused, o0 = e.stats().round_ordinary;
+                    std::vector<std::int32_t> out;
+                    engine::SpecStats st;
+                    engine::generate(e, ids, gp, eog, &sc, &st, {}, &out);
+                    ++runs;
+                    rounds += st.rounds;
+                    const std::uint64_t fused = e.stats().round_fused - f0, ordinary = e.stats().round_ordinary - o0;
+                    const bool chain = (mask & engine::kRoundChain) != 0;
+                    CHECK(fused == (chain && s >= 1 && s <= 4 ? static_cast<std::uint64_t>(st.rounds) : 0u));       // every such round really ran fused
+                    CHECK(ordinary == (chain && s >= 5 ? static_cast<std::uint64_t>(st.rounds) : 0u));             // the others are counted, not silent
+                    if (chain && s >= 1 && s <= 4) {
+                        for (int k = 0; k < 4; ++k) by_k[k] += st.rounds_k[k];
+                        steps += st.draft_steps;
+                    }
+                    if (!mask) { ref = out; rs = st; np = e.n_past(); continue; }
+                    const bool same_rounds = st.rounds == rs.rounds && st.draft_steps == rs.draft_steps && std::equal(st.rounds_k, st.rounds_k + 4, rs.rounds_k);
+                    if (out != ref || !same_rounds || e.n_past() != np || e.mtp_past() != np) {
+                        ++bad;
+                        std::size_t i = 0;
+                        while (i < out.size() && i < ref.size() && out[i] == ref[i]) ++i;
+                        std::printf("MISMATCH prompt %zu sampling %zu gate %g/%g kmax %d mask %u: first difference at token %zu of %zu, rounds %ld (reference %ld), drafts computed %ld (%ld), n_past %d (%d), mtp_past %d\n",
+                                    pi, s, g.gate.first, g.gate.second, g.kmax, mask, i, ref.size(), st.rounds, rs.rounds, st.draft_steps, rs.draft_steps, e.n_past(), np, e.mtp_past());
+                    }
+                }
+            }
+    }
+    const engine::EngineStats& s1 = e.stats();
+    std::printf("round gate (request rows %d%s): %d runs, %ld rounds, %llu fused, %llu repeated on the ordinary path, %llu not fused; fused rounds with 1 / 2 / 3 verified drafts %ld / %ld / %ld, %ld drafts computed; "
+                "%d mismatching\n", request_rows, quant_emb ? ", quantized embedding rows" : "", runs, rounds, static_cast<unsigned long long>(s1.round_fused - s0.round_fused),
+                static_cast<unsigned long long>(s1.round_fallbacks - s0.round_fallbacks), static_cast<unsigned long long>(s1.round_ordinary - s0.round_ordinary), by_k[1], by_k[2], by_k[3], steps, bad);
+    CHECK(by_k[1] > 50 && by_k[2] > 50 && by_k[3] > 50);
+    CHECK(steps > by_k[1] + 2 * by_k[2] + 3 * by_k[3]);     // second drafts that were computed and then dropped occur
+    CHECK(s1.round_fallbacks > s0.round_fallbacks);         // the forced overflows
+    CHECK(bad == 0);
+}
+
+MAAVO_TEST(spec_round_gate_plain) {
+    const std::string path = find_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
+    round_gate_case(path, 0, false, {0, 3, 9});
+}
+MAAVO_TEST(spec_round_gate_rows) {
+    const std::string path = find_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
+    round_gate_case(path, 512, false, {0, 3, 9});
+}
+MAAVO_TEST(spec_round_gate_quant) {   // token_embd Q5_K: the sampled chain dequantizes the embedding rows itself
+    const std::string path = find_iq4xs_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing (set MAAVO_IQ4XS_MODEL)\n"); return; }
+    round_gate_case(path, 512, true, {3, 11});
+}
+
+// The first round after the request rows of the draft head changed (two prompts in turn), with 0, 1 and 2 drafts allowed by the context limit and with a gate that nothing passes (one verified
+// draft). Every mask must give the tokens of the ordinary path; the forced overflows (each fifth fused round) meet every case.
+MAAVO_TEST(spec_round_rows_edge) {
+    const std::string path = find_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
+    engine::EngineOptions eo = gputest::iq2w_options(8192);
+    eo.mtp_request_rows = 512;
+    std::string err;
+    Fx f;
+    f.eng = gputest::pool_engine(path, eo, err);
+    if (!f.eng) std::printf("open failed: %s\n", err.c_str());
+    CHECK(f.eng != nullptr);
+    f.tk = gputest::pool_tokenizer(err);
+    engine::Engine& e = *f.eng;
+    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); } } off{e};
+    auto eog = [&](std::int32_t t) { return f.tk->is_eog(t); };
+    const std::vector<std::int32_t> ids[2] = {prompt_ids(f, kPrompts[3]), prompt_ids(f, kPrompts[10])};
+    const std::uint64_t fb0 = e.stats().round_fallbacks;
+    int runs = 0, bad = 0, unchanged = 0;
+    long none = 0;
+    for (int c = 0; c < 8; ++c) {   // context room 1..3 (0, 1, 2 drafts) and unlimited, with the gate that nothing passes and with none
+        std::vector<std::int32_t> ref[2];
+        int np[2] = {};
+        engine::SpecConfig sc;
+        sc.adaptive = sc.static_cost = true;
+        if (c & 4) sc.gate = {1.0, 1.0};
+        const int room = (c & 3) + 1;
+        for (unsigned mask : {0u, engine::kRoundCutCatch, engine::kRoundChain | engine::kRoundCutCatch, engine::kRoundChain | engine::kRoundCutCatch | engine::kRoundDbgOverflow})
+            for (int rep = 0; rep < (mask & engine::kRoundDbgOverflow ? 6 : 1); ++rep)
+                for (int q = 0; q < 2; ++q) {
+                    e.debug_set_round_opts(mask);
+                    engine::GenParams gp;
+                    gp.max_new = 6;
+                    gp.ctx_limit = room < 4 ? static_cast<int>(ids[q].size()) + room : 0;
+                    gp.sampling.temperature = 1.f; gp.sampling.top_k = 20; gp.sampling.top_p = 0.95f;
+                    gp.seed = 31 + c;
+                    std::vector<std::int32_t> out;
+                    engine::SpecStats st;
+                    engine::generate(e, ids[q], gp, eog, &sc, &st, {}, &out);
+                    ++runs;
+                    none += st.rounds == 0;
+                    unchanged += e.stats().mtp_rows_changed == 0;
+                    if (!mask) { ref[q] = out; np[q] = e.n_past(); }
+                    else if (out != ref[q] || e.n_past() != np[q]) { ++bad; std::printf("MISMATCH case %d prompt %d mask %u: %zu tokens (reference %zu)\n", c, q, mask, out.size(), ref[q].size()); }
+                }
+    }
+    CHECK(e.mtp_rows_audit() == 0);
+    std::printf("first round after a row change: %d runs (%ld without a drafting round), %llu rounds repeated on the ordinary path, %d runs without a row change, %d mismatching\n", runs, none,
+                static_cast<unsigned long long>(e.stats().round_fallbacks - fb0), unchanged, bad);
+    CHECK(unchanged == 0 && none > 0 && e.stats().round_fallbacks > fb0);
+    CHECK(bad == 0);
+}
+
+// Review r2, F1: an error on the host's side of a fused round (the gather of the window's rows, a draft or a window that never reports) must not cost more than the request: after reset() the
+// same engine gives the tokens and the state of a fresh one. With the expert cache, whose open pass such an error would otherwise poison. F4: MAAVO_ROUND_OPTS is refused unless it is a supported mask.
+MAAVO_TEST(spec_round_error_recovers) {
+    const std::string path = find_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
+    engine::EngineOptions eo = gputest::iq2w_options(8192);
+    eo.experts = engine::ExpertMode::Cache;
+    eo.cache_slots = 64;
+    std::string err;
+    gputest::pool_close();
+    gguf::GgufFile* file = gputest::pool_file(path, err);
+    CHECK(file != nullptr);
+    const char* const old = std::getenv("MAAVO_ROUND_OPTS");
+    const std::string keep = old ? old : "";
+    for (const char* v : {"abc", "12x", " 12", "-4", "0x0c", "16", "24", "1024", "99999999999"}) {
+        setenv("MAAVO_ROUND_OPTS", v, 1);
+        err.clear();
+        const auto none = gputest::open_engine(*file, eo, err);
+        if (none || err.find("MAAVO_ROUND_OPTS") == std::string::npos) std::printf("MAAVO_ROUND_OPTS='%s' was not refused: %s\n", v, err.c_str());
+        CHECK(!none && err.find("MAAVO_ROUND_OPTS") != std::string::npos);
+    }
+    if (old) setenv("MAAVO_ROUND_OPTS", keep.c_str(), 1); else unsetenv("MAAVO_ROUND_OPTS");
+    err.clear();
+    Fx f;
+    f.eng = gputest::pool_engine(path, eo, err);
+    if (!f.eng) std::printf("open failed: %s\n", err.c_str());
+    CHECK(f.eng != nullptr);
+    f.tk = gputest::pool_tokenizer(err);
+    engine::Engine& e = *f.eng;
+    struct Off { engine::Engine& e; ~Off() { e.debug_fail_round(0, 0); e.debug_set_round_opts(0); } } off{e};
+    e.debug_set_round_opts(engine::kRoundChain | engine::kRoundCutCatch);
+    const std::vector<std::int32_t> ids = prompt_ids(f, kPrompts[3]);
+    engine::SpecConfig sc;
+    sc.adaptive = sc.static_cost = true;
+    engine::GenParams gp;
+    gp.max_new = 40;
+    gp.sampling.temperature = 1.f; gp.sampling.top_k = 20; gp.sampling.top_p = 0.95f;
+    gp.seed = 5;
+    auto go = [&](std::vector<std::int32_t>& out) {
+        out.clear();
+        engine::SpecStats st;
+        engine::generate(e, ids, gp, [&](std::int32_t t) { return f.tk->is_eog(t); }, &sc, &st, {}, &out);
+        return st.rounds;
+    };
+    std::vector<std::int32_t> ref, out;
+    const engine::EngineStats a = e.stats();
+    const long rounds = go(ref);   // the first request of this engine
+    const engine::EngineStats b = e.stats();
+    const auto state = e.state_snapshot(true);
+    CHECK(e.expert_mode() == engine::ExpertMode::Cache && rounds > 0);
+    CHECK(b.round_fused - a.round_fused == static_cast<std::uint64_t>(rounds));
+    std::printf("fresh engine: %zu tokens, %ld rounds, all fused; windows counted %llu, minor faults of the gathers %llu\n", ref.size(), rounds, static_cast<unsigned long long>(b.win_calls - a.win_calls),
+                b.win_gather_minor - a.win_gather_minor);
+    CHECK(b.win_calls - a.win_calls >= static_cast<std::uint64_t>(rounds));   // F2 (prompt windows count too)
+    int cases = 0, bad = 0;
+    for (int where : {1, 2, 3})
+        for (int skip : {0, 1, 7}) {
+            e.debug_fail_round(where, skip);
+            std::string what;
+            try { go(out); } catch (const std::exception& ex) { what = ex.what(); }
+            const bool hit = what.find(where == 1 ? "injected failure" : where == 2 ? "MTP kernel of a fused round" : "window kernel of a fused round") != std::string::npos;
+            const bool stopped = out.size() < ref.size() && std::equal(out.begin(), out.end(), ref.begin());
+            std::string after;
+            std::size_t diff = 0;
+            const std::uint64_t f0 = e.stats().round_fused;
+            try {
+                go(out);
+                const auto s = e.state_snapshot(true);
+                diff = s.size() != state.size();
+                for (std::size_t i = 0; i < s.size() && i < state.size(); ++i)
+                    diff += s[i].name != state[i].name || s[i].layer != state[i].layer || s[i].data.size() != state[i].data.size() || std::memcmp(s[i].data.data(), state[i].data.data(), s[i].data.size() * 4) != 0;
+            } catch (const std::exception& ex) { after = ex.what(); }
+            ++cases;
+            if (!hit || !stopped || !after.empty() || out != ref || diff || e.stats().round_fused - f0 != static_cast<std::uint64_t>(rounds)) {
+                ++bad;
+                std::printf("MISMATCH where %d skip %d: error '%s', next request '%s', tokens %s, %zu tensors differ\n", where, skip, what.c_str(), after.c_str(), out == ref ? "equal" : "DIFFERENT", diff);
+            }
+        }
+    std::printf("error inside a fused round, then reset and the same request: %d cases, %d mismatching\n", cases, bad);
+    CHECK(bad == 0);
+}

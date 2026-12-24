@@ -236,22 +236,37 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
             std::fprintf(stderr, "M95 k n_gen=%ld k=%d\n", o.n_generated, k);
         std::int32_t drafts[4] = {};
         const double t0 = now_ms();
-        e.prestage_window(pend, P);   // M9.3: the verify window starts with pend at P: its rows are gathered on a host thread while the MTP draft runs
+        const bool fused = sampled && e.round_ready(sp);
+        if (sampled && !fused)
+            if (const char* why = e.round_blocker(sp)) e.note_round_ordinary(why);
+        Engine::RoundResult rr;
+        std::int32_t am[4] = {};
         int steps = k;
-        if (gate.on()) k = e.mtp_draft_gated(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), gate, drafts, &steps);
-        else if (sampled) e.mtp_draft_sampled(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), drafts);
-        else e.mtp_draft(cpos0, ctoks, hsel, nc, k, drafts);
-        const double t1 = now_ms();
+        if (fused) {
+            rr = e.sampled_round(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), pend, P, drafts, am,
+                                 gate.on() ? &gate : nullptr);
+            k = rr.k;
+            steps = rr.steps;
+        } else {
+            e.prestage_window(pend, P);   // M9.3: the verify window starts with pend at P: its rows are gathered on a host thread while the MTP draft runs
+            if (gate.on()) k = e.mtp_draft_gated(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), gate, drafts, &steps);
+            else if (sampled) e.mtp_draft_sampled(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), drafts);
+            else e.mtp_draft(cpos0, ctoks, hsel, nc, k, drafts);
+        }
+        const double t1 = fused ? t0 + rr.draft_ms : now_ms();
         for (int j = 0; j < k; ++j)
             if (drafts[j] < 0 || static_cast<std::uint32_t>(drafts[j]) >= e.config().n_vocab)
                 throw std::runtime_error("decode: mtp_draft returned token id " + std::to_string(drafts[j]) + " for draft " + std::to_string(j + 1) + " of " + std::to_string(k) + " (round " + std::to_string(st.rounds) + ", ncatch " + std::to_string(nc) + ")");
-        std::int32_t win[4], am[4] = {};
+        std::int32_t win[4];
         win[0] = pend;
         for (int j = 0; j < k; ++j) win[1 + j] = drafts[j];
         int m = 0;
         std::int32_t final_tok = 0;
         double t_s = 0;
-        if (sampled) {
+        if (fused) {
+            m = rr.v.accepted;
+            final_tok = rr.v.token;
+        } else if (sampled) {
             e.eval_window_keep(win, k + 1, P, am);
             const double ts0 = now_ms();
             const Engine::VerifyResult vr = e.spec_verify(k, sp, hist.data(), static_cast<int>(hist.size()), drafts, gp.seed, static_cast<std::uint64_t>(o.n_generated));

@@ -23,6 +23,7 @@
 #include "core/gguf/gguf.h"
 #include "core/tokenizer/tokenizer.h"
 #include "engine/engine.h"
+#include "engine/spec.h"
 #include "server/engine_backend.h"
 #include "server/scheduler.h"
 #include "gpu_pool.h"
@@ -532,6 +533,12 @@ MAAVO_TEST(gated_sessions_concurrent) {
         else CHECK(c.passes > 0 && c.pass_rows > c.passes && c.solo_rounds_calls > 0);
         for (const auto& a : conc) { CHECK(a.size() == 3); for (const auto& t : a) CHECK(!t.empty()); }
         CHECK(c.ckpts_lost == 0);
+        if (v.e->round_opts() & engine::kRoundChain) {   // task V2, MAAVO_ROUND_OPTS=12: the gated solo rounds are fused rounds
+            const engine::EngineStats& es = v.e->stats();
+            std::printf("       %s: fused rounds so far %llu (%llu repeated on the ordinary path), sampled rounds on the ordinary path %llu\n", what, static_cast<unsigned long long>(es.round_fused),
+                        static_cast<unsigned long long>(es.round_fallbacks), static_cast<unsigned long long>(es.round_ordinary));
+            CHECK(es.round_fused > 0 && es.round_ordinary == 0);
+        }
     }
 }
 
@@ -712,4 +719,229 @@ MAAVO_TEST(sched_logical_context) {
     CHECK(e->ms_n_past(1) == 1024 && e->ms_n_past(2) == 1025);
     e->ms_release();
     e->reset();
+}
+
+// Review of task V2 (vp26/r2): requests that end inside a fused round, followed at once by the next request on the live state, and two sessions that change places after every few rounds.
+// Reference: the same requests with every round option off. Compared bit for bit: the tokens, the round statistics, what prefix_restore kept, and the whole engine state (trunk and MTP block).
+namespace {
+struct R2Turn {
+    std::vector<std::int32_t> out;
+    std::vector<long> at;            // tokens delivered when a round started
+    engine::GenOutcome o;
+    engine::SpecStats st;
+    int kept = 0, np = 0, mtp = 0;
+};
+sampling::Params r2_params(int kind) {
+    sampling::Params p;
+    if (kind == 1) return p;   // greedy
+    p.temperature = 1.f; p.top_k = 20; p.top_p = 0.95f;
+    if (kind == 2) { p.repeat_penalty = 1.1f; p.penalty_last_n = 64; }
+    if (kind == 3) p.top_k = 0;
+    if (kind == 4) { p.temperature = 0.7f; p.top_k = 40; p.min_p = 0.02f; }
+    return p;
+}
+std::int32_t r2_prefill(engine::Engine& e, const std::vector<std::int32_t>& ids, const sampling::Params& sp, std::uint64_t seed, int* kept) {
+    const int n = static_cast<int>(ids.size()), start = e.prefix_restore(ids.data(), n);
+    if (kept) *kept = start;
+    std::vector<float> row;
+    engine::Engine::PrefillLogits want;
+    want.lo = n - 1;
+    want.hi = n;
+    want.fn = [&](int, const float* lg) { row.assign(lg, lg + e.n_vocab()); };
+    CHECK(e.prefill(ids.data() + start, n - start, nullptr, &want) == n - start);
+    std::vector<sampling::Entry> ent;
+    sampling::build_entries(ids.data(), n, sp.penalty_last_n, e.n_vocab(), ent);
+    const sampling::Dist d = sampling::process(row.data(), e.n_vocab(), sp, ent.data(), static_cast<int>(ent.size()));
+    return d.sample(sampling::rng64(seed, 0, 0));
+}
+// stop_kind 0: runs to max_new; 1: the token callback stops at token n (a stop string); 2: cancelled once n tokens were delivered; 3: token `eog` ends the text
+R2Turn r2_turn(engine::Engine& e, const std::vector<std::int32_t>& ids, const sampling::Params& sp, std::uint64_t seed, const engine::SpecConfig& sc, int stop_kind, long n, std::int32_t eog, int max_new) {
+    R2Turn t;
+    const std::int32_t first = r2_prefill(e, ids, sp, seed, &t.kept);
+    engine::GenParams gp;
+    gp.max_new = max_new;
+    gp.sampling = sp;
+    gp.seed = seed;
+    gp.ctx_limit = 4096;
+    long got = 0;
+    engine::GenHooks h;
+    h.on_token = [&](std::int32_t) { ++got; return !(stop_kind == 1 && got >= n); };
+    h.cancel = [&] { t.at.push_back(got); return stop_kind == 2 && got >= n; };
+    t.o = engine::decode(e, ids, first, gp, [&](std::int32_t x) { return stop_kind == 3 && x == eog; }, &sc, &t.st, h, &t.out);
+    t.np = e.n_past();
+    t.mtp = e.mtp_past();
+    e.prefix_checkpoint();
+    return t;
+}
+bool r2_same(const R2Turn& a, const R2Turn& b) {
+    return a.out == b.out && a.at == b.at && a.o.stop == b.o.stop && a.kept == b.kept && a.np == b.np && a.mtp == b.mtp && a.st.rounds == b.st.rounds && a.st.draft_steps == b.st.draft_steps &&
+           std::memcmp(a.st.accepted_hist, b.st.accepted_hist, sizeof a.st.accepted_hist) == 0;
+}
+engine::SpecConfig r2_spec(bool gate) {
+    engine::SpecConfig sc;
+    sc.adaptive = sc.static_cost = true;
+    if (gate) sc.gate = {0.5, 0.25};
+    return sc;
+}
+bool r2_open(Env& v) {
+    const std::string path = gputest::find_iq2_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return false; }
+    engine::EngineOptions eo = sched_options();
+    eo.mtp_request_rows = 512;
+    std::string err;
+    v.e = gputest::pool_engine(path, eo, err);
+    if (!v.e) std::printf("engine open failed: %s\n", err.c_str());
+    CHECK(v.e != nullptr);
+    v.tk = gputest::pool_tokenizer(err);
+    CHECK(v.tk != nullptr);
+    return true;
+}
+constexpr unsigned kR2Fused = engine::kRoundChain | engine::kRoundCutCatch;
+} // namespace
+
+MAAVO_TEST(r2_stop_in_round_next_request) {
+    Env v;
+    if (!r2_open(v)) return;
+    engine::Engine& e = *v.e;
+    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); } } off{e};
+    const std::vector<std::int32_t> prompt = v.tk->encode(text_of(31, 12) + "Repeat the first three lines:\n", false, false), follow = v.tk->encode("\nNow continue with line 4:\n", false, false);
+    int cases = 0, inside = 0, bad = 0, eogs = 0;
+    const std::uint64_t f0 = e.stats().round_fused, b0 = e.stats().round_fallbacks;
+    for (bool gate : {false, true}) {
+        const engine::SpecConfig sc = r2_spec(gate);
+        const std::uint64_t seed = 900 + gate;
+        e.debug_set_round_opts(0);
+        e.reset();
+        const R2Turn full = r2_turn(e, prompt, r2_params(0), seed, sc, 0, 0, -1, 24);
+        CHECK(full.out.size() == 24);
+        for (int kind = 1; kind <= 3; ++kind)
+            for (long n = 2; n <= 10; ++n) {
+                std::int32_t eog = -1;
+                if (kind == 3) {
+                    eog = full.out[static_cast<std::size_t>(n)];
+                    if (std::find(full.out.begin(), full.out.begin() + n, eog) != full.out.begin() + n) continue;   // it would end the text earlier
+                    ++eogs;
+                }
+                const bool boundary = std::find(full.at.begin(), full.at.end(), n) != full.at.end();
+                const bool snap = (n + kind) % 3 == 0;   // the snapshot synchronises: the other cases start the next request without it
+                const int next_kind = static_cast<int>((n + kind) % 5);
+                R2Turn r1, r2;
+                std::vector<engine::Engine::StateTensor> s1, s2;
+                for (unsigned mask : {0u, kR2Fused, kR2Fused | engine::kRoundDbgOverflow}) {
+                    e.debug_set_round_opts(mask);
+                    e.reset();
+                    const R2Turn a = r2_turn(e, prompt, r2_params(0), seed, sc, kind, n, eog, 24);
+                    std::vector<engine::Engine::StateTensor> sa, sb;
+                    if (snap) sa = e.state_snapshot(true);
+                    std::vector<std::int32_t> ids = prompt;
+                    ids.insert(ids.end(), a.out.begin(), a.out.end());
+                    ids.insert(ids.end(), follow.begin(), follow.end());
+                    const R2Turn b = r2_turn(e, ids, r2_params(next_kind), seed + 50, sc, 0, 0, -1, 16);
+                    sb = e.state_snapshot(true);
+                    if (!mask) { r1 = a; r2 = b; s1 = std::move(sa); s2 = std::move(sb); continue; }
+                    ++cases;
+                    inside += !boundary;
+                    int d = snap ? state_diff(s1, sa, "after the stop") : 0;
+                    d += state_diff(s2, sb, "after the next request");
+                    if (!r2_same(r1, a) || !r2_same(r2, b) || d) {
+                        ++bad;
+                        std::printf("MISMATCH gate %d stop kind %d n %ld mask %u: turn 1 %s, turn 2 (sampling %d) %s, %d tensors differ; kept %d / %d, n_past %d / %d\n", gate, kind, n, mask,
+                                    r2_same(r1, a) ? "equal" : "DIFFERENT", next_kind, r2_same(r2, b) ? "equal" : "DIFFERENT", d, r2.kept, b.kept, r2.np, b.np);
+                    }
+                }
+            }
+    }
+    std::printf("stop inside a round, then the next request: %d cases (%d end inside a round, %d with an end token), %llu fused rounds, %llu repeated, %d mismatching\n", cases, inside, eogs,
+                static_cast<unsigned long long>(e.stats().round_fused - f0), static_cast<unsigned long long>(e.stats().round_fallbacks - b0), bad);
+    CHECK(inside > 20 && eogs > 0);
+    CHECK(e.stats().round_fused > f0 && e.stats().round_fallbacks > b0);
+    CHECK(bad == 0);
+}
+
+// Two sessions that change places every `slice` rounds through the park pool; session B changes its sampling (fused, penalties, fused, no top-k) from slice to slice, so a conversation also moves
+// between the two paths. The request rows of the draft head change at every switch.
+MAAVO_TEST(r2_sessions_alternate) {
+    Env v;
+    if (!r2_open(v)) return;
+    engine::Engine& e = *v.e;
+    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); } } off{e};
+    std::string err;
+    CHECK(e.park_configure(std::size_t(1024) << 20, false, err));
+    const std::vector<std::int32_t> ids[2] = {v.tk->encode(text_of(41, 14) + "Summary:\n", false, false), v.tk->encode("Write a short story about a lighthouse keeper and a storm.\n", false, false)};
+    int bad = 0, runs = 0, switches = 0;
+    const std::uint64_t f0 = e.stats().round_fused, b0 = e.stats().round_fallbacks, o0 = e.stats().round_ordinary;
+    for (bool gate : {false, true})
+        for (int slice : {1, 2, 3}) {
+            std::vector<std::int32_t> ref[2];
+            std::vector<engine::Engine::StateTensor> sref[2];
+            for (unsigned mask : {0u, kR2Fused, kR2Fused | engine::kRoundDbgOverflow}) {
+                e.debug_set_round_opts(mask);
+                const engine::SpecConfig sc = r2_spec(gate);
+                engine::DraftController ctl[2] = {engine::DraftController(sc), engine::DraftController(sc)};
+                std::vector<std::int32_t> out[2];
+                std::int32_t pend[2] = {-1, -1};
+                bool done[2] = {false, false}, started[2] = {false, false};
+                engine::Engine::ParkedPtr img[2];
+                engine::Engine::ParkIo io;
+                int turn[2] = {0, 0};
+                std::vector<engine::Engine::StateTensor> send[2];
+                e.reset();
+                for (int s = 0; !done[0] || !done[1]; s ^= 1) {
+                    if (done[s]) continue;
+                    const std::uint64_t seed = 700 + s;
+                    engine::GenParams gp;
+                    gp.max_new = 40;
+                    gp.sampling = r2_params(s == 0 ? 0 : (const int[4]){0, 2, 4, 3}[turn[s] % 4]);
+                    gp.seed = seed;
+                    gp.ctx_limit = 4096;
+                    gp.ctl = &ctl[s];
+                    std::vector<std::int32_t> hist = ids[s];
+                    if (!started[s]) {
+                        e.reset();
+                        pend[s] = r2_prefill(e, ids[s], gp.sampling, seed, nullptr);
+                        started[s] = true;
+                    } else {
+                        CHECK(e.unpark(*img[s], false, io, err));
+                        img[s].reset();
+                        gp.resume = true;
+                        gp.resume_done = static_cast<long>(out[s].size());
+                        hist.insert(hist.end(), out[s].begin(), out[s].end());
+                    }
+                    int polls = 0;
+                    engine::GenHooks h;
+                    h.yield = [&] { return polls++ >= slice; };
+                    const auto o = engine::decode(e, hist, pend[s], gp, [](std::int32_t) { return false; }, &sc, nullptr, h, &out[s]);
+                    ++turn[s];
+                    if (o.stop == engine::GenStop::Yield) {
+                        pend[s] = o.pending;
+                        img[s] = e.park(false, 0, io, err);   // at once: no synchronisation of ours after the last round
+                        if (!img[s]) std::printf("park: %s\n", err.c_str());
+                        CHECK(img[s] != nullptr);
+                        ++switches;
+                    } else {
+                        CHECK(o.stop == engine::GenStop::MaxTokens);
+                        send[s] = e.state_snapshot(true);
+                        done[s] = true;
+                    }
+                }
+                for (int s = 0; s < 2; ++s) {
+                    CHECK(out[s].size() == 40);
+                    if (!mask) { ref[s] = out[s]; sref[s] = std::move(send[s]); continue; }
+                    ++runs;
+                    const int d = state_diff(sref[s], send[s], "end of the session");
+                    if (out[s] != ref[s] || d) {
+                        ++bad;
+                        std::size_t i = 0;
+                        while (i < out[s].size() && i < ref[s].size() && out[s][i] == ref[s][i]) ++i;
+                        std::printf("MISMATCH gate %d slice %d mask %u session %d: first difference at token %zu, %d tensors differ\n", gate, slice, mask, s, i, d);
+                    }
+                }
+            }
+        }
+    std::printf("two sessions in turn: %d compared, %d switches, %llu fused rounds, %llu repeated, %llu ordinary, %d mismatching\n", runs, switches,
+                static_cast<unsigned long long>(e.stats().round_fused - f0), static_cast<unsigned long long>(e.stats().round_fallbacks - b0),
+                static_cast<unsigned long long>(e.stats().round_ordinary - o0), bad);
+    CHECK(e.mtp_rows_audit() == 0);
+    CHECK(bad == 0);
+    e.reset();
 }

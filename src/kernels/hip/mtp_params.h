@@ -2,6 +2,7 @@
 // with the window kernel: the MTP launch uses its OWN PGlobalW instance (own scratch, own control block), whose head_hc / output are the MTP block's
 // head mixer and the reduced-vocabulary draft head.
 #pragma once
+#include "round_params.h"
 #include "window_params.h"
 
 namespace maavo_pk {
@@ -40,8 +41,12 @@ struct PTokenM {
     int prof;
     int want_logits;     // M5.3: the head stores its logits (G->logits, row 0) for the GPU sampler
     int skip_draft_out;  // M5.3: the launch does not write d_tok / d_row (the GPU sampler writes the sampled draft)
+    int cut_catch;       // task V2: 1: a step whose hidden state nobody reads (every catch-up step before the first head) stops after its K / V / indexer rows are stored (phase W_Q2);
+                         // it writes no routing log row
+    int pad_;
     const int * chain_row;   // M5.3: non-null: the embedding of catch-up token 0 is row *chain_row of the draft embedding table (the sampler's draw), emb_cat is not read
     const float * emb_cat;                 // device [kMaxCatch][2048]: embeddings of the catch-up tokens (host-dequantized)
+    maavo_rnd::DraftSample ds;             // task V2: ds.mail non-null: every draft is drawn inside this launch (sampled chain) and published to the host; want_logits must be set
     const float * hsrc[kMaxCatch];         // device [8192] each: hidden state paired with catch-up token i (the trunk residual before the final mixer of the previous position)
 };
 

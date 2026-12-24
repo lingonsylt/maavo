@@ -696,6 +696,11 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
                 T("dec_drafted", static_cast<double>(drafted));
                 T("dec_accepted", static_cast<double>(accepted));
                 T("dec_draft_steps", static_cast<double>(ss.draft_steps));
+                if (e_.round_opts() & engine::kRoundChain) {   // task V2
+                    T("dec_rounds_fused", static_cast<double>(sd1.round_fused - sd0.round_fused));
+                    T("dec_rounds_fused_repeated", static_cast<double>(sd1.round_fallbacks - sd0.round_fallbacks));
+                    T("dec_rounds_not_fused", static_cast<double>(sd1.round_ordinary - sd0.round_ordinary));
+                }
             }
             if (cached) {
                 const engine::ExpertCacheStats ec1 = e_.cache_stats();
