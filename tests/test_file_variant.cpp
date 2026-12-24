@@ -79,3 +79,26 @@ MAAVO_TEST(variant_window_code_objects) {
     CHECK(has(error_of([] { window_objects_of({5, 0}, true); }), "holds only"));
     CHECK(has(error_of([] { window_objects_of({7}, false); }), "expert kind 7"));
 }
+
+MAAVO_TEST(variant_hc_fused_objects) {   // all window objects change together or none does
+    const std::vector<int> ud(40, 0);
+    const WindowObjects plain = window_objects_of(ud, false);
+    auto all = [](const char*) { return true; };
+    const HcFusedObjects f = hc_fused_objects_of(plain, true, true, all);
+    auto is = [](const char* a, const char* b) { return a && std::string(a) == b; };
+    CHECK(is(f.base, "decode_window_hcf"));
+    CHECK(is(f.spec, "decode_window_spec_shell_hcf"));
+    CHECK(is(f.ms, "decode_window_ms_shell_hcf"));
+    CHECK(is(f.img_base, "decode_window_img_hcf"));
+    CHECK(is(f.img_spec, "decode_window_spec_shell_img_hcf"));
+    CHECK(f.why.empty());
+    auto refused = [](const HcFusedObjects& o, const char* w) { return !o.base && !o.spec && !o.ms && !o.img_base && !o.img_spec && has(o.why, w); };
+    CHECK(refused(hc_fused_objects_of(plain, false, true, all), "MAAVO_SHELL_KERNELS=1"));
+    CHECK(refused(hc_fused_objects_of(plain, true, false, all), "not Q8_0"));
+    CHECK(refused(hc_fused_objects_of(window_objects_of(ud, true), true, true, all), "decode_window_var"));             // abliterated file
+    CHECK(refused(hc_fused_objects_of(window_objects_of({5, 0, 6}, false), true, true, all), "decode_window_iq3"));   // UD-IQ3_XXS
+    for (const char* gone : {f.base, f.spec, f.ms, f.img_base, f.img_spec}) {
+        const std::string g = gone;
+        CHECK(refused(hc_fused_objects_of(plain, true, true, [&](const char* n) { return g != n; }), gone));
+    }
+}

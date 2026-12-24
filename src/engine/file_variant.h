@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/quant/types.h"
@@ -80,6 +81,28 @@ inline WindowObjects window_objects_of(const std::vector<int>& kinds, bool ple_v
 // The shell build of a spec object (one function per phase class, the same tensor types and results; decode_window_spec_shell.hip). Null: the object has none.
 inline const char* shell_object_of(const char* spec) {
     return spec && std::string(spec) == "decode_window_spec" ? "decode_window_spec_shell" : nullptr;
+}
+// The objects with the fused hyper-connection phases (hc_fused.h, MAAVO_HC_FUSED=1). They are not bit-identical to the others, so every window kernel a session can meet changes together:
+// N = 1, N = 2..4, multi-session passes and sessions with images. `shell`: the object of the N = 2..4 windows is the shell build. `down_q8`: every hc down matrix of the trunk and the head
+// is Q8_0. `present(name)`: the build holds that code object. `why` says why there is none (all names null).
+struct HcFusedObjects {
+    const char* base = nullptr;
+    const char* spec = nullptr;
+    const char* ms = nullptr;
+    const char* img_base = nullptr;
+    const char* img_spec = nullptr;
+    std::string why;
+};
+template <class Present>
+HcFusedObjects hc_fused_objects_of(const WindowObjects& o, bool shell, bool down_q8, Present present) {
+    auto refuse = [](std::string why) { HcFusedObjects r; r.why = std::move(why); return r; };
+    if (std::string(o.base) != "decode_window") return refuse("this file's window kernels (" + std::string(o.base) + ") have no build with it");
+    if (!shell) return refuse("it needs the shell build of the N = 2..4 windows (MAAVO_SHELL_KERNELS=1)");
+    if (!down_q8) return refuse("a hyper-connection down matrix of this file is not Q8_0");
+    const HcFusedObjects f{"decode_window_hcf", "decode_window_spec_shell_hcf", "decode_window_ms_shell_hcf", "decode_window_img_hcf", "decode_window_spec_shell_img_hcf", ""};
+    for (const char* n : {f.base, f.spec, f.ms, f.img_base, f.img_spec})
+        if (!present(n)) return refuse(std::string("this build has no code object ") + n);
+    return f;
 }
 
 } // namespace maavo::engine

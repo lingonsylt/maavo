@@ -230,7 +230,9 @@ public:
     void debug_set_short_lend(bool on);   // test both layouts on one engine without changing the process environment
     void debug_fail_prefill_gather();
     // test: after `skip` passes of the same place, a fused round fails there once, after its kernels have ended: 1 the host's gather, 2 the wait for a draft, 3 the wait for the window
+    // 4: any window pass, fused or not, starts with its abort flag set, as if a grid barrier had timed out
     void debug_fail_round(int where, int skip);
+    int debug_hc_records() const;   // test: words of the record area of the fused hyper-connection phases that are not 0
     void set_prefill_cancel(std::function<bool()> f);
     // M13.1: f(position after the chunk) after every finished prefill chunk, on the calling thread. Empty: off.
     void set_prefill_progress(std::function<void(int)> f);

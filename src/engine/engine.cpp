@@ -295,6 +295,7 @@ struct Engine::Impl {
     std::unique_ptr<gpu::Module> wmod;
     WindowObjects wobj{};                // M12.1: the code objects of this file's window kernels (setup_window)
     bool shell_windows = false;          // VP26 V6: smod is the shell build
+    HcFusedObjects hcf{};                // VP26 V4: the window objects with the fused hyper-connection phases; hcf.base null: not used
     std::unique_ptr<gpu::Module> smod;   // M7.17: decode_window_spec (the N = 2..4 window kernels, conv epilogue in registers); null = N >= 2 from wmod
     hipFunction_t wfn[4] = {nullptr, nullptr, nullptr, nullptr};   // decode_window_n1 / n2 / n3 / n4
     hipFunction_t wfn_ns[4] = {nullptr, nullptr, nullptr, nullptr};   // M7.6: decode_window_ns1 / ns2 / ns3 / ns4 (no split-K code)
@@ -502,6 +503,13 @@ struct Engine::Impl {
     void setup_round();
     bool round_wait(const unsigned long long* tag, int shift, const char* what, double sleep_ms);
     void round_abandon(ExpertCache::PassGuard& pg, const maavo_pk::PGlobalW& g) noexcept;
+    // After a window pass that gave up at a grid barrier. The fused hyper-connection phases (hc_fused.h) recognise their records in xm_h by a tag of the layer and phase, not of the pass:
+    // a pass that ended in the first phase leaves records that the first phase of the next pass would accept.
+    static constexpr std::size_t kHcRecordBytes = maavo_pk::kWMax * 4 * 16 * sizeof(unsigned long long);   // hcf_sq: [n][stream][channel group]
+    void clear_aborted_window() {
+        MAAVO_HIP(hipMemset(pgw.ctl, 0, sizeof(maavo_pk::Ctl)));
+        MAAVO_HIP(hipMemset(pgw.xm_h, 0, kHcRecordBytes));
+    }
     bool keep_dev_logits = false;                  // eval_window: store the logits of the window on the device (no host copy)
     bool win_logits_valid = false;                 // the last window pass stored its logits in wlogits
     bool win_was_ms = false;                       // M10.3: the last window pass was an eval_ms pass (rows are pass rows of several sessions: spec_verify refuses)
@@ -2281,7 +2289,6 @@ void Engine::Impl::setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::
         std::vector<int> kinds;
         for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) kinds.push_back(static_cast<int>(layers[il].moe_kind));
         wobj = window_objects_of(kinds, ple_variant);
-        wmod = std::make_unique<gpu::Module>(wobj.base);
         // M7.17: the speculative windows (N = 2..4) run the kernels of decode_window_spec.co (conv epilogue in registers; src/kernels/hip/decode_window_spec.hip). decode_window.co keeps the unchanged monolith: plain decode (N = 1) always runs it, and with
         // MAAVO_NO_SPEC_KERNELS=1 the windows do too (A/B switch). The UD-IQ3_XXS code object has no spec variant: its windows run decode_window_iq3.
         const char* nsk = std::getenv("MAAVO_NO_SPEC_KERNELS");
@@ -2292,6 +2299,7 @@ void Engine::Impl::setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::
         if (want_shell && !use_spec)
             std::fprintf(stderr, "engine: MAAVO_SHELL_KERNELS: unavailable: %s; the N = 2..4 windows run %s\n",
                          wobj.spec ? "MAAVO_NO_SPEC_KERNELS is set" : (std::string(wobj.base) + " has no spec object").c_str(), wobj.base);
+        const char* spec_obj = nullptr;
         if (use_spec) {
             const char* obj = wobj.spec;   // wobj.spec keeps its name: the image kernels derive theirs from it
             if (want_shell) {
@@ -2303,8 +2311,26 @@ void Engine::Impl::setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::
                     std::fprintf(stderr, "engine: MAAVO_SHELL_KERNELS: unavailable: %s has no shell build; the N = 2..4 windows run %s\n", wobj.spec, wobj.spec);
                 }
             }
-            smod = std::make_unique<gpu::Module>(obj);
+            spec_obj = obj;
         }
+        // VP26 V4: MAAVO_HC_FUSED=1 (default off): the fused hyper-connection phases (hc_fused.h) for all window sizes. Not bit-identical to the default.
+        const char* base_obj = wobj.base;
+        const char* hf = std::getenv("MAAVO_HC_FUSED");
+        if (hf && std::strcmp(hf, "0") != 0) {
+            auto q8 = [](const HcW& h) { return h.down.kind == Lin::Quant && h.down.wt == WType::Q8_0; };
+            bool all_q8 = q8(head_hc);
+            for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) all_q8 = all_q8 && q8(layers[il].hc_attn) && q8(layers[il].hc_ffn);
+            hcf = hc_fused_objects_of(wobj, shell_windows, all_q8, [](const char* n) { return gpu::find_embedded(n) != nullptr; });
+            if (hcf.base) {
+                std::fprintf(stderr, "engine: MAAVO_HC_FUSED: the windows run %s (N = 1), %s (N = 2..4), %s (several sessions), %s and %s (images)\n", hcf.base, hcf.spec, hcf.ms, hcf.img_base, hcf.img_spec);
+                base_obj = hcf.base;
+                spec_obj = hcf.spec;
+            } else {
+                std::fprintf(stderr, "engine: MAAVO_HC_FUSED: unavailable: %s; all windows keep the default phases (%s, %s)\n", hcf.why.c_str(), base_obj, spec_obj ? spec_obj : base_obj);
+            }
+        }
+        wmod = std::make_unique<gpu::Module>(base_obj);
+        if (spec_obj) smod = std::make_unique<gpu::Module>(spec_obj);
     }
     const gpu::Module& wm2 = smod ? *smod : *wmod;   // the module of the N >= 2 kernels
     wfn[0] = wmod->function("decode_window_n1");
@@ -3082,7 +3108,7 @@ bool Engine::Impl::round_wait(const unsigned long long* tag, int shift, const ch
 // An error on the host's side of a fused round, or a kernel that gave up at a barrier: waits for the kernels, clears their control blocks and closes the cache's pass without routing records,
 // as the ordinary path does before it throws. The next request can then run after reset(). When the stream itself fails the pass stays open, and its guard poisons the cache as for any HIP error.
 void Engine::Impl::round_abandon(ExpertCache::PassGuard& pg, const maavo_pk::PGlobalW& g) noexcept {
-    if (hipStreamSynchronize(stream) != hipSuccess || hipMemset(g.ctl, 0, sizeof(maavo_pk::Ctl)) != hipSuccess || hipMemset(rnd.buf.data(), 0, rnd.buf.size()) != hipSuccess) return;
+    if (hipStreamSynchronize(stream) != hipSuccess || hipMemset(g.ctl, 0, sizeof(maavo_pk::Ctl)) != hipSuccess || hipMemset(pgw.xm_h, 0, kHcRecordBytes) != hipSuccess || hipMemset(rnd.buf.data(), 0, rnd.buf.size()) != hipSuccess) return;
     try { pg.end(nullptr, nullptr, 0); } catch (...) {}   // it throws only when the cache has already failed, and every later use reports that
 }
 bool Engine::round_ready(const sampling::Params& sp) const {
@@ -3365,6 +3391,7 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     }
     ExpertCache::PassGuard pg(cache.get());
     m94();   // 3: pass_begin
+    if (rnd.fail(4)) MAAVO_HIP(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(&pgw.ctl->abort), 1, 1, stream));   // test: every workgroup gives up at its first barrier
     if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
     else MAAVO_HIP(hipModuleLaunchKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
     m94();   // 4: kernel launched
@@ -3402,7 +3429,7 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     st.win_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
     st.win_post_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw1).count();
     if (h_win->ctl.abort) {
-        MAAVO_HIP(hipMemset(pgw.ctl, 0, sizeof(Ctl)));
+        clear_aborted_window();
         throw std::runtime_error("window kernel: grid barrier timed out (abort flag set); the grid was not co-resident or a workgroup hung");
     }
     kvg_poll("eval_window");
@@ -3568,7 +3595,7 @@ std::vector<double> Engine::phase_bench(int mode, int ntok, int reps, bool hot, 
     MAAVO_HIP(hipStreamSynchronize(I.stream));
     MAAVO_HIP(hipMemcpy(&I.h_win->ctl, I.pgw.ctl, sizeof(Ctl), hipMemcpyDeviceToHost));
     if (I.h_win->ctl.abort) {
-        MAAVO_HIP(hipMemset(I.pgw.ctl, 0, sizeof(Ctl)));
+        I.clear_aborted_window();
         throw std::runtime_error("phase_bench: grid barrier timed out");
     }
     std::vector<unsigned long long> t(reps);
@@ -3714,6 +3741,11 @@ void Engine::debug_set_round_opts(unsigned mask) {
     if (I.smp) I.smp->set_coop(I.draft_coop());
 }
 void Engine::debug_fail_round(int where, int skip) { impl_->rnd.fail_at = where; impl_->rnd.fail_skip = skip; }
+int Engine::debug_hc_records() const {
+    std::vector<unsigned long long> r(Impl::kHcRecordBytes / 8);
+    MAAVO_HIP(hipMemcpy(r.data(), impl_->pgw.xm_h, Impl::kHcRecordBytes, hipMemcpyDeviceToHost));
+    return static_cast<int>(std::count_if(r.begin(), r.end(), [](unsigned long long v) { return v != 0; }));
+}
 void Engine::debug_set_short_lend(bool on) {
     if (!impl_->pf) throw std::logic_error("prefill unavailable");
     impl_->pf->set_short_lend(on);
@@ -3753,9 +3785,9 @@ void Engine::Impl::open_vision() {
 
 void Engine::Impl::load_image_kernels() {
     if (ik.mfn || (ik.n1 && !mtp.on)) return;
-    ik.n1 = std::make_unique<gpu::Module>(std::string(wobj.base) + "_img");
-    ik.spec = std::make_unique<gpu::Module>(std::string(wobj.spec) + "_img");
-    if (shell_windows) std::fprintf(stderr, "engine: MAAVO_SHELL_KERNELS: unavailable: %s_img has no shell build; the N = 2..4 windows of sessions with an image run %s_img\n", wobj.spec, wobj.spec);
+    ik.n1 = std::make_unique<gpu::Module>(hcf.base ? std::string(hcf.img_base) : std::string(wobj.base) + "_img");
+    ik.spec = std::make_unique<gpu::Module>(hcf.base ? std::string(hcf.img_spec) : std::string(wobj.spec) + "_img");
+    if (shell_windows && !hcf.base) std::fprintf(stderr, "engine: MAAVO_SHELL_KERNELS: unavailable: %s_img has no shell build; the N = 2..4 windows of sessions with an image run %s_img\n", wobj.spec, wobj.spec);
     for (int n = 1; n <= maavo_pk::kWMax; ++n) {
         const gpu::Module& m = n == 1 ? *ik.n1 : *ik.spec;
         ik.wfn[n - 1] = m.function(("decode_window_n" + std::to_string(n)).c_str());
@@ -5255,7 +5287,7 @@ void Engine::Impl::ms_setup(int S, int R, std::size_t pool_bytes) {
                                  std::to_string((std::size_t(ms.npages) * ms.page_bytes) >> 20) + " MiB), " + std::to_string(free_b >> 20) + " MiB free");
     if (!ms.mod) {
         if (!wobj.ms) throw std::runtime_error("unsupported: the multi-session window kernel has no code object for this file");
-        ms.mod = std::make_unique<gpu::Module>(wobj.ms);
+        ms.mod = std::make_unique<gpu::Module>(hcf.base ? hcf.ms : wobj.ms);
         for (int k = 0; k < 4; ++k) { const std::string nm = "decode_window_ms" + std::to_string(k + 1); ms.fn[k] = ms.mod->function(nm.c_str()); }
         int dev = 0, nmp = 0;
         MAAVO_HIP(hipGetDevice(&dev));
@@ -5774,7 +5806,7 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
     st.win_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
     st.win_post_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw1).count();
     if (h_win->ctl.abort) {
-        MAAVO_HIP(hipMemset(pgw.ctl, 0, sizeof(Ctl)));
+        clear_aborted_window();
         throw std::runtime_error("multi-session window kernel: grid barrier timed out (abort flag set); the grid was not co-resident or a workgroup hung");
     }
     if (tk.want_head && argmax)

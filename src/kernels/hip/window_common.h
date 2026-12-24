@@ -690,9 +690,13 @@ __host__ __device__ constexpr int phase_class(int kind) {
     }
 }
 #define JOB_ONLY(k) if constexpr (CL >= 0 && phase_class(k) != CL) __builtin_unreachable();
+#ifndef V4_HCF
+#define V4_HCF 0   // 1: stream preparation and hc down projection in one phase, up phase with early loads (hc_fused.h); not bit-identical to 0
+#endif
 // Jobs of a phase kind, rebuilt on demand
 template <int CL = -1>
 __device__ __forceinline__ int n_jobs(int kind) {
+    if (V4_HCF && (kind == W_A1A || kind == W_A1F || kind == W_A1H)) return 0;
     switch (kind) {
         case W_PLE1: JOB_ONLY(W_PLE1) return 2;
         case W_A1A: case W_A1F: case W_A1H: JOB_ONLY(W_A1A) return 1;

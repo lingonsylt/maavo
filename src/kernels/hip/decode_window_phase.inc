@@ -34,6 +34,9 @@
             case W_A0A: case W_A0F: case W_A0H: PHASE_ONLY(W_A0A) {
                 const int hidx = kind == W_A0A ? 0 : kind == W_A0F ? 1 : 2;
                 const PHc& hc = head ? G->head_hc : (hidx == 0 ? Ly->hc_attn : Ly->hc_ffn);
+#if V4_HCF
+                hcf_down<NT>(G, hc, hidx, pend, cur, ntok, il * 32 + kind);
+#else
                 constexpr int AP = NT <= 3 ? 4 : 2;   // M78_A0SPLIT: parts per unit
                 if (M78_A0SPLIT && nwg >= 4 * ntok * AP) {
                     if (wg < 4 * ntok * AP) {
@@ -43,6 +46,7 @@
                 } else if (wg < 4 * ntok) {
                     a0_unit(G, hc, hidx, pend, cur, wg >> 2, wg & 3);
                 }
+#endif
                 cur ^= 1;
                 pend = 0;
                 break;
@@ -51,7 +55,12 @@
             case W_A2A: case W_A2F: case W_A2H: PHASE_ONLY(W_A2A) {
                 const int hidx = kind == W_A2A ? 0 : kind == W_A2F ? 1 : 2;
                 const PHc& hc = head ? G->head_hc : (hidx == 0 ? Ly->hc_attn : Ly->hc_ffn);
+#if V4_HCF
+                if (hc.up.type == 2) hcf_up2<NT>(G, hc, hidx, cur, ntok);
+                else hcf_up<NT>(G, hc, hidx, cur, ntok);
+#else
                 a2_phase<NT>(G, hc, hidx, cur, ntok, (M36_STAMP_A2 && prof && wg == 0) ? G->prof + 2 * kProfPairs + (size_t)kProfBar * kProfWg * 2 : nullptr);
+#endif
                 break;
             }
             // ----------------------------------------------------------------------------- GDN

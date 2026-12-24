@@ -3,6 +3,7 @@
 //   maavo-run --model <gguf shard1> --prompt TEXT [--n 64] [--raw] [--no-think]   greedy generation (chat template by default)
 //   maavo-run --model <gguf shard1> --tokens FILE [--n 64]                          prompt token ids (whitespace separated)
 //   maavo-run --model <gguf shard1> --kl-base FILE [--chunks N] [--chunk-start K]   teacher-forced KL vs a llama-perplexity base
+//             (the chunk goes through the batched prefill; with --exec window --prefill teacher [--kl-window N] through the decode kernels, N tokens per pass)
 //
 // Options: --experts auto|vram|host   --ctx N (KV capacity, default 4096; --kl-base needs the base's n_ctx)
 //          --report FILE (JSON)   --kld-out FILE   --quiet   --ids (print generated ids)
@@ -58,6 +59,7 @@ struct Args {
     std::string spec, study, mtp_list = "config/draft_vocab_corpus.i32", mtp_file;
     std::string prefill = "batched";   // M6.2: batched (Engine::prefill, the default) | teacher (one token at a time through the decode kernel)
     int kv_int8 = -1;   // M7.2: 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
+    int kl_window = 1;                 // KL mode with --prefill teacher: tokens per decode pass (1..4)
     int prefill_lend = 1;              // M6.2: cache mode: lend cache slots for the prefill scratch (0: allocate it separately, costing slots for good)
     int prefill_chunk = 4096;
     int prefill_stage = 96;            // M6.1: experts per staging buffer in cache mode (0: zero-copy misses)
@@ -108,6 +110,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--prompt") { if (!next(a.prompt)) return false; }
         else if (s == "--tokens") { if (!next(a.tokens)) return false; }
         else if (s == "--kl-base") { if (!next(a.kl_base)) return false; }
+        else if (s == "--kl-window") { if (!next_int(a.kl_window)) return false; }
         else if (s == "--report") { if (!next(a.report)) return false; }
         else if (s == "--kld-out") { if (!next(a.kld_out)) return false; }
         else if (s == "--compare-ref") { if (!next(a.compare_ref)) return false; }
@@ -276,6 +279,7 @@ int main(int argc, char** argv) {
     // ---- KL mode ---------------------------------------------------------------------------------
     if (!a.kl_base.empty()) {
         using namespace maavo::cpu::ref;
+        if (a.kl_window > 1 && (batched || a.exec != "window" || a.kl_window > 4)) { std::fprintf(stderr, "--kl-window 2..4 needs --exec window --prefill teacher\n"); return 2; }
         auto base = KldBase::open(a.kl_base, err);
         if (!base) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         eo.max_ctx = std::max(eo.max_ctx, base->n_ctx());
@@ -324,6 +328,17 @@ int main(int argc, char** argv) {
                 want.hi = n_ctx - 1;
                 want.fn = score_pos;
                 eng->prefill(toks, n_ctx - 1, nullptr, &want);
+            } else if (a.kl_window > 1) {   // the same positions in verify windows of kl_window tokens (the N = 2..4 kernels)
+                std::vector<float> wl(static_cast<std::size_t>(a.kl_window) * cfg.n_vocab);
+                std::int32_t am[4];
+                for (int pos = 0, n = 0; pos <= n_ctx - 2; pos += n) {
+                    n = std::min(a.kl_window, n_ctx - 1 - pos);
+                    const bool scored = pos + n > first;
+                    eng->eval_window(toks + pos, n, pos, am, scored ? wl.data() : nullptr);
+                    launches = eng->stats().launches_last_eval;
+                    for (int i = 0; i < n; ++i)
+                        if (pos + i >= first) score_pos(pos + i, wl.data() + static_cast<std::size_t>(i) * cfg.n_vocab);
+                }
             } else {
                 for (int pos = 0; pos <= n_ctx - 2; ++pos) {
                     const bool scored = pos >= first;

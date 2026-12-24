@@ -626,12 +626,15 @@ MAAVO_TEST(spec_round_error_recovers) {
                 b.win_gather_minor - a.win_gather_minor);
     CHECK(b.win_calls - a.win_calls >= static_cast<std::uint64_t>(rounds));   // F2 (prompt windows count too)
     int cases = 0, bad = 0;
-    for (int where : {1, 2, 3})
+    for (int where : {1, 2, 3, 4, 5})   // 5: 4 on the ordinary path
         for (int skip : {0, 1, 7}) {
-            e.debug_fail_round(where, skip);
+            const bool fused = where < 5;
+            e.debug_set_round_opts(fused ? engine::kRoundChain | engine::kRoundCutCatch : 0);
+            e.debug_fail_round(std::min(where, 4), skip);
             std::string what;
             try { go(out); } catch (const std::exception& ex) { what = ex.what(); }
-            const bool hit = what.find(where == 1 ? "injected failure" : where == 2 ? "MTP kernel of a fused round" : "window kernel of a fused round") != std::string::npos;
+            const int stale = where >= 4 ? e.debug_hc_records() : 0;   // a record left by the aborted pass could be taken by the next one (hc_fused.h)
+            const bool hit = what.find(where == 1 ? "injected failure" : where == 2 ? "MTP kernel of a fused round" : where >= 4 ? "grid barrier timed out" : "window kernel of a fused round") != std::string::npos;
             const bool stopped = out.size() < ref.size() && std::equal(out.begin(), out.end(), ref.begin());
             std::string after;
             std::size_t diff = 0;
@@ -644,9 +647,9 @@ MAAVO_TEST(spec_round_error_recovers) {
                     diff += s[i].name != state[i].name || s[i].layer != state[i].layer || s[i].data.size() != state[i].data.size() || std::memcmp(s[i].data.data(), state[i].data.data(), s[i].data.size() * 4) != 0;
             } catch (const std::exception& ex) { after = ex.what(); }
             ++cases;
-            if (!hit || !stopped || !after.empty() || out != ref || diff || e.stats().round_fused - f0 != static_cast<std::uint64_t>(rounds)) {
+            if (!hit || !stopped || !after.empty() || out != ref || diff || stale || e.stats().round_fused - f0 != static_cast<std::uint64_t>(fused ? rounds : 0)) {
                 ++bad;
-                std::printf("MISMATCH where %d skip %d: error '%s', next request '%s', tokens %s, %zu tensors differ\n", where, skip, what.c_str(), after.c_str(), out == ref ? "equal" : "DIFFERENT", diff);
+                std::printf("MISMATCH where %d skip %d: error '%s', next request '%s', tokens %s, %zu tensors differ, %d records left\n", where, skip, what.c_str(), after.c_str(), out == ref ? "equal" : "DIFFERENT", diff, stale);
             }
         }
     std::printf("error inside a fused round, then reset and the same request: %d cases, %d mismatching\n", cases, bad);

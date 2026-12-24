@@ -17,6 +17,9 @@
 //    top-k path (more than 512 pooled blocks) is not implemented here (the host refuses such contexts).
 //  * Head: candidate / argmax per token, optional logits for every token.
 #include "window_common.h"
+#if V4_HCF
+#include "hc_fused.h"
+#endif
 #ifndef M78_UNION
 #define M78_UNION 3   // default 3; bit mask, 1: GQ, 2: DN: the combine-quantize (GQ) and down (DN) phases reuse the expert union of the gate/up phase kept in LDS instead of rebuilding it
 #endif
@@ -25,9 +28,7 @@
 #define VP26_SHELL 0
 #endif
 #if VP26_SHELL
-#if M103_MS || M113_IMG
-#error "VP26_SHELL: the per-pass tables of the multi-session and image variants are not handed to the phase functions (never built or tested)"
-#endif
+// The per-pass tables of the multi-session and image variants (s_ms, s_img) are workgroup variables, so the phase functions read what window_kernel stored.
 // a pointer to memory that nobody writes while passes run (address space 4: uniform reads become scalar loads). Through an integer: a direct cast folds away.
 #define SHELL_CONST(T, p) ((const T*)(const T __attribute__((address_space(4)))*)(uintptr_t)(p))
 // V6 thin shell: every phase class is a function of its own (own register allocation and schedule). window_kernel keeps only scalars across the calls. The
@@ -147,6 +148,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
             else if (k < o + 3 + m) kind = (gdn ? W_G1 : W_Q1) + (k - o - 3);
             else kind = W_A0F + (k - o - 3 - m);
             if ((kind == W_Q3 || kind == W_Q4) && ((pos0 + ntok) >> 2) <= G->idx_top_blocks) continue;   // no token of the window needs the top-k selection
+            if (V4_HCF && (kind == W_A1A || kind == W_A1F || kind == W_A1H)) continue;   // part of the A0 phase (hc_fused.h)
 
 #if M76_TID & 8
             t = M76_T; w = t >> 5; lane = t & 31;   // M7.6: re-derived per phase (opaque), not one value live across the whole kernel
@@ -223,7 +225,7 @@ extern "C" __global__ __launch_bounds__(256) void decode_window_ms4(const PGloba
 #ifndef M717_SPEC_ONLY
 extern "C" __global__ __launch_bounds__(256) void decode_window_n1(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<1, true>(G, tk IMG_ARG); }
 #endif
-#if !M113_IMG || defined(M717_SPEC_ONLY)   // M11.3b: decode_window_img.co holds the N = 1 kernels only
+#if (!M113_IMG && !defined(V4_N1_ONLY)) || defined(M717_SPEC_ONLY)   // M11.3b: decode_window_img.co holds the N = 1 kernels only
 extern "C" __global__ __launch_bounds__(256) void decode_window_n2(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<2, true>(G, tk IMG_ARG); }
 extern "C" __global__ __launch_bounds__(256) void decode_window_n3(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<3, true>(G, tk IMG_ARG); }
 extern "C" __global__ __launch_bounds__(256) void decode_window_n4(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<4, true>(G, tk IMG_ARG); }
@@ -232,7 +234,7 @@ extern "C" __global__ __launch_bounds__(256) void decode_window_n4(const PGlobal
 #ifndef M717_SPEC_ONLY
 extern "C" __global__ __launch_bounds__(256) void decode_window_ns1(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<1, false>(G, tk IMG_ARG); }
 #endif
-#if !M113_IMG || defined(M717_SPEC_ONLY)
+#if (!M113_IMG && !defined(V4_N1_ONLY)) || defined(M717_SPEC_ONLY)
 extern "C" __global__ __launch_bounds__(256) void decode_window_ns2(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<2, false>(G, tk IMG_ARG); }
 extern "C" __global__ __launch_bounds__(256) void decode_window_ns3(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<3, false>(G, tk IMG_ARG); }
 extern "C" __global__ __launch_bounds__(256) void decode_window_ns4(const PGlobalW* __restrict__ G, PTokenW tk IMG_PARAM) { window_kernel<4, false>(G, tk IMG_ARG); }
