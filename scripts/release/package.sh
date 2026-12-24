@@ -21,9 +21,11 @@ for tool in maavo-server maavo-run; do
     test -z "$(patchelf --print-rpath "$root/$tool")"
 done
 test "$(stat -c %s config/draft_vocab_corpus.i32)" = 131072
-cp config/{doctor.json,draft_vocab_corpus.i32,draft_vocab_corpus.md} "$root/config/"
+test "$(stat -c %s config/draft_vocab_agent.i32)" = 131072
+cp config/{doctor.json,draft_vocab_corpus.i32,draft_vocab_corpus.md,draft_vocab_agent.i32,draft_vocab_agent.md} "$root/config/"
 cp scripts/release/setups.tsv "$root/config/"
 install -m755 scripts/{gpu_run,memcheck,maavo}.sh "$root/scripts/"
+install -m644 scripts/serve_env.sh "$root/scripts/"
 install -m755 scripts/release/{serve,install-rocm}.sh "$root/"
 cp scripts/release/{README.md,THIRD_PARTY.txt} "$root/"
 printf 'Version %s\nCommit %s\n' "$version" "$(git rev-parse HEAD)" > "$root/BUILD.txt"
