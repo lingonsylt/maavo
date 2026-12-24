@@ -36,6 +36,10 @@ std::unique_ptr<EngineBackend> EngineBackend::create(engine::Engine& engine, con
         if (!opt.batched_prefill) { error = "images (--mmproj) need the batched prefill"; return nullptr; }
     }
     // prefix reuse without window mode is allowed: Continue works in every mode, Rollback is only planned in window mode (window_start()).
+    if (opt.speculative && opt.spec_adaptive) {   // a bad MAAVO_SPEC_GATE stops the start instead of failing every sampled request
+        try { (void)engine::env_draft_gate(); }
+        catch (const std::exception& e) { error = e.what(); return nullptr; }
+    }
     std::unique_ptr<EngineBackend> be(new EngineBackend(engine, tokenizer, opt));
     if (opt.max_sessions > 1) {   // M10.2: refused with the reason when the engine cannot park (no silent single-session fallback)
         if (!opt.prefix_reuse || !engine.prefix_cache_enabled()) { error = "sessions (max_sessions > 1) need prefix reuse with the engine's prefix cache (--prefix-reuse)"; return nullptr; }
@@ -686,6 +690,7 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
                 for (int j = 1; j <= 3; ++j) { drafted += j * ss.rounds_k[j]; accepted += ss.accepted[j]; }
                 T("dec_drafted", static_cast<double>(drafted));
                 T("dec_accepted", static_cast<double>(accepted));
+                T("dec_draft_steps", static_cast<double>(ss.draft_steps));
             }
             if (cached) {
                 const engine::ExpertCacheStats ec1 = e_.cache_stats();

@@ -29,13 +29,16 @@ struct SpecConfig {
                                // deeper), shrunk towards the pooled estimate with this prior weight; 0: one pooled estimate per position
     double ucb = 0.25;         // adaptive (M5.5): optimism bonus on every position's acceptance, a + ucb * sqrt(a (1 - a) / (reach + prior weight)); deeper positions are
                                // observed only in rounds that draft that deep, their reach decays, so the bonus grows back and re-probes them when it could pay off
+    sampling::DraftGate gate;  // V1, sampled rounds of an adaptive configuration: replaces the controller, the confidence of the draft distributions decides per round (up to kmax drafts).
+                               // Off by default; MAAVO_SPEC_GATE=1 (first 0.9, second 0.7) or MAAVO_SPEC_GATE=<first>,<second> turns it on where the configuration leaves it off
 };
 
 struct SpecStats {
     long rounds = 0;
     long committed = 0;                        // tokens produced by the rounds (accepted drafts + bonus tokens), prefill token excluded
     long reached[4] = {}, accepted[4] = {};    // per draft position j = 1..3: rounds in which d_j was compared / found equal (given d_1..d_{j-1} accepted)
-    long rounds_k[4] = {};                     // rounds per draft length
+    long rounds_k[4] = {};                     // rounds per draft length (verified drafts)
+    long draft_steps = 0;                      // drafts computed; more than the verified ones only with SpecConfig::gate
     long accepted_hist[4][5] = {};             // [k][m] rounds with draft length k and m accepted drafts
     double draft_ms = 0, verify_ms = 0, rollback_ms = 0;
     std::map<std::pair<int, int>, std::pair<double, long>> draft_by_shape;   // (ncatch, nd) -> (sum ms, count)
@@ -113,6 +116,9 @@ struct GenHooks {
 // its head). With mtp (start must be 0), the MTP cache is caught up per window. Returns the token after the last prompt position: the greedy argmax, or with
 // `sp` that needs the sampler a draw (RNG index 0) from the last row. The engine must be reset by the caller when start == 0.
 std::int32_t prefill_window(Engine& e, const std::vector<std::int32_t>& prompt, bool mtp, const sampling::Params* sp = nullptr, std::uint64_t seed = 0, int start = 0);
+
+// The gate of MAAVO_SPEC_GATE (off when unset). Throws on a bad value; the server calls it at the start, so that a typing error does not fail every request later.
+const sampling::DraftGate& env_draft_gate();
 
 // The decode loop after the prefill. `first` is the token that follows the prompt (from prefill_window). spec == nullptr: plain decoding (one pass per
 // token); otherwise speculative decoding with that configuration (the engine needs the MTP draft; sampled rounds need the reduced draft head). Tokens are

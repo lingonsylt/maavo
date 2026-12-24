@@ -20,6 +20,7 @@ struct GpuSampler::Impl {
     gpu::DeviceBuffer scr, qst, qbuf, ent_d, inv_d;
     Ent* ent_h = nullptr;            // pinned [kMaxRows][ent_cap]
     Reply* reply_h = nullptr;       // pinned
+    unsigned long long* w_h = nullptr;   // pinned [4]: State::W of the draft steps (read_draft_weight)
     int ent_cap = 0;
     std::vector<std::int32_t> inv;   // token -> draft row or -1
     std::vector<std::int32_t> hist_ext;
@@ -51,10 +52,12 @@ struct GpuSampler::Impl {
         ent_d.alloc(std::size_t(kMaxRows) * ent_cap * sizeof(Ent));
         MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&ent_h), std::size_t(kMaxRows) * ent_cap * sizeof(Ent), hipHostMallocDefault));
         MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&reply_h), sizeof(Reply), hipHostMallocDefault));
+        MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&w_h), sizeof(*w_h) * 4, hipHostMallocDefault));
     }
     ~Impl() {
         if (ent_h) (void)hipHostFree(ent_h);
         if (reply_h) (void)hipHostFree(reply_h);
+        if (w_h) (void)hipHostFree(w_h);
     }
 
     static Prm make_prm(const sampling::Params& p) {
@@ -200,6 +203,16 @@ void GpuSampler::draft_step(int di, float* z, const sampling::Params& p, const s
     a.seed = seed;
     a.scr = reinterpret_cast<Scr*>(I.scr.data());
     I.launch(a);
+}
+
+void GpuSampler::read_draft_weight(int di) {
+    if (di < 0 || di >= 4) throw std::runtime_error("sampler: draft step out of range");
+    Impl& I = *impl_;
+    MAAVO_HIP(hipMemcpyAsync(I.w_h + di, reinterpret_cast<const std::uint8_t*>(I.qst.data()) + sizeof(State) * std::size_t(di) + offsetof(State, W), sizeof(*I.w_h), hipMemcpyDeviceToHost, I.c.stream));
+}
+double GpuSampler::draft_max_prob(int di) const {
+    const unsigned long long w = impl_->w_h[di];   // greedy: 1
+    return w <= 1 ? 1.0 : static_cast<double>(sampling::weight_of(1.f)) / static_cast<double>(w);
 }
 
 GpuSampler::Verify GpuSampler::verify(int k, float* z, const sampling::Params& p, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0) {

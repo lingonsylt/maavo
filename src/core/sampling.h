@@ -51,6 +51,19 @@ struct Params {
     std::string validate() const;
 };
 
+// Confidence gate of a sampled draft chain (V1): how many drafts of a round are computed and verified, decided step by step from the largest probability q_j of every draft
+// distribution (after the filters). Draft 1 is always verified. Draft 2 is computed only when q_1 >= first; it is kept, and draft 3 computed and kept, only when
+// q_1 q_2 >= second. Exactness: whether draft j is kept depends on q_1..q_j as distributions, that is on the drafts before j, never on draft j itself or on anything computed from
+// it. A rule that breaks this biases the output (docs/reports/task_v1_report.md, section 3).
+struct DraftGate {
+    double first = 0, second = 0;
+    bool on() const { return first > 0 || second > 0; }
+    // q[0..n): max probabilities of the n drafts computed so far. True: compute draft n + 1 (n = 1 or 2; the caller has its own maximum).
+    bool more(int n, const double* q) const { return n == 1 ? q[0] >= first : q[0] * q[1] >= second; }
+    // Drafts to verify after the chain stopped with n computed (q[0..min(n, 2)) known).
+    int keep(int n, const double* q) const { return n <= 1 ? n : q[0] * q[1] >= second ? n : 1; }
+};
+
 struct Entry { std::int32_t idx; std::int32_t count; };   // penalised logit index and its occurrence count in the window
 
 // Unique tokens of hist[max(0, end - last_n) .. end) with their counts, ascending by token (last_n < 0: from 0). Tokens >= n_limit or < 0 are skipped.

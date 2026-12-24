@@ -94,6 +94,21 @@ static void m95b_row(Engine& e, int row, int pos, int n, int j, std::int32_t am)
     std::fprintf(stderr, "M95B pos=%d N=%d row=%d am=%d top=%d:%.9g,%d:%.9g h=%016llx\n", pos, n, j, am, id[0], v[0], id[1], v[1], static_cast<unsigned long long>(h));
 }
 
+// V1: MAAVO_SPEC_GATE, see SpecConfig::gate
+const sampling::DraftGate& env_draft_gate() {
+    static const sampling::DraftGate g = [] {
+        sampling::DraftGate r;
+        const char* v = std::getenv("MAAVO_SPEC_GATE");
+        if (!v || !*v || std::string(v) == "0") return r;
+        if (std::string(v) == "1") { r.first = 0.9; r.second = 0.7; }
+        else if (std::sscanf(v, "%lf,%lf", &r.first, &r.second) != 2 || !(r.first > 0 && r.first <= 1 && r.second > 0 && r.second <= 1))
+            throw std::runtime_error("MAAVO_SPEC_GATE: expected 0, 1 or <first>,<second> in (0, 1], got '" + std::string(v) + "'");
+        std::fprintf(stderr, "decode: confidence gate on for sampled rounds (first %g, second %g)\n", r.first, r.second);
+        return r;
+    }();
+    return g;
+}
+
 GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32_t first, const GenParams& gp, const EogFn& is_eog, const SpecConfig* spec, SpecStats* stats,
                   const GenHooks& hooks, std::vector<std::int32_t>* out) {
     GenOutcome o;
@@ -164,6 +179,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     SpecStats& st = stats ? *stats : local;
     DraftController ctl_local(*spec);
     DraftController& ctl = gp.ctl ? *gp.ctl : ctl_local;
+    const sampling::DraftGate gate = !sampled || sp.greedy() || !spec->adaptive ? sampling::DraftGate{} : spec->gate.on() ? spec->gate : env_draft_gate();   // V1
     std::int32_t pend = first;
     // catch-up list of the next MTP call
     std::int32_t ctoks[8];
@@ -192,7 +208,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
             settle(P);
             return finish();
         }
-        int k = ctl.choose();
+        int k = gate.on() ? std::min(3, spec->kmax) : ctl.choose();   // with the gate: the most drafts this round may use
         if (gp.ctx_limit > 0) k = std::min(k, gp.ctx_limit - P - 1);
         if (k == 0) {
             // Only pend fits. Catch up before replacing the previous window's hidden rows.
@@ -214,12 +230,14 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
             return finish();
         }
         static const bool k_trace = [] { const char* tv = std::getenv("MAAVO_M95_HASH"); return tv && *tv == '1'; }();
-        if (k_trace && spec->adaptive)   // M9.5: draft length per round (off by default)
+        if (k_trace && spec->adaptive && !gate.on())   // M9.5: draft length per round (off by default)
             std::fprintf(stderr, "M95 k n_gen=%ld k=%d\n", o.n_generated, k);
         std::int32_t drafts[4] = {};
         const double t0 = now_ms();
         e.prestage_window(pend, P);   // M9.3: the verify window starts with pend at P: its rows are gathered on a host thread while the MTP draft runs
-        if (sampled) e.mtp_draft_sampled(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), drafts);
+        int steps = k;
+        if (gate.on()) k = e.mtp_draft_gated(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), gate, drafts, &steps);
+        else if (sampled) e.mtp_draft_sampled(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), drafts);
         else e.mtp_draft(cpos0, ctoks, hsel, nc, k, drafts);
         const double t1 = now_ms();
         for (int j = 0; j < k; ++j)
@@ -253,6 +271,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         // statistics
         ++st.rounds;
         ++st.rounds_k[k];
+        st.draft_steps += steps;
         ++st.accepted_hist[k][m];
         for (int j = 1; j <= k && j <= m + 1; ++j) { ++st.reached[j]; if (j <= m) ++st.accepted[j]; }
         st.round_ms.push_back(static_cast<float>(t3 - t0));
@@ -261,13 +280,13 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         st.sample_ms += t_s;
         st.rollback_ms += t3 - t2;
         st.mtp_barriers += e.stats().mtp_barriers_last;
-        auto& ds = st.draft_by_shape[{nc, k}];
+        auto& ds = st.draft_by_shape[{nc, steps}];
         ds.first += t1 - t0; ++ds.second;
         auto& vs = st.verify_by_n[k + 1];
         vs.first += t2 - t1; ++vs.second;
         {
             static const bool r_trace = [] { const char* tv = std::getenv("MAAVO_M95B_ROUNDS"); return tv && *tv == '1'; }();
-            if (r_trace) std::fprintf(stderr, "M95R P=%d k=%d m=%d nc=%d draft_ms=%.4f verify_ms=%.4f\n", P, k, m, nc, t1 - t0, t2 - t1);   // M9.5b: per-round cost data for the static cost table
+            if (r_trace) std::fprintf(stderr, "M95R P=%d k=%d m=%d nc=%d steps=%d draft_ms=%.4f verify_ms=%.4f\n", P, k, m, nc, steps, t1 - t0, t2 - t1);   // M9.5b: per-round cost data for the static cost table
         }
         ctl.update(k, m, t1 - t0, t2 - t1);
         // next MTP call: positions P + 1 .. P + m + 1 with the true hidden states of window slots 0..m (position P was done with h_{P-1} by the previous call)

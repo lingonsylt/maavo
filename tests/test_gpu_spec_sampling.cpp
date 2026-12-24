@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <vector>
@@ -66,6 +67,7 @@ using Seq = std::vector<std::int32_t>;   // kNew tokens, -1 after an end-of-gene
 struct Sample {
     std::vector<Seq> runs;
     long rounds = 0, committed = 0, drafted_accepted = 0, drafted = 0;
+    long by_k[4] = {}, steps = 0;   // rounds per number of verified drafts, drafts computed
     double seconds = 0;
 };
 
@@ -85,6 +87,8 @@ Sample collect(Fx& f, const std::vector<std::int32_t>& prompt, const sampling::P
         s.runs.push_back(out);
         s.rounds += st.rounds;
         s.committed += st.committed;
+        s.steps += st.draft_steps;
+        for (int k = 0; k < 4; ++k) s.by_k[k] += st.rounds_k[k];
         for (int j = 1; j <= 3; ++j) { s.drafted += st.reached[j]; s.drafted_accepted += st.accepted[j]; }
     }
     s.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -216,6 +220,214 @@ MAAVO_TEST(specsmp_spec_distribution_equals_plain) {
     const double zc = (std::cbrt(sum_chi2 / d) - (1.0 - 2.0 / (9.0 * d))) / std::sqrt(2.0 / (9.0 * d));
     std::printf("negative control pooled over the four positions: chi2 %.1f on %d dof, z %+.2f (must exceed 3.5)\n", sum_chi2, sum_dof, zc);
     CHECK(zc > 3.5);
+}
+
+// V1: the confidence gate (SpecConfig::gate) leaves the distribution alone. The thresholds are low, because the draft distributions of this prompt are flat, so that rounds of one and of
+// three verified drafts both occur. Negative control at the end: a rule that decides after looking at the drawn token must be rejected.
+MAAVO_TEST(specsmp_gate_distribution) {
+    Fx f;
+    std::string err;
+    if (!open_fx(f, err)) {
+        if (!err.empty()) std::printf("SKIPPED or failed: %s\n", err.c_str());
+        CHECK(err.empty());
+        return;
+    }
+    engine::Engine& e = *f.eng;
+    const std::vector<std::int32_t> prompt = f.tk->encode("The best way to spend a rainy afternoon is", false, false);
+    const int n = sample_count();
+    sampling::Params A;
+    A.temperature = 1.0f;
+    sampling::Params B = A;
+    B.temperature = 0.8f;
+    B.top_k = 40;
+    B.top_p = 0.95f;
+    B.presence_penalty = 0.5f;
+    engine::SpecConfig sc;
+    sc.adaptive = true;
+    sc.kmax = 3;
+    sc.static_cost = true;
+    const Sample pA = collect(f, prompt, A, false, sc, n, 11000000), pB = collect(f, prompt, B, false, sc, n, 13000000);
+    sc.gate = {0.15, 0.05};
+    const Sample gA = collect(f, prompt, A, true, sc, n, 12000000), gB = collect(f, prompt, B, true, sc, n, 14000000);
+    for (const Sample* s : {&gA, &gB}) {
+        std::printf("gated: %ld rounds with %ld / %ld / %ld verified drafts, %ld computed, %.3f tokens per round\n", s->rounds, s->by_k[1], s->by_k[2], s->by_k[3], s->steps,
+                    static_cast<double>(s->committed) / static_cast<double>(s->rounds));
+        CHECK(s->by_k[1] > n / 20 && s->by_k[3] > n / 20);
+    }
+    const double zA = compare("A gated vs plain", pA, gA), zB = compare("B gated vs plain", pB, gB);
+    CHECK(zA < 3.5);
+    CHECK(zB < 3.5);
+    // Controls on the same loop, one draft per round. The peeking rule verifies the draft only when its id is even: it must be rejected. The same loop with a coin that does not
+    // depend on the draft must pass. Statistic: even and odd ids at positions 1..3, pooled; it is the direction in which the peeking rule is wrong (the per-token test above
+    // spreads that effect over 16 degrees of freedom).
+    auto parity = [&](const char* label, const Sample& s) {
+        double chi2 = 0;
+        int dof = 0;
+        for (int pos = 1; pos < kNew; ++pos) {
+            std::vector<long long> x = column(pA, pos), y = column(s, pos);
+            for (auto* v : {&x, &y}) for (long long& t : *v) t = t < 0 ? 2 : t % 2;
+            const Chi c = homogeneity(x, y);
+            chi2 += c.chi2;
+            dof += c.dof;
+        }
+        const double d = dof, z = (std::cbrt(chi2 / d) - (1.0 - 2.0 / (9.0 * d))) / std::sqrt(2.0 / (9.0 * d));
+        std::printf("  %-34s parity, positions 1..3: chi2 %.1f on %d dof, z %+.2f\n", label, chi2, dof, z);
+        return z;
+    };
+    auto controlled = [&](bool peek, std::uint64_t seed0) {
+        Sample s;
+        for (int i = 0; i < n; ++i) {
+            const std::uint64_t seed = seed0 + static_cast<std::uint64_t>(i);
+            e.reset();
+            std::vector<std::int32_t> hist = prompt;
+            const int n0 = static_cast<int>(prompt.size());
+            hist.push_back(engine::prefill_window(e, prompt, true, &A, seed));
+            std::int32_t ctoks[2] = {hist.back(), 0}, d[4] = {}, am[4];
+            int hsel[2] = {-1, 0}, nc = 1, cpos = n0, P = n0;
+            while (static_cast<int>(hist.size()) < n0 + kNew) {
+                const std::uint64_t index = static_cast<std::uint64_t>(hist.size() - prompt.size());
+                e.mtp_draft_sampled(cpos, ctoks, hsel, nc, 1, A, hist.data(), static_cast<int>(hist.size()), seed, index, d);
+                const int k = peek ? d[0] % 2 == 0 : static_cast<int>((static_cast<std::uint64_t>(i) + index) % 2);
+                const std::int32_t win[2] = {hist.back(), d[0]};
+                e.eval_window_keep(win, k + 1, P, am);
+                engine::Engine::VerifyResult v;
+                if (k > 0) v = e.spec_verify(1, A, hist.data(), static_cast<int>(hist.size()), d, seed, index);
+                else v.token = e.sample_row(0, A, hist.data(), static_cast<int>(hist.size()), seed, index);
+                if (v.accepted < k) e.rollback(P + v.accepted + 1);
+                s.drafted += k;
+                s.drafted_accepted += v.accepted;
+                ++s.rounds;
+                cpos = P + 1;
+                nc = v.accepted + 1;
+                for (int j = 0; j < nc; ++j) {
+                    ctoks[j] = j < v.accepted ? d[j] : v.token;
+                    hsel[j] = j;
+                    hist.push_back(ctoks[j]);
+                }
+                P += nc;
+            }
+            Seq out(hist.begin() + n0, hist.begin() + n0 + kNew);
+            for (std::size_t j = 0; j < out.size(); ++j)   // as collect(): -1 from the end-of-generation token on
+                if (f.tk->is_eog(out[j])) { std::fill(out.begin() + static_cast<std::ptrdiff_t>(j), out.end(), -1); break; }
+            s.runs.push_back(out);
+        }
+        std::printf("%s: %ld rounds, draft verified in %ld, accepted in %ld\n", peek ? "peeking rule" : "coin rule", s.rounds, s.drafted, s.drafted_accepted);
+        return s;
+    };
+    const double zg = parity("A gated vs plain", gA), zcoin = parity("coin rule vs plain", controlled(false, 16000000)), zpeek = parity("peeking rule vs plain", controlled(true, 17000000));
+    std::printf("parity z: gated %+.2f, coin %+.2f (both below 3.5), peeking %+.2f (must exceed 3.5 from 1500 runs on)\n", zg, zcoin, zpeek);
+    CHECK(zg < 3.5);
+    CHECK(zcoin < 3.5);
+    if (n >= 1500) CHECK(zpeek > 3.5);   // measured z +2.98 at 500 runs: too few for this control, so there it is printed only
+    else std::printf("control not checked: it needs MAAVO_SPECSMP_N=1500 or more\n");
+}
+
+// V1: a gated round must be the ungated round of the same length. Every decode runs twice with the same seed: gated, recording how many drafts each round kept, then with
+// mtp_draft_sampled at exactly those lengths. Drafts, accept counts and final tokens must be identical in every round, which fails if a computed and dropped draft leaves anything
+// behind (sampler states, MTP cache rows, catch-up, penalty history, the RNG). Also: a context limit cuts the gated round, and the request ends where plain sampling ends.
+MAAVO_TEST(specsmp_gate_replays_ungated) {
+    Fx f;
+    std::string err;
+    if (!open_fx(f, err)) {
+        if (!err.empty()) std::printf("SKIPPED or failed: %s\n", err.c_str());
+        CHECK(err.empty());
+        return;
+    }
+    engine::Engine& e = *f.eng;
+    struct Round { int k = 0, steps = 0, m = 0; std::int32_t d[3] = {-1, -1, -1}, token = -1; };
+    auto run = [&](const std::vector<std::int32_t>& prompt, const sampling::Params& sp, std::uint64_t seed, int kmax, const sampling::DraftGate* gate, const std::vector<Round>* schedule) {
+        std::vector<Round> rs;
+        e.reset();
+        std::vector<std::int32_t> hist = prompt;
+        const int n0 = static_cast<int>(prompt.size());
+        hist.push_back(engine::prefill_window(e, prompt, true, &sp, seed));
+        std::int32_t ctoks[4] = {hist.back()}, d[4] = {}, am[4];
+        int hsel[4] = {-1}, nc = 1, cpos = n0, P = n0;
+        while (gate ? static_cast<int>(hist.size()) < n0 + 48 : rs.size() < schedule->size()) {
+            const std::uint64_t index = hist.size() - prompt.size();
+            const int nh = static_cast<int>(hist.size());
+            Round r;
+            if (gate) r.k = e.mtp_draft_gated(cpos, ctoks, hsel, nc, kmax, sp, hist.data(), nh, seed, index, *gate, d, &r.steps);
+            else { r.k = r.steps = (*schedule)[rs.size()].k; e.mtp_draft_sampled(cpos, ctoks, hsel, nc, r.k, sp, hist.data(), nh, seed, index, d); }
+            std::int32_t win[4] = {hist.back()};
+            for (int j = 0; j < r.k; ++j) win[1 + j] = r.d[j] = d[j];
+            e.eval_window_keep(win, r.k + 1, P, am);
+            const auto v = e.spec_verify(r.k, sp, hist.data(), nh, d, seed, index);
+            if (v.accepted < r.k) e.rollback(P + v.accepted + 1);
+            r.m = v.accepted;
+            r.token = v.token;
+            rs.push_back(r);
+            cpos = P + 1;
+            nc = r.m + 1;
+            for (int j = 0; j < nc; ++j) { ctoks[j] = j < r.m ? d[j] : v.token; hsel[j] = j; hist.push_back(ctoks[j]); }
+            P += nc;
+        }
+        return rs;
+    };
+    sampling::Params A, B, C;
+    A.temperature = 1.0f;
+    B = A;
+    B.top_k = 20;
+    B.top_p = 0.95f;   // the requests of the agents
+    C = B;
+    C.temperature = 0.8f;
+    C.repeat_penalty = 1.1f;
+    C.presence_penalty = 0.5f;
+    C.penalty_last_n = 8;   // the window slides inside a round
+    const sampling::Params* sets[3] = {&A, &B, &C};
+    const char* texts[2] = {"The best way to spend a rainy afternoon is", "for (int i = 0; i < 10; ++i) { sum += i; }\nfor (int i = 0; i < 10; ++i) { sum += i; }\nfor (int i = 0;"};
+    long rounds = 0, bad = 0, kept[4] = {}, dropped = 0, rejected_after_drop = 0, bad_state = 0;
+    std::uint64_t seed = 21000000;
+    for (const char* text : texts)
+        for (const sampling::Params* sp : sets)
+            for (const sampling::DraftGate gate : {sampling::DraftGate{0.9, 0.7}, sampling::DraftGate{0.4, 0.4}})
+                for (int kmax : {3, 2, 1}) {
+                    const std::vector<std::int32_t> prompt = f.tk->encode(text, false, false);
+                    ++seed;
+                    const std::vector<Round> a = run(prompt, *sp, seed, kmax, &gate, nullptr);
+                    const std::vector<std::int32_t> seq = e.sequence();
+                    const auto sa = e.state_snapshot();
+                    const std::vector<Round> b = run(prompt, *sp, seed, kmax, nullptr, &a);
+                    const auto sb = e.state_snapshot();
+                    if (seq != e.sequence() || sa.size() != sb.size()) ++bad_state;
+                    else
+                        for (std::size_t i = 0; i < sa.size(); ++i)
+                            if (sa[i].data.size() != sb[i].data.size() || (!sa[i].data.empty() && std::memcmp(sa[i].data.data(), sb[i].data.data(), sa[i].data.size() * sizeof(float)) != 0)) { ++bad_state; break; }
+                    for (std::size_t i = 0; i < a.size(); ++i) {
+                        ++rounds;
+                        ++kept[a[i].k];
+                        CHECK(a[i].k >= 1 && a[i].k <= a[i].steps && a[i].steps <= kmax);
+                        if (a[i].steps > a[i].k) { ++dropped; if (a[i].m == 0) ++rejected_after_drop; }   // m = 0: the next round draws draft 1 with the RNG index of the dropped draft
+                        if (a[i].m != b[i].m || a[i].token != b[i].token || std::memcmp(a[i].d, b[i].d, sizeof a[i].d) != 0) ++bad;
+                    }
+                }
+    std::printf("gated against ungated at the same lengths: %ld rounds (%ld / %ld / %ld drafts verified), %ld with a dropped draft, draft 1 rejected in %ld of those; %ld rounds differ, %ld end states differ\n",
+                rounds, kept[1], kept[2], kept[3], dropped, rejected_after_drop, bad, bad_state);
+    CHECK(bad == 0);
+    CHECK(bad_state == 0);
+    CHECK(kept[1] > 0 && kept[2] > 0 && kept[3] > 0 && dropped > 0 && rejected_after_drop > 0);
+    // context limit: k is cut to 2, 1 and 0 near it
+    const std::vector<std::int32_t> prompt = f.tk->encode(texts[1], false, false);
+    engine::SpecConfig sc;
+    sc.adaptive = true;
+    sc.static_cost = true;
+    sc.gate = {0.2, 0.05};
+    auto never = [](std::int32_t) { return false; };
+    for (int space = 0; space <= 9; ++space) {
+        engine::GenParams gp;
+        gp.max_new = 40;
+        gp.sampling = B;
+        gp.seed = 22000000 + static_cast<std::uint64_t>(space);
+        gp.ctx_limit = static_cast<int>(prompt.size()) + space;
+        std::vector<std::int32_t> op, og;
+        const auto pl = engine::generate(e, prompt, gp, never, nullptr, nullptr, {}, &op);
+        const int np = e.n_past();
+        const auto ga = engine::generate(e, prompt, gp, never, &sc, nullptr, {}, &og);
+        if (!(ga.stop == pl.stop && ga.context_limited == pl.context_limited && og.size() == op.size() && e.n_past() == np && e.mtp_past() == np))
+            std::printf("context limit +%d: gated %zu tokens, n_past %d, mtp_past %d; plain %zu tokens, n_past %d\n", space, og.size(), e.n_past(), e.mtp_past(), op.size(), np);
+        CHECK(ga.stop == pl.stop && ga.context_limited && pl.context_limited && og.size() == op.size());
+        CHECK(e.n_past() == np && e.mtp_past() == np);
+    }
 }
 
 // Diagnostic: the rows of a 4-position window pass (eval_window_keep) drawn with the GPU sampler must follow the model's own distribution, which is taken from

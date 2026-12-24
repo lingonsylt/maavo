@@ -13,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -272,8 +273,9 @@ struct AgentSpec {
 // tokens of every turn of every agent; `concurrent`: through a ConcurrentBackend, the agents in threads, agent i (> 0) starting its first turn when agent i - 1 has received
 // `stagger` tokens of its first turn
 // sampled_mask: bit i set: agent i samples (seeded), else greedy; sampled_k > 0: --spec-sampled-k (sampled requests decode with a fixed draft length: reproducible)
+// static_cost: --spec-static-cost (a sampled request keeps the adaptive draft lengths and never shares its passes); top_k: of the sampled agents
 std::vector<std::vector<std::vector<std::int32_t>>> run_agents(Env& v, const std::vector<AgentSpec>& ag, bool spec, unsigned sampled_mask, int sampled_k, bool concurrent, int stagger, double wait_ms, std::size_t pool_mib,
-                                                               server::ConcurrentBackend::Counters* cnt, std::vector<std::vector<server::GenResult>>* results) {
+                                                               server::ConcurrentBackend::Counters* cnt, std::vector<std::vector<server::GenResult>>* results, bool static_cost = false, int top_k = 40) {
     engine::Engine& e = *v.e;
     std::string err;
     std::vector<std::vector<std::vector<std::int32_t>>> out(ag.size());
@@ -284,6 +286,7 @@ std::vector<std::vector<std::vector<std::int32_t>>> run_agents(Env& v, const std
         bo.spec_k = 3;
         bo.spec_adaptive = spec;
         bo.spec_sampled_k = sampled_k;
+        bo.spec_static_cost = static_cost;
         bo.prefix_reuse = true;
         bo.max_sessions = static_cast<int>(ag.size()) + 2;
         bo.park_mib = 1024;
@@ -295,7 +298,7 @@ std::vector<std::vector<std::vector<std::int32_t>>> run_agents(Env& v, const std
         go.max_tokens = ag[i].max_tokens;
         if (sampled_mask >> i & 1u) {
             go.sampling.temperature = 0.8f;
-            go.sampling.top_k = 40;
+            go.sampling.top_k = top_k;
             go.sampling.top_p = 0.95f;
             go.seed = 1000 + i;
         }
@@ -483,6 +486,53 @@ MAAVO_TEST(sched_concurrent_exact) {
         e.ms_release();
     }
     std::printf("       sched_concurrent_exact: %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
+// V1: the scheduler with the confidence gate (MAAVO_SPEC_GATE is read once per process, so this needs a process of its own: ctest entry gpu_gated_sessions).
+//   0, 1  --spec-static-cost: a sampled agent never shares a pass, it decodes in gated solo rounds, in 0 interrupted after every round. Tokens equal the agent alone.
+//   2     the default options: sampled agents alternate between shared passes (plain) and gated solo decoding. top_k 1 leaves one possible token, so every mixture must give greedy output.
+//   3     the default options at T 0.8: the realization depends on the interleaving, so only completion and the use of both paths are checked.
+MAAVO_TEST(gated_sessions_concurrent) {
+    const char* g = std::getenv("MAAVO_SPEC_GATE");
+    if (!g || !*g || std::string(g) == "0") { std::printf("       not run: needs MAAVO_SPEC_GATE=1 in the environment\n"); return; }
+    Env v;
+    if (!open_env(v)) return;
+    const std::string sys = text_of(7, 30);
+    std::vector<AgentSpec> ag(2);
+    ag[0].context = sys + "Agent A task:\n" + text_of(11, 40);
+    ag[0].follow = {"\nTool result A:\n" + text_of(12, 9), "\nWrite the numbers from one to fifty in words, separated by commas:"};
+    ag[1].context = sys + "Agent B task:\n" + text_of(21, 25);
+    ag[1].follow = {"\nTool result B:\n" + text_of(22, 5), "\nExplain in a few sentences why the sky is blue."};
+    for (auto& a : ag) a.max_tokens = 48;
+    const auto greedy = run_agents(v, ag, true, 0u, 0, false, 0, 0, 512, nullptr, nullptr);
+    for (int mode = 0; mode < 4; ++mode) {
+        const bool bound = mode < 2;
+        const unsigned mask = mode == 0 ? 2u : 3u;
+        const int top_k = mode == 2 ? 1 : 40;
+        const char* what = mode == 0 ? "greedy + gated" : mode == 1 ? "two gated" : mode == 2 ? "shared + gated, top_k 1" : "shared + gated, T 0.8";
+        std::vector<std::vector<server::GenResult>> rs(ag.size());
+        const auto solo = run_agents(v, ag, true, mask, 0, false, 0, 0, 512, nullptr, &rs, bound, top_k);
+        double steps = 0, verified = 0;
+        for (std::size_t i = 0; i < rs.size(); ++i)
+            if (mask >> i & 1u)
+                for (const auto& r : rs[i])
+                    for (const auto& [k, x] : r.timing) { if (k == "dec_draft_steps") steps += x; if (k == "dec_drafted") verified += x; }
+        std::printf("       %s, alone: %g drafts computed, %g verified\n", what, steps, verified);
+        if (top_k > 1) CHECK(steps > verified);   // only the gate computes a draft that it does not verify
+        std::fprintf(stderr, "GATED concurrent phase begins: mode %d\n", mode);
+        server::ConcurrentBackend::Counters c;
+        const auto conc = run_agents(v, ag, true, mask, 0, true, 4, bound ? 40.0 : 0.0, 512, &c, nullptr, bound, top_k);
+        std::fprintf(stderr, "GATED concurrent phase ends: mode %d\n", mode);
+        std::printf("       %s: passes %ld (rows %ld), solo calls %ld, yields %ld, vacates %ld, materializations %ld, ckpts lost %ld\n", what, c.passes, c.pass_rows, c.solo_rounds_calls, c.yields,
+                    c.vacates, c.materializations, c.ckpts_lost);
+        if (mode < 3) CHECK(compare_agents(solo, conc, what) == 0);
+        if (mode == 2) CHECK(compare_agents(greedy, conc, "greedy against the mixture") == 0);
+        if (mode == 0) CHECK(c.yields > 4);        // interrupted after every round, for the shared passes of the greedy agent
+        else if (mode == 1) CHECK(c.yields > 0);   // nobody shares: interrupted by arrivals only
+        else CHECK(c.passes > 0 && c.pass_rows > c.passes && c.solo_rounds_calls > 0);
+        for (const auto& a : conc) { CHECK(a.size() == 3); for (const auto& t : a) CHECK(!t.empty()); }
+        CHECK(c.ckpts_lost == 0);
+    }
 }
 
 MAAVO_TEST(sched_agents4_full) {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -357,4 +358,79 @@ MAAVO_TEST(samp_spec_wrong_residual_is_detected) {
     for (int t = 0; t < n; ++t) worst = std::max(worst, std::fabsl(out[static_cast<std::size_t>(t)] - static_cast<long double>(P.prob(t))));
     std::printf("wrong residual: max |O - p| = %.4g\n", static_cast<double>(worst));
     CHECK(worst > 1e-3);
+}
+
+// V1, the confidence gate (DraftGate): exact law of four output tokens, by enumeration of every draft path. p and q are random conditional distributions on a 4-token vocabulary, different after
+// every prefix. A round computes and verifies as many drafts as the gate says, positions after the round are drawn from p. The law must equal plain sampling. Negative control: the same
+// code with a rule that looks at the drawn token itself (keep draft 2 when q_2(x_2) is large) must differ.
+MAAVO_TEST(samp_gate_is_exact_and_a_peeking_gate_is_not) {
+    constexpr int V = 4, L = 4;
+    std::mt19937_64 g(99);
+    std::uniform_real_distribution<double> ud(0.0, 1.0);
+    double worst = 0, worst_peek = 1e9;
+    long kept[4] = {};
+    for (int trial = 0; trial < 60; ++trial) {
+        // conditional distributions, indexed by the prefix as a base-V number with a leading 1
+        std::map<int, std::vector<double>> P, Q;
+        auto fill = [&](std::map<int, std::vector<double>>& M, int key) -> const std::vector<double>& {
+            auto it = M.find(key);
+            if (it != M.end()) return it->second;
+            std::vector<double> w(V);
+            double sum = 0;
+            for (double& x : w) { x = std::exp(3.0 * ud(g)) - (ud(g) < 0.2 ? 1.0 : 0.0); if (x < 1e-3) x = 0; sum += x; }
+            for (double& x : w) x /= sum;
+            return M[key] = w;
+        };
+        auto p_of = [&](int key) -> const std::vector<double>& { return fill(P, key); };
+        auto q_of = [&](int key) -> const std::vector<double>& { return fill(Q, key); };
+        const DraftGate gate{0.25 + 0.4 * ud(g), 0.1 + 0.3 * ud(g)};
+        for (int peek = 0; peek < 2; ++peek) {
+            std::map<int, double> out;
+            std::function<void(int, int, double)> plain = [&](int key, int len, double mass) {
+                if (mass == 0) return;
+                if (len == L) { out[key] += mass; return; }
+                for (int t = 0; t < V; ++t) plain(key * V + t, len + 1, mass * p_of(key)[static_cast<std::size_t>(t)]);
+            };
+            for (int c = 0; c < V * V * V; ++c) {
+                const int x[3] = {c / (V * V), (c / V) % V, c % V};
+                int key[4] = {1, 0, 0, 0};
+                double mass = 1, qm[3];
+                for (int j = 0; j < 3; ++j) {
+                    const std::vector<double>& q = q_of(key[j]);
+                    qm[j] = *std::max_element(q.begin(), q.end());
+                    mass *= q[static_cast<std::size_t>(x[j])];
+                    key[j + 1] = key[j] * V + x[j];
+                }
+                if (mass == 0) continue;
+                int n = 1;
+                while (n < 3 && gate.more(n, qm)) ++n;
+                int k = gate.keep(n, qm);
+                if (peek) k = q_of(key[1])[static_cast<std::size_t>(x[1])] > 0.3 ? 3 : 1;
+                else ++kept[k];
+                int j = 0;
+                for (; j < k; ++j) {
+                    const std::vector<double>&p = p_of(key[j]), &q = q_of(key[j]);
+                    const std::size_t t = static_cast<std::size_t>(x[j]);
+                    const double a = std::min(1.0, p[t] / q[t]);
+                    double R = 0;
+                    for (int i = 0; i < V; ++i) R += std::max(0.0, p[static_cast<std::size_t>(i)] - q[static_cast<std::size_t>(i)]);
+                    if (a < 1)
+                        for (int i = 0; i < V; ++i) plain(key[j] * V + i, j + 1, mass * (1 - a) * std::max(0.0, p[static_cast<std::size_t>(i)] - q[static_cast<std::size_t>(i)]) / R);
+                    mass *= a;
+                }
+                plain(key[k], k, mass);   // the bonus token and everything after it
+            }
+            double d = 0;
+            std::map<int, double> ref;
+            std::swap(ref, out);
+            plain(1, 0, 1.0);   // plain sampling
+            for (const auto& kv : out) d = std::max(d, std::fabs(kv.second - (ref.count(kv.first) ? ref[kv.first] : 0.0)));
+            if (peek) worst_peek = std::min(worst_peek, d);
+            else worst = std::max(worst, d);
+        }
+    }
+    std::printf("gate: max |law - plain| %.3g over 60 random models (paths that keep 1 / 2 / 3 drafts: %ld / %ld / %ld); peeking rule: smallest deviation %.3g\n", worst, kept[1], kept[2], kept[3], worst_peek);
+    CHECK(worst < 1e-14);
+    CHECK(kept[1] > 0 && kept[3] > 0);
+    CHECK(worst_peek > 1e-3);
 }

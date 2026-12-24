@@ -481,6 +481,10 @@ public:
     // index0 + j (role 1). The chain runs without host round trips (with penalties: one per step, the next history needs the previous draft).
     void mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist,
                            std::uint64_t seed, std::uint64_t index0, std::int32_t* drafts);
+    // V1: the same chain with a confidence gate: at most nd drafts, one host synchronisation between two steps. Returns the number of drafts to verify (drafts[0..return) are
+    // valid, the RNG draws equal those of mtp_draft_sampled); *steps (optional) receives the number computed.
+    int mtp_draft_gated(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
+                        std::uint64_t index0, const sampling::DraftGate& gate, std::int32_t* drafts, int* steps = nullptr);
     struct VerifyResult { int accepted = 0; std::int32_t token = 0; bool residual_empty = false; };
     // Exact speculative rejection sampling of the last eval_window_keep pass (window [pending, drafts[0..k)], k + 1 rows) against the drafts of the last
     // mtp_draft_sampled call: accepts the longest prefix, then draws the residual (accepted < k) or the bonus token. index0 = index of the first token of the round.

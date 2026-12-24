@@ -460,8 +460,8 @@ struct Engine::Impl {
     bool win_logits_valid = false;                 // the last window pass stored its logits in wlogits
     bool win_was_ms = false;                       // M10.3: the last window pass was an eval_ms pass (rows are pass rows of several sessions: spec_verify refuses)
     GpuSampler& sampler();
-    void mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist,
-                           std::uint64_t seed, std::uint64_t index0, std::int32_t* drafts);
+    int mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist,
+                           std::uint64_t seed, std::uint64_t index0, std::int32_t* drafts, const sampling::DraftGate* gate = nullptr, int* n_steps = nullptr);
     void setup_mtp(const maavo_pk::PLayer& pl40, const maavo_pk::PLin& eh, const maavo_pk::PHc& head_hc_p, const maavo_pk::PLin& output_p);
     void mtp_draft(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, std::int32_t* drafts);
     const float* win_hidden(int i) const { return pgw.Hb + (static_cast<std::size_t>(win_hcur) * maavo_pk::kWMax + i) * HD; }
@@ -2680,8 +2680,8 @@ GpuSampler& Engine::Impl::sampler() {
     return *smp;
 }
 
-void Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist,
-                                     std::uint64_t seed, std::uint64_t index0, std::int32_t* drafts) {
+int Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist,
+                                    std::uint64_t seed, std::uint64_t index0, std::int32_t* drafts, const sampling::DraftGate* gate, int* n_steps) {
     using namespace maavo_pk;
     Mtp& M = mtp;
     if (!M.on) throw std::runtime_error("mtp_draft_sampled: the engine was opened without EngineOptions::mtp");
@@ -2730,12 +2730,17 @@ void Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const 
     std::vector<std::int32_t> h;
     if (nd > 1) prepare_penalty_history(h, sp, hist, n_hist, nd - 1);
     PTokenM chain[3] = {};
+    double qmax[3] = {};   // V1: max probability of the draft distributions, gate only
     for (int j = 1; j < nd; ++j) {
-        if (sp.has_penalties()) {   // the history of draft j contains draft j - 1: one host round trip per step
-            MAAVO_HIP(hipMemcpyAsync(M.reply->tokens + (j - 1), M.d_tok + (j - 1), sizeof(*M.d_tok), hipMemcpyDeviceToHost, stream));
-            MAAVO_HIP(hipStreamSynchronize(stream));
-            h.push_back(M.reply->tokens[j - 1]);
+        const bool pen = sp.has_penalties();   // the history of draft j contains draft j - 1: one host round trip per step
+        if (pen) MAAVO_HIP(hipMemcpyAsync(M.reply->tokens + (j - 1), M.d_tok + (j - 1), sizeof(*M.d_tok), hipMemcpyDeviceToHost, stream));
+        if (gate) S.read_draft_weight(j - 1);
+        if (pen || gate) MAAVO_HIP(hipStreamSynchronize(stream));
+        if (gate) {
+            qmax[j - 1] = S.draft_max_prob(j - 1);
+            if (!gate->more(j, qmax)) { nd = j; break; }   // the chain ends with j drafts computed
         }
+        if (pen) h.push_back(M.reply->tokens[j - 1]);
         PTokenM& t2 = chain[j];
         t2.pos0 = pos0 + ncatch + j - 1;
         t2.ncatch = 1;
@@ -2749,8 +2754,11 @@ void Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const 
         S.draft_step(j, M.lg.as<float>(), sp, h.data(), static_cast<int>(h.size()), seed, index0 + static_cast<std::uint64_t>(j));
     }
     // Earlier launches already saved their routes. Preserve them in the tail.
+    const bool last_w = gate && nd == 2 && qmax[1] == 0;   // the caller's maximum was 2: the second draft's own decision is still open
+    if (last_w) S.read_draft_weight(1);
     read_reply(M.reply, M.pg, nd, 0);
     MAAVO_HIP(hipStreamSynchronize(stream));
+    if (last_w) qmax[1] = S.draft_max_prob(1);
     if (cache) {
         std::vector<int> blk(static_cast<std::size_t>(route_steps), static_cast<int>(cfg.n_layer));
         pg.end(blk.data(), M.reply->routes, route_steps);
@@ -2770,6 +2778,8 @@ void Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const 
     st.mtp_barriers_last = 0;   // not collected on the sampled path
     st.mtp_steps_last = ncatch + nd - 1;
     st.mtp_ms_last = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (n_steps) *n_steps = nd;
+    return gate ? gate->keep(nd, qmax) : nd;
 }
 
 void Engine::eval_window_keep(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax) {
@@ -2829,6 +2839,10 @@ void Engine::sample_rows(const int* rows, int n, const sampling::Params* const* 
 void Engine::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
                                std::uint64_t index0, std::int32_t* drafts) {
     impl_->mtp_draft_sampled(pos0, ctoks, hsel, ncatch, nd, sp, hist, n_hist, seed, index0, drafts);
+}
+int Engine::mtp_draft_gated(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
+                            std::uint64_t index0, const sampling::DraftGate& gate, std::int32_t* drafts, int* steps) {
+    return impl_->mtp_draft_sampled(pos0, ctoks, hsel, ncatch, nd, sp, hist, n_hist, seed, index0, drafts, &gate, steps);
 }
 Engine::VerifyResult Engine::spec_verify(int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0) {
     Impl& I = *impl_;

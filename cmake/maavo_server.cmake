@@ -52,6 +52,10 @@ if(MAAVO_GPU)
     add_test(NAME gpu_scheduler COMMAND maavo_gpu_tests ^sched_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(gpu_scheduler PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
+    # V1: the scheduler with the confidence gate; MAAVO_SPEC_GATE is read once per process
+    add_test(NAME gpu_gated_sessions COMMAND maavo_gpu_tests ^gated_sessions_
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(gpu_gated_sessions PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE ENVIRONMENT "MAAVO_SPEC_GATE=1")
     # M11.3b: images in the engine and in EngineBackend
     target_sources(maavo_gpu_tests PRIVATE tests/test_gpu_images.cpp)
     add_test(NAME gpu_images COMMAND maavo_gpu_tests ^image_
