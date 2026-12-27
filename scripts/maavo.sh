@@ -132,7 +132,9 @@ start() {
     systemctl --user reset-failed "$unit" 2>/dev/null || true
     local serve=("$root/scripts/serve.sh" build_release --model "$file")
     [[ ! -x $root/maavo-server ]] || serve=("$root/serve.sh" "$file")   # an installed release (install.sh): the programs are in $root
-    systemd-run --user --quiet --unit="$unit" --collect --working-directory="$root" "${overrides[@]}" \
+    # MemorySwapMax=0: the GPU reads the experts from host memory that the driver does not lock. When the kernel swaps out one of those pages, the driver
+    # stops all queues of the process until it is back: replies stalled for seconds while other programs needed memory (measured 2026-12-27).
+    systemd-run --user --quiet --unit="$unit" --collect --property=MemorySwapMax=0 --working-directory="$root" "${overrides[@]}" \
         "${serve[@]}" --model-id "$id" --profile "$mode" --cache-reserve "$reserve" --wgs "$wgs" --park-mib "$park" ${vision:+--mmproj "$vision"}
     local i
     for i in {1..120}; do

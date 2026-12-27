@@ -3,7 +3,7 @@
 # 128K context, prefix reuse across turns (agent sessions). Holds the GPU lock for as long as it runs.
 #   scripts/serve.sh [build dir (build_release)] [extra maavo-server args, e.g. --host 0.0.0.0 --api-key KEY]
 # As a background service:
-#   systemd-run --user --unit=maavo-server --working-directory=$PWD scripts/serve.sh
+#   systemd-run --user --unit=maavo-server --property=MemorySwapMax=0 --working-directory=$PWD scripts/serve.sh
 #   journalctl --user -u maavo-server -f        systemctl --user stop maavo-server
 set -euo pipefail
 cd "$(dirname "$0")/.."
