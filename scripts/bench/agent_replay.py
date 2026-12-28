@@ -64,8 +64,9 @@ Keep answers short; do not repeat file contents back. The project documents foll
 FIRST_TASK = ("Task: review how the server handles prefix reuse between requests and where time goes in a request. "
               "Start by reading src/server/engine_backend.cpp, then follow the calls into the engine. Report findings as you go.")
 
+# archived copies where the live file changed a lot, so that prompts stay comparable with older results
 DOC_FILES = ["AGENTS.md", "docs/RUNBOOK_server.md", "docs/spec/engine_architecture.md", "docs/spec/qwen4exp_bytes_per_token.md",
-             "docs/spec/prefill_design.md", "docs/spec/qwen4exp_model.md", "docs/MASTER_PLAN.md"]
+             "docs/spec/prefill_design.md", "docs/spec/qwen4exp_model.md", "docs/archive/MASTER_PLAN.md"]
 
 # first tasks of agents 1..3 (multi-agent mode): different files, so the tool results and replies diverge
 AGENT_TASKS = [

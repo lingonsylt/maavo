@@ -146,7 +146,7 @@ MAAVO_TEST(variant_prefill_full_chunk_ad) {
         }
     }
     // The two paths round differently (int8 activations / F16), so they are compared as the project compares an engine path with the reference: mean KLD and top-1, with the
-    // limits of the KL gate (docs/MASTER_PLAN.md; measured there against the CPU reference).
+    // limits of the KL gate (docs/RUNBOOK_tests.md; measured there against the CPU reference).
     double kld = 0;
     int same = 0;
     std::vector<double> lp(V), lq(V);

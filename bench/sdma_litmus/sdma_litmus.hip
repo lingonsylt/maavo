@@ -1,4 +1,4 @@
-// Task V3: does a running kernel see SDMA writes to expert slots correctly? Standalone; touches only its own buffers (about 8 MiB VRAM). NOT RUN YET.
+// Task V3: does a running kernel see SDMA writes to expert slots correctly? Standalone; touches only its own buffers (about 8 MiB VRAM). NOT RUN YET (SDMA hung the GPU once: get permission first).
 //
 //   R=~/.local/opt/rocm-sdk-7.13   (no libamdhip64.so link in this SDK, so the object is linked by hand)
 //   $R/bin/hipcc --offload-arch=gfx1101 -O3 -std=c++20 --rocm-path=$R --rocm-device-lib-path=$R/lib/llvm/amdgcn/bitcode -c -o l.o bench/sdma_litmus/sdma_litmus.hip

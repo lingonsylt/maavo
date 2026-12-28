@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M7.14 paired, interleaved A/B of two window-kernel variants: the project's standard keep test (MASTER_PLAN keep rule, 2026-12-15).
+"""M7.14 paired, interleaved A/B of two window-kernel variants: the project's standard keep test (keep rule: docs/RUNBOOK_tests.md).
 
 usage (hold the GPU lock for the whole call, never per run):
   scripts/gpu_run.sh scripts/bench/ab.py [--bin build_x/maavo-long] [--rounds 6] [--ns 1,2,3,4] [--lens 4096] [--out FILE.json] A=<spec> B=<spec>
@@ -126,7 +126,7 @@ def ci_boot(d, n=10000, seed=12345):
 
 
 def sysload():
-    # (1-min load average, MemAvailable in kB) for the batch log
+    # (1-min load average, MemAvailable in kB) for the batch log (rule of 2026-12-15)
     la = float(Path("/proc/loadavg").read_text().split()[0])
     mem = next(int(l.split()[1]) for l in Path("/proc/meminfo").read_text().splitlines() if l.startswith("MemAvailable"))
     return la, mem

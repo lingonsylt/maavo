@@ -34,7 +34,7 @@ COVER_S = [64, 128, 170, 200]
 LRU_EXTRA = 32
 LFU_HALF_LIVES = [32, 64, 125, 250, 1000, 4000, 16000]
 S_DETAIL = 180
-# lane costs, microseconds per expert (docs/MASTER_PLAN.md 6.2 and D5; M0.2 spike)
+# lane costs, microseconds per expert (docs/archive/MASTER_PLAN.md 6.2 and D5; M0.2 spike)
 COST_ZEROCOPY = 63.0
 COST_COPY = 72.5
 COST_CPU_READ = 29.0

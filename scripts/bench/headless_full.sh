@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# full-target benchmark on UD-IQ4_XS with the display off the dGPU (headless). One batch through the GPU lock:
+# Full-target benchmark on UD-IQ4_XS with the display off the dGPU (headless). One batch through the GPU lock:
 #   systemd-run --user --unit=maavo-headless --collect --working-directory=$PWD scripts/gpu_run.sh scripts/bench/headless_full.sh <build dir> <tag>
 # Output: bench/results/headless/<tag>/ (decode dirs in m41_run.sh format, prefill and depth logs, state.txt)
 set -u

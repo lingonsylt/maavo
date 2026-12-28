@@ -47,7 +47,7 @@ curl -sN localhost:8081/v1/messages -d '{"max_tokens":50,"stream":true,"messages
 
 The fake answers one canned sentence, tokenised byte by byte. Its "prompt tokens" are bytes, not model tokens.
 
-## First run with the real engine (reviewer, GPU free, Strata stopped)
+## First run with the real engine (GPU free, no other model server running)
 
 All GPU commands go through `scripts/gpu_run.sh`. Model: UD-IQ4_XS shard 1 (the path used by the M5 scripts: `~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`).
 

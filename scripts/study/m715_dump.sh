@@ -3,7 +3,7 @@
 # Teacher-forced: first 1400 tokens of each corpus file; greedy generation: 128 tokens for each of the 12 benchmark prompts
 # (chat template, thinking on, as maavo-run's default). 4 threads. Output: bench/results/m7.15/dump/
 # The CPU reference maps the whole model (about 16 GB RSS), so every batch runs under the GPU lock at idle priority
-# one batch per lock hold (each well under 15 minutes):
+# (rule of 2026-12-15), one batch per lock hold (each well under 15 minutes):
 #   scripts/gpu_run.sh nice -n 19 ionice -c 3 scripts/study/m715_dump.sh <batch> [build dir]
 # batches: tf1 (prose_en code_cpp code_py) tf2 (text_de text_zh text_sv) g1 g2 g3 (4 prompts each)
 set -eu

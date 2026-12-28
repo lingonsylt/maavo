@@ -258,12 +258,12 @@ Rotary embedding of the text model on its first 64 dimensions, pairs (i, i + 32)
 
 ## 8. Decisions and open points
 
-Decisions for the reviewer:
+Decided (M11.2):
 
-1. **Merger activation:** erf (vendor) or tanh (llama.cpp). The task report gives the size of the difference.
-2. **Pixel limits:** llama.cpp's 8 to 2,116 tokens, the vendor's 64 to 16,384, or our own. The maximum fixes the encoder's scratch memory and its longest run.
-3. **Resampler:** Pillow weights (llama.cpp) or torchvision's int16 weights (vendor), and the order of the two passes (section 3.2). The order torchvision uses was not checked.
-4. **Aspect ratio:** refuse above 200 as the vendor does, or accept as llama.cpp does.
+1. **Merger activation:** erf, as the vendor does. The tanh form of llama.cpp is only for comparisons with it.
+2. **Pixel limits:** 64 to 2,116 tokens per image.
+3. **Resampler:** llama.cpp's Pillow weights. The order of the two passes that torchvision uses was not checked (section 3.2).
+4. **Aspect ratio:** above 200:1 is refused, as the vendor does.
 
 Open:
 

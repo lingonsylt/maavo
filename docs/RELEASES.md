@@ -43,7 +43,7 @@ never publish, even when run against a tag.
 
 ## Publish a reviewed commit
 
-The reviewer pushes the accepted commit and workflow first. Check the target
+After release approval, push the reviewed commit and workflow. Check the target
 machine's GPU correctness results for that commit before tagging. Hosted CI
 runs CPU tests on the runner's instruction set, compiles the Zen 4 programs
 and gfx1101 kernels offline and checks the extracted package's dependencies.

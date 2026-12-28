@@ -3,7 +3,7 @@
 `doctor` is a small read-only measurement tool. It profiles the machine
 (CPU, GPU, RAM, NVMe, power/clocks), checks that nothing else is using the
 machine (the "contention check"), and writes a JSON file plus a readable
-summary. The reviewer uses the result to plan the next build steps.
+summary. Profiles and ZIP archives may contain paths, process names and hardware identifiers. Keep them private and share only redacted extracts.
 
 Verification labels describe the Linux tests from 2026-12-08 unless otherwise stated.
 
@@ -31,7 +31,6 @@ the TARGET/NONTARGET tag. It calls only the permitted HIP functions
 (`hipGetDeviceCount`, `hipDeviceGetName`, `hipDeviceGetAttribute`,
 `hipRuntimeGetVersion`) when the library loads. Add `--scratch-dir <dir>` to
 see the filesystem policy applied to that directory without writing to it.
-
 
 A dry run takes no measurements (no disk test, no memory probe, no GPU
 allocation). Every field is a real value, `unavailable: <reason>`, or
@@ -209,7 +208,7 @@ The wrapper reads doctor's machine-readable lines (`RESULT_JSON=`,
 summary + raw captures from inside the output directory, lists the zip
 contents, and only then prints `RESULT ZIP: .../doctor_out/maavo_profile_<id>.zip`.
 Any failure exits non-zero with a clear message; an existing zip is never
-overwritten. Copy that zip and give it to the reviewer.
+overwritten. Review the summary locally.
 
 The zip plumbing (naming by profile id, contents listing, non-empty
 check) was verified in dry-run `--test` mode on 2026-12-08.
@@ -223,8 +222,7 @@ The real-mode archive was outside that test.
   run A3 again. The contaminated verdict and the refusal were verified on
   a busy machine on 2026-12-08. **[VERIFIED]**
 - `unknown`: a probe failed (for example a tool was missing). The reasons
-  are printed. You can still send the results to the reviewer; do not retry
-  blindly — ask the reviewer first. **[UNVERIFIED]**
+  are printed. Resolve the missing dependency before retrying. **[UNVERIFIED]**
 
 ---
 
@@ -276,7 +274,7 @@ the wrapper has never been executed.
 ### B4. Collect the result — [UNVERIFIED]
 
 The wrapper prints `RESULT ZIP: ...\doctor_out\maavo_profile_<id>.zip`.
-Copy it back to the development system and give it to the reviewer. **[UNVERIFIED]**
+Review the archive locally before sharing any excerpts.
 
 ### B5. CONTAMINATED or UNKNOWN
 

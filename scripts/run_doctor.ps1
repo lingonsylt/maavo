@@ -152,4 +152,4 @@ try {
 }
 Write-Host ""
 Write-Host "RESULT ZIP: $zipPath"
-Write-Host "Review the archive for private data before sharing."
+Write-Host "Copy this file back and send it to the developer."

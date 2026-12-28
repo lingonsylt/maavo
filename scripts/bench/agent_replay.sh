@@ -10,7 +10,7 @@
 # Env: TOOLMIN / TOOLMAX (1000 / 8000 tokens per tool result), TURNS (16), MAXTOK (512), SEED (9300), SYS_TOKENS (20000), PORT (8091), SESSIONS (1): sessions per server, each with its own --salt (no shared prefix);
 # M10.2: AGENTS (1): agents per session (agent_replay.py --agents), CONCURRENT=1 (--concurrent), AGENT_SALT=1 (--agent-salt), SESSION_HEADER=1 (--session-header).
 # session 1 starts with the page cache the engine open left (open evicts the model files' page cache, engram shard included), later ones find the rows the earlier ones read.
-# Logs uptime and MemAvailable at the start and end of the batch and around every run.
+# Logs uptime and MemAvailable at the start and end of the batch and around every run (rule of 2026-12-15).
 # ARM_START_LOAD (optional): allow up to 120 s for load to settle before each fresh server. Keep all load samples, including those after shutdown.
 # PI_TOOL_LOOP=1: after the synthetic sessions, run the installed Pi CLI with just the fixed next_page tool. See pi_tool_loop.py.
 set -uo pipefail

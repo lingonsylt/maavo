@@ -1,8 +1,7 @@
 # Engine architecture and interfaces (v0)
 
-maintainer: the reviewer. Status: binding for M1 and M2 tasks. Changes need reviewer
-approval and a dated note in the change log at the end. MASTER_PLAN.md D1 to D15
-take precedence.
+Written for M1 and M2. Parts are older than the code; where they differ, the code
+is right. Note a change of an interface in the change log at the end.
 
 ## 1. Toolchain [DECISION]
 
@@ -161,4 +160,4 @@ pack and from the GGUF and compares the bytes.
 - Parity results go to `bench/results/<milestone>/` with the environment record.
 
 ## Change log
-- 2026-12-11: v0 written by the reviewer.
+- 2026-12-11: v0 written.

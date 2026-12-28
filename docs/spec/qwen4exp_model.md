@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B ("qwen4exp") exact model specification
 
-Task M1.0. Written 2026-12-11 by a research sub-agent.
+Task M1.0. Written 2026-12-11.
 
 **Source of truth:** the llama.cpp fork in `ref/llama.cpp` (Unsloth fork, build
 13042, MIT), plus the GGUF headers of
@@ -922,7 +922,7 @@ parity with the HF encoder therefore needs care (section 8).
     (`common/common.cpp:1240-1251`).
   - So llama.cpp's default is the vendor **thinking** profile.
 - **Not in the GGUF:** non-thinking T = 0.7, top_p = 0.8, top_k = 20, presence
-  penalty 1.5. These are quoted in MASTER_PLAN §4.1 from the model card and were not
+  penalty 1.5. These are quoted from the model card and were not
   re-checked in this task.
 - `general.sampling.min_p`, the penalties and the `sequence` are absent, so the
   llama.cpp defaults apply.
