@@ -181,6 +181,15 @@ bool render_text(const tok::ChatRequest& req, server::RenderedPrompt& out, std::
     std::vector<const tok::ChatMessage*> msgs;
     for (const tok::ChatMessage& m : req.messages) {
         if (!m.content_plain_text) { error = "this engine takes text only"; return false; }
+        if (m.role != "system" && m.role != "developer" && m.role != "user" && m.role != "assistant" && m.role != "tool") {
+            error = "Unexpected message role " + m.role + ". Supported roles are system, developer, user, assistant and tool.";
+            return false;
+        }
+        if (m.role == "tool") {   // the template leaves out a result that does not follow its call, without a word
+            const tok::ChatMessage* caller = nullptr;
+            for (std::size_t k = msgs.size(); k > 0 && !caller; --k) if (msgs[k - 1]->role != "tool") caller = msgs[k - 1];
+            if (!caller || caller->role != "assistant" || caller->tool_calls.empty()) { error = "a tool message must follow the assistant message with the tool call"; return false; }
+        }
         msgs.push_back(&m);
     }
     std::string& s = out.text;
@@ -285,7 +294,9 @@ private:
     bool read_key(std::string& key) {   // bare in the template; the model sometimes quotes one
         for (std::string_view q : {kQuote, std::string_view("\""), std::string_view("'")})
             if (eat(q)) return until(q, key) && eat(":");
-        return until(":", key) && !key.empty() && key.find('}') == std::string::npos;
+        if (!until(":", key)) return false;
+        while (!key.empty() && key.back() == ' ') key.pop_back();
+        return !key.empty() && key.find('}') == std::string::npos;
     }
     bool value(mj::Value& out, int depth) {
         if (depth > 64 || s_.empty()) return false;
@@ -362,7 +373,7 @@ private:
             ev.kind = server::ParseEvent::Kind::ToolCall;
             if (read_call(body, ev.call)) { out.push_back(std::move(ev)); ++calls_; }
             else bad_call(std::string(kCall) + body + std::string(kCallEnd), out);
-            enter(State::Content);
+            enter(before_call_);
             return true;
         }
         std::size_t at = std::string::npos;
@@ -381,7 +392,7 @@ private:
         }
         section_.write(kind(), std::string_view(buf_).substr(0, at), out);
         buf_.erase(0, at + marker.size());
-        if (marker == kCall) enter(State::Call);
+        if (marker == kCall) { before_call_ = state_; enter(State::Call); }
         else if (marker == kChannel) enter(State::ChannelName);
         else if (state_ == State::Reasoning) enter(State::Content);   // <channel|> in the text: a stray end marker, dropped
         return true;
@@ -405,7 +416,7 @@ private:
         return !call.name.empty() && r.object(call.arguments) && r.at_end();
     }
 
-    State state_;
+    State state_, before_call_ = State::Content;
     std::string buf_;
     server::SectionWriter section_;
     int malformed_ = 0, calls_ = 0;

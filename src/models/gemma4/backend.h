@@ -16,7 +16,12 @@ public:
     std::string model_name() const override { return name_; }
     int context_length() const override { return e_.context(); }
     const server::ChatFormat& chat_format() const override;
-    std::vector<std::int32_t> tokenize(const std::string& text, bool parse_special) const override { return tk_.encode(text, parse_special); }
+    // The model wants <bos> first. The chat format writes it; the text of a completion request usually does not have it.
+    std::vector<std::int32_t> tokenize(const std::string& text, bool parse_special) const override {
+        auto t = tk_.encode(text, parse_special);
+        if (t.empty() || t[0] != tk_.bos_id()) t.insert(t.begin(), tk_.bos_id());
+        return t;
+    }
     std::string piece(std::int32_t id) const override { return tk_.piece(id); }
     bool is_eog(std::int32_t id) const override { return tk_.is_eog(id); }
     std::string describe() const override;

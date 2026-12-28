@@ -31,6 +31,7 @@ bool load() {
     CHECK(g.tokenizer != nullptr);
     gemma4::EngineOptions eo;
     eo.ctx = 3000;
+    eo.vram_reserve_mib = gputest::reserve_mib();
     g.engine = gemma4::Engine::open(*g.file, eo, error);
     if (!g.engine) throw mft::CheckFailure(error);
     return true;
@@ -81,6 +82,7 @@ MAAVO_TEST(gemma4_gpu_backend_reuses_and_stops) {
     if (!load()) return;
     gemma4::Backend be(*g.engine, *g.tokenizer, "test");
     const auto prompt = be.tokenize("<bos><|turn>user\nCount from one to twenty in words.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>", true);
+    CHECK(be.tokenize("Count", true) == be.tokenize("<bos>Count", true) && be.tokenize("Count", true)[0] == g.tokenizer->bos_id());
     std::vector<std::int32_t> out;
     auto keep = [&](std::int32_t id) { out.push_back(id); return true; };
     server::GenOptions go;

@@ -77,6 +77,21 @@ MAAVO_TEST(gemma4_prompt_says_where_the_reply_starts) {
     CHECK(after_tool.text.ends_with("<|tool_response>response:f{value:<|\"|>ok<|\"|>}<tool_response|><|channel>thought\n") && after_tool.in_reasoning);
 }
 
+MAAVO_TEST(gemma4_messages_that_would_be_lost_are_refused) {
+    const auto refused = [](const std::string& messages) {
+        tok::ChatRequest req;
+        server::RenderedPrompt out;
+        std::string error;
+        CHECK(tok::parse_chat_request("{\"messages\":[" + messages + "]}", req, error));
+        return !gemma4::chat_format().render(req, out, error) && !error.empty();
+    };
+    const std::string user = R"({"role":"user","content":"Hi"})", tool = R"({"role":"tool","tool_call_id":"1","content":"ok"})";
+    const std::string call = R"({"role":"assistant","content":"","tool_calls":[{"type":"function","id":"1","function":{"name":"f","arguments":{}}}]})";
+    CHECK(refused(tool) && refused(user + "," + tool) && refused(user + "," + call + "," + user + "," + tool));
+    CHECK(refused(R"({"role":"narrator","content":"Hi"})"));
+    CHECK(!refused(user + "," + call + "," + tool + "," + tool));
+}
+
 MAAVO_TEST(gemma4_replies_are_split) {
     const std::string text = "<|channel>thought\nI need\nthe weather.\n<channel|>Let me look.<|tool_call>call:get_weather{city:<|\"|>Umeå, {SE}<tool_call|><|\"|>,days:3,opts:{a:[1,-2.5,true,null],b:<|\"|><|\"|>}}<tool_call|>";
     for (std::size_t step : {std::size_t{1}, std::size_t{3}, std::size_t{7}, text.size()}) {
@@ -87,6 +102,8 @@ MAAVO_TEST(gemma4_replies_are_split) {
     }
     CHECK(parse("still thinking<channel|>answer", 2, true).reasoning == "still thinking");
     CHECK(parse("<|channel>thought\n<channel|>answer", 2).content == "answer");
+    const Reply mid = parse("<|channel>thought\nfirst <|tool_call>call:f{a : 1}<tool_call|>then<channel|>answer", 3);
+    CHECK(mid.reasoning == "first then" && mid.content == "answer" && mid.calls.size() == 1 && mid.calls[0].arguments.dump(0) == "{\"a\":1}");
     CHECK(parse("a < b <|chan", 1).content == "a < b <|chan");
 }
 
