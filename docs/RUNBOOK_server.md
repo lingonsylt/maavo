@@ -18,6 +18,8 @@ The "Limits" section below predates M6 and M7: window mode now runs to 131344 po
 
 `scripts/maavo.sh models` lists the tested models (`config/setups.tsv`). `maavo start --model abliterated` starts the second one, `maavo start` the regular one; `maavo restart` keeps the one that runs. Only one fits in RAM at a time. Clients use the model name `auto` and need no change when you switch, see "Model name".
 
+Each model names its engine in `config/setups.tsv`, and each engine is a server program of its own (`docs/RUNBOOK_new_model.md`). This page describes the one of Qwen4, `maavo-server`. `maavo models --all` also lists models whose engine is correct but not fast yet, now Gemma 4 (`maavo start --model gemma4`): text only, one request at a time, no drafting, a context of 32768.
+
 ## Build
 
 ```

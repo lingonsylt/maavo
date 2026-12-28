@@ -4,15 +4,15 @@
 
 | command | what runs | wall time (measured, build_m75) |
 |---|---|---|
-| `ctest -L quick` | the 6 CPU tests plus `gpu_quick` | 112.7 s |
-| `ctest -L full` | the CPU tests plus every per-area GPU entry (`gpu_gemv`, `gpu_moe`, `gpu_ops`, `gpu_forward`, `gpu_persistent`, `gpu_window`, `gpu_spec`, `gpu_cache`, `gpu_prefill`, `gpu_sampling`, `gpu_spec_sampling`, `gpu_backend`, `gpu_images`) | see docs/reports/task_m7.5_report.md |
+| `ctest -L quick` | the CPU tests plus `gpu_quick` | 112.7 s |
+| `ctest -L full` | the CPU tests plus every per-area GPU entry (`gpu_gemv`, `gpu_moe`, `gpu_ops`, `gpu_forward`, `gpu_persistent`, `gpu_window`, `gpu_spec`, `gpu_cache`, `gpu_prefill`, `gpu_sampling`, `gpu_spec_sampling`, `gpu_backend`, `gpu_images`, `gpu_gemma4` and others) | see docs/reports/task_m7.5_report.md |
 
 `gpu_quick` is ONE `maavo_gpu_tests` process with a curated, ordered subtest list (`MAAVO_GPU_QUICK_FILTER` in CMakeLists.txt). It has at least one GPU test per subsystem
 (gemv, moe, ops, prefill kernels, sampling, persistent, window, spec, backend, forward, cache). It is a smoke tier, not a replacement for `full`: run `full` once on the final build.
 
 Do not run GPU tests while a model server (maavo or Strata) runs. Go through `scripts/gpu_run.sh`, for example
-`scripts/gpu_run.sh ctest -L quick` (from the build directory: `../scripts/gpu_run.sh ctest -L quick`). Keep one lock hold under about 15 minutes: run `full` in two chunks,
-`ctest -R 'gpu_(gemv|moe|ops|forward|persistent|window|prefill|sampling|backend)$'` and then `ctest -R 'gpu_(spec|cache|spec_sampling)$'`.
+`scripts/gpu_run.sh ctest -L quick` (from the build directory: `../scripts/gpu_run.sh ctest -L quick`). Keep one lock hold under about 15 minutes: run `full` in three chunks,
+`ctest -R 'gpu_(gemv|moe|ops|forward|persistent|window|prefill|sampling|backend)$'`, `ctest -R 'gpu_(spec|cache|spec_sampling)$'` and `ctest -R 'gpu_(vision|variant|images|gemma4)$'`.
 
 ## Keeping a kernel change
 
@@ -21,6 +21,7 @@ A change that makes a kernel faster is kept when all of these hold:
 - the output is the same from run to run, and speculation is exact against plain decode of the same build;
 - it passes the KL gate against `bench/results/m2.3/ref-f32/base.kld`: mean KLD at most 0.021615 and top-1 at least 96.590%. `maavo-run --kl-base` tests only the batched prefill; for decode kernels add `--prefill teacher --kl-window 4`, and run the old and the new kernels;
 - the needles pass, and prefix reuse gives the same output as a full prefill;
+- `kernels_unchanged_<engine>` is updated in the same commit (`scripts/tools/kernel_fingerprint.py update BUILD ENGINE`). It fails when the compiled code of an engine changes, also through a shared header. When it fails for an engine you did not mean to change, undo that, or run this list for that engine too;
 - a paired, interleaved A/B in one hold of the lock shows a gain whose 95% confidence interval excludes zero. Use `scripts/timing_run.sh`, and run the batch in a unit with `MemorySwapMax=0` (`systemd-run --user --pipe --wait -p MemorySwapMax=0 ...`), because swapping ruins the times. One valid A B B A batch per mode is enough for effects of 0.5 ms per round or more.
 
 ## When the GPU hangs

@@ -155,6 +155,7 @@ class Server:
     def stream_chat(self, body):
         """One streamed request. Returns a record dict; times are seconds from dispatch (monotonic)."""
         rec = {"error": None, "chunks": 0, "t_first": None, "t_last": None, "usage": None, "timings": None, "finish": None, "text_chars": 0}
+        text = hashlib.sha1()
         t0 = time.monotonic()
         c = self.conn()
         try:
@@ -190,6 +191,7 @@ class Server:
                         rec["t_last"] = now
                         rec["chunks"] += 1
                         rec["text_chars"] += len(txt)
+                        text.update(txt.encode("utf-8", "surrogatepass"))
                     if ch.get("finish_reason"):
                         rec["finish"] = ch["finish_reason"]
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -197,6 +199,7 @@ class Server:
         finally:
             c.close()
         rec["t_total"] = time.monotonic() - t0
+        rec["text_sha1"] = text.hexdigest()   # the same greedy request to an unchanged engine gives the same text
         return rec
 
 
@@ -215,7 +218,7 @@ def derive(rec):
     ct = u.get("completion_tokens")
     out = {"prompt_tokens": pt, "cached_tokens": cached, "completion_tokens": ct, "finish": rec["finish"], "chunks": rec["chunks"],
            "ttft_s": rec["t_first"], "total_s": rec.get("t_total"), "error": rec["error"], "server_timings": rec["timings"],
-           "usage_present": bool(u)}
+           "usage_present": bool(u), "text_sha1": rec.get("text_sha1")}
     out["prefill_tps"] = (pt - cached) / rec["t_first"] if (pt and rec["t_first"]) else None
     if ct and ct > 1 and rec["t_first"] is not None and rec["t_last"] and rec["t_last"] > rec["t_first"]:
         out["decode_tps"] = (ct - 1) / (rec["t_last"] - rec["t_first"])

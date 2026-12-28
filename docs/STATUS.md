@@ -1,12 +1,13 @@
 # Status
 
-Last updated 2026-12-28. Keep this page short: change a line when your work changes it, and put the details in a report. The full history is section 14 of `docs/archive/MASTER_PLAN.md`; "log" below means that section.
+Last updated 2026-12-29. Keep this page short: change a line when your work changes it, and put the details in a report. The full history is section 14 of `docs/archive/MASTER_PLAN.md`; "log" below means that section.
 
 ## Done
 
 - **Engine:** loader and tokenizer, correct forward pass, expert cache, speculative decoding with MTP, batched prefill, 128K context, prefix reuse (M0 to M7).
 - **Server:** OpenAI and Anthropic endpoints, `maavo` launcher, two models (regular and abliterated), image input (M9, M11, M12). Concurrent decode exists but is opt-in (M10).
 - **Dashboard** with controls, history and an MCP server for agents (M13).
+- **More than one engine:** each model has its own in `src/models/<name>/`, and `docs/RUNBOOK_new_model.md` is the way to add one, with a gate per step. Tried out with Gemma 4 26B-A4B up to step 2: correct, not optimised, hidden from the menus (`docs/reports/multi_model.md`).
 - **Installer and releases** up to v0.1.0-rc.3 (`docs/RELEASES.md`).
 
 Decode speed at the server's default sampling, tokens/s (`docs/reports/round_2026-12.md`):
@@ -27,6 +28,8 @@ The original target was a median of 180 tokens/s on short prompts. No recorded r
 
 These items are unscheduled.
 
+- **The next model:** candidates are at the end of `docs/RUNBOOK_new_model.md`. Or steps 3 and 4 for Gemma 4, against llama.cpp, because Strata does not support it.
+- **Strata as the baseline for Qwen4:** our numbers are of 2026-12-11 with an older Strata, and with other prompts than the table above. The two were never compared on the same requests with today's versions.
 - **A 4th draft token:** might save 3.7 to 8.4% on code edits, little on agent work (estimate, `task_v1_report.md`). There is no kernel for 5 tokens.
 - **Refills by the DMA engine (SDMA):** might save about 0.3 ms per round with the monitors settings (estimate, `task_v3_report.md`). SDMA hung the GPU once. The test in `bench/sdma_litmus` was never run; ask the maintainer first.
 - **56 or 60 workgroups with monitors:** untested, needs somebody at the screen.

@@ -35,10 +35,12 @@ is right. Note a change of an interface in the change log at the end.
 ```
 src/core/          platform-independent, no HIP: gguf/, pack/, tokenizer/, model/ (config, spec constants),
                    quant/ (block structs, CPU dequant), util/ (stats, json, hashing)
-src/cpu/           CPU compute: reference forward pass (ref/), AVX-512 kernels (avx512/)
+src/cpu/           CPU compute: AVX-512 kernels (avx512/)
 src/gpu/           host-side GPU runtime: device, arena, module loader, launch layer, streams/events
-src/kernels/hip/   device code (.hip), one file per kernel family
-src/engine/        decode/prefill loop, expert cache, scheduler, sampling glue
+src/kernels/hip/   device code (.hip) that every engine may use: matrix kernels per block format, sampler, cache copies
+src/models/<name>/ one engine per model (docs/RUNBOOK_new_model.md): config, tokenizer and chat rules, decode/prefill loop and kernels, expert cache,
+                   server program (main.cpp), reference forward pass, tools, engine.cmake
+src/server/        web API, sessions, chat-format interface; depends on no engine
 src/platform/      OS layer (D11) — existing
 src/tools/         doctor (existing), maavo-inspect, maavo-pack, maavo-run, maavo-bench
 tests/             unit tests (existing framework tests/test_framework.h), parity tests, fixtures
@@ -47,7 +49,9 @@ bench/             corpus, prompts, results (results git-ignored except README)
 
 Rules:
 - `src/core` and `src/cpu` never include HIP headers.
-- Only `src/gpu`, `src/engine` and `src/tools` may.
+- Only `src/gpu`, `src/models` and `src/tools` may.
+- An engine does not include files of another engine.
+- The compiled kernels of a tuned engine are recorded in `src/models/<name>/kernels.sha256`; the test `kernels_unchanged_<name>` fails when they change.
 - `src/kernels/hip` includes only HIP device headers and
   `src/core/quant/blocks.h` (block layouts shared by host and device, which must
   stay plain-C compatible).
