@@ -352,6 +352,7 @@ private:
         section_.write(server::ParseEvent::Kind::Content, raw, out);
     }
     void enter(State s) { section_.end(); state_ = s; }
+    void resume() { if (before_call_ == State::Reasoning) state_ = State::Reasoning; else enter(State::Content); }   // a call inside the reasoning does not end it
 
     // Handles the next marker in buf_. false: more text is needed.
     bool step(std::vector<server::ParseEvent>& out) {
@@ -372,8 +373,8 @@ private:
             server::ParseEvent ev;
             ev.kind = server::ParseEvent::Kind::ToolCall;
             if (read_call(body, ev.call)) { out.push_back(std::move(ev)); ++calls_; }
-            else bad_call(std::string(kCall) + body + std::string(kCallEnd), out);
-            enter(before_call_);
+            else { bad_call(std::string(kCall) + body + std::string(kCallEnd), out); section_.end(); }
+            resume();
             return true;
         }
         std::size_t at = std::string::npos;
@@ -392,7 +393,7 @@ private:
         }
         section_.write(kind(), std::string_view(buf_).substr(0, at), out);
         buf_.erase(0, at + marker.size());
-        if (marker == kCall) { before_call_ = state_; enter(State::Call); }
+        if (marker == kCall) { before_call_ = state_; if (state_ == State::Reasoning) state_ = State::Call; else enter(State::Call); }
         else if (marker == kChannel) enter(State::ChannelName);
         else if (state_ == State::Reasoning) enter(State::Content);   // <channel|> in the text: a stray end marker, dropped
         return true;
