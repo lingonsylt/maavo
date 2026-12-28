@@ -54,6 +54,7 @@ struct ChatToolCall {
 struct ChatMessage {
     std::string role;                // system, developer, user, assistant, tool
     std::string content;             // text parts concatenated; media parts are already placeholders
+    std::vector<std::size_t> part_ends;   // end in `content` of each part, when the content was a list of parts
     bool content_plain_text = true;  // false if the content had parts other than text (see tool ordering)
     std::vector<std::size_t> images; // byte offset in `content` of the "<|image_pad|>" of each image part, ascending; the same string inside text is not listed
     std::string reasoning_content;   // used only when non-empty (llama.cpp omits an empty one)

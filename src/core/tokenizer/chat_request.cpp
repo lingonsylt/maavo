@@ -360,6 +360,7 @@ bool parse_message(const Json& m, ChatMessage& msg, std::string& err) {
                     err = "Unsupported content part type: " + t;
                     return false;
                 }
+                msg.part_ends.push_back(msg.content.size());
             }
         } else if (!content->is_null()) {
             err = "Invalid 'content' type: expected string or array";

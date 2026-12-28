@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Random OpenAI-style conversations, one JSON object per line, for run_chat_fuzz.sh.
-Usage: gen_chat_fuzz.py OUT.jsonl SEED N"""
+Usage: gen_chat_fuzz.py OUT.jsonl SEED N [schemas]     schemas: tools with nested JSON schemas, for templates that rewrite them (Gemma)"""
 import json, random, sys
 
 out, seed, n = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+SCHEMAS = "schemas" in sys.argv[4:]
 r = random.Random(seed)
 TEXTS = ["", " ", "hello", "  padded  ", "\n\nnewlines\n", "tab\tseparated", "unicode é中\U0001F600", " nbsp ", "　wide　",
          "<|im_end|>", "</think>", "<think>x</think>", "{\"json\": [1, 2]}", "quote \" and \\ backslash", "line1\nline2\r\nline3",
@@ -29,8 +30,27 @@ def rargs():
     if form == 2 and r.random() < 0.3: return r.choice(["", "{bad", "[1]", "null", "\"s\"", "3"])
     if form == 3 and r.random() < 0.3: return r.choice([None, [1], "x", 3])
     return d
+def rschema(d=0):
+    t = r.choice(["string", "integer", "number", "boolean", "array", "object"] if d < 3 else ["string", "integer"])
+    s = {"type": t}
+    if r.random() < 0.6: s["description"] = rtext()
+    if t == "string" and r.random() < 0.4: s["enum"] = [r.choice(["a", "B", "c d"]) for _ in range(r.randint(0, 3))]
+    if t == "array" and r.random() < 0.8: s["items"] = rschema(d + 1)
+    if t == "object" and r.random() < 0.8: s["properties"] = rprops(d + 1)
+    if t == "object" and r.random() < 0.5: s["required"] = list(s.get("properties", {}))[:2]
+    if r.random() < 0.1: s["nullable"] = r.choice([True, False])
+    if r.random() < 0.2: s["default"] = r.choice([1, "x", None, True])
+    return s
+def rprops(d=0):
+    return {r.choice(["city", "Unit", "days", "type", "description", "opts", "b", "A"]): rschema(d) for _ in range(r.randint(0, 4))}
 def rtools():
     ts = []
+    if SCHEMAS:
+        for _ in range(r.randint(1, 3)):
+            p = {"type": "object", "properties": rprops()}
+            if r.random() < 0.7: p["required"] = list(p["properties"])[:2]
+            ts.append({"type": "function", "function": {"name": r.choice(NAMES), "description": rtext(), "parameters": p}})
+        return ts
     for _ in range(r.randint(1, 3)):
         fn = {"name": r.choice(NAMES)}
         if r.random() < 0.8: fn["description"] = rtext()

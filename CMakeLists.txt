@@ -203,6 +203,7 @@ include(cmake/maavo_sampling.cmake)
 
 # The engines, one per model (docs/RUNBOOK_new_model.md). Each file adds its kernels, libraries, server program, tools and tests.
 include(src/models/qwen4/engine.cmake)
+include(src/models/gemma4/engine.cmake)
 
 # Web dashboard (task M13.1).
 include(cmake/maavo_dashboard.cmake)
