@@ -78,6 +78,13 @@ if(MAAVO_GPU)
         add_library(maavo_kernels_${engine} STATIC "${_reg_cpp}")
         target_include_directories(maavo_kernels_${engine} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries(maavo_kernels_${engine} PUBLIC maavo_kernel_code)
+        # An engine whose compiled kernels are recorded (kernels.sha256) fails this test when any of them changes: its speed and quality were measured with exactly that code.
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+        if(Python3_FOUND AND NOT MAAVO_HIP_DEFS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/models/${engine}/kernels.sha256")
+            add_test(NAME kernels_unchanged_${engine}
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/tools/kernel_fingerprint.py" check "${CMAKE_CURRENT_BINARY_DIR}" ${engine})
+            set_tests_properties(kernels_unchanged_${engine} PROPERTIES SKIP_RETURN_CODE 77 LABELS "quick;full")
+        endif()
     endfunction()
 
     maavo_add_kernels(DIR src/kernels/hip NAMES quantize_x gemv_q8_0 gemv_q5_k gemv_q6_k gemv_iq4_xs gemv_q4_k gemv_iq3_xxs gemv_iq2_xxs gemv_iq2_xs gemv_iq2_s gemv_iq3_s
