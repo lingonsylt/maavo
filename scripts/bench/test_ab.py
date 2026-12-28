@@ -38,7 +38,7 @@ class BatchTest(unittest.TestCase):
             obj = root / "hip/window.co"
             obj.write_bytes(b"original")
             var = ab.parse_variant("A=default", str(binary))
-            args = SimpleNamespace(log_dir=d, lens="4096", ns="1", runs=1, n=1, warm=1, ctx=8192)
+            args = SimpleNamespace(extra="", log_dir=d, lens="4096", ns="1", runs=1, n=1, warm=1, ctx=8192)
             with patch.object(ab.subprocess, "Popen") as start, contextlib.redirect_stdout(io.StringIO()):
                 proc = start.return_value.__enter__.return_value
                 proc.returncode = 0
