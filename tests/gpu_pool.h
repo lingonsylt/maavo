@@ -17,6 +17,7 @@
 #include <string>
 
 #include "core/gguf/gguf.h"
+#include "gpu_room.h"
 #include "core/tokenizer/tokenizer.h"
 #include "engine/engine.h"
 
@@ -119,7 +120,8 @@ inline maavo::gguf::GgufFile* pool_file(const std::string& path, std::string& er
 
 // Opens an engine on `file` for a test that manages its own engine (open / close behaviour, several options in a row). Closes the pooled engine first (two engines never coexist), and takes part in the
 // sharing of the pinned expert store: an engine of the same model as the previous one reuses its store (EngineStats::shared_store_reused), another model releases it first.
-inline std::unique_ptr<maavo::engine::Engine> open_engine(const maavo::gguf::GgufFile& file, const maavo::engine::EngineOptions& eo, std::string& err) {
+inline std::unique_ptr<maavo::engine::Engine> open_engine(const maavo::gguf::GgufFile& file, maavo::engine::EngineOptions eo, std::string& err) {
+    eo.cache_reserve_mib = std::max(eo.cache_reserve_mib, reserve_mib());
     Pool& p = pool();
     const std::string model = file.shards().front().path;
     if (p.eng) { p.eng.reset(); p.key.clear(); }

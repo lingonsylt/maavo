@@ -13,6 +13,7 @@ maavo::gpu::DeviceInfo g_device;
 }
 
 int main(int argc, char** argv) {
+    gputest::reserve_mib();   // before this process holds VRAM itself
     std::string why;
     maavo::gpu::DeviceInfo d;
     try {
