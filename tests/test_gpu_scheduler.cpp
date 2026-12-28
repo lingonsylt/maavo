@@ -1,4 +1,4 @@
-// M10.4: the concurrent scheduler of maavo-server (src/server/scheduler.{h,cpp}) and the engine support it uses.
+// M10.4: the concurrent scheduler of maavo-server (src/models/qwen4/server/scheduler.{h,cpp}) and the engine support it uses.
 //   sched_prefill_part_exact      Engine::prefill_part: a prefill run cut into pieces (even offsets from the run start, an odd and an even run start) gives the state, the last
 //                                 token and the prefix checkpoint positions of one prefill() call of the run, bit for bit
 //   sched_extend_catchup_exact    Engine::ms_load_extend + mtp_catchup: a session stored into a secondary, decoded there in eval_ms passes, then made live again on top of its
@@ -22,10 +22,10 @@
 
 #include "core/gguf/gguf.h"
 #include "core/tokenizer/tokenizer.h"
-#include "engine/engine.h"
-#include "engine/spec.h"
-#include "server/engine_backend.h"
-#include "server/scheduler.h"
+#include "models/qwen4/engine/engine.h"
+#include "models/qwen4/engine/spec.h"
+#include "models/qwen4/server/engine_backend.h"
+#include "models/qwen4/server/scheduler.h"
 #include "gpu_pool.h"
 #include "test_framework.h"
 

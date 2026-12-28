@@ -9,7 +9,7 @@ EXTRA="$*"
 build1() {
   m=$1
   "$R/bin/hipcc" --offload-arch=gfx1101 --genco -O3 -std=c++20 --rocm-path="$R" --rocm-device-lib-path="$R/lib/llvm/amdgcn/bitcode" -Isrc -DPB_ONLY=$m $EXTRA \
-    -Rpass-analysis=kernel-resource-usage -o "$O/solo_$m.co" src/kernels/hip/phase_bench.hip 2>&1 | sed 's/ \[-Rpass-analysis=kernel-resource-usage\]//' |
+    -Rpass-analysis=kernel-resource-usage -o "$O/solo_$m.co" src/models/qwen4/kernels/phase_bench.hip 2>&1 | sed 's/ \[-Rpass-analysis=kernel-resource-usage\]//' |
     awk -v m=$m '/Function Name:/{fn=$NF} /remark: +VGPRs:/{v=$NF} /VGPRs Spill:/{vs=$NF} /SGPRs Spill:/{ss=$NF} /ScratchSize/{sc=$NF} /Occupancy/{oc=$NF}
                  /LDS Size/{printf "mode %2d %-16s vgpr %s vspill %s sspill %s scratch %s lds %s occ %s\n",m,fn,v,vs,ss,sc,$NF,oc}' > "$O/solo_$m.res"
 }

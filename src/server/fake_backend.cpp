@@ -5,7 +5,7 @@
 #include <thread>
 
 #include "core/image_ids.h"
-#include "cpu/ref/vision.h"
+#include "models/qwen4/ref/vision.h"
 #include "platform/platform.h"
 
 namespace maavo::server {

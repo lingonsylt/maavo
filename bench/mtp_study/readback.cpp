@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
-#include "engine/spec.h"
+#include "models/qwen4/engine/spec.h"
 
 using namespace maavo;
 int main(int argc, char** argv) try {

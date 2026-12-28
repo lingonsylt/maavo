@@ -22,7 +22,7 @@
 #include "mtmd-helper.h"
 #include "mtmd.h"
 
-struct record { int32_t n = 0, tail = 0, score = 0, n_images = 0, n_vocab = 0, n_drafts = 0; };   // as in src/tools/vision/parity_main.cpp
+struct record { int32_t n = 0, tail = 0, score = 0, n_images = 0, n_vocab = 0, n_drafts = 0; };   // as in src/models/qwen4/tools/vision/parity_main.cpp
 struct span { int32_t first, nx, ny, pad; uint64_t hash; };
 
 // Rotated keys by layer, in the order of the ranks: [0] pooled keys (128 values), [1] attention keys (2 heads of 256)

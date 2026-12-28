@@ -11,13 +11,13 @@
 
 #include "core/image_ids.h"
 #include "core/image_span.h"
-#include "cpu/ref/model.h"
-#include "cpu/ref/vision.h"
-#include "engine/engine.h"
+#include "models/qwen4/ref/model.h"
+#include "models/qwen4/ref/vision.h"
+#include "models/qwen4/engine/engine.h"
 #include "gpu_pool.h"
 #include "platform/platform.h"
 #include "platform/platform_spill.h"
-#include "server/engine_backend.h"
+#include "models/qwen4/server/engine_backend.h"
 #include "server/image_input.h"
 #include "test_framework.h"
 

@@ -14,8 +14,8 @@
 #include "server/fake_backend.h"
 #include "server/http.h"
 #include "server/output_parser.h"
-#include "server/prefix_plan.h"
-#include "server/scheduler_detail.h"
+#include "models/qwen4/server/prefix_plan.h"
+#include "models/qwen4/server/scheduler_detail.h"
 #include "server_test_util.h"
 #include "test_framework.h"
 

@@ -1,6 +1,6 @@
 # Vision input of Qwen4-35B-A3B (spec, task M11.1)
 
-What happens between an RGB image and the text model, precise enough to write a GPU version and to check it. The CPU reference that follows this document is `src/cpu/ref/vision.{h,cpp}`.
+What happens between an RGB image and the text model, precise enough to write a GPU version and to check it. The CPU reference that follows this document is `src/models/qwen4/ref/vision.{h,cpp}`.
 
 ## 0. Sources and notation
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M10.1 item 4: QSA block-selection churn between consecutive tokens, from a MAAVO_M101_SEL dump (src/engine/prefill.cpp).
+"""M10.1 item 4: QSA block-selection churn between consecutive tokens, from a MAAVO_M101_SEL dump (src/models/qwen4/engine/prefill.cpp).
 Record: int32 layer, pos0, T, then T x (int32 nsel, nsel x int32 block id). Blocks are 4 positions. The last complete chunk of every layer is used.
 Output per layer: new blocks per token (selected now, not selected by the previous token), and the misses per token of an LRU cache of K blocks per layer that holds the blocks
 selected by earlier tokens of the chunk (K = 512 is the previous token's set only).  Usage: m10_1_churn.py SEL.bin [OUT.json]

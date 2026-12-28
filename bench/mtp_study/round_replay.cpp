@@ -19,7 +19,7 @@
 #include "core/sampling.h"
 #include "core/tokenizer/chat_template.h"
 #include "core/tokenizer/tokenizer.h"
-#include "engine/spec.h"
+#include "models/qwen4/engine/spec.h"
 using namespace maavo;
 
 static std::vector<std::string> split(const std::string& s) {

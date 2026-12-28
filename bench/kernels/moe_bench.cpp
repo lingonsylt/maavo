@@ -14,7 +14,7 @@
 
 #include "core/gguf/gguf.h"
 #include "gpu/device.h"
-#include "gpu/moe.h"
+#include "models/qwen4/engine/moe.h"
 
 namespace fs = std::filesystem;
 using namespace maavo::gpu;

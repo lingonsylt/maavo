@@ -6,7 +6,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <vector>
-#include "engine/spec.h"
+#include "models/qwen4/engine/spec.h"
 #include "core/tokenizer/chat_template.h"
 #include "core/tokenizer/tokenizer.h"
 using namespace maavo;

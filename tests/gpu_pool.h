@@ -18,7 +18,7 @@
 
 #include "core/gguf/gguf.h"
 #include "core/tokenizer/tokenizer.h"
-#include "engine/engine.h"
+#include "models/qwen4/engine/engine.h"
 
 namespace gputest {
 

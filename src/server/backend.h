@@ -3,7 +3,7 @@
 //   - EngineBackend (engine_backend.h): the real adapter over engine::Engine (needs the GPU build);
 //   - FakeBackend (fake_backend.h): scripted output for tests and for `maavo-server --fake`, no GPU.
 // One generation at a time: the server serialises calls (queueing), so a backend need not be thread safe. M10.4: a backend whose max_concurrent() is above 1 (the concurrent
-// scheduler, server/scheduler.h) takes that many generate() calls at once from different threads.
+// scheduler, models/qwen4/server/scheduler.h) takes that many generate() calls at once from different threads.
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -15,7 +15,7 @@
 #include "core/sampling.h"
 #include "core/tokenizer/chat_template.h"
 
-namespace maavo::cpu::ref { struct PreprocessedImage; }   // cpu/ref/vision.h
+namespace maavo::cpu::ref { struct PreprocessedImage; }   // models/qwen4/ref/vision.h
 
 namespace maavo::server {
 

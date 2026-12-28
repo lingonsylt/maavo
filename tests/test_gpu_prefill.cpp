@@ -8,15 +8,15 @@
 #include <string>
 #include <vector>
 
-#include "core/model/config.h"
+#include "models/qwen4/config.h"
 #include "core/quant/dequant.h"
-#include "cpu/ref/layers.h"
+#include "models/qwen4/ref/layers.h"
 #include "cpu/ref/ops.h"
 #include "gpu/device.h"
 #include "gpu/gemv.h"
 #include "gpu/prefill_launch.h"
 #include "core/gguf/gguf.h"
-#include "engine/engine.h"
+#include "models/qwen4/engine/engine.h"
 #include "gpu_pool.h"
 #include "test_framework.h"
 

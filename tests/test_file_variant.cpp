@@ -1,11 +1,11 @@
-// M12.1: which kernels and code objects a model file gets, from its ggml type ids (src/engine/file_variant.h). No GPU.
+// M12.1: which kernels and code objects a model file gets, from its ggml type ids (src/models/qwen4/engine/file_variant.h). No GPU.
 #include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "core/quant/dequant.h"
-#include "engine/file_variant.h"
+#include "models/qwen4/engine/file_variant.h"
 #include "test_framework.h"
 
 using namespace maavo;

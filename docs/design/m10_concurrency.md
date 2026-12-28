@@ -21,7 +21,7 @@ reproduced without the scripts.
 
 **The problem today is the prefix cache, not the decode rate.**
 - The prefix cache keeps one timeline (`prefix_restore` computes the LCP against the single
-  history, `src/engine/engine.cpp`).
+  history, `src/models/qwen4/engine/engine.cpp`).
 - When two agents alternate, each request whose history is not the last one re-prefills its
   whole prompt. For this workload that is 30K to 58K tokens, or 9.6 to 18.5 s at the
   benchmark's 3,138 tok/s (32K) [DERIVED, §1.3].
@@ -180,7 +180,7 @@ reductions are per-token reductions, which do not change. This gives a strong, c
 ### 2.2 Per-token sequence slot (data structures)
 
 Per-pass token table `PTokenW` (today `{pos0, ntok, want_head, want_logits, prof}`;
-`src/kernels/hip/window_params.h`) becomes per-token:
+`src/models/qwen4/kernels/window_params.h`) becomes per-token:
 
 ```
 struct PTokSeq {          // one per window token, N <= kWMaxB
@@ -282,7 +282,7 @@ primary with paged secondaries.
   - Verify per session: accept the longest prefix, then roll back per session (ring slot
     per session).
 - **Joint draft controller.**
-  - Extend `DraftController` (`src/engine/spec.h`) from a per-stream k choice to
+  - Extend `DraftController` (`src/models/qwen4/engine/spec.h`) from a per-stream k choice to
     choosing (k_1..k_C) that maximise Σ_s E_s(k_s) / (T(N, U) + draft(k)).
   - E_s is the session's running acceptance estimate. T(N, U) comes from a measured table
     plus the union term.
@@ -926,5 +926,5 @@ practical win).
 ### B.3 Selection churn
 
 From `bench/results/m6.2/prefill_speed_iq4xs_cache_selstat.log` (`MAAVO_PF_SELSTAT`,
-`src/engine/prefill.cpp`). Medians as printed; marginal blocks per token =
+`src/models/qwen4/engine/prefill.cpp`). Medians as printed; marginal blocks per token =
 Δ(ratio) × 512 / ΔG.

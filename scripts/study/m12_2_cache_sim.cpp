@@ -1,4 +1,4 @@
-// M12.2: replay of recorded expert routing through a model of the decode expert cache (src/engine/expert_cache.cpp: LFU with decay, half-life 125 records,
+// M12.2: replay of recorded expert routing through a model of the decode expert cache (src/models/qwen4/engine/expert_cache.cpp: LFU with decay, half-life 125 records,
 // admission only above the weakest resident, at most 64 refills in flight, 24 lent slot rows refilled after a prefill). CPU only.
 // New here: experts may have different sizes, so a layer has a byte budget instead of a slot count (perfect packing assumed, which favours mixed sizes).
 // build: g++ -O2 -std=c++20 -o m12_2_cache_sim scripts/study/m12_2_cache_sim.cpp

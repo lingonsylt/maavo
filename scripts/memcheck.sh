@@ -4,7 +4,7 @@
 #   source scripts/memcheck.sh; maavo_memcheck [label]     or call the function.
 # Threshold (MiB, override with MAAVO_MEM_WARN_MIB): MAAVO_PINNED_MIB (the UD-IQ4_XS pinned expert store with the MTP block, 17072 MiB, measured: EngineStats::host_pinned_bytes)
 # + 5120 MiB. The 5120 are the engine's own refusal floor (4096: Engine::open throws "unavailable" below pinned + 4 GiB) plus 1024 of margin (the report used 2048; lowered so the idle target machine does not warn), and the same constant as kOpenWarnHeadroom in
-# src/engine/engine.cpp. Why that much: the open pins 17 GB that no reclaim can take back, MemAvailable counts page cache that is still mapped or dirty as free, and below this level the
+# src/models/qwen4/engine/engine.cpp. Why that much: the open pins 17 GB that no reclaim can take back, MemAvailable counts page cache that is still mapped or dirty as free, and below this level the
 # measured opens pushed other processes' pages to swap (docs/reports/task_m7.11_report.md). Linux only (reads /proc/meminfo).
 maavo_memcheck() {
   local label=${1:-}

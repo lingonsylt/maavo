@@ -9,11 +9,11 @@
 
 #include "core/gguf/gguf.h"
 #include "core/tokenizer/tokenizer.h"
-#include "engine/engine.h"
-#include "engine/spec.h"
+#include "models/qwen4/engine/engine.h"
+#include "models/qwen4/engine/spec.h"
 #include "platform/platform.h"
 #include "platform/platform_spill.h"
-#include "server/engine_backend.h"
+#include "models/qwen4/server/engine_backend.h"
 #include "gpu_pool.h"
 #include "test_framework.h"
 

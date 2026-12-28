@@ -1,5 +1,5 @@
 #pragma once
-// Launcher for the non-GEMV device ops (src/kernels/hip/ops.hip, M2.2). Kernel parameter types must match the
+// Launcher for the non-GEMV device ops (src/models/qwen4/kernels/ops.hip, M2.2). Kernel parameter types must match the
 // device signatures exactly (pointers as pointers, int as int, float as float).
 #include <cstdint>
 #include <string>

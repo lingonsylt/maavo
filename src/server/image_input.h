@@ -1,5 +1,5 @@
 #pragma once
-// Images of a chat request (task M11.3a): inline base64 -> PNG or JPEG file -> RGB8 -> the resized, normalised image of cpu/ref/vision.h. CPU only.
+// Images of a chat request (task M11.3a): inline base64 -> PNG or JPEG file -> RGB8 -> the resized, normalised image of models/qwen4/ref/vision.h. CPU only.
 // Nothing here fetches anything, and no message contains file content.
 #include <cstdint>
 #include <memory>
@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-#include "cpu/ref/vision.h"
+#include "models/qwen4/ref/vision.h"
 
 namespace maavo::server {
 

@@ -11,7 +11,7 @@
 
 #include "../../../src/kernels/hip/iq_lds_init.h"
 #include "../../../src/kernels/hip/pk_quant.h"
-#include "../../../src/kernels/hip/persistent_params.h"
+#include "../../../src/models/qwen4/kernels/persistent_params.h"
 
 using namespace maavo_dev;
 using namespace maavo_pk;

@@ -1,6 +1,6 @@
 # DFlash2 drafter for Qwen4-35B-A3B (spec, task M8.1)
 
-Sources: the drafter GGUF (metadata and tensor list read with `maavo-inspect`), llama.cpp build 13042 (`ref/llama.cpp`, MIT: `src/models/dflash.cpp`, `src/models/dflash2.cpp`, `src/models/qwen4exp.cpp` `hc_stream_mean`, `common/speculative.cpp` `common_speculative_impl_draft_dflash` and `_dflash2`, `conversion/qwen.py` `DFlashModel`), and the Unsloth `MTP/README.md` and `DFLASH_NOTICE`. The CPU reference of this spec is `src/cpu/ref/dflash.{h,cpp}`; the study is `src/tools/ref/dflash_study.{h,cpp}`. Tags as in the master plan: **[FILE]** read from the GGUF, **[LLAMA]** read from llama.cpp source, **[MEASURED]**, **[OPEN]**.
+Sources: the drafter GGUF (metadata and tensor list read with `maavo-inspect`), llama.cpp build 13042 (`ref/llama.cpp`, MIT: `src/models/dflash.cpp`, `src/models/dflash2.cpp`, `src/models/qwen4exp.cpp` `hc_stream_mean`, `common/speculative.cpp` `common_speculative_impl_draft_dflash` and `_dflash2`, `conversion/qwen.py` `DFlashModel`), and the Unsloth `MTP/README.md` and `DFLASH_NOTICE`. The CPU reference of this spec is `src/models/qwen4/ref/dflash.{h,cpp}`; the study is `src/tools/ref/dflash_study.{h,cpp}`. Tags as in the master plan: **[FILE]** read from the GGUF, **[LLAMA]** read from llama.cpp source, **[MEASURED]**, **[OPEN]**.
 
 ## 1. The file
 

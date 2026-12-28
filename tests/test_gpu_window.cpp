@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "core/gguf/gguf.h"
-#include "engine/engine.h"
+#include "models/qwen4/engine/engine.h"
 #include "gpu_pool.h"
 #include "test_framework.h"
 

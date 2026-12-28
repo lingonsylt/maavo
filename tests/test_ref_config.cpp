@@ -4,7 +4,7 @@
 #include <string>
 
 #include "core/gguf/gguf.h"
-#include "core/model/config.h"
+#include "models/qwen4/config.h"
 #include "gguf_writer.h"
 #include "test_framework.h"
 

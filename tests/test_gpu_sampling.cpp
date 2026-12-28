@@ -6,7 +6,7 @@
 #include <random>
 
 #include "core/sampling.h"
-#include "engine/sampler.h"
+#include "gpu/sampler.h"
 #include "gpu/device.h"
 #include "test_framework.h"
 

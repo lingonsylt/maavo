@@ -2,7 +2,7 @@
 
 Status: written 2026-12-12 by the M6.1 implementation agent before the code. Numbers marked
 [ESTIMATE] are derived here, not measured; section 9 says which ones the report replaces with measurements.
-Spec of the math: `docs/spec/qwen4exp_model.md` section 3. Numeric ground truth: `src/cpu/ref/layers.cpp` (already batched over T).
+Spec of the math: `docs/spec/qwen4exp_model.md` section 3. Numeric ground truth: `src/models/qwen4/ref/layers.cpp` (already batched over T).
 
 ## 1. Scope and interface
 
