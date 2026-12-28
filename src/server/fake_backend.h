@@ -15,10 +15,11 @@ class FakeBackend final : public GenerateBackend {
 public:
     // Script: prompt text (decoded bytes of the prompt tokens) -> the text the "model" answers.
     using Script = std::function<std::string(const std::string& prompt_text)>;
-    explicit FakeBackend(Script script = nullptr, int context = 4096) : script_(std::move(script)), context_(context) {}
+    // `format` must outlive the backend.
+    explicit FakeBackend(const ChatFormat& format, Script script = nullptr, int context = 4096) : format_(format), script_(std::move(script)), context_(context) {}
 
     void set_script(Script s) { script_ = std::move(s); }
-    // Text of the last prompt the backend saw (what apply_template produced), for assertions.
+    // Text of the last prompt the backend saw (what the ChatFormat rendered), for assertions.
     std::string last_prompt_text() const { std::lock_guard<std::mutex> lk(mu_); return last_prompt_; }
     int generate_calls() const { return calls_; }
     // Sleep per token (ms), so cancellation can be exercised.
@@ -36,12 +37,13 @@ public:
     bool supports_images() const override { return supports_images_; }
     std::vector<std::int32_t> last_prompt_ids() const { std::lock_guard<std::mutex> lk(mu_); return last_ids_; }
     // The images of the last call. Not kept alive here: `image` is null in last_options(), and these pointers expire with the request.
-    std::vector<std::weak_ptr<const cpu::ref::PreprocessedImage>> last_image_refs() const { std::lock_guard<std::mutex> lk(mu_); return last_image_refs_; }
+    std::vector<std::weak_ptr<const PreprocessedImage>> last_image_refs() const { std::lock_guard<std::mutex> lk(mu_); return last_image_refs_; }
     // Make the next generate() fail with this message.
     void fail_next(const std::string& msg) { fail_ = msg; }
 
     std::string model_name() const override { return "maavo-fake"; }
     int context_length() const override { return context_; }
+    const ChatFormat& chat_format() const override { return format_; }
     std::vector<std::int32_t> tokenize(const std::string& text, bool parse_special) const override;
     std::string piece(std::int32_t id) const override;
     bool is_eog(std::int32_t id) const override { return id == 256 || id == 257; }
@@ -51,6 +53,7 @@ public:
     std::string describe() const override { return "fake backend (scripted, no model)"; }
 
 private:
+    const ChatFormat& format_;
     Script script_;
     int context_;
     int delay_ms_ = 0;
@@ -62,7 +65,7 @@ private:
     std::atomic<int> max_concurrent_{0};
     std::string last_prompt_;
     std::vector<std::int32_t> last_ids_;
-    std::vector<std::weak_ptr<const cpu::ref::PreprocessedImage>> last_image_refs_;
+    std::vector<std::weak_ptr<const PreprocessedImage>> last_image_refs_;
     std::atomic<bool> supports_images_{false};
     GenOptions last_opt_;
     std::atomic<bool> supports_sampling_{true};

@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "core/gguf/gguf.h"
-#include "core/tokenizer/chat_template.h"
+#include "models/qwen4/chat_template.h"
 #include "core/tokenizer/tokenizer.h"
 #include "core/tokenizer/unicode.h"
 #include "platform/platform.h"
@@ -455,19 +455,19 @@ MAAVO_TEST(chat_render_basic_shapes_without_the_model) {
     ChatRequest req;
     std::string err, out;
     CHECK(parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}", req, err));
-    CHECK(render_chat(req, out, err));
+    CHECK(qwen4::render_chat(req, out, err));
     CHECK_EQ(out, std::string("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"));
     // thinking off adds the empty think block
     CHECK(parse_chat_request("{\"messages\":[],\"enable_thinking\":false}", req, err));
-    CHECK(render_chat(req, out, err));
+    CHECK(qwen4::render_chat(req, out, err));
     CHECK_EQ(out, std::string("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>assistant\n<think></think>"));
     // developer renders as system; no generation prompt
     CHECK(parse_chat_request("{\"messages\":[{\"role\":\"developer\",\"content\":\"D\"}],\"add_generation_prompt\":false}", req, err));
-    CHECK(render_chat(req, out, err));
+    CHECK(qwen4::render_chat(req, out, err));
     CHECK_EQ(out, std::string("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nD<|im_end|>\n"));
     // media parts become the template's placeholders
     CHECK(parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"x\"}},{\"type\":\"text\",\"text\":\"what?\"},{\"type\":\"audio\"}]}],\"add_generation_prompt\":false}", req, err));
-    CHECK(render_chat(req, out, err));
+    CHECK(qwen4::render_chat(req, out, err));
     CHECK(out.find("<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>what?<|audio_start|><|audio_pad|><|audio_end|><|im_end|>\n") != std::string::npos);
 }
 
@@ -481,7 +481,7 @@ MAAVO_TEST(chat_render_errors_are_reported_not_hidden) {
     CHECK(!parse_chat_request("{\"messages\":[],\"enable_thinking\":\"yes\"}", req, err));
     CHECK(!parse_chat_request("[]", req, err));
     CHECK(parse_chat_request("{\"messages\":[],\"reasoning_effort\":\"medium\"}", req, err));
-    CHECK(!render_chat(req, out, err));
+    CHECK(!qwen4::render_chat(req, out, err));
     CHECK(err.find("medium") != std::string::npos);
     CHECK(out.empty());
 }
@@ -624,7 +624,7 @@ MAAVO_TEST(chat_real_image_slots_cut_between_tokens) {
         std::string err, whole;
         std::vector<ImageSlot> slots;
         CHECK(parse_chat_request(R"({"messages":[{"role":"user","content":[)" + text + image + text + image + image + text + R"({"type":"text","text":""}]}]})", q, err));
-        CHECK(render_chat(q, whole, err, &slots));
+        CHECK(qwen4::render_chat(q, whole, err, &slots));
         CHECK_EQ(slots.size(), std::size_t(3));
         std::vector<std::int32_t> ids;
         std::size_t pos = 0;
@@ -657,7 +657,7 @@ MAAVO_TEST(chat_real_parity_with_llama_cpp_rendering) {
             ChatRequest req;
             std::string err, out;
             const bool parsed = parse_chat_request(must_read(base + ".json"), req, err);
-            const bool rendered = parsed && render_chat(req, out, err);
+            const bool rendered = parsed && qwen4::render_chat(req, out, err);
             if (expected.compare(0, 6, "ERROR:") == 0) {
                 CHECK(!rendered);  // llama.cpp refuses this conversation, so must we
                 ++n_err;

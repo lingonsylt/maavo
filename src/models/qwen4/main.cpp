@@ -2,20 +2,16 @@
 //
 //   maavo-server --fake [--port 8081]                      scripted backend, no model, no GPU (protocol checks)
 //   maavo-server --model <gguf shard1> [engine options]   the real engine (GPU build only)
-#include <atomic>
-#include <csignal>
 #include <cstdio>
 #include <fstream>
 #include <cstdlib>
 #include <memory>
 #include <string>
-#include <thread>
 
-#include "platform/platform.h"
 #include "platform/platform_net.h"
-#include "server/api.h"
+#include "models/qwen4/chat_format.h"
 #include "server/fake_backend.h"
-#include "server/http.h"
+#include "server/serve.h"
 
 #ifdef MAAVO_SERVER_WITH_ENGINE
 #include "core/gguf/gguf.h"
@@ -29,20 +25,12 @@ using namespace maavo;
 
 namespace {
 
-std::atomic<bool> g_stop{false};
-extern "C" void on_signal(int) { g_stop = true; }
-
 struct Args {
-    std::string host = "127.0.0.1";
-    int port = 8081;
-    std::string api_key, model_id, profile, model;
+    server::ServeOptions serve;
+    std::string model;
     bool fake = false;
     bool fake_images = false; // M11.3a: --fake that accepts images
     bool fake_slow = false;   // M13.1: --fake that takes its time (for trying out maavo-dashboard)
-    bool allow_greedy_fallback = false;
-    bool default_thinking = true;
-    int max_tokens_cap = 0;
-    bool quiet = false;
     // engine
     int ctx = 4096;
     std::string experts = "auto", exec = "window";
@@ -60,7 +48,6 @@ struct Args {
     bool no_mtp_file = false;          // M5.5: do not look for the default updated MTP file
     std::string prefill = "batched";   // M9.2: batched (Engine::prefill) | teacher
     int prefill_chunk = 4096, prefill_stage = 96, prefill_stage_min = 1;
-    bool no_default_sampling = false;
     bool prefix_reuse = false;
     int prefix_cache_mib = 1536;   // M7.1: host RAM for the engine's prefix-cache checkpoints (--prefix-reuse)
     int prefix_interval = 2048;
@@ -91,15 +78,9 @@ struct Args {
 
 void usage() {
     std::fprintf(stderr,
-        "usage: maavo-server (--fake | --model <gguf shard1>) [options]\n"
-        "  --host ADDR (127.0.0.1)   --port N (8081)   --api-key KEY   --model-id NAME   --quiet\n"
-        "  --profile NAME            name of the settings it was started with (scripts/maavo.sh: monitors, headless); only reported in /metrics and the log, changes nothing\n"
+        "usage: maavo-server (--fake | --model <gguf shard1>) [options]\n%s"
         "  --fake-slow               --fake with a longer reply, a delay per token and a chunked prefill (to try out maavo-dashboard)\n"
         "  --fake-images             --fake that accepts images: they are checked, decoded and counted, but nothing looks at them\n"
-        "  --allow-greedy-fallback   only matters when the engine cannot sample (not --exec window): run requests that ask for temperature > 0 / penalties\n"
-        "                            greedily and flag them in X-Maavo-Notes (default: refuse them with 400)\n"
-        "  --thinking on|off         thinking default for OpenAI-style requests that do not say (default on)\n"
-        "  --max-tokens-cap N        upper limit for max_tokens (0: only the context limits)\n"
         "engine options (real backend):\n"
         "  --ctx N (4096)  --experts auto|vram|host|cache  --exec ops|persistent|window (window)\n"
         "  --coop  --wgs N   persistent-kernel launch options (as maavo-run; the M5.2 benchmarks used --exec window --coop)\n"
@@ -118,7 +99,6 @@ void usage() {
         "                    when it exists; by default it is used when it exists and the model's own block 40 is not already Q4_K (logged at start)\n"
         "  --cache-slots N  --cache-reserve MiB  --cache-profile FILE  --cache-halflife X     (expert cache, --experts cache)\n"
         "  --prefill batched|teacher (batched)  --prefill-chunk N (4096)  --prefill-stage N (96)  --prefill-stage-min N (1)   batched prefill (Engine::prefill) or teacher-forced windows\n"
-        "  --no-default-sampling     requests without sampling parameters decode greedily (default: the GGUF's general.sampling.* values)\n"
         "  --prefix-reuse    keep the engine state between requests: the longest common token prefix is reused, recurrent state from host checkpoints (M7.1)\n"
         "  --prefix-cache-mib N  host RAM for the checkpoints (default 1536; one is about 66 MiB); --prefix-interval N positions between grid checkpoints (default 2048)\n"
         "  --sessions N      M10.2: up to N conversation histories (default 1 = off; needs --prefix-reuse). The live one runs in the engine, the others are parked in pinned host RAM;\n"
@@ -144,7 +124,8 @@ void usage() {
         "  --conc-chunk N    prefill piece while other requests decode (default 1024, even)\n"
         "  --conc-phi X      share of GPU time a prefill gets while others decode (default 0.5)\n"
         "  --conc-prefill-wait-ms X   a new prompt waits up to X ms while others decode (default 1000, the design's W_max;\n"
-        "                    a lone decoder keeps its speculative decode meanwhile)\n");
+        "                    a lone decoder keeps its speculative decode meanwhile)\n",
+        server::kServeUsage);
 }
 
 bool parse(int argc, char** argv, Args& a) {
@@ -152,19 +133,13 @@ bool parse(int argc, char** argv, Args& a) {
         const std::string s = argv[i];
         auto next = [&](std::string& v) { if (i + 1 >= argc) return false; v = argv[++i]; return true; };
         auto next_int = [&](int& v) { std::string t; if (!next(t)) return false; v = std::atoi(t.c_str()); return true; };
-        if (s == "--host") { if (!next(a.host)) return false; }
-        else if (s == "--port") { if (!next_int(a.port)) return false; }
-        else if (s == "--api-key") { if (!next(a.api_key)) return false; }
-        else if (s == "--model-id") { if (!next(a.model_id)) return false; }
-        else if (s == "--profile") { if (!next(a.profile)) return false; }
-        else if (s == "--model") { if (!next(a.model)) return false; }
+        const server::OptionResult common = server::parse_serve_option(argc, argv, i, a.serve);
+        if (common == server::OptionResult::Bad) return false;
+        if (common == server::OptionResult::Ok) continue;
+        if (s == "--model") { if (!next(a.model)) return false; }
         else if (s == "--fake") a.fake = true;
         else if (s == "--fake-slow") a.fake = a.fake_slow = true;
         else if (s == "--fake-images") a.fake = a.fake_images = true;
-        else if (s == "--quiet") a.quiet = true;
-        else if (s == "--allow-greedy-fallback") a.allow_greedy_fallback = true;
-        else if (s == "--thinking") { std::string t; if (!next(t) || (t != "on" && t != "off")) return false; a.default_thinking = t == "on"; }
-        else if (s == "--max-tokens-cap") { if (!next_int(a.max_tokens_cap)) return false; }
         else if (s == "--ctx") { if (!next_int(a.ctx)) return false; }
         else if (s == "--experts") { if (!next(a.experts)) return false; }
         else if (s == "--exec") { if (!next(a.exec)) return false; }
@@ -181,7 +156,6 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--mtp-file") { if (!next(a.mtp_file)) return false; }
         else if (s == "--no-mtp-file") a.no_mtp_file = true;
         else if (s == "--mmproj") { if (!next(a.mmproj)) return false; }
-        else if (s == "--no-default-sampling") a.no_default_sampling = true;
         else if (s == "--prefill") { if (!next(a.prefill)) return false; }
         else if (s == "--prefill-chunk") { if (!next_int(a.prefill_chunk)) return false; }
         else if (s == "--prefill-stage") { if (!next_int(a.prefill_stage)) return false; }
@@ -264,7 +238,7 @@ int main(int argc, char** argv) {
     if (a.fake) {
         // Echoes a short canned reply so that clients can be pointed at it; a tool-capable client gets a plain answer.
         const bool slow = a.fake_slow;
-        auto fb = std::make_unique<server::FakeBackend>([slow](const std::string&) {
+        auto fb = std::make_unique<server::FakeBackend>(qwen4::chat_format(), [slow](const std::string&) {
             const std::string line = "This is the maavo fake backend: no model is loaded.";
             std::string out = line;
             for (int i = 1; slow && i < 20; ++i) out += " " + line;
@@ -364,7 +338,7 @@ int main(int argc, char** argv) {
         }
         bo.spill_threads = a.spill_threads;
         bo.batched_prefill = a.prefill == "batched";
-        if (!a.model_id.empty()) bo.model_name = a.model_id;
+        if (!a.serve.model_id.empty()) bo.model_name = a.serve.model_id;
         backend = server::EngineBackend::create(*eng, *tokenizer, bo, err);
         if (!backend) { std::fprintf(stderr, "backend: %s\n", err.c_str()); return 2; }
         if (a.sessions > 1) {   // M10.2
@@ -396,52 +370,10 @@ int main(int argc, char** argv) {
 
     server::ServerOptions so;
 #ifdef MAAVO_SERVER_WITH_ENGINE
-    if (!a.fake && !a.no_default_sampling && backend->supports_sampling()) {
-        // M9.2: the model's recommended sampling settings, from the GGUF metadata (general.sampling.temp / top_k / top_p). A missing key is an error, not a guess.
-        auto kvf = [&](const char* k, double& out) { const gguf::Kv* kv = file->kv(k); if (!kv) return false; auto v = kv->as_f64(); if (!v) return false; out = *v; return true; };
-        double t = 0, tk = 0, tp = 0;
-        if (!kvf("general.sampling.temp", t) || !kvf("general.sampling.top_k", tk) || !kvf("general.sampling.top_p", tp)) {
-            std::fprintf(stderr, "the GGUF has no general.sampling.temp/top_k/top_p: default sampling unavailable (use --no-default-sampling for greedy defaults)\n");
-            return 1;
-        }
-        so.use_default_sampling = true;
-        so.default_sampling.temperature = static_cast<float>(t);
-        so.default_sampling.top_k = static_cast<int>(tk);
-        so.default_sampling.top_p = static_cast<float>(tp);
-        so.default_sampling_source = "GGUF general.sampling.*: temp " + std::to_string(t) + ", top_k " + std::to_string(static_cast<int>(tk)) + ", top_p " + std::to_string(tp);
-        std::fprintf(stderr, "default sampling (requests without parameters): %s\n", so.default_sampling_source.c_str());
+    if (std::string err; !a.fake && !a.serve.no_default_sampling && backend->supports_sampling() && !server::default_sampling_from_gguf(*file, so, err)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return 1;
     }
 #endif
-    so.api_key = a.api_key;
-    so.model_id = a.model_id;
-    so.profile = a.profile;
-    so.default_thinking = a.default_thinking;
-    so.allow_greedy_fallback = a.allow_greedy_fallback;
-    so.max_tokens_cap = a.max_tokens_cap;
-    so.log_requests = !a.quiet;
-    server::GenerateBackend& serving = conc ? *conc : *backend;
-    server::ApiServer api(serving, so);
-    server::HttpServer http([&api](const server::HttpRequest& req, server::ResponseWriter& w) { api.handle(req, w); });
-    std::string err;
-    if (!http.listen(a.host, a.port, err)) { std::fprintf(stderr, "listen %s:%d: %s\n", a.host.c_str(), a.port, err.c_str()); return 1; }
-    std::signal(SIGINT, on_signal);
-    std::signal(SIGTERM, on_signal);
-    std::fprintf(stderr, "maavo-server: listening on http://%s:%d  (%s)\n", a.host.c_str(), http.port(), serving.describe().c_str());
-    std::fprintf(stderr, "maavo-server: profile %s\n", a.profile.empty() ? "custom" : a.profile.c_str());   // read by maavo-dashboard --import-log
-    std::fprintf(stderr, "  OpenAI: /v1/models /v1/chat/completions /v1/completions   Anthropic: /v1/messages   health: /health\n");
-    std::fprintf(stderr, "  sampling: %s; thinking default %s%s\n",
-                 backend->supports_sampling() ? "temperature / top_p / top_k / min_p / penalties / seed (absent parameters: GGUF defaults unless --no-default-sampling, then greedy)"
-                                              : (a.allow_greedy_fallback ? "greedy only (requests for temperature > 0 run greedy, flagged in X-Maavo-Notes)" : "greedy only (requests for temperature > 0 are refused)"),
-                 a.default_thinking ? "on" : "off", a.api_key.empty() ? "; no API key" : "; API key required");
-    std::thread watcher([&] {
-        while (!g_stop) platform::sleep_ms(100);
-        api.shutdown();
-        http.stop();
-    });
-    http.run(err);
-    g_stop = true;
-    watcher.join();
-    if (!err.empty()) { std::fprintf(stderr, "server error: %s\n", err.c_str()); return 1; }
-    std::fprintf(stderr, "maavo-server: stopped\n");
-    return 0;
+    return server::serve(conc ? *conc : *backend, a.serve, so);
 }

@@ -21,6 +21,7 @@
 
 #include "core/tokenizer/tokenizer.h"
 #include "models/qwen4/engine/engine.h"
+#include "models/qwen4/chat_format.h"
 #include "server/backend.h"
 
 namespace maavo::server {
@@ -63,6 +64,7 @@ public:
 
     std::string model_name() const override { return opt_.model_name; }
     int context_length() const override { return opt_.ctx; }
+    const ChatFormat& chat_format() const override { return qwen4::chat_format(); }
     std::vector<std::int32_t> tokenize(const std::string& text, bool parse_special) const override { return tk_.encode(text, parse_special, false); }
     std::string piece(std::int32_t id) const override;
     bool is_eog(std::int32_t id) const override { return tk_.is_eog(id); }

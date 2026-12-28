@@ -3,8 +3,9 @@
 # Text format, model config and session planning: CPU only.
 add_library(maavo_qwen4_text STATIC
     src/models/qwen4/config.cpp
+    src/models/qwen4/chat_template.cpp
     src/models/qwen4/server/prefix_plan.cpp)
-target_link_libraries(maavo_qwen4_text PUBLIC maavo_formats)
+target_link_libraries(maavo_qwen4_text PUBLIC maavo_formats maavo_tokenizer)
 
 # CPU reference forward pass (M2.1): the F32 oracle.
 add_library(maavo_qwen4_ref STATIC
@@ -13,6 +14,10 @@ add_library(maavo_qwen4_ref STATIC
     src/models/qwen4/ref/dflash.cpp
     src/models/qwen4/ref/vision.cpp)
 target_link_libraries(maavo_qwen4_ref PUBLIC maavo_ref maavo_qwen4_text)
+
+# The chat format of the server: template, reply parser, image preprocessing
+add_library(maavo_qwen4_chat STATIC src/models/qwen4/chat_format.cpp src/models/qwen4/reply_parser.cpp)
+target_link_libraries(maavo_qwen4_chat PUBLIC maavo_server maavo_qwen4_ref maavo_qwen4_text)
 
 add_executable(maavo-ref src/models/qwen4/tools/ref/main.cpp src/models/qwen4/tools/ref/mtp_study.cpp src/models/qwen4/tools/ref/dflash_study.cpp)
 target_link_libraries(maavo-ref PRIVATE maavo_qwen4_ref)
@@ -23,9 +28,9 @@ target_link_libraries(maavo-vision PRIVATE maavo_qwen4_ref)
 
 # maavo-server: --fake works everywhere, --model needs the GPU build. The release and the installer know this program by its name.
 add_executable(maavo-server src/models/qwen4/main.cpp)
-target_link_libraries(maavo-server PRIVATE maavo_server maavo_qwen4_text)
+target_link_libraries(maavo-server PRIVATE maavo_qwen4_chat)
 add_executable(maavo-image src/models/qwen4/tools/image/main.cpp)   # M11.3a: the server's image decoder and resizer on files
-target_link_libraries(maavo-image PRIVATE maavo_server)
+target_link_libraries(maavo-image PRIVATE maavo_qwen4_chat)
 
 if(MSVC)
     target_compile_options(maavo_qwen4_text PRIVATE /W4 /utf-8 /Zc:__cplusplus /EHsc)
@@ -35,7 +40,7 @@ else()
     if(MAAVO_REF_MARCH)
         target_compile_options(maavo_qwen4_ref PRIVATE -march=${MAAVO_REF_MARCH})
     endif()
-    foreach(tgt maavo_qwen4_text maavo_qwen4_ref maavo-ref maavo-vision maavo-server maavo-image)
+    foreach(tgt maavo_qwen4_text maavo_qwen4_ref maavo_qwen4_chat maavo-ref maavo-vision maavo-server maavo-image)
         target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wpedantic)
     endforeach()
 endif()
@@ -46,7 +51,7 @@ target_sources(maavo_tests PRIVATE
     tests/test_ref_modules.cpp
     tests/test_ref_config.cpp
     tests/test_vision.cpp)
-target_link_libraries(maavo_tests PRIVATE maavo_qwen4_ref maavo_qwen4_text)
+target_link_libraries(maavo_tests PRIVATE maavo_qwen4_chat)
 
 if(MAAVO_GPU)
     set(MAAVO_QWEN4_KERNELS decode_persistent decode_window decode_window_spec decode_window_spec_shell decode_window_hcf decode_window_spec_shell_hcf decode_window_img_hcf decode_window_spec_shell_img_hcf decode_window_ms_shell_hcf decode_window_ms decode_mtp decode_mtp_smp moe_gemv decode_window_iq3 ops decode_window_var decode_window_spec_var decode_window_ms_var decode_mtp_q8 engram_var phase_bench prefill_gemm prefill_ops round_ops draft_rows vision_ops decode_window_img decode_window_spec_img decode_window_var_img decode_window_spec_var_img decode_mtp_img decode_mtp_q8_img prefill_image)
@@ -65,7 +70,7 @@ if(MAAVO_GPU)
     target_compile_options(maavo_qwen4_engine PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 
     add_library(maavo_qwen4_server STATIC src/models/qwen4/server/engine_backend.cpp src/models/qwen4/server/scheduler.cpp)
-    target_link_libraries(maavo_qwen4_server PUBLIC maavo_server maavo_qwen4_engine)
+    target_link_libraries(maavo_qwen4_server PUBLIC maavo_qwen4_chat maavo_qwen4_engine)
     target_compile_options(maavo_qwen4_server PRIVATE -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(maavo-server PRIVATE maavo_qwen4_server)
     target_compile_definitions(maavo-server PRIVATE MAAVO_SERVER_WITH_ENGINE)

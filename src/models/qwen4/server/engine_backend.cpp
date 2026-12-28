@@ -12,7 +12,6 @@
 #include "models/qwen4/engine/spec.h"
 #include "platform/platform.h"
 #include "platform/platform_spill.h"
-#include "server/image_input.h"
 #include "models/qwen4/server/prefix_plan.h"
 
 namespace maavo::server {
@@ -30,7 +29,7 @@ std::unique_ptr<EngineBackend> EngineBackend::create(engine::Engine& engine, con
         if (opt.prefix_reuse && !engine.prefix_cache_enabled()) { error = "prefix reuse together with the MTP draft needs the engine's prefix cache (EngineOptions::prefix_cache_mib)"; return nullptr; }
     }
     if (const cpu::ref::VisionConfig* vc = engine.vision_config()) {   // M11.3b: the server preprocesses images without the vision file: both must mean the same picture
-        const cpu::ref::VisionConfig& ip = image_preprocessing();
+        const cpu::ref::VisionConfig& ip = qwen4::image_preprocessing();
         if (vc->patch != ip.patch || vc->merge != ip.merge || vc->mean != ip.mean || vc->std != ip.std) { error = "the vision file (--mmproj) needs another image preprocessing than this server does"; return nullptr; }
         if (tokenizer.encode("<|image_pad|>", true, false) != std::vector<std::int32_t>{kImagePadId}) { error = "the model's vocabulary has no <|image_pad|> with id " + std::to_string(kImagePadId) + ": it does not take images"; return nullptr; }
         if (!opt.batched_prefill) { error = "images (--mmproj) need the batched prefill"; return nullptr; }

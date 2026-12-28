@@ -13,6 +13,7 @@
 
 #include "core/image_ids.h"
 #include "platform/platform.h"
+#include "models/qwen4/chat_format.h"
 #include "server/image_input.h"
 
 using namespace maavo;
@@ -50,7 +51,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc >= 4 && !std::strcmp(argv[1], "time") && std::atoi(argv[2]) > 0) {
-            const cpu::ref::VisionConfig& cfg = server::image_preprocessing();
+            const cpu::ref::VisionConfig& cfg = qwen4::image_preprocessing();
             for (int a = 3; a < argc; ++a) {
                 file = argv[a];
                 const std::vector<std::uint8_t> in = read_file(file);

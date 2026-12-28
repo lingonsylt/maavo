@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "core/json.h"
+#include "models/qwen4/chat_format.h"
 #include "platform/platform_net.h"
 #include "server/api.h"
 #include "server/fake_backend.h"
@@ -105,7 +106,7 @@ struct TestServer {
     int port = 0;
 
     explicit TestServer(FakeBackend::Script script, ServerOptions opt = ServerOptions(), int ctx = 4096)
-        : backend(std::move(script), ctx),
+        : backend(qwen4::chat_format(), std::move(script), ctx),
           api(backend, [&] { opt.log_requests = false; return opt; }()),
           http([this](const HttpRequest& req, ResponseWriter& w) { api.handle(req, w); }) {
         std::string err;

@@ -1,6 +1,6 @@
 #pragma once
 // Generation backend interface of the maavo server (task M9.1). The HTTP/API layer only talks to this interface:
-//   - EngineBackend (engine_backend.h): the real adapter over engine::Engine (needs the GPU build);
+//   - the backend of each engine, in src/models/<name>/ (needs the GPU build);
 //   - FakeBackend (fake_backend.h): scripted output for tests and for `maavo-server --fake`, no GPU.
 // One generation at a time: the server serialises calls (queueing), so a backend need not be thread safe. M10.4: a backend whose max_concurrent() is above 1 (the concurrent
 // scheduler, models/qwen4/server/scheduler.h) takes that many generate() calls at once from different threads.
@@ -13,9 +13,7 @@
 #include <vector>
 
 #include "core/sampling.h"
-#include "core/tokenizer/chat_template.h"
-
-namespace maavo::cpu::ref { struct PreprocessedImage; }   // models/qwen4/ref/vision.h
+#include "server/chat_format.h"
 
 namespace maavo::server {
 
@@ -37,7 +35,7 @@ struct GenProgress {
 // M11.3a: one image of the prompt. Its nx * ny tokens (row by row) stand at prompt[first ...] with the ids image_token_id(hash, i) of core/image_ids.h, all below -1.
 // Only this list says where images are: the id 248056 (<|image_pad|>) in a prompt is text that a user typed, and a negative id outside the listed ranges is an error.
 struct PromptImage {
-    std::shared_ptr<const cpu::ref::PreprocessedImage> image;
+    std::shared_ptr<const PreprocessedImage> image;
     int first = 0;
     int nx = 0, ny = 0;        // = image->grid_w, grid_h
     std::uint64_t hash = 0;    // image_content_hash of `image`
@@ -87,9 +85,8 @@ public:
     // Positions the engine can hold (prompt + generated); 0 if unknown.
     virtual int context_length() const = 0;
 
-    // Chat template. The default is the native renderer (tok::render_chat, the Qwen4 template); a backend with another
-    // template overrides it. Returns false with `error` (the template's raise_exception texts). `images`: see tok::render_chat.
-    virtual bool apply_template(const tok::ChatRequest& req, std::string& text, std::string& error, std::vector<tok::ImageSlot>& images) const;
+    // The prompt and reply syntax of the model. Lives as long as the backend.
+    virtual const ChatFormat& chat_format() const = 0;
     // parse_special = true for rendered templates (the template text contains control-token strings), false for user text.
     virtual std::vector<std::int32_t> tokenize(const std::string& text, bool parse_special) const = 0;
     // Raw bytes of one token (control tokens as their text). Pieces of one UTF-8 code point may be split across tokens.

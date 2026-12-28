@@ -95,12 +95,6 @@ ImageSize vision_target_size(ImageSize in, int align, const PixelLimits& lim) {
     return o;
 }
 
-void check_aspect_ratio(ImageSize in) {
-    if (in.w <= 0 || in.h <= 0) throw std::runtime_error("image size " + std::to_string(in.w) + "x" + std::to_string(in.h) + " is not positive");
-    if (std::max(in.w, in.h) > std::int64_t(200) * std::min(in.w, in.h))
-        throw std::runtime_error("unsupported image: the aspect ratio of " + std::to_string(in.w) + "x" + std::to_string(in.h) + " is above 200:1");
-}
-
 namespace {
 
 // Filter weights of one dimension. The method is Pillow's (src/libImaging/Resample.c, HPND licence), as llama.cpp uses

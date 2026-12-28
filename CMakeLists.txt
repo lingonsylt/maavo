@@ -87,20 +87,20 @@ target_link_libraries(maavo-inspect PRIVATE maavo_formats)
 add_executable(maavo-pack src/tools/pack/main.cpp)
 target_link_libraries(maavo-pack PRIVATE maavo_formats)
 
-# Tokenizer and chat template (M1.2): byte-level BPE identical to llama.cpp, native template renderer.
+# Tokenizer (M1.2): byte-level BPE identical to llama.cpp, and the chat request that the prompt renderers of the engines read.
 add_library(maavo_tokenizer STATIC
     src/core/tokenizer/unicode.cpp
     src/core/tokenizer/unicode_tables.cpp
     src/core/tokenizer/tokenizer.cpp
     src/core/tokenizer/tokenizer_gguf.cpp
-    src/core/tokenizer/chat_template.cpp
+    src/core/tokenizer/chat_request.cpp
 )
 target_include_directories(maavo_tokenizer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(maavo_tokenizer PUBLIC maavo_formats)
 add_executable(maavo-spillbench src/tools/spillbench/main.cpp)   # M10.6a: sequential direct-I/O rates of the park spill directory
 target_link_libraries(maavo-spillbench PRIVATE maavo_platform)
 add_executable(maavo-tokenize src/tools/tokenize/main.cpp)
-target_link_libraries(maavo-tokenize PRIVATE maavo_tokenizer)
+target_link_libraries(maavo-tokenize PRIVATE maavo_tokenizer maavo_qwen4_text)
 if(NOT MSVC)
     target_compile_options(maavo_tokenizer PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(maavo-tokenize PRIVATE -Wall -Wextra -Wpedantic)

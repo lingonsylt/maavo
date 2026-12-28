@@ -100,7 +100,7 @@ struct Prepared {
     bool stream = false;
     bool include_usage = false;
     bool plain = false;                    // /v1/completions: the output is not interpreted
-    bool thinking = false;                 // the prompt ends inside <think>: the output starts as reasoning
+    bool in_reasoning = false;             // the prompt ends inside the reasoning: the output starts there (RenderedPrompt)
     int max_tokens = -1;                   // requested; -1 = not given
     std::vector<std::string> stop;
     ToolSchemas schemas;
@@ -221,7 +221,7 @@ std::string map_effort(const std::string& e) {
     fail(400, "unknown reasoning effort '" + e + "' (none, minimal, low, medium, high, xhigh)", "invalid_value");
 }
 
-// Fills chat.enable_thinking / reasoning_effort / preserve_thinking in `oa` (the OpenAI-shaped request handed to the template) and p.thinking.
+// Fills chat.enable_thinking / reasoning_effort / preserve_thinking in `oa` (the OpenAI-shaped request handed to the template).
 void resolve_thinking(const Value& body, bool default_on, Value& oa, Prepared& p) {
     std::optional<bool> et;
     std::string effort;
@@ -266,7 +266,6 @@ void resolve_thinking(const Value& body, bool default_on, Value& oa, Prepared& p
     oa.set("enable_thinking", B(*et));
     if (!effort.empty()) oa.set("reasoning_effort", S(effort));
     if (preserve) oa.set("preserve_thinking", B(*preserve));
-    p.thinking = *et;
 }
 
 // Rejects media the backend cannot take: the template would turn it into a placeholder the model cannot see.
@@ -630,7 +629,7 @@ void prepare_anthropic(const Value& body, const ServerOptions& o, Prepared& p, b
 
 // Decodes and resizes the images of a request, in its own thread and before it queues for the engine. False: `gone` said that the client left.
 // `reuse` (null: off) keeps the results for later requests.
-bool load_images(Prepared& p, ImageReuse* reuse, const std::function<bool()>& gone) {
+bool load_images(const ChatFormat& format, Prepared& p, ImageReuse* reuse, const std::function<bool()>& gone) {
     if (p.image_sources.empty()) return true;
     if (p.image_sources.size() > static_cast<std::size_t>(kMaxImagesPerRequest))
         fail(400, "the request has " + std::to_string(p.image_sources.size()) + " images, the limit is " + std::to_string(kMaxImagesPerRequest), "too_many_images");
@@ -651,7 +650,7 @@ bool load_images(Prepared& p, ImageReuse* reuse, const std::function<bool()>& go
             reuse_ms += static_cast<double>(platform::now_ns() - t) * 1e-6;
         }
         LoadedImage im;
-        try { im = kept ? std::move(*kept) : load_image(p.image_sources[i]); }
+        try { im = kept ? std::move(*kept) : load_image(format, p.image_sources[i]); }
         catch (const std::runtime_error& e) { fail(400, name + ": " + e.what(), "invalid_image"); }
         if (reuse) {
             const std::uint64_t t = platform::now_ns();
@@ -735,7 +734,8 @@ RunSummary run_generation(GenerateBackend& be, const Prepared& p, const std::vec
                           const CancelFn& cancel, GenProgress& progress) {
     RunSummary rs;
     Utf8Holder u8;
-    OutputParser parser(p.thinking && !p.plain, p.schemas, p.plain);
+    const std::unique_ptr<OutputParser> reply = p.plain ? std::make_unique<PlainParser>() : be.chat_format().reply_parser(p.in_reasoning, p.schemas);
+    OutputParser& parser = *reply;
     StopMatcher stopper(p.stop);
     bool sink_ok = true;
     std::vector<ParseEvent> events;
@@ -1421,7 +1421,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             p.sampling = sampling::Params{};
         }
 
-        if (!load_images(p, opt_.image_reuse ? &image_reuse_ : nullptr, [&] { return w.peer_closed(); })) {
+        if (!load_images(be_.chat_format(), p, opt_.image_reuse ? &image_reuse_ : nullptr, [&] { return w.peer_closed(); })) {
             if (opt_.log_requests) std::fprintf(stderr, "[req %s] client went away\n", log_id.c_str());
             return;
         }
@@ -1435,11 +1435,12 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
         if (p.api == Api::OpenAICompletion) {
             prompt = p.prompt_is_tokens ? p.prompt_tokens : be_.tokenize(p.prompt_text, true);
         } else {
-            std::string text, terr;
-            std::vector<tok::ImageSlot> slots;
-            if (!be_.apply_template(p.chat, text, terr, slots)) fail(400, "chat template: " + terr, "template_error");
+            RenderedPrompt rendered;
+            std::string terr;
+            if (!be_.chat_format().render(p.chat, rendered, terr)) fail(400, "chat template: " + terr, "template_error");
+            p.in_reasoning = rendered.in_reasoning;
             t_tmpl = platform::now_ns();
-            prompt = tokenize_chat(be_, text, slots, p.images);
+            prompt = tokenize_chat(be_, rendered.text, rendered.images, p.images);
         }
         const std::uint64_t t_tok = platform::now_ns();
         if (prompt.empty()) fail(400, "the prompt is empty", "invalid_request");

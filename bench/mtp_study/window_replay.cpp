@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <vector>
 #include "models/qwen4/engine/spec.h"
-#include "core/tokenizer/chat_template.h"
+#include "models/qwen4/chat_template.h"
 #include "core/tokenizer/tokenizer.h"
 using namespace maavo;
 
@@ -46,7 +46,7 @@ int main(int argc, char** argv) try {
         req.messages.push_back(msg);
         req.add_generation_prompt = true;
         std::string text;
-        if (!tok::render_chat(req, text, err))
+        if (!qwen4::render_chat(req, text, err))
             throw std::runtime_error(err);
         auto prompt = tk->encode(text, true, false);
         for (bool adaptive : {false, true}) {

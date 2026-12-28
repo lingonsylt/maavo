@@ -1,9 +1,8 @@
 #pragma once
-// Native renderer for the Qwen4-35B-A3B chat template (docs/spec/qwen4exp_chat_template.jinja,
-// the template stored in the GGUF as tokenizer.chat_template). This is NOT a Jinja engine: it
-// implements exactly this template's logic, fed the way llama.cpp feeds it.
+// A chat request as every engine's prompt renderer gets it: messages, tools and thinking settings, read from OpenAI-shaped JSON the way llama.cpp reads it. The renderers belong
+// to the engines (src/models/<name>/, server/chat_format.h).
 //
-// What "the way llama.cpp feeds it" means (common/chat.cpp, Unsloth fork build 13042):
+// The way llama.cpp feeds a template (common/chat.cpp, Unsloth fork build 13042):
 //   * messages go through common_chat_msgs_parse_oaicompat then to_json_oaicompat: role, content
 //     as a string (or text parts), reasoning_content only when non-empty, tool_call_id only when
 //     non-empty, tool_calls as {type, function:{name, arguments}, id?};
@@ -12,12 +11,6 @@
 //   * tool-call arguments given as a JSON string are parsed to an object first (an invalid or
 //     empty string is an error), non-string arguments are used as they are;
 //   * enable_thinking is always passed (default true), reasoning_effort only when given.
-// The renderer therefore has no `reasoning` key, no non-string content and no other message
-// keys: llama.cpp cannot deliver them to the template either.
-//
-// Reasoning is rendered from `reasoning_content` of assistant messages.
-// Errors (the template's raise_exception calls, bad JSON, unsupported shapes) come back as false
-// plus a message; nothing is rendered partially.
 //
 // MIT: the float formatting and JSON dump rules follow llama.cpp's jinja runtime
 // (common/jinja/value.cpp, MIT, Copyright (c) 2023-2026 The ggml authors).
@@ -66,6 +59,7 @@ struct ChatMessage {
     std::string reasoning_content;   // used only when non-empty (llama.cpp omits an empty one)
     bool has_tool_call_id = false;
     std::string tool_call_id;
+    std::string name;                // of the tool whose result this is, when the client says it; "" otherwise
     std::vector<ChatToolCall> tool_calls;
 };
 
@@ -76,15 +70,15 @@ struct ChatRequest {
     Tri enable_thinking = Tri::True;    // llama.cpp passes true unless told otherwise; None = the template's own default
     bool has_reasoning_effort = false;  // xhigh, high, low, off
     std::string reasoning_effort;
-    Tri preserve_thinking = Tri::True;  // None renders like True (the template maps none to true)
+    Tri preserve_thinking = Tri::None;  // None = the template's own default
 };
 
 // Parses an OpenAI-style request:
 //   {"messages":[...], "tools":[...], "add_generation_prompt":bool, "enable_thinking":bool|null,
 //    "reasoning_effort":string|null, "preserve_thinking":bool|null}
 // Messages and tools are read like common_chat_msgs_parse_oaicompat / common_chat_tools_parse_oaicompat.
-// Content parts: text, plus image/image_url, video/video_url, audio/audio_url which become the template's
-// <|vision_start|><|image_pad|><|vision_end|> style placeholders.
+// Content parts: text, plus image/image_url, video/video_url, audio/audio_url which become <|vision_start|><|image_pad|><|vision_end|> style placeholders (Qwen's). A model that
+// writes media in another way replaces them in its renderer.
 bool parse_chat_request(std::string_view json_text, ChatRequest& out, std::string& error);
 
 // Where an image part ended up in the rendered prompt (M11.3a).
@@ -94,9 +88,7 @@ struct ImageSlot {
 };
 inline constexpr std::string_view kImagePad = "<|image_pad|>";
 
-// Renders the prompt text. Special-token strings are emitted as text (the caller tokenizes it with
-// parse_special = true, like llama.cpp does). `images` receives the image parts in the order of the text: only the renderer
-// can tell them from the same string typed by a user.
-bool render_chat(const ChatRequest& req, std::string& out, std::string& error, std::vector<ImageSlot>* images = nullptr);
+// `s` without the whitespace at both ends, as Jinja's trim in llama.cpp (Unicode spaces count, invalid UTF-8 does not). `start`: bytes removed at the front.
+std::string strip(const std::string& s, std::size_t* start = nullptr);
 
 } // namespace maavo::tok

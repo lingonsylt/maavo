@@ -9,7 +9,7 @@ else()
 endif()
 
 add_library(maavo_server STATIC
-    src/server/backend.cpp
+    src/server/chat_format.cpp
     src/server/fake_backend.cpp
     src/server/output_parser.cpp
     src/server/http.cpp
@@ -17,10 +17,11 @@ add_library(maavo_server STATIC
     src/server/image_input.cpp
     src/server/stb_image.cpp
     src/server/metrics.cpp
+    src/server/serve.cpp
 )
 target_include_directories(maavo_server PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_include_directories(maavo_server SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
-target_link_libraries(maavo_server PUBLIC maavo_tokenizer maavo_platform maavo_core maavo_qwen4_ref)   # maavo_qwen4_ref: the image preprocessing (models/qwen4/ref/vision.h)
+target_link_libraries(maavo_server PUBLIC maavo_tokenizer maavo_platform maavo_core)
 find_package(Threads REQUIRED)
 target_link_libraries(maavo_server PUBLIC Threads::Threads)
 # M13.1: the commit this build comes from ("-dirty" with local changes), refreshed at every build, so that the request history can tell builds apart.

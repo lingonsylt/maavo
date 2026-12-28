@@ -28,7 +28,7 @@
 
 #include "core/gguf/gguf.h"
 #include "core/sampling.h"
-#include "core/tokenizer/chat_template.h"
+#include "models/qwen4/chat_template.h"
 #include "core/tokenizer/tokenizer.h"
 #include "models/qwen4/engine/engine.h"
 #include "models/qwen4/engine/spec.h"
@@ -202,7 +202,7 @@ std::vector<std::int32_t> build_prompt(Ctx& c, int L, int from, const std::strin
     req.add_generation_prompt = true;
     req.enable_thinking = tok::Tri::False;
     std::string text;
-    if (!tok::render_chat(req, text, err)) return {};
+    if (!qwen4::render_chat(req, text, err)) return {};
     const std::size_t k = text.find("@@DOC@@");
     std::vector<std::int32_t> pre = c.tk->encode(text.substr(0, k), true, false), post = c.tk->encode(text.substr(k + 7), true, false);
     const int body = L - static_cast<int>(pre.size() + post.size());
@@ -332,7 +332,7 @@ int run_needle(Ctx& c) {
             req.add_generation_prompt = true;
             req.enable_thinking = tok::Tri::False;
             std::string text;
-            if (!tok::render_chat(req, text, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+            if (!qwen4::render_chat(req, text, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
             const std::size_t k = text.find("@@DOC@@");
             std::vector<std::int32_t> pre = c.tk->encode(text.substr(0, k), true, false), post = c.tk->encode(text.substr(k + 7), true, false);
             const std::vector<std::int32_t> needle = c.tk->encode("\n\nRelease note: the build tag of this release is " + pass_s + ".\n\n", true, false);
@@ -512,7 +512,7 @@ int run_prefix(Ctx& c) {
                     req.add_generation_prompt = true;
                     req.enable_thinking = tok::Tri::False;
                     std::string rendered;
-                    if (!tok::render_chat(req, rendered, err)) { std::fprintf(stderr, "chat template: %s\n", err.c_str()); return 1; }
+                    if (!qwen4::render_chat(req, rendered, err)) { std::fprintf(stderr, "chat template: %s\n", err.c_str()); return 1; }
                     prompt = c.tk->encode(rendered, true, false);
                 }
                 prompts.push_back(prompt);
@@ -709,7 +709,7 @@ std::vector<std::int32_t> quick_prompt_ids(Ctx& c, const std::string& path, std:
     req.messages.push_back(m);
     req.add_generation_prompt = true;
     std::string text;
-    if (!tok::render_chat(req, text, err)) return {};
+    if (!qwen4::render_chat(req, text, err)) return {};
     return c.tk->encode(text, true, false);
 }
 

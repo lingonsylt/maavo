@@ -16,7 +16,8 @@
 #include "core/sampling.h"
 #include "models/qwen4/engine/expert_cache.h"
 
-namespace maavo::cpu::ref { struct PreprocessedImage; struct VisionConfig; }
+namespace maavo { struct PreprocessedImage; }
+namespace maavo::cpu::ref { struct VisionConfig; }
 
 namespace maavo::engine {
 
@@ -219,7 +220,7 @@ public:
     // input rows from the encoder, which runs in the prefill's borrowed slots; the rows of recent images are kept in host memory (kImageRowBytes). Images already in the sequence are only
     // compared: an image before n_past() that is not the evaluated one is an error, and so is an image token outside an image. The cancel callback is also asked after every encoded image.
     struct ImageInput {
-        std::shared_ptr<const cpu::ref::PreprocessedImage> image;
+        std::shared_ptr<const PreprocessedImage> image;
         ImageSpan span;                 // span.first is a position of the sequence
     };
     static constexpr std::size_t kImageRowBytes = 64u << 20;

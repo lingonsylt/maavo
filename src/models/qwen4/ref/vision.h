@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "core/gguf/gguf.h"
+#include "core/image.h"
 #include "core/image_span.h"
 #include "cpu/ref/ops.h"
 
@@ -40,10 +41,9 @@ bool load_vision_config(const gguf::GgufFile& f, VisionConfig& cfg, std::string&
 
 // ---------------------------------------------------------------- preprocessing
 
-struct ImageSize {
-    int w = 0, h = 0;
-    bool operator==(const ImageSize& o) const { return w == o.w && h == o.h; }
-};
+using maavo::ImageSize;
+using maavo::PreprocessedImage;
+using maavo::check_aspect_ratio;   // 200:1 is the vendor's limit (plan, entry M11.1)
 
 struct PixelLimits {
     std::int64_t min_pixels = 0, max_pixels = 0;
@@ -60,19 +60,10 @@ struct PixelLimits {
 // float32 arithmetic and round-half-even, as llama.cpp's calc_size_preserved_ratio. Throws on a non-positive size.
 ImageSize vision_target_size(ImageSize in, int align, const PixelLimits& lim);
 
-// Throws when one side is more than 200 times the other (the vendor's limit; plan, entry M11.1).
-void check_aspect_ratio(ImageSize in);
-
 // Bicubic resize of an interleaved RGB8 image: Pillow's separable resampler (a = -0.5, antialiased, 22-bit fixed
 // point weights, horizontal pass first, 8-bit intermediate). A dimension that does not change is not filtered.
 std::vector<std::uint8_t> resize_bicubic_rgb8(const std::uint8_t* rgb, ImageSize in, ImageSize out);
 
-struct PreprocessedImage {
-    ImageSize size;               // pixels, multiples of align()
-    std::vector<float> pixels;    // interleaved RGB, (u8 / 255 - mean) / std
-    int grid_w = 0, grid_h = 0;   // image tokens per row / column
-    int n_tokens() const { return grid_w * grid_h; }
-};
 PreprocessedImage preprocess_image(const VisionConfig& cfg, const std::uint8_t* rgb, ImageSize in, const PixelLimits& lim);
 
 // ---------------------------------------------------------------- positions

@@ -18,7 +18,7 @@
 #include "platform/platform.h"
 #include "platform/platform_spill.h"
 #include "models/qwen4/server/engine_backend.h"
-#include "server/image_input.h"
+#include "models/qwen4/chat_format.h"
 #include "test_framework.h"
 
 using namespace maavo;
@@ -65,7 +65,7 @@ Engine* open_with_images(tok::Tokenizer** tk) {
 
 // A picture of nx x ny tokens: coloured stripes, different for every seed
 server::PromptImage picture(int nx, int ny, unsigned seed) {
-    const cpu::ref::VisionConfig& c = server::image_preprocessing();
+    const cpu::ref::VisionConfig& c = qwen4::image_preprocessing();
     const int w = nx * c.align(), h = ny * c.align();
     std::vector<std::uint8_t> px(std::size_t(w) * h * 3);
     for (int y = 0; y < h; ++y)

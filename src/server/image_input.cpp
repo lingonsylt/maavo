@@ -44,7 +44,7 @@ void check_size(std::uint64_t w, std::uint64_t h) {
     if (w * h > static_cast<std::uint64_t>(kMaxImagePixels))   // both below 2^32: no overflow
         refuse("the image has " + std::to_string(w) + " x " + std::to_string(h) + " pixels, the limit is " + std::to_string(kMaxImagePixels) + " pixels in total");
     if (w > stb::kMaxSide || h > stb::kMaxSide) refuse("the image is longer than " + std::to_string(stb::kMaxSide) + " pixels");   // only with a side of 0 or far above 200:1
-    cpu::ref::check_aspect_ratio({static_cast<int>(w), static_cast<int>(h)});
+    check_aspect_ratio({static_cast<int>(w), static_cast<int>(h)});
 }
 
 std::uint32_t crc32(Bytes p, std::size_t n) {
@@ -221,18 +221,7 @@ RgbImage decode_image(const std::uint8_t* file, std::size_t n) {
     return out;
 }
 
-const cpu::ref::VisionConfig& image_preprocessing() {
-    static const cpu::ref::VisionConfig cfg = [] {
-        cpu::ref::VisionConfig c;
-        c.patch = 16;
-        c.merge = 2;
-        c.mean = c.std = {0.5f, 0.5f, 0.5f};
-        return c;
-    }();
-    return cfg;
-}
-
-LoadedImage load_image(std::string_view base64) {
+LoadedImage load_image(const ChatFormat& format, std::string_view base64) {
     LoadedImage r;
     const std::uint64_t t0 = platform::now_ns();
     RgbImage px;
@@ -242,8 +231,7 @@ LoadedImage load_image(std::string_view base64) {
         px = decode_image(file.data(), file.size());
     }
     const std::uint64_t t1 = platform::now_ns();
-    const cpu::ref::VisionConfig& cfg = image_preprocessing();
-    auto img = std::make_shared<cpu::ref::PreprocessedImage>(cpu::ref::preprocess_image(cfg, px.rgb.data(), {px.w, px.h}, cpu::ref::PixelLimits::product(cfg)));
+    auto img = std::make_shared<PreprocessedImage>(format.preprocess_image(px.rgb.data(), {px.w, px.h}));
     r.hash = image_content_hash(img->size.w, img->size.h, img->pixels.data(), img->pixels.size());
     r.image = std::move(img);
     r.w = px.w;

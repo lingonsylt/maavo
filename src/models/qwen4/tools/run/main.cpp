@@ -23,7 +23,7 @@
 #include <vector>
 
 #include "core/gguf/gguf.h"
-#include "core/tokenizer/chat_template.h"
+#include "models/qwen4/chat_template.h"
 #include "core/tokenizer/tokenizer.h"
 #include "cpu/ref/kld.h"
 #include "models/qwen4/ref/model.h"
@@ -993,7 +993,7 @@ int main(int argc, char** argv) {
         req.messages.push_back(m);
         req.add_generation_prompt = true;
         if (a.no_think) req.enable_thinking = tok::Tri::False;
-        if (!tok::render_chat(req, prompt_text, err)) { std::fprintf(stderr, "chat template: %s\n", err.c_str()); return 1; }
+        if (!qwen4::render_chat(req, prompt_text, err)) { std::fprintf(stderr, "chat template: %s\n", err.c_str()); return 1; }
         prompt_ids = tk->encode(prompt_text, true, false);
     }
     eo.max_ctx = std::max<int>(eo.max_ctx, static_cast<int>(prompt_ids.size()) + a.n + 8);

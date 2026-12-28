@@ -2,7 +2,7 @@
 // Text-stream helpers between the token stream and the API formatters (task M9.1):
 //   Utf8Holder     bytes -> valid UTF-8 text (an incomplete trailing sequence is held back; invalid bytes become U+FFFD)
 //   StopMatcher    stop sequences on a text stream (holds back a possible partial match)
-//   OutputParser   splits the model's text into reasoning / content / tool calls (Qwen4 chat template format)
+//   OutputParser   splits the model's text into reasoning / content / tool calls; the syntax belongs to the engine
 #include <map>
 #include <string>
 #include <string_view>
@@ -57,35 +57,38 @@ struct ParseEvent {
     ParsedToolCall call;   // ToolCall
 };
 
-// Model output format (docs/spec/qwen4exp_chat_template.jinja):
-//   [reasoning]</think> [content] ( <tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call> )*
-// The generation prompt ends with "<think>" (thinking on: the output starts as reasoning) or "<think></think>"
-// (thinking off: the output starts as content). Whitespace at the start and end of each reasoning/content section is
-// trimmed, as the template does when it renders history. A tool call that cannot be parsed, or is cut off by the end
-// of the generation, is returned as Content with its raw text and counted in malformed(): never dropped silently.
+// Splits the text of one reply into reasoning, content and tool calls. Every engine has its own (ChatFormat::reply_parser). A tool call that cannot be parsed, or is cut off by the
+// end of the generation, comes back as Content with its raw text and is counted in malformed(): never dropped silently.
 class OutputParser {
 public:
-    // plain = true: no interpretation at all, everything is Content (the /v1/completions path).
-    OutputParser(bool start_in_reasoning, ToolSchemas tools, bool plain = false);
-    void feed(std::string_view text, std::vector<ParseEvent>& out);
-    void finish(std::vector<ParseEvent>& out);
-    int malformed() const { return malformed_; }
-    int tool_calls() const { return n_calls_; }
-
-private:
-    enum class State { Reasoning, Content, ToolCall };
-    void emit_text(ParseEvent::Kind kind, std::string_view text, std::vector<ParseEvent>& out);
-    void end_section() { started_ = false; pending_ws_.clear(); }
-    bool parse_call(std::string_view body, ParsedToolCall& call) const;
-
-    State state_;
-    ToolSchemas tools_;
-    bool plain_;
-    std::string buf_;
-    bool started_ = false;       // non-whitespace emitted in the current section
-    std::string pending_ws_;     // trailing whitespace of the current section, not emitted yet
-    int malformed_ = 0, n_calls_ = 0;
+    virtual ~OutputParser() = default;
+    virtual void feed(std::string_view text, std::vector<ParseEvent>& out) = 0;
+    virtual void finish(std::vector<ParseEvent>& out) = 0;
+    virtual int malformed() const { return 0; }
+    virtual int tool_calls() const { return 0; }
 };
+
+// No interpretation at all, everything is Content (/v1/completions).
+class PlainParser final : public OutputParser {
+public:
+    void feed(std::string_view text, std::vector<ParseEvent>& out) override;
+    void finish(std::vector<ParseEvent>&) override {}
+};
+
+// Writes the text of a reasoning or content section without the whitespace at its start and end: trailing whitespace is held until something follows it.
+class SectionWriter {
+public:
+    void write(ParseEvent::Kind kind, std::string_view text, std::vector<ParseEvent>& out);
+    void end() { started_ = false; pending_ws_.clear(); }
+private:
+    bool started_ = false;       // non-whitespace written in the current section
+    std::string pending_ws_;     // trailing whitespace of the current section, not written yet
+};
+
+// Longest suffix of `s` that is a proper prefix of `marker`.
+std::size_t partial_suffix(std::string_view s, std::string_view marker);
+// Without the ASCII whitespace (space, tab, newlines) at both ends.
+std::string_view trim_ws(std::string_view s);
 
 // Parameter value text -> JSON value, by the schema type. Unknown or "string": the text as a string. Other types: parsed
 // as JSON; if that fails the text stays a string (so the client sees what the model wrote).
