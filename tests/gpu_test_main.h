@@ -4,12 +4,14 @@
 #include <string>
 
 #include "gpu/device.h"
+#include "gpu_room.h"
 #include "test_framework.h"
 
 namespace gputest {
 
 // False: nothing to run on, the reason is printed.
 inline bool take_device(maavo::gpu::DeviceInfo& d) {
+    reserve_mib();   // before this process holds VRAM itself
     std::string why;
     try {
         if (!maavo::gpu::find_gfx1101(d, why)) {

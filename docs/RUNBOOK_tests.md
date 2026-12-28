@@ -10,6 +10,8 @@
 `gpu_quick` is ONE `maavo_gpu_tests` process with a curated, ordered subtest list (`MAAVO_GPU_QUICK_FILTER` in CMakeLists.txt). It has at least one GPU test per subsystem
 (gemv, moe, ops, prefill kernels, sampling, persistent, window, spec, backend, forward, cache). It is a smoke tier, not a replacement for `full`: run `full` once on the final build.
 
+Test engines that size themselves by the free VRAM leave room for the desktop, as `maavo start monitors` does (`tests/gpu_room.h`): what other programs hold plus 3072 MiB, at least 5120 MiB. `MAAVO_TEST_RESERVE_MIB=512` gives the old behaviour, only for a card without a desktop: on 2026-12-29 a test without this room took the VRAM of the compositor, and the desktop session ended.
+
 Do not run GPU tests while a model server (maavo or Strata) runs. Go through `scripts/gpu_run.sh`, for example
 `scripts/gpu_run.sh ctest -L quick` (from the build directory: `../scripts/gpu_run.sh ctest -L quick`). Keep one lock hold under about 15 minutes: run `full` in three chunks,
 `ctest -R 'gpu_(gemv|moe|ops|forward|persistent|window|prefill|sampling|backend)$'`, `ctest -R 'gpu_(spec|cache|spec_sampling)$'` and `ctest -R 'gpu_(vision|variant|images|gemma4)$'`.
