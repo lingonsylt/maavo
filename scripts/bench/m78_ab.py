@@ -24,7 +24,7 @@ for rep in range(a.reps):
         env = dict(os.environ); env.pop("MAAVO_CODE_decode_window", None)
         if path and path != "default": env["MAAVO_CODE_decode_window"] = path
         print(f"rep {rep} {v} SHA256", json.dumps(hashes(a.bin, env)), flush=True)
-        cmd = ["scripts/bench/m73_wait_vram.sh", a.bin, "--model", model, "--cache-profile", "bench/results/m2.3/expert_profile_iq4xs.bin", "--mtp-file", mtp,
+        cmd = ["scripts/bench/m73_wait_vram.sh", a.bin, "--model", model, "--cache-profile", "config/expert_profile_iq4xs.bin", "--mtp-file", mtp,
                "--vram-file", "/sys/class/drm/card1/device/mem_info_vram_used", "--mode", "passes", "--lens", a.lens, "--ns", a.ns, "--runs", str(a.runs),
                "--n", str(a.n), "--warm", "32", "--ctx", "40000"]
         out = subprocess.run(cmd, env=env, capture_output=True, text=True).stdout

@@ -15,7 +15,7 @@ for p in sys.argv[1:]:
 dd if="$S2" of=/dev/null bs=16M count=$((WARM_GB*64)) 2>/dev/null
 fc "before start"
 T0=$(date +%s.%N)
-"$B/maavo-server" --model "$MODEL" --model-id qwen4-35b-a3b --exec window --coop --experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin \
+"$B/maavo-server" --model "$MODEL" --model-id qwen4-35b-a3b --exec window --coop --experts cache --cache-profile config/expert_profile_iq4xs.bin \
   --ctx 131344 --spec 3 --spec-adaptive --mtp-vocab 32768 --mtp-list config/draft_vocab_corpus.i32 --prefix-reuse --port "$PORT" "$@" > "$OUT.server.log" 2>&1 &
 sp=$!
 for _ in $(seq 1 240); do grep -q "listening on" "$OUT.server.log" && break; sleep 0.2; done

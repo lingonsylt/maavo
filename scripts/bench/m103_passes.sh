@@ -13,7 +13,7 @@ OUT=${OUT:-bench/results/m10.3}
 mkdir -p $OUT
 LOG=$OUT/$TAG.log
 { echo "binary $B/maavo-long runs ${RUNS:-5} n ${N:-48} warm ${WARM:-8} lens ${LENS:-4096,32768} reserve ${RESERVE:-2800}"; echo "before: $(uptime)"; grep MemAvailable /proc/meminfo; } > $LOG
-scripts/bench/m73_wait_vram.sh $B/maavo-long --mode mspasses --model "$IQ4" --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin --mtp-file "$MTP" \
+scripts/bench/m73_wait_vram.sh $B/maavo-long --mode mspasses --model "$IQ4" --cache-profile config/expert_profile_iq4xs.bin --mtp-file "$MTP" \
     --lens ${LENS:-4096,32768} --kv-int8 1 --runs ${RUNS:-5} --n ${N:-48} --warm ${WARM:-8} --cache-reserve ${RESERVE:-2800} --state-dir $OUT >> $LOG 2>&1
 echo "exit $?" >> $LOG
 { echo "after: $(uptime)"; grep MemAvailable /proc/meminfo; } >> $LOG

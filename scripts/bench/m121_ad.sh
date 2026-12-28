@@ -16,7 +16,7 @@ O=${M121_OUT:-bench/results/m12.1}
 mkdir -p "$O"
 AD=${MAAVO_AD_MODEL:-$HOME/ai/models/gguf/qwen4-uncensored/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf}
 BASE=${M121_BASE:-bench/results/m2.3/ref-f32/base.kld}
-PROF=${M121_PROFILE:-bench/results/m2.3/expert_profile_iq4xs.bin}
+PROF=${M121_PROFILE:-config/expert_profile_iq4xs.bin}
 MTPF=${M121_MTP:-$HOME/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf}
 CP=(--exec window --coop --experts cache --cache-profile "$PROF")
 [ -f "$AD" ] || { echo "unavailable: $AD missing" >&2; exit 1; }

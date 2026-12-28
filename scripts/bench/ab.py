@@ -77,7 +77,7 @@ def run_one(var, a, model, mtp, sample, arm):
     if var["co"]:
         env["MAAVO_CODE_decode_window"] = var["co"]
     env.update(var["env"])
-    cmd = ["scripts/bench/m73_wait_vram.sh", var["bin"], "--model", model, "--cache-profile", "bench/results/m2.3/expert_profile_iq4xs.bin", "--mtp-file", mtp,
+    cmd = ["scripts/bench/m73_wait_vram.sh", var["bin"], "--model", model, "--cache-profile", "config/expert_profile_iq4xs.bin", "--mtp-file", mtp,
            "--vram-file", "/sys/class/drm/card1/device/mem_info_vram_used", "--mode", "passes", "--lens", a.lens, "--ns", a.ns, "--runs", str(a.runs),
            "--n", str(a.n), "--warm", str(a.warm), "--ctx", str(a.ctx)] + a.extra.split()
     fingerprint = hashes(var["bin"], env)

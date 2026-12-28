@@ -7,5 +7,5 @@ IQ4=$(ls $HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapsh
 MTP=$HOME/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf
 mkdir -p bench/results/m7.7
 echo "build $B args $*" > bench/results/m7.7/$TAG.log
-scripts/bench/m73_wait_vram.sh $B/maavo-long --model "$IQ4" --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin --mtp-file "$MTP" --vram-file /sys/class/drm/card1/device/mem_info_vram_used "$@" >> bench/results/m7.7/$TAG.log 2>&1
+scripts/bench/m73_wait_vram.sh $B/maavo-long --model "$IQ4" --cache-profile config/expert_profile_iq4xs.bin --mtp-file "$MTP" --vram-file /sys/class/drm/card1/device/mem_info_vram_used "$@" >> bench/results/m7.7/$TAG.log 2>&1
 echo "exit $?" >> bench/results/m7.7/$TAG.log

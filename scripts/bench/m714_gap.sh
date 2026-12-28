@@ -13,7 +13,7 @@ mkdir -p "$OUT"
 export LD_LIBRARY_PATH=$PWD/bench/results/m7.14/libshim${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 echo "# gap qdepth $QD n $NT start $(date +%T) load $(cut -d' ' -f1-3 /proc/loadavg) MemAvailable $(awk '/MemAvailable/{print $2}' /proc/meminfo) kB" >> "$OUT/runs.log"
 timeout -k 5 ${TMO:-420} scripts/bench/m73_wait_vram.sh $R/bin/rocprofv3 --kernel-trace --memory-copy-trace --hip-runtime-trace -d "$OUT/gap" -o gap --output-format csv -- \
-  $B/maavo-long --model "$IQ4" --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin --mtp-file "$MTP" \
+  $B/maavo-long --model "$IQ4" --cache-profile config/expert_profile_iq4xs.bin --mtp-file "$MTP" \
   --mode quick --qprompts bench/prompts/chat_1.txt --qprefill 512 --qdepth $QD --runs 1 --n $NT > "$OUT/gap.stdout" 2> "$OUT/gap.stderr"
 rc=$?
 echo "# gap exit $rc end $(date +%T) load $(cut -d' ' -f1-3 /proc/loadavg) MemAvailable $(awk '/MemAvailable/{print $2}' /proc/meminfo) kB" >> "$OUT/runs.log"

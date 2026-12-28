@@ -11,6 +11,6 @@ B=${1:-build_release}; shift || true
 MODEL=$(ls "$HOME"/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf | head -1)
 source scripts/serve_env.sh
 exec scripts/gpu_run.sh "$B/maavo-server" --model "$MODEL" --model-id qwen4-35b-a3b \
-    --exec window --coop --experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin \
+    --exec window --coop --experts cache --cache-profile config/expert_profile_iq4xs.bin \
     --ctx 131344 --spec 3 --spec-adaptive --mtp-vocab 32768 --mtp-list config/draft_vocab_agent.i32 --mtp-request-rows 2048 \
     --prefix-reuse --sessions 4 --port 8081 "$@"

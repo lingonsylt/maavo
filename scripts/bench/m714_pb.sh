@@ -9,6 +9,6 @@ IQ4=$(ls $HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapsh
 mkdir -p "$(dirname "$OUT")"
 if [ "$CO" != default ]; then export MAAVO_CODE_phase_bench=$CO; else unset MAAVO_CODE_phase_bench; fi
 echo "# build $B co $CO N=$N spec $SPEC $(date +%T)" >> "$OUT"
-timeout -k 5 300 scripts/bench/m73_wait_vram.sh $B/maavo-run --model "$IQ4" --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin --no-cache-thread \
+timeout -k 5 300 scripts/bench/m73_wait_vram.sh $B/maavo-run --model "$IQ4" --cache-profile config/expert_profile_iq4xs.bin --no-cache-thread \
   --prompt "$(cat bench/prompts/chat_1.txt)" --n 40 --quiet --exec window --coop --bench-window $N --phase-bench "$SPEC" 2>&1 | grep -E "phase_bench|rror|abort" >> "$OUT"
 echo "# exit ${PIPESTATUS[0]} $(date +%T)" >> "$OUT"

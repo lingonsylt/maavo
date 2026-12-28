@@ -17,7 +17,7 @@ int main(int argc, char** argv) try {
     o.mtp_file = argv[2];
     o.mtp_vocab_list = "config/draft_vocab_corpus.i32";
     o.experts = engine::ExpertMode::Cache;
-    o.cache_profile = "bench/results/m2.3/expert_profile_iq4xs.bin";
+    o.cache_profile = "config/expert_profile_iq4xs.bin";
     o.max_ctx = 131344;
     auto e = engine::Engine::open(*file, o, err);
     if (!e) throw std::runtime_error(err);

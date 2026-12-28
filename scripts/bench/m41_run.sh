@@ -12,9 +12,9 @@ tag=${2:?tag}
 shift 2
 case "$which" in
   iq4xs)  MODEL=$(ls ~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/*00001-of-00002.gguf | head -1)
-          PROFILE=bench/results/m2.3/expert_profile_iq4xs.bin ;;
+          PROFILE=config/expert_profile_iq4xs.bin ;;
   iq3xxs) MODEL=$(ls ~/ai/models/gguf/unsloth-qwen4/UD-IQ3_XXS/*00001-of-00002.gguf | head -1)
-          PROFILE=${M41_PROFILE_IQ3:-bench/results/m2.3/expert_profile_iq4xs.bin} ;;   # the profile of the UD-IQ4_XS routing seeds the IQ3_XXS cache too (same base model; only a warm start)
+          PROFILE=${M41_PROFILE_IQ3:-config/expert_profile_iq4xs.bin} ;;   # the profile of the UD-IQ4_XS routing seeds the IQ3_XXS cache too (same base model; only a warm start)
   *) echo "unknown model $which"; exit 2 ;;
 esac
 mtpf=()

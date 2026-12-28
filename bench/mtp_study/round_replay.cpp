@@ -31,7 +31,7 @@ static std::vector<std::string> split(const std::string& s) {
 
 int main(int argc, char** argv) try {
     std::map<std::string, std::string> a = {{"model", ""}, {"mtp", ""}, {"prompts", ""}, {"arms", "0"}, {"reps", "4"}, {"n", "300"}, {"wgs", "60"}, {"reserve", "758"}, {"slots", "0"},
-                                            {"coop", "1"}, {"profile", "bench/results/m2.3/expert_profile_iq4xs.bin"}, {"k", "0"}, {"seed", "9300"}, {"warm", "1"}, {"greedy", "0"}, {"prof", "0"}, {"ctx", "131344"}};
+                                            {"coop", "1"}, {"profile", "config/expert_profile_iq4xs.bin"}, {"k", "0"}, {"seed", "9300"}, {"warm", "1"}, {"greedy", "0"}, {"prof", "0"}, {"ctx", "131344"}};
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string key = argv[i] + 2;
         if (std::strncmp(argv[i], "--", 2) != 0 || !a.count(key)) throw std::runtime_error(std::string("unknown argument ") + argv[i]);

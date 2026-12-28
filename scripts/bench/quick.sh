@@ -17,7 +17,7 @@ OUT=bench/results/quick/$TAG
 mkdir -p "$OUT"
 MODEL=${MODEL:-$(ls $HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf | head -1)}
 MTP=${MTP_FILE:-$HOME/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf}
-PROFILE=bench/results/m2.3/expert_profile_iq4xs.bin
+PROFILE=config/expert_profile_iq4xs.bin
 [ -x "$B/maavo-long" ] || { echo "quick.sh: $B/maavo-long not found (build it first)"; exit 2; }
 # M7.11: MemAvailable and swap use at the start, with a warning when too little memory is available for an engine open (never refuses; scripts/memcheck.sh)
 source scripts/memcheck.sh; maavo_memcheck "quick.sh start" 2>&1 | tee -a "$OUT/info.txt"

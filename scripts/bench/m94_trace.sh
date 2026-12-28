@@ -7,6 +7,6 @@ IQ4=$(ls $HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapsh
 MTP=$HOME/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf
 mkdir -p "$OUT"
 echo "# start $(date +%T) load $(cut -d' ' -f1-3 /proc/loadavg) MemAvail $(awk '/MemAvailable/{print $2}' /proc/meminfo) kB" >> "$OUT/runs.log"
-MAAVO_M94_TRACE=1 timeout -k 5 600 $B/maavo-long --model "$IQ4" --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin --mtp-file "$MTP" \
+MAAVO_M94_TRACE=1 timeout -k 5 600 $B/maavo-long --model "$IQ4" --cache-profile config/expert_profile_iq4xs.bin --mtp-file "$MTP" \
   --mode quick --qprompts bench/prompts/chat_1.txt --qprefill 512 --qdepth $QD --runs ${RUNS:-1} --n $NT > "$OUT/long.stdout" 2> "$OUT/long.stderr"
 echo "# end rc $? $(date +%T) load $(cut -d' ' -f1-3 /proc/loadavg)" >> "$OUT/runs.log"

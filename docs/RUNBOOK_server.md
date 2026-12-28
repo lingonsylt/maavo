@@ -66,7 +66,7 @@ scripts/gpu_run.sh build/linux-release/maavo-server --model "$MODEL" --exec wind
 
 Adaptive draft length (M5.3): add `--spec-adaptive` (draft length 1..K chosen per round by `engine::DraftController`; K is the `--spec` value). Since M7.21b it weighs the draft lengths with a fixed cost table; `--spec-clock-cost` uses measured times as before. `--spec-static-cost` additionally keeps a sampled request out of passes shared with other requests, so that its output is reproducible.
 
-Expert cache (M4.1): add `--experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin` (plus `--cache-slots N` / `--cache-reserve MiB` if needed).
+Expert cache (M4.1): add `--experts cache --cache-profile config/expert_profile_iq4xs.bin` (plus `--cache-slots N` / `--cache-reserve MiB` if needed).
 
 Smoke test after start (the model load takes a while; the log line `listening on` marks readiness):
 ```

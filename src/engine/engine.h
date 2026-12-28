@@ -53,7 +53,7 @@ struct EngineOptions {
     int cache_slots = 0;                // slots per layer; 0: as many as the free VRAM allows after everything else (minus cache_reserve_mib)
     int cache_reserve_mib = 512;        // VRAM left free for the driver, the desktop and the engram / logits staging
     double cache_halflife = 125.0;      // LFU decay half-life in tokens (M2.3)
-    std::string cache_profile;          // expert usage profile (bench/results/m2.3/expert_profile_iq4xs.bin); empty: slots fill on demand
+    std::string cache_profile;          // expert usage profile (config/expert_profile_iq4xs.bin); empty: slots fill on demand
     bool cache_dma = false;             // refill copies by the DMA engine instead of a shader kernel (coherence A/B only: see the M4.1 report)
     bool cache_dma_quiesce = false;     // with cache_dma: table writes only while no pass runs (torn-pointer A/B, M4.1c)
     int cache_refill_wgs = 0;           // ExpertCacheCfg::refill_wgs; environment MAAVO_CACHE_REFILL_WGS

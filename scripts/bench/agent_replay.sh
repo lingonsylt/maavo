@@ -61,7 +61,7 @@ for p in sys.argv[1:]:
     # shellcheck disable=SC2086
     env $envs python3 scripts/bench/arm_hashes.py "$BIN" > "$OUT/$label.arm.json" || exit 1
     env $envs "$BIN" --model "$MODEL" --model-id qwen4-35b-a3b \
-        --exec window --coop --experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin \
+        --exec window --coop --experts cache --cache-profile config/expert_profile_iq4xs.bin \
         --ctx 131344 $SPECARGS $PREFIXARGS --port "$PORT" $extra > "$OUT/$label.server.log" 2>&1 &
     spid=$!
     ok=0

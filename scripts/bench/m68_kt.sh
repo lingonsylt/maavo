@@ -10,7 +10,7 @@ IQ4=$(ls $HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapsh
 R=$HOME/.local/opt/rocm-sdk-7.13
 { echo "start $(date -Is) $(cat /proc/loadavg)"; echo "env: $(env | grep '^MAAVO_PF' | tr '\n' ' ')"; echo "args: $*"; } > $O/run.log
 python3 scripts/bench/arm_hashes.py "$B/maavo-run" > "$O/arm.json"
-$R/bin/rocprofv3 --kernel-trace --stats -f csv -d $O -o kt -- $B/maavo-run --model "$IQ4" --exec window --experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin --prefill batched "$@" >> $O/run.log 2>&1
+$R/bin/rocprofv3 --kernel-trace --stats -f csv -d $O -o kt -- $B/maavo-run --model "$IQ4" --exec window --experts cache --cache-profile config/expert_profile_iq4xs.bin --prefill batched "$@" >> $O/run.log 2>&1
 echo "exit $? end $(date -Is) $(cat /proc/loadavg)" >> $O/run.log
 f=$(find $O -name kt_kernel_stats.csv | head -1)
 python3 - "$f" > $O/top.txt <<'PY'

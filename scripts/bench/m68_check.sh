@@ -10,7 +10,7 @@ B=$1; shift
 O=${M68_OUT:-bench/results/m6.8}
 mkdir -p $O
 IQ4=$(ls $HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf)
-CP="--experts cache --cache-profile bench/results/m2.3/expert_profile_iq4xs.bin"
+CP="--experts cache --cache-profile config/expert_profile_iq4xs.bin"
 run() {   # tag, command...
   local tag=$1; shift
   { echo "start $(date -Is) $(cat /proc/loadavg)"; echo "env: $(env | grep '^MAAVO_PF' | tr '\n' ' ')"; echo "cmd: $*"; } > $O/$tag.log

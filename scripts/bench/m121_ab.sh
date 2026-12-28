@@ -11,7 +11,7 @@ mkdir -p "$O"
 M=$(ls "$HOME"/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf | head -1)
 MTPF=$HOME/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf
 BASE=${M121_BASE:-bench/results/m2.3/ref-f32/base.kld}
-C=(--model "$M" --exec window --coop --experts cache --cache-profile "${M121_PROFILE:-bench/results/m2.3/expert_profile_iq4xs.bin}")
+C=(--model "$M" --exec window --coop --experts cache --cache-profile "${M121_PROFILE:-config/expert_profile_iq4xs.bin}")
 build() { [ "$1" = A ] && echo "$A" || echo "$B"; }
 M121_EXACT=${M121_EXACT:-1}   # 0: skip part 1
 if [ "$M121_EXACT" = 1 ]; then

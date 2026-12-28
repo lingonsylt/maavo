@@ -54,7 +54,7 @@ struct Sim {
     // future knowledge for the oracle: next use time index
     Sim() : active(C.slots), prom(NL, vector<double>(NE, 1e300)) {
         for (auto& l : L) { fill(l.slot_of, l.slot_of + NE, -1); l.ex.assign(C.slots, -1); l.busy.assign(C.slots, 0); }
-        ifstream f("bench/results/m2.3/expert_profile_iq4xs.bin", ios::binary);
+        ifstream f("config/expert_profile_iq4xs.bin", ios::binary);
         char m[8]; uint32_t h[4]; uint64_t nt;
         f.read(m, 8); f.read((char*)h, 16); f.read((char*)&nt, 8);
         vector<uint32_t> c(h[1] * NE); vector<uint16_t> r(h[1] * NE);

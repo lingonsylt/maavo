@@ -248,7 +248,7 @@ MAAVO_TEST(window_ms_exact_depths) {
     eo.exec = engine::ExecMode::Window;
     eo.persistent_coop = true;
     eo.experts = engine::ExpertMode::Cache;
-    eo.cache_profile = "bench/results/m2.3/expert_profile_iq4xs.bin";
+    eo.cache_profile = "config/expert_profile_iq4xs.bin";
     eo.max_ctx = 36864;
     eo.kv_int8 = 1;                 // the production format (max_ctx above 64K selects it)
     eo.cache_reserve_mib = 3000;    // room for the secondaries' rings (4 x 3 x 63.1 MiB) and pages (1000 x 1.31 MiB)
