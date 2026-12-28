@@ -163,6 +163,10 @@ add_test(NAME tokenizer_parity COMMAND maavo_tests tok_
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME chat_template_parity COMMAND maavo_tests chat_
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_FOUND)
+    add_test(NAME model_gate COMMAND ${Python3_EXECUTABLE} scripts/tools/test_model_gate.py WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
 add_test(NAME schema_validation
          COMMAND maavo_tests --validate-schema-doctor $<TARGET_FILE:doctor>
                  ${CMAKE_CURRENT_SOURCE_DIR}/docs/machine_profile.schema.json
@@ -212,7 +216,7 @@ include(cmake/maavo_dashboard.cmake)
 #   ctest -L quick   the CPU tests plus gpu_quick: ONE maavo_gpu_tests process that runs a curated subtest list, at least one GPU test per subsystem, about 3 minutes
 #   ctest -L full    everything: the CPU tests and every per-area GPU entry (gpu_quick is not part of it: its subtests are all inside the per-area entries)
 # The per-area entries stay separate processes (a failing area is named by ctest, and `ctest -R gpu_spec` still works).
-set(MAAVO_CPU_TESTS unit_tests tokenizer_parity chat_template_parity schema_validation sampling_cpu server_api dashboard)
+set(MAAVO_CPU_TESTS unit_tests tokenizer_parity chat_template_parity schema_validation sampling_cpu server_api dashboard model_gate)
 set(MAAVO_GPU_AREA_TESTS gpu_gemv gpu_moe gpu_ops gpu_forward gpu_persistent gpu_window gpu_spec gpu_cache gpu_prefill gpu_vision gpu_variant gpu_sampling gpu_spec_sampling gpu_backend gpu_images)
 foreach(t ${MAAVO_CPU_TESTS})
     if(TEST ${t})

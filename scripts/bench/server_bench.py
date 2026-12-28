@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Measure the RUNNING Strata server through its streaming OpenAI-compatible API (stdlib only).
+"""Measure a RUNNING model server through its streaming OpenAI-compatible API (stdlib only): Strata by default, any other with --url.
 
-usage: strata_baseline.py <outdir> [--dry-run] [--reps 5] [--warmup 1] [--label TEXT]
+usage: server_bench.py <outdir> [--dry-run] [--reps 5] [--warmup 1] [--label TEXT]
                           [--url http://127.0.0.1:8080] [--launch-config FILE | --key-env NAME]
                           [--thinking off|on] [--max-tokens 256] [--long-max-tokens 128]
                           [--long-sizes 4096,16384,32768] [--only chat,code,math,long]
@@ -17,7 +17,8 @@ What it does (all requests sequential, greedy: temperature 0, top_k 1, seed 1):
     decode rate = (completion_tokens - 1) / (last_chunk_time - first_chunk_time), completion tokens
   * per case over the repetitions: median, min, max, sample stdev
 The API key is read at run time (launch config file, or the env var named by --key-env) and never printed or stored.
-Speculative decoding (MTP) state is read from the launch config and recorded; to compare with it off, relaunch
+With --url the Strata launch config is neither read nor used, unless --launch-config names one.
+For Strata, the speculative decoding (MTP) state is read from the launch config and recorded; to compare with it off, relaunch
 the server with the MTP spec disabled and run this script again with another --label.
 """
 import argparse
@@ -237,7 +238,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--warmup", type=int, default=1)
-    ap.add_argument("--label", default="strata")
+    ap.add_argument("--label", default=None)
     ap.add_argument("--url", default=None)
     ap.add_argument("--launch-config", default=None)
     ap.add_argument("--key-env", default=None)
@@ -249,17 +250,18 @@ def main():
     ap.add_argument("--timeout", type=float, default=1800)
     ap.add_argument("--chars-per-token", type=float, default=None)
     a = ap.parse_args()
+    a.label = a.label or ("server" if a.url else "strata")
     if a.reps < 5:
         print("warning: --reps %d is below the required 5" % a.reps, file=sys.stderr)
 
-    cfg, cfg_path = read_launch_config(a.launch_config)
+    cfg, cfg_path = read_launch_config(a.launch_config) if a.launch_config or not a.url else (None, None)   # another server must not get Strata's key
     key = os.environ.get(a.key_env) if a.key_env else (cfg or {}).get("api_key")
     if a.key_env and not key:
         sys.exit("unavailable: environment variable %s is not set" % a.key_env)
     url = a.url or ("http://127.0.0.1:%s" % cfg["port"] if cfg else "http://127.0.0.1:8080")
     srv = Server(url, key, a.timeout)
     spec = spec_info(cfg)
-    model = (cfg or {}).get("model_name") or "strata"
+    model = (cfg or {}).get("model_name") or "default"
     only = set(a.only.split(","))
     long_sizes = [int(x) for x in a.long_sizes.split(",")]
     paras = corpus_paragraphs()
@@ -308,7 +310,7 @@ def main():
     # ---- real run
     models, err = srv.get_json("/v1/models")
     if err:
-        sys.exit("unavailable: server not reachable at %s (%s). Start it with 'strata launch --preset ...'." % (url, err))
+        sys.exit("unavailable: server not reachable at %s (%s)." % (url, err))
     ids = [m.get("id") for m in (models or {}).get("data", []) if isinstance(m, dict)]
     if ids:
         model = ids[0]
@@ -356,7 +358,7 @@ def main():
     with open(os.path.join(a.outdir, "config.json"), "w", encoding="utf-8") as f:
         json.dump({"label": a.label, "argv": sys.argv[1:], "launch_config": cfg_path, "key_source": "env:" + a.key_env if a.key_env else "launch config (not stored)",
                    "spec": spec, "chars_per_token": cpt, "date_utc": time.strftime("%FT%TZ", time.gmtime())}, f, indent=1)
-    lines = ["# Strata baseline: %s" % a.label, "", "server %s, model %s, thinking %s, greedy, speculative decoding: %s" % (
+    lines = ["# Server benchmark: %s" % a.label, "", "server %s, model %s, thinking %s, greedy, speculative decoding: %s" % (
         url, model, a.thinking, "MTP on (--spec %s)" % spec.get("spec_draft_tokens") if spec.get("mtp_spec_on") else "not on / unknown"), "",
         "| case | prompt tok | reps | TTFT s (median) | prefill t/s median [min-max] | decode t/s median [min-max] stdev | completion tok (median) |", "|---|---|---|---|---|---|---|"]
     for r in results:
