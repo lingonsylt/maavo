@@ -5,7 +5,7 @@
 #   maavo start headless     no monitors: 60 workgroups, 512 MiB reserve or more. Refused while a monitor is connected, unless --force
 #   maavo start --model NAME another tested model file (config/setups.tsv; 'maavo models' lists them); with or without a mode
 #   maavo restart [mode]     stop, then start again with the same mode and model (or the given ones)
-#   maavo stop | status | logs | models | state      (state: one line of JSON for maavo-dashboard)
+#   maavo stop | status | logs | models | state      (state: one line of JSON for maavo-dashboard; models --all: also those whose engine is not optimised yet)
 # --dry-run prints the choice and changes nothing. Install: ln -s "$PWD/scripts/maavo.sh" ~/.local/bin/maavo
 # The engine sizes its cache from hipMemGetInfo, which does not see VRAM held by other programs (measured 2026-12-21). So the VRAM others hold
 # is read from sysfs here, with our server stopped, and added to the reserve.
@@ -39,25 +39,23 @@ vram_used() { echo $(( $(<"$card/device/mem_info_vram_used") >> 20 )); }
 vram_total() { echo $(( $(<"$card/device/mem_info_vram_total") >> 20 )); }
 running() { case $(systemctl --user show "$unit" -p ActiveState --value) in active|activating|deactivating|reloading) return 0 ;; esac; return 1; }
 healthy() { curl -sf -m 2 "$health" >/dev/null; }
-running_mode() {   # from the workgroup count of the running unit
+running_mode() {
     local cmd; cmd=$(systemctl --user show "$unit" -p ExecStart --value)
-    if [[ $cmd =~ --wgs[[:space:]]+([0-9]+) ]]; then
-        case ${BASH_REMATCH[1]} in 52) echo monitors; return ;; 60) echo headless; return ;; esac
-    fi
-    echo custom
+    if [[ $cmd =~ --profile[[:space:]]+(monitors|headless)[[:space:]] ]]; then echo "${BASH_REMATCH[1]}"; else echo custom; fi
 }
-models() {   # the setups whose file is on the disk: name, label, model id, file, vision file ("-": none, "missing:<pattern>": not on the disk)
-    local name label id file vision f v
-    while IFS=$'\t' read -r name label id file vision; do
+models() {   # the setups whose file is on the disk: name, label, model id, file, vision file ("-": none, "missing:<pattern>": not on the disk), engine, "hidden" or "-"
+    local name label id file vision engine hidden f v
+    while IFS=$'\t' read -r name label id file vision engine hidden; do
         [[ $name && $name != \#* ]] || continue
         v=${vision:--}
         if [[ $v != - ]]; then
             v=missing:$vision
             for f in ${vision/#\~/$HOME}; do [[ -r $f ]] && { v=$f; break; }; done
         fi
-        for f in ${file/#\~/$HOME}; do [[ -r $f ]] && { printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$label" "$id" "$f" "$v"; break; }; done
+        for f in ${file/#\~/$HOME}; do [[ -r $f ]] && { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$label" "$id" "$f" "$v" "${engine:-qwen4}" "${hidden:--}"; break; }; done
     done < "$setups"
 }
+offered() { models | awk -F'\t' -v also="${1:-}" '$7 != "hidden" || $1 == also'; }   # without the engines that are not finished; `also`: the running model is always named
 running_model() {   # name of the setup whose model id the running unit has
     local cmd; cmd=$(systemctl --user show "$unit" -p ExecStart --value)
     [[ $cmd =~ --model-id[[:space:]]+([^[:space:]]+) ]] || { echo custom; return; }
@@ -82,10 +80,13 @@ start() {
             *) die "unknown option '$a' (use: maavo start [monitors|headless] [--model NAME] [--force] [--dry-run])" ;;
         esac
     done
-    setup=$(models | awk -F'\t' -v n="$model" '!f && (n == "" || $1 == n) { f = 1; print }')
+    setup=$(models | awk -F'\t' -v n="$model" '!f && (n == "" ? $7 != "hidden" : $1 == n) { f = 1; print }')
     [[ $setup ]] || die "unavailable: model '${model:-default}' is not in config/setups.tsv or its file is missing (see: maavo models)"
-    local label id file vision images
-    IFS=$'\t' read -r model label id file vision <<< "$setup"
+    local label id file vision engine hidden images
+    IFS=$'\t' read -r model label id file vision engine hidden <<< "$setup"
+    local program=$root/build_release/maavo-server-$engine   # Qwen4: maavo-server, checked by the start itself
+    [[ ! -x $root/maavo-server ]] || program=$root/maavo-server-$engine
+    [[ $engine == qwen4 || -x $program ]] || die "unavailable: the program of the $engine engine is not built: $program"
     case $vision in
         -) vision= images="unavailable: no vision file for this model in config/setups.tsv" ;;
         missing:*) images="unavailable: no such file: ${vision#missing:}"; vision= ;;
@@ -98,6 +99,7 @@ start() {
         die "$mons is connected to the graphics card. Headless mode leaves almost no VRAM for a desktop. Unplug it, use 'maavo start monitors', or add --force."
     fi
     echo "Monitors on the graphics card: ${mons:-none}. Mode: $mode. Model: $label. Images: $images."
+    [[ $hidden != hidden ]] || echo "Note: the $engine engine is not optimised yet (docs/STATUS.md)."
 
     # A transient user service does not inherit the invoking shell's environment.
     # Check overrides before stopping an existing service.
@@ -110,6 +112,7 @@ start() {
         overrides+=("--setenv=$key=${!key}")
         if [[ $dry == 1 ]]; then echo "$key=${!key}"; fi
     done
+    [[ $engine == qwen4 || ${#overrides[@]} == 0 ]] || die "${overrides[*]#--setenv=} only works with the qwen4 engine"
     local wgs floor room park
     if [[ $mode == monitors ]]; then wgs=52 floor=5120 room=3072 park=2048; else wgs=60 floor=512 room=320 park=4096; fi
 
@@ -125,17 +128,26 @@ start() {
     fi
     local others reserve
     others=$(vram_used)
-    reserve=$(( others + room > floor ? others + room : floor ))
-    echo "Other programs hold $others MiB of VRAM. Workgroups $wgs, reserve $reserve MiB."
+    local -a serve tuning
+    if [[ $engine == qwen4 ]]; then
+        reserve=$(( others + room > floor ? others + room : floor ))
+        tuning=(--cache-reserve "$reserve" --wgs "$wgs" --park-mib "$park" ${vision:+--mmproj "$vision"})
+        echo "Other programs hold $others MiB of VRAM. Workgroups $wgs, reserve $reserve MiB."
+    else
+        reserve=$(( others + room ))
+        tuning=(--vram-reserve "$reserve")
+        echo "Other programs hold $others MiB of VRAM. Reserve $reserve MiB."
+    fi
     [[ $dry == 0 ]] || { echo "Dry run: nothing started."; return; }
 
     systemctl --user reset-failed "$unit" 2>/dev/null || true
-    local serve=("$root/scripts/serve.sh" build_release --model "$file")
+    serve=("$root/scripts/serve.sh" build_release --model "$file")
     [[ ! -x $root/maavo-server ]] || serve=("$root/serve.sh" "$file")   # an installed release (install.sh): the programs are in $root
+    [[ $engine == qwen4 ]] || serve=("$root/scripts/engines/$engine.sh" "$program" --model "$file")
     # MemorySwapMax=0: the GPU reads the experts from host memory that the driver does not lock. When the kernel swaps out one of those pages, the driver
     # stops all queues of the process until it is back: replies stalled for seconds while other programs needed memory (measured 2026-12-27).
     systemd-run --user --quiet --unit="$unit" --collect --property=MemorySwapMax=0 --working-directory="$root" "${overrides[@]}" \
-        "${serve[@]}" --model-id "$id" --profile "$mode" --cache-reserve "$reserve" --wgs "$wgs" --park-mib "$park" ${vision:+--mmproj "$vision"}
+        "${serve[@]}" --model-id "$id" --profile "$mode" "${tuning[@]}"
     local i
     for i in {1..120}; do
         if healthy; then
@@ -179,7 +191,7 @@ state() {   # unit: stopped | stopping | waiting (for the GPU lock) | running (l
         # serve.sh became "flock <lock> <server>": without a child process flock is still waiting
         [[ $s == running && $(cat "/proc/$pid/comm" 2>/dev/null) == flock && ! $(cat "/proc/$pid/task/$pid/children" 2>/dev/null) ]] && s=waiting
     fi
-    list=$(models | awk -F'\t' '{ n = split($4, p, "/"); printf "%s{\"name\":\"%s\",\"label\":\"%s\",\"id\":\"%s\",\"file\":\"%s\"}", (NR > 1 ? "," : ""), $1, $2, $3, p[n] }')
+    list=$(offered "$model" | awk -F'\t' '{ n = split($4, p, "/"); printf "%s{\"name\":\"%s\",\"label\":\"%s\",\"id\":\"%s\",\"file\":\"%s\"}", (NR > 1 ? "," : ""), $1, $2, $3, p[n] }')
     printf '{"unit":"%s","mode":"%s","monitors":"%s","model":"%s","models":[%s]}\n' "$s" "$mode" "$mons" "$model" "$list"
 }
 
@@ -188,7 +200,8 @@ case $cmd in
     start) start "$@" ;;
     restart) restart "$@" ;;
     state) state ;;
-    models) models | awk -F'\t' '{ printf "%-12s %s (%s), images: %s\n", $1, $2, $4, $5 == "-" ? "no vision file" : $5 }' ;;
+    models) [[ ${1:-} == --all ]] && list=models || list=offered
+        "$list" | awk -F'\t' '{ printf "%-12s %s (%s), engine: %s, images: %s\n", $1, $2, $4, $6 ($7 == "hidden" ? " (not optimised)" : ""), $5 == "-" ? "no vision file" : $5 }' ;;
     stop) if running; then systemctl --user stop "$unit"; echo "Stopped."; else echo "Not running."; fi ;;
     status) status ;;
     logs) exec journalctl --user -u "$unit" -f -n 40 -o cat ;;
