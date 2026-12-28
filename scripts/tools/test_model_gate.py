@@ -71,24 +71,32 @@ class GateTest(unittest.TestCase):
         good = self.log("good", "Mean    KLD:   0.004350 ±   0.0002\nSame top p: 98.513 ± 0.240\n")
         bad = self.log("bad", "Mean    KLD:   0.004350 ±   0.0002\nSame top p: 97.9 ± 0.240\n")
         ours = self.log("ours", "4092 positions: mean KLD 0.069874, same top token 84.115%\n")
-        yard = self.log("yard", "Mean    KLD:   0.071816 ±   0.0002\n")
+        yard = self.log("yard", "kl_divergence: computing over 4 chunks, n_ctx=2048, batch_size=512\nMean    KLD:   0.071816 ±   0.0002\n")
         self.assertEqual(self.run_gate("correct", "--chat", good, "--raw", ours, "--yardstick", yard)[0], 0)
-        self.assertEqual(self.run_gate("correct", "--chat", good, bad)[0], 1)
-        self.assertEqual(self.run_gate("correct", "--chat", ours)[0], 3)
+        self.assertEqual(self.run_gate("correct", "--chat", good, bad, "--raw", ours, "--yardstick", yard)[0], 1)
+        self.assertEqual(self.run_gate("correct", "--chat", ours, "--raw", ours, "--yardstick", yard)[0], 3)
+        short = self.log("short", "1023 positions: mean KLD 0.01, same top token 84.115%\n")
+        self.assertEqual(self.run_gate("correct", "--chat", good, "--raw", short, "--yardstick", yard)[0], 3)
 
-    def results(self, name, decode):
+    def results(self, name, decode, unavailable=None):
         d = os.path.join(self.dir, name)
         os.mkdir(d)
         s = {"decode_tps": {"median": decode}, "prefill_tps": {"median": 1000.0 + decode}}
         with open(os.path.join(d, "results.json"), "w", encoding="utf-8") as f:
-            json.dump({"results": [{"case": "long-4k", "group": "long", "summary": s}]}, f)
+            json.dump({"results": [{"case": "long-4k", "group": "long", "summary": s, "unavailable": unavailable}]}, f)
         return d
 
     def test_fast(self):
         a, b, c = self.results("a", 120.0), self.results("b", 110.0), self.results("c", 100.0)
-        self.assertEqual(self.run_gate("fast", "--ours", a, "--baseline", c, b, "--plain", "110", "--limit", "229")[0], 0)
-        self.assertEqual(self.run_gate("fast", "--ours", a, c, "--baseline", b, "--plain", "110", "--limit", "229")[0], 1)
-        self.assertEqual(self.run_gate("fast", "--ours", a, "--baseline", b, "--plain", "50", "--limit", "229")[0], 1)
+
+        def fast(ours, baseline, plain="110"):
+            return self.run_gate("fast", "--ours", *ours, "--baseline", *baseline, "--plain", plain, "--limit", "235")[0]
+        self.assertEqual(fast([a, a], [c, b]), 0)
+        self.assertEqual(fast([a, a], [c, b], "106"), 0)   # exactly the share of Qwen4
+        self.assertEqual(fast([a, c], [b, b]), 1)
+        self.assertEqual(fast([a, a], [b, b], "50"), 1)
+        self.assertEqual(fast([a], [b, b]), 3)
+        self.assertEqual(fast([a, self.results("broken", 200.0, "only 1 of 3 repetitions succeeded")], [b, b]), 3)
 
 
 if __name__ == "__main__":

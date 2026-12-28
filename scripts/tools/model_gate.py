@@ -2,7 +2,7 @@
 """The pass/fail checks of a new engine (docs/RUNBOOK_new_model.md). Standard library only; nothing here uses the GPU.
 
   model_gate.py fit MODEL.gguf [--ctx 131072] [--baseline TOK_S]         step 1: does it fit this PC, and how fast could it be?
-  model_gate.py correct --chat LOG... [--raw OUR_LOG --yardstick LOG]    step 2: logits against llama.cpp
+  model_gate.py correct --chat LOG... --raw OUR_LOG --yardstick LOG    step 2: logits against llama.cpp
   model_gate.py fast --ours DIR... --baseline DIR... --plain TOK_S --limit TOK_S   step 4: faster than the baseline, and as near its own limit as Qwen4?
 
 Exit code: 0 pass, 1 fail, 2 wrong use, 3 unavailable (something the check needs is missing).
@@ -19,7 +19,7 @@ PCIE_GBS = 28.7         # a kernel reading pinned host memory, measured (docs/re
 VRAM_MIB = 16368
 DESKTOP_MIB = 1024      # held by a desktop with one monitor
 SCRATCH_MIB = 512       # buffers of the engine
-QWEN4_EFFICIENCY = 106 / 229    # plain decode of Qwen4 against its limit
+QWEN4_EFFICIENCY = 106 / 235    # plain decode of Qwen4 (docs/archive/MASTER_PLAN.md) against the limit that `fit` prints for its file
 MAX_CHAT_KLD, MIN_CHAT_TOP1 = 0.01, 98.0
 
 # ggml type: (name, elements per block, bytes per block)
@@ -130,7 +130,7 @@ def fit(a):
         types[ty] = types.get(ty, 0) + n
     gb, mib = 1e9, 1 << 20
     print("%s: architecture %s, %d layers, %s" % (os.path.basename(a.model), arch, n_layer, "%d experts, %d per token" % (n_expert, used) if n_expert else "no experts"))
-    for part, what in (("dense", "read for every token"), ("experts", "%d of %d read per token" % (used, n_expert)), ("rows", "tables, one row per token"), ("draft", "draft layers"), ("vision", "vision")):
+    for part, what in (("dense", "read for every token"), ("experts", "%d of %d read per token" % (used, n_expert)), ("rows", "tables, one row per token: they can stay on the SSD, and are not counted against the RAM below"), ("draft", "draft layers"), ("vision", "vision")):
         if size[part]:
             print("  %-8s %8.2f GB  %s" % (part, size[part] / gb, what))
     print("  types: " + ", ".join("%s %.2f GB%s" % (t, n / gb, "" if t in our_kernels() else " (no shared kernel)") for t, n in sorted(types.items(), key=lambda x: -x[1]) if n > 1e7))
@@ -138,12 +138,12 @@ def fit(a):
     if cache is None:
         raise Unavailable("the file does not describe its key/value cache in the usual way: work it out and pass --kv-mib")
     print("  key/value cache at %d positions, F16: %.0f MiB%s (without recurrent state and other extras)" % (a.ctx, cache / mib, " (--kv-mib)" if a.kv_mib else ""))
-    room = (VRAM_MIB - DESKTOP_MIB - SCRATCH_MIB) * mib - size["dense"] - cache
+    room = (VRAM_MIB - DESKTOP_MIB - SCRATCH_MIB) * mib - size["dense"] - size["draft"] - cache
     per_token = size["experts"] * used / n_expert if n_expert else 0
     limit = VRAM_GBS * gb / (size["dense"] + per_token)
     print("limit of plain decode with everything in VRAM: %.0f tok/s (%.2f GB per token at the rated %.0f GB/s)" % (limit, (size["dense"] + per_token) / gb, VRAM_GBS))
     if room < 0:
-        print("NO-GO: the weights that every token reads and the cache are %.0f MiB larger than the VRAM" % (-room / mib))
+        print("NO-GO: the weights that every token reads, the draft layers and the cache are %.0f MiB larger than the VRAM" % (-room / mib))
         return 1
     held = min(1.0, room / size["experts"]) if size["experts"] else 1.0
     host = size["experts"] * (1 - held)
@@ -189,11 +189,14 @@ def correct(a):
         good = kld <= MAX_CHAT_KLD and top1 >= MIN_CHAT_TOP1
         ok &= good
         print("%s  conversations, %s: mean KLD %.6f (at most %g), same top token %.3f%% (at least %g%%)" % ("pass" if good else "FAIL", os.path.basename(log), kld, MAX_CHAT_KLD, top1, MIN_CHAT_TOP1))
-    if a.raw:
-        ours, other = number(r"positions: mean KLD (-?[\d.]+)", a.raw), number(r"Mean\s+KLD:\s+(-?[\d.]+)", a.yardstick)
-        good = ours <= other
-        ok &= good
-        print("%s  raw text: mean KLD %.6f, another llama.cpp backend has %.6f" % ("pass" if good else "FAIL", ours, other))
+    positions = number(r"(\d+) positions: mean KLD", a.raw)
+    chunks, ctx = number(r"computing over (\d+) chunks", a.yardstick), number(r"computing over \d+ chunks, n_ctx=(\d+)", a.yardstick)
+    if positions != chunks * (ctx - ctx // 2 - 1):   # llama-perplexity scores the second half of a chunk
+        raise Unavailable("the two raw logs cover different positions: ours %d, the yardstick %d chunks of %d" % (positions, chunks, ctx))
+    ours, other = number(r"positions: mean KLD (-?[\d.]+)", a.raw), number(r"Mean\s+KLD:\s+(-?[\d.]+)", a.yardstick)
+    good = ours <= other
+    ok &= good
+    print("%s  raw text: mean KLD %.6f, another llama.cpp backend has %.6f" % ("pass" if good else "FAIL", ours, other))
     return 0 if ok else 1
 
 
@@ -207,12 +210,16 @@ def fast(a):
             except (OSError, ValueError) as e:
                 raise Unavailable(str(e))
             for c in r["results"]:
+                if c.get("unavailable"):
+                    raise Unavailable("%s: %s: %s" % (d, c["case"], c["unavailable"]))
                 s = c["summary"]
                 for what in ("decode_tps", "prefill_tps") if c["group"] == "long" else ("decode_tps",):
                     if not s.get(what):
                         raise Unavailable("%s: %s has no %s" % (d, c["case"], what))
                     out.setdefault((c["case"], what), []).append(s[what]["median"])
         return out
+    if len(a.ours) < 2 or len(a.baseline) < 2:
+        raise Unavailable("two runs of each side are needed, in turns: ours, baseline, baseline, ours")
     ours, base = load(a.ours), load(a.baseline)
     if set(ours) != set(base) or not ours:
         raise Unavailable("the two sides ran different cases: %s" % sorted(k[0] for k in set(ours) ^ set(base)))
@@ -240,16 +247,14 @@ def main():
     s.add_argument("--max-draft-gain", type=float, default=2.0)
     s = sub.add_parser("correct")
     s.add_argument("--chat", nargs="+", required=True, metavar="LOG", help="llama-perplexity --kl-divergence against a base that our engine wrote from conversations")
-    s.add_argument("--raw", metavar="LOG", help="our engine against a base of llama-perplexity on plain text")
-    s.add_argument("--yardstick", metavar="LOG", help="another backend of llama.cpp against the same base and the same number of chunks")
+    s.add_argument("--raw", required=True, metavar="LOG", help="our engine against a base of llama-perplexity on plain text")
+    s.add_argument("--yardstick", required=True, metavar="LOG", help="another backend of llama.cpp against the same base and the same number of chunks")
     s = sub.add_parser("fast")
     s.add_argument("--ours", nargs="+", required=True, metavar="DIR", help="outputs of scripts/bench/server_bench.py")
     s.add_argument("--baseline", nargs="+", required=True, metavar="DIR")
     s.add_argument("--plain", type=float, required=True, help="our decode speed without drafting")
     s.add_argument("--limit", type=float, required=True, help="the first limit that `fit` printed")
     a = p.parse_args()
-    if a.cmd == "correct" and bool(a.raw) != bool(a.yardstick):
-        p.error("--raw and --yardstick belong together")
     try:
         return {"fit": fit, "correct": correct, "fast": fast}[a.cmd](a)
     except Unavailable as e:

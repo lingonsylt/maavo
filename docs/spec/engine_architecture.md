@@ -33,9 +33,9 @@ is right. Note a change of an interface in the change log at the end.
 ## 2. Source layout [DECISION]
 
 ```
-src/core/          platform-independent, no HIP: gguf/, pack/, tokenizer/, model/ (config, spec constants),
+src/core/          platform-independent, no HIP: gguf/, pack/, tokenizer/,
                    quant/ (block structs, CPU dequant), util/ (stats, json, hashing)
-src/cpu/           CPU compute: AVX-512 kernels (avx512/)
+src/cpu/ref/       CPU reference operations and the KL-divergence comparison
 src/gpu/           host-side GPU runtime: device, arena, module loader, launch layer, streams/events
 src/kernels/hip/   device code (.hip) that every engine may use: matrix kernels per block format, sampler, cache copies
 src/models/<name>/ one engine per model (docs/RUNBOOK_new_model.md): config, tokenizer and chat rules, decode/prefill loop and kernels, expert cache,
@@ -115,7 +115,7 @@ Layout rules:
 Verification is mandatory: `maavo-pack --verify` re-reads every tensor from the
 pack and from the GGUF and compares the bytes.
 
-## 5. Model config (`src/core/model/`) [DECISION]
+## 5. Model config of Qwen4 (`src/models/qwen4/config.h`) [DECISION]
 
 - `ModelConfig` is filled from GGUF/pack KV pairs. It holds every hyperparameter
   from `docs/spec/qwen4exp_model.md`, and the layer-type pattern is computed from
@@ -124,7 +124,7 @@ pack and from the GGUF and compares the bytes.
   fails loudly on a mismatch (we support only this architecture and its same-shape
   variants).
 
-## 6. CPU reference forward pass (`src/cpu/ref/`) [DECISION]
+## 6. CPU reference forward pass of Qwen4 (`src/models/qwen4/ref/`) [DECISION]
 
 - **Purpose:** the oracle for GPU kernels and for routing statistics. Simplicity
   beats speed, but it must run the full model on 32 GB of RAM.

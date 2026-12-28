@@ -33,7 +33,7 @@ It prints what is read per token, what fits in VRAM and in RAM, and the fastest 
 |---|---|---|
 | `config.*` | the metadata of `maavo-inspect MODEL.gguf` | anything the engine cannot run is refused with the reason |
 | `tokenizer.*` | `scripts/tokenizer/run_fuzz.sh` | all records identical |
-| `chat_format.*` | `scripts/tokenizer/run_chat_fuzz.sh`, then `compare_jinja.py` for what differs | every difference is explained: we equal Jinja2, or we refuse the request |
+| `chat_format.*` | `scripts/tokenizer/run_chat_fuzz.sh` without and with `SCHEMAS=1`, then `compare_jinja.py` for what differs | every difference is explained: we equal Jinja2, or we refuse the request |
 | `engine.*`, `kernels/` | `maavo-<name>-check`, below | the gate |
 | `backend.*`, `main.cpp` | the GPU tests, and real requests: with and without thinking, tool call and answer, both APIs | the replies make sense |
 
@@ -79,7 +79,7 @@ scripts/bench/server_bench.py OUT_DIR --url http://127.0.0.1:PORT --label NAME  
 scripts/tools/model_gate.py fast --ours A1 A2 --baseline B1 B2 --plain TOK_S --limit TOK_S
 ```
 
-`--plain` is our decode speed without drafting, `--limit` the first limit that `fit` printed. **Gate:** in every case our slowest run is faster than the baseline's fastest, in decode and in prefill, and plain decode reaches at least the share of its limit that Qwen4 reaches (106 of 229 tokens/s).
+`--plain` is our decode speed without drafting, `--limit` the first limit that `fit` printed. **Gate:** in every case our slowest run is faster than the baseline's fastest, in decode and in prefill, and plain decode reaches at least the share of its limit that Qwen4 reaches (106 of 235 tokens/s).
 
 Then: the quality gate of step 2 again with the fast kernels, `ctest -L full`, remove `hidden` from `config/setups.tsv`, add the program and the setup to `scripts/release/` if it should be in releases, a report in `docs/reports/`, and the numbers in `docs/STATUS.md`.
 
