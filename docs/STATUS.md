@@ -85,3 +85,4 @@ Reports are in `docs/reports/`.
 ## Historical sources (require the original Git history)
 
 - 120 one-off bench scripts of finished tasks: `git show 6bba657:scripts/bench/<name>`.
+- 74 more of them, the sources in `bench/spikes/` and `bench/sdma_litmus/`, the isolated-phase benchmark (`phase_bench.hip`) and the switched-off experiments of the window kernel: `git show c02fbea:<path>`.

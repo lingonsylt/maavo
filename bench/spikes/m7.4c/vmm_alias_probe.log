@@ -1,7 +1,0 @@
-granularity 2097152
-alias a->b: 0 mismatching words of 33554432
-alias b->a: 0 mismatching words
-after unmapping b, a still works: 0 mismatches
-hipMemMap(size g of a 4g handle, offset 0): no error
-hipMemMap(size g, offset g of a 4g handle): invalid argument
-probe done
