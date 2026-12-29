@@ -14,6 +14,15 @@ Do not run GPU tests while a model server (maavo or Strata) runs. Go through `sc
 `scripts/gpu_run.sh ctest -L quick` (from the build directory: `../scripts/gpu_run.sh ctest -L quick`). Keep one lock hold under about 15 minutes: run `full` in two chunks,
 `ctest -R 'gpu_(gemv|moe|ops|forward|persistent|window|prefill|sampling|backend)$'` and then `ctest -R 'gpu_(spec|cache|spec_sampling)$'`.
 
+## Pull requests
+
+GitHub tests every pull request, and again after each push to it (`.github/workflows/tests.yml`), unless it changes only Markdown files. Two jobs:
+
+- **CPU tests:** the CPU entries of `ctest`, the tests of the benchmark scripts, and shellcheck on `install.sh`;
+- **GPU code compiles:** the kernels, the programs and the GPU tests are built for gfx1101 with the pinned ROCm, but not run.
+
+A green pull request therefore says nothing about GPU output or speed: GitHub has no such card. Run the GPU tests here, as described above, before a merge that touches the engine or a kernel.
+
 ## Keeping a kernel change
 
 A change that makes a kernel faster is kept when all of these hold:

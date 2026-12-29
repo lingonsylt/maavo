@@ -1,6 +1,6 @@
 # Status
 
-Last updated 2026-12-28. Keep this page short: change a line when your work changes it, and put the details in a report. The full history is section 14 of `docs/archive/MASTER_PLAN.md`; "log" below means that section.
+Last updated 2026-12-29. Keep this page short: change a line when your work changes it, and put the details in a report. The full history is section 14 of `docs/archive/MASTER_PLAN.md`; "log" below means that section.
 
 ## Done
 
@@ -8,6 +8,7 @@ Last updated 2026-12-28. Keep this page short: change a line when your work chan
 - **Server:** OpenAI and Anthropic endpoints, `maavo` launcher, two models (regular and abliterated), image input (M9, M11, M12). Concurrent decode exists but is opt-in (M10).
 - **Dashboard** with controls, history and an MCP server for agents (M13).
 - **Installer and releases** up to v0.1.0-rc.3 (`docs/RELEASES.md`).
+- **Pull request tests** on GitHub: CPU tests and a compile of the GPU code, no GPU tests (`docs/RUNBOOK_tests.md`).
 
 Decode speed at the server's default sampling, tokens/s (`docs/reports/round_2026-12.md`):
 
