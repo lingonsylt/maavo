@@ -20,7 +20,7 @@ Sources: the drafter GGUF (metadata and tensor list read with `maavo-inspect`), 
 
 - `target_layers` are **layer-input indices** in llama.cpp's numbering: the input of layer L is the output of layer L-1 (the converter writes `HF target_layer_ids + 1`, so the HF ids are 19, 23, 27, 31, 35). The tap is taken at the start of layer L, before that layer's PLE/engram injection [LLAMA `qwen4exp.cpp:507-512`].
 - Layers 20, 24, 28, 32, 36 are GDN blocks' inputs or outputs as the pattern 3xGDN + 1xQSA dictates; the drafter does not care.
-- **Stream handling [LLAMA `hc_stream_mean`]:** the 4-stream hyper-connection residual `[4 x 2048]` is collapsed by the **plain mean over the 4 streams** (`acc = sum_s x[s]; acc * 1/4`), giving one 2048 vector per tap. No hc mixer weights are involved. Whether the drafter was trained on exactly this collapse is **[OPEN]** (llama.cpp's choice; RadixArk's training code was not read). The CPU study shows (report, correctness section) that the mean works and the alternatives or a shift do not.
+- **Stream handling, corrected 2026-12-29 [MEASURED]:** the feature of layer L is the vector its attention reads: `a = 1/4 sum_s sigm(up_s) * norm_s * H_s` after the layer's hyper-connection mix (`hc_attn`), not the plain mean of the 4 streams. llama.cpp's `hc_stream_mean` and our M8.1 study used the plain mean, which made the drafter look much worse than it is. RadixArk's checkpoint was trained on the mixed vector (found by [qwen4-mtp-chaintune](https://github.com/zengjiajun0623/qwen4-mtp-chaintune) and [Strata](https://github.com/Niko1221/Strata), section 13 of its `docs/QWEN4_35B.md`). On `chat_1` with UD-IQ2_XXS the accepted length + 1 at N = 8 goes from 3.599 to 5.108. The study tool uses the mixed vector now.
 - The five 2048 vectors are concatenated in `target_layers` order into 10,240 floats per position.
 - Cost to the target: 5 x 2048 floats per token (F16: 20 KB), written while the target runs. Zero extra target compute, no extra tensors read.
 
@@ -85,7 +85,7 @@ Weight bytes read per round (Q8_0 as shipped): layers 5 x 52.446 MB = 262.231 MB
 
 ## 9. Open items
 
-1. Whether RadixArk trained with the stream mean; an end-to-end llama.cpp cross-check (report section 3) is the evidence available.
+1. Closed: RadixArk did not train with the stream mean (section 3).
 2. Behaviour beyond the trained block (N > 8) is not supported by llama.cpp (clamped); the study can run longer blocks but the drafter was not trained for them.
-3. Sampling (non-greedy) acceptance is unmeasured.
+3. Closed: acceptance at temperature 1 is in `docs/reports/drafting_2026-12.md`.
 4. The drafter was trained against the BF16 target; its acceptance against IQ2_XXS/IQ4_XS trunks is what the study measures.

@@ -51,8 +51,9 @@ struct Seq {
     int n_eval = 0;  // positions with a computed trunk argmax form the evaluated prefix: 0 .. n_eval-1
 };
 
-// Feature capture variants: 0 = mean over the hc streams (llama.cpp), 1 = stream 0, 2 = stream hc-1
-constexpr int kVariants = 3;
+// Feature capture variants: 0 = the attention input of the target layer, after its hyper-connection mix and norm: what the drafter was trained on.
+// 1 = mean over the hc streams before the mix (llama.cpp's hc_stream_mean; wrong for this drafter, used by M8.1), 2 = stream 0, 3 = stream hc-1.
+constexpr int kVariants = 4;
 
 // Teacher-forced trunk pass over ids[0..n) with the target layer inputs captured. out[v] is [n][NT*E].
 void capture_features(RefModel& model, const std::vector<int>& target_layers, const std::vector<std::int32_t>& ids, int n, int batch,
@@ -61,24 +62,35 @@ void capture_features(RefModel& model, const std::vector<int>& target_layers, co
     const int E = static_cast<int>(cfg.n_embd), hc = static_cast<int>(cfg.hc), hd = E * hc;
     const int NT = static_cast<int>(target_layers.size());
     for (int v = 0; v < n_variants; ++v) out[v].assign(static_cast<std::size_t>(n) * NT * E, 0.0f);
+    long n_mixed = 0;
     Hooks h;
     h.tensor = [&](const char* name, int il, int pos0, int cnt, int width, const float* data) {
-        if (std::strcmp(name, "l_last") != 0) return;
+        if (std::strcmp(name, "hc_mixed_attn") == 0) {
+            for (int k = 0; k < NT; ++k) {
+                if (target_layers[static_cast<std::size_t>(k)] != il) continue;
+                if (width != E) throw std::runtime_error("capture: unexpected hc_mixed_attn width");
+                for (int t = 0; t < cnt; ++t)
+                    std::memcpy(out[0].data() + (static_cast<std::size_t>(pos0 + t) * NT + k) * E, data + static_cast<std::size_t>(t) * E, sizeof(float) * E);
+                ++n_mixed;
+            }
+            return;
+        }
+        if (std::strcmp(name, "l_last") != 0 || n_variants == 1) return;
         for (int k = 0; k < NT; ++k) {
             if (target_layers[static_cast<std::size_t>(k)] != il + 1) continue;  // layer input il+1 = output of layer il
             if (width != hd) throw std::runtime_error("capture: unexpected l_last width");
             for (int t = 0; t < cnt; ++t) {
                 const float* row = data + static_cast<std::size_t>(t) * hd;
-                for (int v = 0; v < n_variants; ++v) {
+                for (int v = 1; v < n_variants; ++v) {
                     float* dst = out[v].data() + (static_cast<std::size_t>(pos0 + t) * NT + k) * E;
-                    if (v == 0) {
+                    if (v == 1) {
                         for (int i = 0; i < E; ++i) {
                             float s = 0;
                             for (int st = 0; st < hc; ++st) s += row[static_cast<std::size_t>(st) * E + i];
                             dst[i] = s * (1.0f / static_cast<float>(hc));  // ggml_scale(acc, 1/hc) after the adds
                         }
                     } else {
-                        const int st = v == 1 ? 0 : hc - 1;
+                        const int st = v == 2 ? 0 : hc - 1;
                         std::memcpy(dst, row + static_cast<std::size_t>(st) * E, sizeof(float) * E);
                     }
                 }
@@ -97,6 +109,7 @@ void capture_features(RefModel& model, const std::vector<int>& target_layers, co
     }
     std::fprintf(stderr, "\n");
     model.set_hooks(Hooks{});
+    if (n_mixed == 0) throw std::runtime_error("capture: the trunk reported no hc_mixed_attn tensor");
 }
 
 } // namespace
@@ -190,9 +203,10 @@ int run_dflash_study(RefModel& model, DflashDrafter& dr, const std::vector<std::
         const int n_ab = std::min(opt.ablate_positions, p_last - p_first + 1);
         struct Var { const char* name; int src; int shift; bool zero; };
         const Var vars[] = {
-            {"correct: mean over the 4 hc streams of the layer inputs (llama.cpp hc_stream_mean)", 0, 0, false},
-            {"stream 0 only", 1, 0, false},
-            {"stream 3 only", 2, 0, false},
+            {"correct: attention input after the hc mix and norm", 0, 0, false},
+            {"mean over the 4 hc streams of the layer inputs (llama.cpp hc_stream_mean, M8.1)", 1, 0, false},
+            {"stream 0 only", 2, 0, false},
+            {"stream 3 only", 3, 0, false},
             {"features shifted by one position (position q gets q-1)", 0, 1, false},
             {"zero features (no target context)", 0, 0, true},
         };
@@ -241,14 +255,14 @@ int run_dflash_study(RefModel& model, DflashDrafter& dr, const std::vector<std::
     std::vector<float> feat;
     {
         std::vector<float> tmp;
-        if (!read_vec(cp + ".dff", tmp) || tmp.size() != static_cast<std::size_t>(NE) * NT * E) {
+        if (!read_vec(cp + ".dffmix", tmp) || tmp.size() != static_cast<std::size_t>(NE) * NT * E) {
             std::vector<float> v[kVariants];
             capture_features(model, dc.target_layers, S.ids, NE, opt.batch, 1, v);
             feat = std::move(v[0]);
-            if (!write_vec(cp + ".dff", feat)) { std::fprintf(stderr, "cannot write %s.dff\n", cp.c_str()); return 1; }
+            if (!write_vec(cp + ".dffmix", feat)) { std::fprintf(stderr, "cannot write %s.dffmix\n", cp.c_str()); return 1; }
         } else {
             feat = std::move(tmp);
-            std::printf("features: loaded %d positions from %s.dff\n", NE, cp.c_str());
+            std::printf("features: loaded %d positions from %s.dffmix\n", NE, cp.c_str());
         }
     }
     dr.reset();
@@ -290,6 +304,13 @@ int run_dflash_study(RefModel& model, DflashDrafter& dr, const std::vector<std::
     std::vector<std::vector<long long>> hist_plain(hist);
     std::vector<std::vector<long long>> hist_corpus(hist);  // leading drafts equal to the corpus token (tf diagnostics)
     std::vector<long long> n_trunc(static_cast<std::size_t>(nV), 0);
+    std::ofstream lat;
+    std::vector<std::int32_t> lat_ids;
+    std::vector<float> lat_scores;
+    if (!opt.lattice_out.empty()) {
+        lat.open(opt.lattice_out, std::ios::binary);
+        if (!lat) { std::fprintf(stderr, "cannot write --study-lattice %s\n", opt.lattice_out.c_str()); return 1; }
+    }
     std::ofstream tsv;
     if (!opt.tsv_out.empty()) {
         tsv.open(opt.tsv_out);
@@ -315,6 +336,14 @@ int run_dflash_study(RefModel& model, DflashDrafter& dr, const std::vector<std::
         std::vector<DflashDraft> drafts;
         for (int v = 0; v < nV; ++v) drafts.push_back(dr.walk(anchor, B, logits, gate, v == nV - 1 ? nullptr : order.data(), vs[static_cast<std::size_t>(v)]));
         t_walk += now_s() - t;
+        if (lat.is_open()) {
+            const bool full = vs.front() == NV;
+            dr.lattice(anchor, B, logits, gate, full ? nullptr : order.data(), vs.front(), lat_ids, lat_scores);
+            const std::int32_t p32 = p;
+            lat.write(reinterpret_cast<const char*>(&p32), sizeof p32);
+            lat.write(reinterpret_cast<const char*>(lat_ids.data()), static_cast<std::streamsize>(lat_ids.size() * sizeof(std::int32_t)));
+            lat.write(reinterpret_cast<const char*>(lat_scores.data()), static_cast<std::streamsize>(lat_scores.size() * sizeof(float)));
+        }
         if (tsv.is_open()) tsv << p << "\t" << anchor;
         std::vector<int> Ls(static_cast<std::size_t>(nV)), Lp(static_cast<std::size_t>(nV));
         int Lc_full = 0;

@@ -28,6 +28,7 @@ struct DflashStudyOptions {
     int n_gen = 0;                    // gen: tokens to generate greedily when no cache exists
     std::string cache_prefix;         // this study's cache: PREFIX.ids/.amax/.meta/.dff (read if present, else written)
     std::string import_prefix;        // M5.1 cache (PREFIX.ids/.amax/.meta) to copy the token sequence and trunk argmax from
+    std::string lattice_out;          // per scored position: int32 p, then ids [K][16] and scores [K][16][16] of the first head of vsizes (DflashDrafter::lattice)
     std::string rank_file;            // int32 token ids, most frequent first (a permutation of the vocabulary)
     std::vector<int> vsizes;          // reduced head sizes; the full head is always added
     int block = 0;                    // block tokens B (anchor + B-1 masks); 0: the file's trained block size

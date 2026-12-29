@@ -3,8 +3,8 @@
 // Unsloth GGUF dflash-Qwen4-35B-A3B-*.gguf), task M8.1. Spec: docs/spec/dflash.md.
 //
 // What it computes (llama.cpp src/models/dflash.cpp + dflash2.cpp, MIT, read as the specification):
-//  * Context: the target's layer inputs at `target_layers` (mean over the 4 hc streams), concatenated, go
-//    through fc (n_target*n_embd -> n_embd) and enc.output_norm; every drafter layer turns that into context
+//  * Context: the target's features at `target_layers`, concatenated (the attention input of those layers after the
+//    hyper-connection mix; llama.cpp takes the plain mean of the 4 streams instead, which costs acceptance: spec section 3), go through fc (n_target*n_embd -> n_embd) and enc.output_norm; every drafter layer turns that into context
 //    K/V (wk, wv, per-head k_norm, RoPE at the target position). Injected once per context position.
 //  * Block: [anchor, MASK x (B-1)] at positions p .. p+B-1, one forward over the 5 layers. Per layer:
 //    rmsnorm -> dynamic depthwise conv (kernel 2, block-local, left zero padded) -> q/k/v -> per-head q/k norm
@@ -75,6 +75,10 @@ public:
     // `order` (token ids, most frequent first); order == nullptr means ids 0..V-1 (V == n_vocab: all tokens).
     DflashDraft walk(std::int32_t anchor, int B, const std::vector<float>& logits, const std::vector<float>& gate,
                      const std::int32_t* order, int V) const;
+    // The whole selector lattice (for sampled drafting): ids [(B-1)][sel_topk] and scores [(B-1)][sel_topk][sel_topk] = score of candidate c after the
+    // candidate a of the position before (position 1: every row a is the row of the anchor token). Same candidates and arithmetic as walk().
+    void lattice(std::int32_t anchor, int B, const std::vector<float>& logits, const std::vector<float>& gate, const std::int32_t* order, int V,
+                 std::vector<std::int32_t>& ids, std::vector<float>& scores) const;
 
 private:
     DflashDrafter();

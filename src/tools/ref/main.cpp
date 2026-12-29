@@ -50,6 +50,7 @@
 //     --study-skip N       tf: first scored position (default 32)
 //     --study-max-pos N    score at most N positions
 //     --study-tsv FILE     per position accepted length for every head
+//     --study-lattice FILE dflash: per position the selector candidates and pair scores (sampled drafting, scored offline)
 //     --study-selfcheck    instead of the study: check that truncate_mtp rolls the MTP cache back bit-exactly
 //     --study-ablate N     instead of the study: compare h pairing conventions over N positions
 //   --dflash-study MODE  (--dflash DRAFTER.gguf --study-cache PREFIX [--study-import M5.1PREFIX | --tokens]) M8.1 DFlash2 drafter
@@ -85,7 +86,7 @@ using namespace maavo::cpu::ref;
 namespace {
 
 struct Args {
-    std::string mtp_file, mtp_study, study_cache, study_rank, study_v = "4096,8192,16384,32768", study_tsv;
+    std::string mtp_file, mtp_study, study_lattice, study_cache, study_rank, study_v = "4096,8192,16384,32768", study_tsv;
     bool study_selfcheck = false;
     std::string dflash_study, dflash_model, study_import;
     int study_block = 0, study_stride = 1;
@@ -142,6 +143,7 @@ bool parse_args(int argc, char** argv, Args& a) {
         else if (s == "--study-max-pos") { if (!next_int(a.study_max_pos)) return false; }
         else if (s == "--study-ablate") { if (!next_int(a.study_ablate)) return false; }
         else if (s == "--study-selfcheck") a.study_selfcheck = true;
+        else if (s == "--study-lattice") { if (!next(a.study_lattice)) return false; }
         else if (s == "--study-cache") { if (!next(a.study_cache)) return false; }
         else if (s == "--study-rank") { if (!next(a.study_rank)) return false; }
         else if (s == "--study-v") { if (!next(a.study_v)) return false; }
@@ -404,7 +406,7 @@ int main(int argc, char** argv) {
         if (!drafter) { std::fprintf(stderr, "cannot load the drafter: %s\n", err.c_str()); return 1; }
         std::printf("drafter: %s\n  %s\n", a.dflash_model.c_str(), drafter->config().describe().c_str());
         study::DflashStudyOptions so;
-        so.mode = a.dflash_study; so.n_gen = a.study_n; so.cache_prefix = a.study_cache; so.import_prefix = a.study_import; so.rank_file = a.study_rank;
+        so.mode = a.dflash_study; so.n_gen = a.study_n; so.cache_prefix = a.study_cache; so.import_prefix = a.study_import; so.lattice_out = a.study_lattice; so.rank_file = a.study_rank;
         so.block = a.study_block; so.skip_first = a.study_skip; so.max_positions = a.study_max_pos; so.stride = a.study_stride; so.tsv_out = a.study_tsv;
         so.batch = 128; so.ablate_features = a.study_ablate_features; so.ablate_positions = a.study_ablate > 0 ? a.study_ablate : 300;
         so.eog = {248044, 248046, 248063, 248064, 248065};  // as in the M5.1 study

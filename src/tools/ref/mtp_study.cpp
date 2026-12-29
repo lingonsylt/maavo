@@ -295,7 +295,7 @@ int run_mtp_study(RefModel& model, const std::vector<std::int32_t>& tokens, cons
     std::printf("\n");
     catch_up(p_first, plain_h);
 
-    struct Node { std::vector<std::int32_t> am; std::vector<float> h; };
+    struct Node { std::vector<std::int32_t> am; std::vector<float> pr, h; };   // pr: softmax probability (full vocabulary, T = 1) of every head's argmax
     using Key = std::vector<std::int32_t>;
     std::vector<std::vector<long long>> hist(static_cast<std::size_t>(nV), std::vector<long long>(static_cast<std::size_t>(K) + 1, 0));
     std::vector<std::vector<long long>> hist_corpus(static_cast<std::size_t>(nV), std::vector<long long>(static_cast<std::size_t>(K) + 1, 0));
@@ -307,11 +307,20 @@ int run_mtp_study(RefModel& model, const std::vector<std::int32_t>& tokens, cons
         tsv.open(opt.tsv_out);
         tsv << "p\ttoken";
         for (int v : vs) tsv << "\tL_" << v;
+        for (int v : vs)
+            for (int j = 1; j <= K; ++j) tsv << "\tq" << j << "_" << v;
         tsv << "\n";
     }
 
     std::vector<float> logits, hout;
     std::vector<std::int32_t> am(static_cast<std::size_t>(nV));
+    auto probs = [&](Node& nd) {
+        const float top = *std::max_element(logits.begin(), logits.begin() + NV);
+        double z = 0;
+        for (int i = 0; i < NV; ++i) z += std::exp(static_cast<double>(logits[static_cast<std::size_t>(i)] - top));
+        nd.pr.clear();
+        for (std::int32_t a : nd.am) nd.pr.push_back(static_cast<float>(std::exp(static_cast<double>(logits[static_cast<std::size_t>(a)] - top)) / z));
+    };
     const double t_b0 = now_s();
     for (int p = p_first; p <= p_last; ++p) {
         std::map<Key, Node> memo;
@@ -327,6 +336,7 @@ int run_mtp_study(RefModel& model, const std::vector<std::int32_t>& tokens, cons
             if (want && out) {
                 out->am.assign(static_cast<std::size_t>(nV), 0);
                 argmax_heads(logits.data(), out->am.data());
+                probs(*out);
                 out->h = hout;
             }
         };
@@ -339,6 +349,7 @@ int run_mtp_study(RefModel& model, const std::vector<std::int32_t>& tokens, cons
             Node root;
             root.am.assign(static_cast<std::size_t>(nV), 0);
             argmax_heads(logits.data(), root.am.data());
+            probs(root);
             root.h = hout;
             memo.emplace(Key{}, std::move(root));
         }
@@ -362,13 +373,17 @@ int run_mtp_study(RefModel& model, const std::vector<std::int32_t>& tokens, cons
         };
 
         std::vector<std::vector<std::int32_t>> drafts(static_cast<std::size_t>(nV), std::vector<std::int32_t>(static_cast<std::size_t>(K)));
+        std::vector<std::vector<float>> draft_pr(static_cast<std::size_t>(nV), std::vector<float>(static_cast<std::size_t>(K)));
         for (int v = 0; v < nV; ++v) {
             Key pre;
             std::int32_t d = memo.at(Key{}).am[static_cast<std::size_t>(v)];
             drafts[static_cast<std::size_t>(v)][0] = d;
+            draft_pr[static_cast<std::size_t>(v)][0] = memo.at(Key{}).pr[static_cast<std::size_t>(v)];
             for (int s = 1; s < K; ++s) {
                 pre.push_back(d);
-                d = node_for(pre).am[static_cast<std::size_t>(v)];
+                const Node& nd = node_for(pre);
+                d = nd.am[static_cast<std::size_t>(v)];
+                draft_pr[static_cast<std::size_t>(v)][static_cast<std::size_t>(s)] = nd.pr[static_cast<std::size_t>(v)];
                 drafts[static_cast<std::size_t>(v)][static_cast<std::size_t>(s)] = d;
             }
         }
@@ -399,7 +414,11 @@ int run_mtp_study(RefModel& model, const std::vector<std::int32_t>& tokens, cons
             for (int j = 0; j < K; ++j) n_eq_full[static_cast<std::size_t>(v)][static_cast<std::size_t>(j)] += d[static_cast<std::size_t>(j)] == drafts[static_cast<std::size_t>(nV) - 1][static_cast<std::size_t>(j)];
             if (tsv.is_open()) tsv << "\t" << L;
         }
-        if (tsv.is_open()) tsv << "\n";
+        if (tsv.is_open()) {
+            for (const auto& row : draft_pr)
+                for (float q : row) tsv << "\t" << q;
+            tsv << "\n";
+        }
 
         const int done = p - p_first + 1;
         if (done % 20 == 0 || p == p_last) {

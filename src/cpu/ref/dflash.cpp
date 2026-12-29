@@ -398,4 +398,30 @@ DflashDraft DflashDrafter::walk(std::int32_t anchor, int B, const std::vector<fl
     return out;
 }
 
+void DflashDrafter::lattice(std::int32_t anchor, int B, const std::vector<float>& logits, const std::vector<float>& gate, const std::int32_t* order, int V,
+                            std::vector<std::int32_t>& ids, std::vector<float>& scores) const {
+    const Impl& I = *impl_;
+    const std::size_t NV = static_cast<std::size_t>(I.cfg.n_vocab), R = static_cast<std::size_t>(I.cfg.sel_rank), TK = static_cast<std::size_t>(I.cfg.sel_topk);
+    const std::size_t n = static_cast<std::size_t>(B - 1);
+    ids.assign(n * TK, 0);
+    scores.assign(n * TK * TK, 0.0f);
+    std::vector<std::int32_t> idx(static_cast<std::size_t>(V));
+    std::vector<float> pred(R), succ(TK * R);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float* lg = logits.data() + i * NV;
+        for (int j = 0; j < V; ++j) idx[static_cast<std::size_t>(j)] = order ? order[j] : j;
+        auto better = [&](std::int32_t a, std::int32_t b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); };
+        std::partial_sort(idx.begin(), idx.begin() + static_cast<std::ptrdiff_t>(TK), idx.end(), better);
+        std::copy_n(idx.begin(), TK, ids.begin() + static_cast<std::ptrdiff_t>(i * TK));
+        for (std::size_t k = 0; k < TK; ++k) I.sel_succ.deq(I.sel_succ.data + static_cast<std::size_t>(idx[k]) * I.sel_succ.row_bytes, succ.data() + k * R, static_cast<int>(R));
+        const float* gt = gate.data() + i * R;
+        for (std::size_t a = 0; a < TK; ++a) {
+            const std::int32_t prev = i == 0 ? anchor : ids[(i - 1) * TK + a];
+            I.sel_pred.deq(I.sel_pred.data + static_cast<std::size_t>(prev) * I.sel_pred.row_bytes, pred.data(), static_cast<int>(R));
+            for (std::size_t r = 0; r < R; ++r) pred[r] *= gt[r];
+            for (std::size_t k = 0; k < TK; ++k) scores[(i * TK + a) * TK + k] = dot_f32(succ.data() + k * R, pred.data(), static_cast<int>(R)) + lg[idx[k]];
+        }
+    }
+}
+
 } // namespace maavo::cpu::ref
