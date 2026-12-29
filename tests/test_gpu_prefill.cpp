@@ -1790,6 +1790,11 @@ MAAVO_TEST(prefill_short_lend_exact) {
     };
     int total = 0;
     for (const Step& s : steps) total += s.n;
+    if (e->stats().kv_capacity_positions < total + 8) {   // the automatic slot count depends on the room left to other programs (gpu_room.h)
+        std::printf("SKIPPED: %d MiB left to other programs leave too little expert cache for %d positions (room for %d); MAAVO_TEST_RESERVE_MIB=2048 is enough, but only without a desktop on the card\n",
+                    gputest::reserve_mib(), total, e->stats().kv_capacity_positions);
+        return;
+    }
     std::vector<std::int32_t> ids(total);
     std::mt19937 g(23);
     for (auto& v : ids) v = std::int32_t(1000 + g() % 20000);
