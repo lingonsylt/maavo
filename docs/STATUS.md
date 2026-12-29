@@ -1,6 +1,6 @@
 # Status
 
-Last updated 2026-12-28. Keep this page short: change a line when your work changes it, and put the details in a report. The full history is section 14 of `docs/archive/MASTER_PLAN.md`; "log" below means that section.
+Last updated 2026-12-29. Keep this page short: change a line when your work changes it, and put the details in a report. The full history is section 14 of `docs/archive/MASTER_PLAN.md`; "log" below means that section.
 
 ## Done
 
@@ -17,17 +17,19 @@ Decode speed at the server's default sampling, tokens/s (`docs/reports/round_202
 | Regular, headless | 162.35 | 171.06 |
 | Abliterated, monitors settings | 111.27 | 120.63 |
 
+Since then: drafts copied from the text (`MAAVO_SPEC_COPY=24`), 3.24% less time per token when a reply rewrites a file, no change elsewhere (`docs/reports/drafting_2026-12.md`).
+
 The original target was a median of 180 tokens/s on short prompts. No recorded result reaches it.
 
 ## Parked
 
 - **Configurable context windows (M14):** branch `parked/m14-context-window`; how to resume is in `docs/design/m14_parked.md` on that branch. Its fixes have not run on the GPU.
+- **DFlash2 drafter on the GPU, windows of 5 to 8 tokens:** branch `parked/dflash2-gpu`. Both work, neither pays (`docs/reports/drafting_2026-12.md`).
 
 ## Open
 
 These items are unscheduled.
 
-- **A 4th draft token:** might save 3.7 to 8.4% on code edits, little on agent work (estimate, `task_v1_report.md`). There is no kernel for 5 tokens.
 - **Refills by the DMA engine (SDMA):** might save about 0.3 ms per round with the monitors settings (estimate, `task_v3_report.md`). SDMA hung the GPU once. The test in `bench/sdma_litmus` was never run; ask the maintainer first.
 - **56 or 60 workgroups with monitors:** untested, needs somebody at the screen.
 - **Snapshots of the recurrent state (V5):** stopped early, no result.
@@ -36,6 +38,8 @@ These items are unscheduled.
 
 Not verified:
 
+- copied drafts headless and with the abliterated model;
+- a stall of about 200 ms, seen three times in the first round after a prefill: cause unknown (`drafting_2026-12.md`);
 - stutter with a screen attached since the December round;
 - speed with images, or with `--concurrent`, with all December switches on;
 - why the argmax hash at 32K differs between 52 and 60 workgroups.
@@ -48,7 +52,9 @@ Do not retry these without a new reason.
 
 | Idea | Why | Where |
 |---|---|---|
-| DFlash drafter (M8) | accepts fewer tokens than MTP | `task_m8.1_report.md` |
+| DFlash2 drafter (M8, corrected in December) | equal to MTP when greedy, about 5% slower on agent work at temperature 1 (simulated) | `drafting_2026-12.md` |
+| Published retrained MTP blocks (ChainTuned v5, full256-opd) | accept fewer tokens at temperature 1 | `drafting_2026-12.md` |
+| A 4th draft, windows of 5 to 8 tokens | a 5th token costs 4.7 ms with the monitors settings | `drafting_2026-12.md` |
 | Our own quantization format (D14) | estimated decode gain at most 4.4% | `task_m12.2_report.md` |
 | UD-IQ3_XXS in the menu | little speed for a clear loss of quality | log, 2026-12-22 |
 | CPU computes missed experts (M9.6) | study: no gain | `task_m9.6_report.md` |
@@ -61,7 +67,7 @@ Do not retry these without a new reason.
 | Concurrent decode as the default (M10.4) | time-slicing stays the production default | `task_m10.4_report.md` |
 | Sharing the pinned store (`MAAVO_STORE_SHARE`) | hung in the driver | `task_m7.5_report.md` |
 | Holding refills after a prefill, permanent scratch rows | help only very short replies | `pi_refill_after_loan.md` |
-| Block verification, `--engram-prestage`, plain launches, drafts looked up in the text, other gate thresholds | below the bar or slower | `round_2026-12.md` |
+| Block verification, `--engram-prestage`, plain launches, other gate thresholds | below the bar or slower | `round_2026-12.md` |
 
 Reports are in `docs/reports/`.
 
