@@ -5,7 +5,7 @@ Goal — research the newest draft models and techniques for speculative decodin
 ## Result
 
 - **New in the engine: drafts copied from the text** (`MAAVO_SPEC_COPY`, on in production with a match of 24 tokens). Rewriting a file from the prompt takes 3.24% less time per token (159.8 to 165.1 tokens/s, monitors settings). Agent sessions and chat are unchanged, because they almost never repeat 24 tokens.
-- **No published draft model beats the MTP block we ship**, on this model, this card and the server's default sampling. The best one, a DFlash2 drafter, would make agent work about 5% slower.
+- **None of the four published draft models I measured beats the MTP block we ship**, on this card and with the server's default sampling. The best one for agent work, a DFlash2 drafter, would make it about 5% slower (measured acceptance, simulated rounds).
 - **Our earlier study of DFlash2 used the wrong features.** The corrected drafter is much better (5.108 instead of 3.599 tokens per round of 8 on `chat_1`), but the conclusion stands.
 - **A 4th draft token is rejected.** It was the open item in `docs/STATUS.md`.
 
