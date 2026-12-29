@@ -29,7 +29,7 @@ The original target was a median of 180 tokens/s on short prompts. No recorded r
 These items are unscheduled.
 
 - **The next model:** candidates are at the end of `docs/RUNBOOK_new_model.md`. Or steps 3 and 4 for Gemma 4, against llama.cpp, because Strata does not support it.
-- **Strata as the baseline for Qwen4:** our numbers are of 2026-12-11 with an older Strata, and with other prompts than the table above. The two were never compared on the same requests with today's versions.
+- **Strata as the baseline for Qwen4:** on the same 11 requests maavo is faster in each, but Strata's numbers are of 2026-12-11 with an older version (`docs/reports/multi_model.md`). A run in turns against the newest Strata is open.
 - **A 4th draft token:** might save 3.7 to 8.4% on code edits, little on agent work (estimate, `task_v1_report.md`). There is no kernel for 5 tokens.
 - **Refills by the DMA engine (SDMA):** might save about 0.3 ms per round with the monitors settings (estimate, `task_v3_report.md`). SDMA hung the GPU once. The test in `bench/sdma_litmus` was never run; ask the maintainer first.
 - **56 or 60 workgroups with monitors:** untested, needs somebody at the screen.
