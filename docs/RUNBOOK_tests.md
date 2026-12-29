@@ -60,7 +60,7 @@ The spec output must equal the plain output (the `exact` column).
 
 ## Comparing two builds of the decode kernels
 
-`maavo-long --mode ab --ab DIR[,DIR]` loads other builds of the decode kernels (`decode_window_n1.co` .. `decode_window_n4.co`, `decode_mtp.co`; a directory needs only the objects that differ) beside the built-in ones and alternates between them pass by pass on the same state. Every counted pass has an uncounted one of the same build in front of it, because a build inherits what the one before it left in the caches. The tool prints the difference per window size with a 95% interval and what a missing expert costs; `--prof` adds the time per phase, `--hash-logits` counts windows with other logits. The options are listed at the top of `src/tools/long/main.cpp`.
+`maavo-long --mode ab --ab DIR[,DIR]` loads other builds of the decode kernels (`decode_window_n1.co` .. `decode_window_n4.co`, `decode_mtp.co`; a directory needs only the objects that differ) beside the built-in ones and alternates between them pass by pass on the same state. Every counted pass has an uncounted one of the same build in front of it, because a build inherits what the one before it left in the caches. The word `full` instead of a directory stands for the built-in kernels with the full output head. The tool prints the difference per window size with a 95% interval and what a missing expert costs; `--prof` adds the time per phase, `--hash-logits` counts windows with other logits. The options are listed at the top of `src/tools/long/main.cpp`.
 
 ## maavo-long state files
 
