@@ -275,6 +275,14 @@ def main():
         print("NOTE: MTP speculative decoding is ON in the running server (--spec %s). Numbers below are with it on." % spec["spec_draft_tokens"])
     print("sampling: temperature 0, top_k 1, seed 1; thinking %s; reps %d (+%d warmup)" % (a.thinking, a.reps, a.warmup))
 
+    if not a.dry_run:   # before the calibration, which already names the model
+        models, err = srv.get_json("/v1/models")
+        if err:
+            sys.exit("unavailable: server not reachable at %s (%s)." % (url, err))
+        ids = [m.get("id") for m in (models or {}).get("data", []) if isinstance(m, dict)]
+        if ids:
+            model = ids[0]
+
     # ---- build the case list
     cases = [c for c in short_cases() if c["group"] in only]
     cpt = a.chars_per_token
@@ -311,12 +319,6 @@ def main():
         return 0
 
     # ---- real run
-    models, err = srv.get_json("/v1/models")
-    if err:
-        sys.exit("unavailable: server not reachable at %s (%s)." % (url, err))
-    ids = [m.get("id") for m in (models or {}).get("data", []) if isinstance(m, dict)]
-    if ids:
-        model = ids[0]
     os.makedirs(a.outdir, exist_ok=True)
     env = {}
     for card in sorted(glob.glob("/sys/class/drm/card[0-9]*/device")):
