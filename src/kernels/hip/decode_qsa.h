@@ -345,16 +345,22 @@ __device__ __forceinline__ void phase_qsa_topk(const PGlobalW* G, int pos0, cons
 // ---------------------------------------------------------------------------------------------
 // Attention. A unit is a chunk of a token's cells for the 8 heads of a group: it leaves maximum and sum of the weights of every head, and their weighted sums of the values. Behind a grid barrier
 // one wave per 32 channels of a head merges the chunks.
+//
+// A unit goes in rounds of kCells cells, and a wave requests everything it needs for a round at once.
 constexpr int kMinChunk = 32, kMaxChunks = 32;     // cells of a chunk at least; chunks per group (the merge holds one per lane)
-constexpr int kTile = 160;                         // cells of a unit in LDS at once
-constexpr int kScoreCells = 10, kValueCells = 40;   // cells per wave and round of the scores, per thread and round of the sums: 80 per unit, all of 2051 cells in 26 chunks (52 workgroups)
-static_assert(kTile % (8 * kScoreCells) == 0 && kTile % (2 * kValueCells) == 0 && kValueCells % 4 == 0);
+constexpr int kCells = 80;                         // cells of a round: a whole unit on a grid of 52 or more workgroups (2051 cells in 26 chunks)
+constexpr int kKeyCells = kCells / 8;              // a wave scores every eighth cell, 8 channels per lane,
+constexpr int kValueCells = kCells / 2;            // and a thread sums over every other cell, 2 channels
+static_assert(kKeyCells <= 32 && kValueCells <= 64 && kValueCells % 4 == 0 && kCells <= 96);
 
 // The cells of a token: the positions of its selected blocks in ascending order, then those behind the last full block
 struct Cells {
     const int PK_AS* sel;
     int chosen, tail;     // cells in selected blocks; position of the first one behind them
-    __device__ __forceinline__ int operator[](int c) const { return c < chosen ? sel[c >> 2] * 4 + (c & 3) : tail + (c - chosen); }
+    __device__ __forceinline__ int operator[](int c) const {
+        const int block = sel[max(min(c, chosen - 1), 0) >> 2];
+        return c < chosen ? block * 4 + (c & 3) : tail + (c - chosen);
+    }
 };
 // Chunks per group of the tokens, and the first unit of every token. A function of the token's position and of the grid only: all workgroups make the same plan, and a token gets the same bits in
 // every window. The cells it counts are the most the token can have: the selection may hold fewer blocks.
@@ -373,174 +379,151 @@ struct AttnPlan {
     }
 };
 
-// Unit u: cells c0 .. c1 - 1 of token n for the heads of group g. Online softmax over tiles of kTile cells.
+// What a wave needs from memory for a round
+template <bool I8>
+struct AttnLoads {
+    static constexpr unsigned ES = I8 ? 1 : 2, RB = 512 * ES;         // bytes of an element, of a row
+    using Key = std::conditional_t<I8, u32x2, u32x4>;                 // 8 channels
+    using Value = std::conditional_t<I8, unsigned short, unsigned>;   // 2 channels
+    Key key[kKeyCells];
+    u32x4 query[8][2];
+    unsigned value[kValueCells];
+    f16 key_scale, value_scale[3];                                    // of the int8 rows, a cell per lane
+    // Cells from .. from + count - 1 of token n for the heads of group g
+    __device__ __forceinline__ AttnLoads(const PGlobalW* G, const PKv& kv, const Cells& cells, int from, int count, int n, int g, const Here& me) {
+        // Offset of the row of a cell. An empty place takes the first cell of the round: it gets weight 0, and any other row may hold anything (0 x NaN is NaN).
+        const auto row = [&](int i) { return (unsigned)kv_row(kv, cells[from + (i < count ? i : 0)]) * RB; };
+        const unsigned rk = row(min(me.lane, kKeyCells - 1) * 8 + me.wave), rv[2] = {row(me.lane * 2 + (me.wave >> 2)), row(min(me.lane + 32, kValueCells - 1) * 2 + (me.wave >> 2))};
+        unsigned rs[3];
+        if constexpr (I8) {
+#pragma unroll
+            for (int i = 0; i < 3; ++i) rs[i] = row(min(me.lane + 32 * i, kCells - 1));
+        }
+        const char PK_AS *const K = pin((const char PK_AS*)kv.K + g * 256 * ES), *const V = pin((const char PK_AS*)kv.V + g * 256 * ES);
+        const float PK_AS* const Q = pin(G->Qn + (size_t)n * kMix + g * 2048);
+        const unsigned kc = (unsigned)me.lane * 8 * ES, vc = (unsigned)(me.t & 127) * 2 * ES;
+#pragma unroll
+        for (int j = 0; j < kKeyCells; ++j) key[j] = at<Key>(K, (unsigned)lane_of((int)rk, j) + kc);
+        if constexpr (I8) key_scale = at<f16>(kv.Ks + g, rk / (RB / 4));
+#pragma unroll
+        for (int h = 0; h < 8; ++h)
+#pragma unroll
+            for (int i = 0; i < 2; ++i) query[h][i] = at<u32x4>(Q + h * 256 + i * 4, (unsigned)me.lane * 32);
+#pragma unroll
+        for (int j = 0; j < kValueCells; ++j) value[j] = at<Value>(V, (unsigned)lane_of((int)rv[j >> 5], j & 31) + vc);
+        if constexpr (I8) {
+#pragma unroll
+            for (int i = 0; i < 3; ++i) value_scale[i] = at<f16>(kv.Vs + g, rs[i] / (RB / 4));
+        }
+        issued();
+    }
+};
+
+// Unit u: cells c0 .. c1 - 1 of token n for the heads of group g. Online softmax over its rounds.
 template <bool I8>
 __device__ __forceinline__ void attn_unit(const PGlobalW* G, const PKv& kv, const Cells& cells, int n, int g, int c0, int c1, int u, const Here& me) {
-    const int t = me.t, w = me.wave, lane = me.lane;
-    float* const qs = reinterpret_cast<float*>(s_x);            // [8][256] queries; at the end [8][128] pairs of sums
-    float* const p = qs + 2048;                                 // [kTile][8] scores, then weights times the scale of the value
-    int* const row = reinterpret_cast<int*>(p + kTile * 8);     // [kTile] rows of the cells
-    float* const vs = reinterpret_cast<float*>(row + kTile);    // [kTile] scales of the values
-    float* const shrink = vs + kTile;                           // [8] factor for the sums so far
-    lds_sync();                                                 // the unit before still reads its sums
-    const float PK_AS* const q = G->Qn + (size_t)n * kMix + g * 2048;
-#pragma unroll
-    for (int i = 0; i < 2; ++i) reinterpret_cast<float4*>(qs)[t + 256 * i] = reinterpret_cast<const float4 PK_AS*>(q)[t + 256 * i];
-
-    constexpr unsigned ES = I8 ? 1 : 2, RB = 512 * ES;          // bytes of an element, of a row
-    const int pair = t & 127, half = t >> 7;                    // the sums: channels 2 pair, 2 pair + 1 of all heads, cells half, half + 2, ..
-    const char PK_AS* const K = (const char PK_AS*)kv.K + (g * 256 + lane * 8) * ES;
-    const char PK_AS* const V = (const char PK_AS*)kv.V + (g * 256 + 2 * pair) * ES;
-    const auto value = [&](int c) { return I8 ? (unsigned)*(const unsigned short PK_AS*)(V + (size_t)(unsigned)c * RB) : *(const unsigned PK_AS*)(V + (size_t)(unsigned)c * RB); };
+    const int w = me.wave, lane = me.lane, pair = me.t & 127, half = me.t >> 7;   // the sums: channels 2 pair, 2 pair + 1 of all heads, cells half, half + 2, ..
+    float2* const other = reinterpret_cast<float2*>(s_x);       // [8][128] sums of the odd cells
+    float* const p = reinterpret_cast<float*>(other + 8 * 128); // [kCells][8] scores, then weights times the scale of the value
+    float* const shrink = p + kCells * 8;                       // [8] factor for the sums so far
     const int head = ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 2) & 1);   // whose score this lane has after the exchange below
     float best = -INFINITY, total = 0.f;                        // wave w: of head w
     float acc[8][2];
 #pragma unroll
     for (int h = 0; h < 8; ++h) acc[h][0] = acc[h][1] = 0.f;
+#pragma unroll 1
+    for (int from = c0; from < c1; from += kCells) {
+        const int count = min(kCells, c1 - from);
+        AttnLoads<I8> in(G, kv, cells, from, count, n, g, me);
 
-#pragma unroll 1
-    for (int from = c0; from < c1; from += kTile) {
-        const int cnt = min(kTile, c1 - from);
-        lds_sync();
-        // Rounds are whole: their empty places get weight 0 and the row of the tile's first cell. Any other row may hold anything, and 0 x NaN is NaN.
-        const int fill = kv_row(kv, cells[from]);
-        for (int i = t; i < kTile; i += 256) {
-            int r = fill;
-            if (i < cnt) {
-                const int c = cells[from + i];
-                KVG(4, c);
-                r = kv_row(kv, c);
+        float q[8][8], score[kKeyCells];
+#pragma unroll
+        for (int j = 0; j < kKeyCells; ++j) {
+            need(in.key[j]);
+            if (j == 0) {
+#pragma unroll
+                for (int k = 0; k < 64; ++k) q[k >> 3][k & 7] = as_f((int)comp4(in.query[k >> 3][(k >> 2) & 1], k & 3));
             }
-            row[i] = r;
-            vs[i] = I8 ? from_f16(kv.Vs[(size_t)r * 2 + g]) : 1.0f;
-        }
-        lds_sync();
-        const int srounds = (cnt + 8 * kScoreCells - 1) / (8 * kScoreCells), vrounds = (cnt + 2 * kValueCells - 1) / (2 * kValueCells);
-        unsigned rv[kValueCells];
-#pragma unroll 1
-        for (int rd = 0; rd < srounds; ++rd) {
-            const int i0 = rd * 8 * kScoreCells + w;
-            uint4 kr[kScoreCells];
-            float ks[kScoreCells];
-            int ck[kScoreCells];
+            float kf[8], v[8];
 #pragma unroll
-            for (int j = 0; j < kScoreCells; ++j) ck[j] = row[i0 + 8 * j];
-#pragma unroll
-            for (int j = 0; j < kScoreCells; ++j) {
-                const char PK_AS* k = K + (size_t)(unsigned)ck[j] * RB;
-                if constexpr (I8) {
-                    const uint2 v = *(const uint2 PK_AS*)k;
-                    kr[j] = make_uint4(v.x, v.y, 0u, 0u);
-                    ks[j] = from_f16(kv.Ks[(size_t)ck[j] * 2 + g]);
-                } else {
-                    kr[j] = *(const uint4 PK_AS*)k;
-                    ks[j] = 1.0f;
-                }
-            }
-            // The order of the requests: the keys of the round, in the first one then the values of the first round of the sums, then the arithmetic
-            __builtin_amdgcn_sched_barrier(0);
-            if (rd == 0) {
-                int cv[kValueCells];
-#pragma unroll
-                for (int j = 0; j < kValueCells; ++j) cv[j] = row[half + 2 * j];
-#pragma unroll
-                for (int j = 0; j < kValueCells; ++j) rv[j] = value(cv[j]);
-            }
-            __builtin_amdgcn_sched_barrier(0);
-            float qr[8][8];
+            for (int k = 0; k < 8; ++k) kf[k] = I8 ? (float)(int8_t)(in.key[j][k >> 2] >> (8 * (k & 3))) : from_f16((uint16_t)(in.key[j][k >> 1] >> (16 * (k & 1))));
+            const float scale = I8 ? as_f(lane_of(as_i((float)in.key_scale), j)) : 1.0f;
 #pragma unroll
             for (int h = 0; h < 8; ++h) {
-                const float4 a = *reinterpret_cast<const float4*>(qs + h * 256 + lane * 8), b = *reinterpret_cast<const float4*>(qs + h * 256 + lane * 8 + 4);
-                qr[h][0] = a.x; qr[h][1] = a.y; qr[h][2] = a.z; qr[h][3] = a.w; qr[h][4] = b.x; qr[h][5] = b.y; qr[h][6] = b.z; qr[h][7] = b.w;
+                float s = 0.f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) s += q[h][k] * kf[k];
+                v[h] = s * scale;
             }
+            // Sums over the wave: three exchanges of halves leave head `head` in every lane, two more finish its sum
 #pragma unroll
-            for (int j = 0; j < kScoreCells; ++j) {
-                const unsigned kw[4] = {kr[j].x, kr[j].y, kr[j].z, kr[j].w};
-                float kf[8], v[8];
+            for (int b = 4, m = 16; b > 0; b >>= 1, m >>= 1) {
+                const bool up = (lane & m) != 0;
 #pragma unroll
-                for (int k = 0; k < 8; ++k) kf[k] = I8 ? (float)(int8_t)(kw[k >> 2] >> (8 * (k & 3))) : from_f16((uint16_t)(kw[k >> 1] >> (16 * (k & 1))));
-#pragma unroll
-                for (int h = 0; h < 8; ++h) {
-                    float s = 0.f;
-#pragma unroll
-                    for (int k = 0; k < 8; ++k) s += qr[h][k] * kf[k];
-                    v[h] = s * ks[j];
-                }
-                // Sums over the wave: three exchanges of halves leave head `head` in every lane, two more finish its sum
-#pragma unroll
-                for (int b = 4, m = 16; b > 0; b >>= 1, m >>= 1) {
-                    const bool up = (lane & m) != 0;
-#pragma unroll
-                    for (int k = 0; k < b; ++k) v[k] = pick(up, v[k + b], v[k]) + xs(pick(up, v[k], v[k + b]), m);
-                }
-                v[0] += xs(v[0], 2);
-                v[0] += xs(v[0], 1);
-                const int i = i0 + 8 * j;
-                if ((lane & 3) == 0) p[i * 8 + head] = i < cnt ? v[0] * (1.0f / 16.0f) : -INFINITY;
+                for (int k = 0; k < b; ++k) v[k] = pick(up, v[k + b], v[k]) + xs(pick(up, v[k], v[k + b]), m);
             }
+            v[0] += xs(v[0], 2);
+            v[0] += xs(v[0], 1);
+            score[j] = v[0] * (1.0f / 16.0f);
+        }
+        if ((lane & 3) == 0) {
+#pragma unroll
+            for (int j = 0; j < kKeyCells; ++j) p[(j * 8 + w) * 8 + head] = score[j];
         }
         lds_sync();
         {   // softmax: wave w has head w
-            float m = -INFINITY;
-            for (int i = lane; i < cnt; i += 32) m = fmaxf(m, p[i * 8 + w]);
+            float e[3], m = best, s = 0.f;
+#pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                const int c = lane + 32 * i;
+                e[i] = c < count ? p[min(c, kCells - 1) * 8 + w] : -INFINITY;
+                m = fmaxf(m, e[i]);
+            }
 #pragma unroll
             for (int d = 16; d > 0; d >>= 1) m = fmaxf(m, xs(m, d));
-            m = fmaxf(best, m);
-            const float f = expf(best - m);
-            float s = 0.f;
-            for (int i = lane; i < vrounds * 2 * kValueCells; i += 32) {
-                const float e = i < cnt ? expf(p[i * 8 + w] - m) : 0.f;
-                s += e;
-                p[i * 8 + w] = e * vs[i];
+#pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                const int c = lane + 32 * i;
+                const float x = c < count ? expf(e[i] - m) : 0.f;
+                s += x;
+                if (c < kCells) p[c * 8 + w] = x * (I8 ? (float)in.value_scale[i] : 1.0f);
             }
 #pragma unroll
             for (int d = 16; d > 0; d >>= 1) s += xs(s, d);
+            const float f = expf(best - m);
             total = total * f + s;
             best = m;
             if (lane == 0) shrink[w] = f;
         }
         lds_sync();
-        const float4 f0 = *reinterpret_cast<const float4*>(shrink), f1 = *reinterpret_cast<const float4*>(shrink + 4);
-        const float f[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
+        if (from > c0) {
 #pragma unroll
-        for (int h = 0; h < 8; ++h) { acc[h][0] *= f[h]; acc[h][1] *= f[h]; }
-#pragma unroll 1
-        for (int rd = 0; rd < vrounds; ++rd) {
-            const int i0 = rd * 2 * kValueCells + half;
-            if (rd > 0) {
-                int cv[kValueCells];
+            for (int h = 0; h < 8; ++h) { const float f = shrink[h]; acc[h][0] *= f; acc[h][1] *= f; }
+        }
 #pragma unroll
-                for (int j = 0; j < kValueCells; ++j) cv[j] = row[i0 + 2 * j];
+        for (int j4 = 0; j4 < kValueCells; j4 += 4) {
+            float4 pw[4][2];   // the weights of four cells are read together: one wait
 #pragma unroll
-                for (int j = 0; j < kValueCells; ++j) rv[j] = value(cv[j]);
-            }
+            for (int j = 0; j < 4; ++j)
 #pragma unroll
-            for (int j4 = 0; j4 < kValueCells; j4 += 4) {
-                float4 pr[4][2];   // the weights of four cells are read together: one wait
+                for (int k = 0; k < 2; ++k) pw[j][k] = *reinterpret_cast<const float4*>(p + ((j4 + j) * 2 + half) * 8 + 4 * k);
 #pragma unroll
-                for (int j = 0; j < 4; ++j)
+            for (int j = 0; j < 4; ++j) {
+                const unsigned r = in.value[j4 + j];
+                const float v[2] = {I8 ? (float)(int8_t)(r & 0xFFu) : from_f16((uint16_t)(r & 0xFFFFu)), I8 ? (float)(int8_t)((r >> 8) & 0xFFu) : from_f16((uint16_t)(r >> 16))};
+                const float x[8] = {pw[j][0].x, pw[j][0].y, pw[j][0].z, pw[j][0].w, pw[j][1].x, pw[j][1].y, pw[j][1].z, pw[j][1].w};
 #pragma unroll
-                    for (int k = 0; k < 2; ++k) pr[j][k] = *reinterpret_cast<const float4*>(p + (i0 + 2 * (j4 + j)) * 8 + 4 * k);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const unsigned r = rv[j4 + j];
-                    const float v[2] = {I8 ? (float)(int8_t)(r & 0xFFu) : from_f16((uint16_t)(r & 0xFFFFu)), I8 ? (float)(int8_t)((r >> 8) & 0xFFu) : from_f16((uint16_t)(r >> 16))};
-                    const float pw[8] = {pr[j][0].x, pr[j][0].y, pr[j][0].z, pr[j][0].w, pr[j][1].x, pr[j][1].y, pr[j][1].z, pr[j][1].w};
-#pragma unroll
-                    for (int h = 0; h < 8; ++h) { acc[h][0] += pw[h] * v[0]; acc[h][1] += pw[h] * v[1]; }
-                }
+                for (int h = 0; h < 8; ++h) { acc[h][0] += x[h] * v[0]; acc[h][1] += x[h] * v[1]; }
             }
         }
+        if (half == 1 && from + kCells >= c1) {
+#pragma unroll
+            for (int h = 0; h < 8; ++h) other[h * 128 + pair] = make_float2(acc[h][0], acc[h][1]);
+        }
+        lds_sync();
     }
     float PK_AS* const out = G->apart + (size_t)u * kAttnPart;
     if (lane == 0) { out[w] = best; out[8 + w] = total; }
-    lds_sync();
-    float2* const other = reinterpret_cast<float2*>(qs);
-    if (half == 1) {
-#pragma unroll
-        for (int h = 0; h < 8; ++h) other[h * 128 + pair] = make_float2(acc[h][0], acc[h][1]);
-    }
-    lds_sync();
     if (half == 0) {
 #pragma unroll
         for (int h = 0; h < 8; ++h) {
