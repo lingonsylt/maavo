@@ -1170,11 +1170,13 @@ int run_ab(Ctx& c) {
     struct Run { double ms = 0; std::int32_t tokens[4] = {-1, -1, -1, -1}; };
     // Groups of launches: next(g) prepares group g, launch() does it once and can be repeated, before() runs in front of a launch that counts. `skip`: groups that only warm up
     const auto compare = [&](const std::string& what, int groups, int skip, const auto& next, const auto& before, const auto& launch, const auto& profile_of) {
-        struct Arm { std::vector<double> warm, cold; tools::PhaseProfile profile; long token_diff = 0, logit_diff = 0; double logit_max = 0; };
+        struct Arm { std::vector<double> warm, cold; double missing = 0, miss_ms = 0; tools::PhaseProfile profile; long token_diff = 0, logit_diff = 0; double logit_max = 0; };
         std::vector<Arm> arms(static_cast<std::size_t>(K));
+        const auto misses = [&] { return e.has_expert_cache() ? static_cast<double>(e.cache_stats().union_misses) : 0.0; };   // of the passes in front of the last one
         for (int g = 0; g < groups; ++g) {
             next(g);
             Run cold;
+            const double before_cold = misses();
             for (int q = 0; q <= K; ++q) {
                 const int k = q == 0 ? g % K : (g + q) % K;
                 Arm& arm = arms[static_cast<std::size_t>(k)];
@@ -1184,6 +1186,11 @@ int run_ab(Ctx& c) {
                 if (g < skip) continue;
                 (q == 0 ? arm.cold : arm.warm).push_back(r.ms);
                 if (q == 0) { cold = r; ref.swap(got); got.resize(ref.size()); continue; }
+                if (k == g % K) {   // the build of the cold run
+                    Arm& first = arms[static_cast<std::size_t>(k)];
+                    first.missing += misses() - before_cold;
+                    first.miss_ms += first.cold.back() - r.ms;
+                }
                 if (a.prof) profile_of(arm.profile);
                 arm.token_diff += !std::equal(r.tokens, r.tokens + 4, cold.tokens);
                 if (ref.empty() || std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0) continue;
@@ -1205,8 +1212,9 @@ int run_ab(Ctx& c) {
             for (std::size_t i = 0; i < np; ++i) d[i] = arm.warm[i] - arms[0].warm[i];
             double m = 0, ci = 0, dm = 0, dci = 0, cm = 0, cci = 0;
             stat(arm.warm, m, ci); stat(d, dm, dci); stat(arm.cold, cm, cci);
-            std::printf("AB %s build %d: %.3f ms resident, difference %+.3f [%+.3f, %+.3f], median %+.3f (%zu groups); cold %.3f +- %.3f; other tokens %ld%s\n", what.c_str(), k, m, dm, dm - dci, dm + dci,
-                        qmed(d), np, cm, cci, arm.token_diff, ref.empty() ? "" : (", other logits " + std::to_string(arm.logit_diff) + " (by " + std::to_string(arm.logit_max) + " at most)").c_str());
+            std::printf("AB %s build %d: %.3f ms resident, difference %+.3f [%+.3f, %+.3f], median %+.3f (%zu groups); cold %.3f +- %.3f, %.1f missing experts of %.1f us; other tokens %ld%s\n", what.c_str(), k, m,
+                        dm, dm - dci, dm + dci, qmed(d), np, cm, cci, arm.missing / std::max<double>(1.0, double(arm.cold.size())), 1000.0 * arm.miss_ms / std::max(1.0, arm.missing), arm.token_diff,
+                        ref.empty() ? "" : (", other logits " + std::to_string(arm.logit_diff) + " (by " + std::to_string(arm.logit_max) + " at most)").c_str());
         }
         if (a.prof) for (const int phase : arms[0].profile.phases()) {
             std::printf("  PH %s %-34s %8.1f us", what.c_str(), maavo_pk::phase_name(phase), arms[0].profile.us(phase));
