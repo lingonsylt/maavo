@@ -700,7 +700,7 @@ MAAVO_TEST(spec_copied_drafts) {
                     int k = std::min(1 + turn % 3, left - 1);
                     if (k == 0) {   // one position left: no draft fits
                         e.mtp_draft(cpos, ctoks, hsel, nc, 0, nullptr);
-                        e.eval_window_keep(&hist.back(), 1, P, am);
+                        e.eval_window_keep(&hist.back(), 1, P, sps[s], am);
                         ok = e.sample_row(0, sps[s], hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(g)) == ref[static_cast<std::size_t>(g)];
                         break;
                     }
@@ -715,7 +715,7 @@ MAAVO_TEST(spec_copied_drafts) {
                         std::int32_t win[4] = {hist.back()};
                         std::copy(d, d + k, win + 1);
                         e.mtp_draft(cpos, ctoks, hsel, nc, 0, nullptr);
-                        e.eval_window_keep(win, k + 1, P, am);
+                        e.eval_window_keep(win, k + 1, P, sps[s], am);
                         v = e.verify_copied(k, sps[s], hist.data(), nh, d, gp.seed, static_cast<std::uint64_t>(g));
                     }
                     ok = v.accepted == wrong && v.token == ref[static_cast<std::size_t>(g + wrong)] && e.mtp_past() == P + 1;

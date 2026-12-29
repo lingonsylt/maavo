@@ -644,6 +644,7 @@ int ConcurrentBackend::shared_pass(std::vector<Job*>& ds) {
         x.sid = j->slot;
         x.tokens = &j->pending;
         x.n = 1;
+        x.sampling = &j->opt.sampling;
         runs.push_back(x);
         if (j->opt.sampling.needs_sampler()) sampled = true;
         if (j->hlog_pos0 < 0 && track_mtp()) j->hlog_pos0 = j->slot > 0 ? e_.ms_n_past(j->slot) : e_.n_past();

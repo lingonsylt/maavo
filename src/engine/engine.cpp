@@ -25,6 +25,7 @@
 #include "cpu/ref/layers.h"
 #include "engine/decode_program.h"
 #include "engine/file_variant.h"
+#include "engine/head_sketch.h"
 #include "engine/prefill.h"
 #include "engine/sampler.h"
 #include "engine/sampler_history.h"
@@ -276,6 +277,7 @@ struct Engine::Impl {
     unsigned launches = 0;                         // of decode kernels
     DecodeProgram trunk;                           // the window pass
     DeviceBuffer trunk_layers;                     // its PLayer [n_layer]
+    const std::uint8_t* head_sketch = nullptr;     // sketch of the output matrix (head_sketch.h), in the dense arena; null: no screened head
     struct Kernels { std::unique_ptr<DecodeObject> window[maavo_pk::kWMax], draft; };
     std::vector<Kernels> kernels;                  // [0]: the engine's own; the others: Engine::debug_add_kernels, null for an object that the directory did not have
     std::size_t kernels_used = 0;                  // Engine::debug_select_kernels
@@ -410,8 +412,13 @@ struct Engine::Impl {
     void round_window(maavo_rnd::RoundVerify a, const std::int32_t* win, int start_pos, std::int32_t* argmax);
     bool round_wait(const unsigned long long* tag, int shift, const char* what, double sleep_ms);
     void round_abandon(ExpertCache::PassGuard& pg, const DecodeProgram& p) noexcept;
-    bool keep_dev_logits = false;                  // eval_window: store the logits of the window on the device (no host copy)
-    bool win_logits_valid = false;                 // the last window pass stored its logits in trunk.g.logits
+    // What the last window pass has left in trunk.g.logits: of every row all logits, or as many of the best ones. The others are lower then, but not right: the screened head does not compute them.
+    static constexpr int kNoLogits = -1, kAllLogits = 0;
+    int win_logits = kNoLogits;
+    bool full_head = false;                        // Engine::debug_full_head
+    const char* sketch_blocker() const;
+    void head_args(maavo_pk::PTokenW& tk, bool argmax, int keep) const;
+    void check_logits(const char* who, int row, const sampling::Params& sp) const;
     bool win_was_ms = false;                       // M10.3: the last window pass was an eval_ms pass (rows are pass rows of several sessions: spec_verify refuses)
     GpuSampler& sampler();
     int mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist,
@@ -421,7 +428,8 @@ struct Engine::Impl {
     void end_chain(const int* routes, int steps, ExpertCache::PassGuard& pg, const char* who);
     void mtp_draft(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, std::int32_t* drafts);
     const float* win_hidden(int i) const { return trunk.g.Hb + (static_cast<std::size_t>(win_hcur) * maavo_pk::kWMax + i) * HD; }
-    void eval_window(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax, float* host_logits);
+    // keep: the logits that the caller will look for in trunk.g.logits, as in win_logits
+    void eval_window(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax, float* host_logits, int keep = kNoLogits);
     void setup_cache();
     void check_bad_ptr(const maavo_pk::Ctl& c);
 
@@ -460,7 +468,7 @@ struct Engine::Impl {
     void ms_copy_kv_range(int sid, int qi, int r0, int r1, bool to_sess);
     const float* const* hsrc_ovr = nullptr;        // M10.4 mtp_catchup: hidden-state pointers of the catch-up rows (instead of hsel)
     DeviceBuffer catch_h;                          // M10.4 mtp_catchup: device staging of kMaxCatch hidden rows
-    void eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* argmax, float* host_logits);
+    void eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* argmax, float* host_logits, int keep = kNoLogits);
 
     ~Impl() {
         platform::close_random_reader(engram_rd);
@@ -1296,6 +1304,10 @@ void Engine::Impl::allocate(std::string&) {
     // dense arena
     std::size_t dense = 0;
     for (const Slot& s : plan) dense += align_up(s.bytes, 256);
+    const char* const no_sketch = sketch_blocker();
+    const std::size_t sketch_b = no_sketch ? 0 : sketch_bytes(cfg.n_vocab);   // behind the weights
+    if (no_sketch && opt.exec == ExecMode::Window) std::fprintf(stderr, "engine: screened output head unavailable: %s; every pass computes all logits\n", no_sketch);
+    dense += sketch_b;
     // experts
     std::size_t exp_bytes = 0;
     for (const ExpertSrc& e : expert_src) exp_bytes += e.g->n_bytes + e.u->n_bytes + e.d->n_bytes;
@@ -1416,15 +1428,26 @@ void Engine::Impl::allocate(std::string&) {
         void* stg = nullptr;
         MAAVO_HIP(hipHostMalloc(&stg, kStage, hipHostMallocDefault));
         std::size_t off = 0;
+        const auto upload = [&](const void* src, std::size_t bytes) {
+            std::uint8_t* const at = dense_arena.as<std::uint8_t>() + off;
+            for (std::size_t o = 0; o < bytes; o += kStage) {
+                const std::size_t n = std::min(kStage, bytes - o);
+                std::memcpy(stg, static_cast<const std::uint8_t*>(src) + o, n);
+                MAAVO_HIP(hipMemcpy(at + o, stg, n, hipMemcpyHostToDevice));
+            }
+            off += align_up(bytes, 256);
+            return at;
+        };
         try {
-            for (const Slot& s : plan) {
-                for (std::size_t o = 0; o < s.bytes; o += kStage) {
-                    const std::size_t n = std::min(kStage, s.bytes - o);
-                    std::memcpy(stg, static_cast<const std::uint8_t*>(s.src) + o, n);
-                    MAAVO_HIP(hipMemcpy(dense_arena.as<std::uint8_t>() + off + o, stg, n, hipMemcpyHostToDevice));
-                }
-                *s.dst = dense_arena.as<std::uint8_t>() + off;
-                off += align_up(s.bytes, 256);
+            for (const Slot& s : plan) *s.dst = upload(s.src, s.bytes);
+            if (sketch_b) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const gguf::TensorInfo* t = find("output.weight");
+                const int threads = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 8);
+                head_sketch = upload(sketch_matrix(t->data, t->n_bytes / cfg.n_vocab, cfg.n_vocab, quant::dequant_fn(t->type_id), threads).get(), sketch_b);
+                if (opt.verbose)
+                    std::fprintf(stderr, "engine: sketch of the output matrix: %.0f MiB, made in %.0f ms\n", sketch_b / 1048576.0,
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
             }
         } catch (...) { (void)hipHostFree(stg); throw; }
         MAAVO_HIP(hipHostFree(stg));
@@ -1685,6 +1708,7 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
         if (opt.exec == ExecMode::Ops && I.engram->type_id == quant::GGML_Q4_1) I.evar = std::make_unique<gpu::OpsLauncher>("engram_var");
         phase("module load (gemv, moe, ops)");
         I.theta_scale = std::pow(I.cfg.rope_freq_base, -2.0f / static_cast<float>(I.cfg.n_rot));
+        I.wgs = opt.wgs > 0 ? opt.wgs : 60;
         std::string why;
         I.allocate(why);
         phase("allocate: remainder (state, KV VA, scratch)");
@@ -1865,7 +1889,6 @@ void Engine::Impl::setup_decode() {
     MAAVO_HIP(hipDeviceGetAttribute(&coop, hipDeviceAttributeCooperativeLaunch, dev));
     MAAVO_HIP(hipDeviceGetAttribute(&wall_khz, hipDeviceAttributeWallClockRate, dev));
     if (!coop) throw std::runtime_error("unavailable: the device has no cooperative launch, which the decode kernels need");
-    wgs = opt.wgs > 0 ? opt.wgs : 60;
     if (wgs > kProfWg) throw std::runtime_error("unsupported: decode kernels on more than " + std::to_string(kProfWg) + " workgroups");
 
     std::vector<PLayer> table;
@@ -1883,6 +1906,7 @@ void Engine::Impl::setup_decode() {
     g.n_layer = static_cast<int>(cfg.n_layer);
     g.head_hc = table_of(head_hc);
     g.output = table_of(output);
+    g.sketch = head_sketch;
     g.n_vocab = static_cast<int>(cfg.n_vocab);
     g.engram_row_bytes = static_cast<int>(engram_row_bytes);
     g.engram_type = static_cast<int>(engram->type_id);
@@ -2339,31 +2363,50 @@ int Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const i
     return gate ? gate->keep(nd, qmax) : nd;
 }
 
-void Engine::eval_window_keep(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax) {
+// ---- the output head -----------------------------------------------------------------------------------------------------------------------------
+// How many of the best logits of a row a draw with these parameters depends on; Impl::kAllLogits: on all of them
+static int best_needed(const sampling::Params& sp) { return sp.has_penalties() ? 0 : sp.greedy() ? 1 : std::max(sp.top_k, 0); }
+
+// Why the window kernel cannot look for the best logits in a sketch of the output matrix (decode_head.h); null: it can
+const char* Engine::Impl::sketch_blocker() const {
+    using namespace maavo_pk;
+    if (opt.exec != ExecMode::Window) return "it is a part of the window kernel";
+    if (cfg.n_vocab % kSketchRows) return "the size of the vocabulary is not a multiple of 8";
+    if (wgs < kScreenMinWg) return "the grid has fewer than 16 workgroups";
+    if (static_cast<int>(cfg.n_vocab) / kSketchRows < 8 * wgs) return "the vocabulary has fewer than 64 tokens per workgroup";
+    return nullptr;
+}
+void Engine::Impl::head_args(maavo_pk::PTokenW& tk, bool argmax, int keep) const {
+    const bool screened = trunk.g.sketch && !full_head && keep != kAllLogits && keep <= maavo_pk::kScreenTop;
+    tk.want_head = argmax || keep != kNoLogits;
+    tk.want_logits = tk.want_head && (screened || keep != kNoLogits);
+    tk.top = tk.want_head && screened ? std::max(keep, 1) : 0;
+}
+void Engine::Impl::check_logits(const char* who, int row, const sampling::Params& sp) const {
+    if (win_logits == kNoLogits || row < 0 || row >= win_n)
+        throw std::runtime_error(std::string(who) + ": window position " + std::to_string(row) + " has no stored logits (eval_window_keep or eval_ms_keep first)");
+    const int need = best_needed(sp);
+    if (win_logits != kAllLogits && (need == kAllLogits || need > win_logits))
+        throw std::runtime_error(std::string(who) + ": the last pass has kept the " + std::to_string(win_logits) + " best logits of a row, these sampling parameters need " +
+                                 (need == kAllLogits ? "all" : std::to_string(need)));
+}
+void Engine::eval_window_keep(const std::int32_t* tokens, int n, int start_pos, const sampling::Params& sp, std::int32_t* argmax) {
     Impl& I = *impl_;
     if (I.opt.exec != ExecMode::Window) throw std::runtime_error("eval_window_keep needs the window exec mode");
-    struct Reset { bool& f; ~Reset() { f = false; } } r{I.keep_dev_logits};
-    I.keep_dev_logits = true;
-    I.eval_window(tokens, n, start_pos, argmax, nullptr);
+    I.eval_window(tokens, n, start_pos, argmax, nullptr, best_needed(sp));
 }
-void Engine::debug_row(int row, std::int32_t id[2], float val[2], std::uint64_t* hash) {
+int Engine::debug_window_logits(int row, float* z) {
     Impl& I = *impl_;
-    if (!I.win_logits_valid || row < 0 || row >= I.win_n) throw std::runtime_error("debug_row: window position " + std::to_string(row) + " has no stored logits");
-    std::vector<float> h(static_cast<std::size_t>(I.cfg.n_vocab));
-    MAAVO_HIP(hipDeviceSynchronize());
-    MAAVO_HIP(hipMemcpy(h.data(), I.trunk.g.logits + std::size_t(row) * I.cfg.n_vocab, h.size() * 4, hipMemcpyDeviceToHost));
-    std::uint64_t x = 1469598103934665603ull;
-    id[0] = id[1] = -1; val[0] = val[1] = -1e30f;
-    for (std::size_t i = 0; i < h.size(); ++i) {
-        std::uint32_t u; std::memcpy(&u, &h[i], 4); x = (x ^ u) * 1099511628211ull;
-        if (h[i] > val[0]) { val[1] = val[0]; id[1] = id[0]; val[0] = h[i]; id[0] = static_cast<std::int32_t>(i); }
-        else if (h[i] > val[1]) { val[1] = h[i]; id[1] = static_cast<std::int32_t>(i); }
-    }
-    *hash = x;
+    if (I.win_logits == Impl::kNoLogits || row < 0 || row >= I.win_n) throw std::runtime_error("debug_window_logits: window position " + std::to_string(row) + " has no stored logits");
+    MAAVO_HIP(hipMemcpyAsync(z, I.trunk.g.logits + std::size_t(row) * I.cfg.n_vocab, std::size_t(I.cfg.n_vocab) * 4, hipMemcpyDeviceToHost, I.stream));
+    MAAVO_HIP(hipStreamSynchronize(I.stream));
+    return I.win_logits;
 }
+void Engine::debug_full_head(bool on) { impl_->full_head = on; }
+
 std::int32_t Engine::sample_row(int row, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index) {
     Impl& I = *impl_;
-    if (!I.win_logits_valid || row < 0 || row >= I.win_n) throw std::runtime_error("sample_row: window position " + std::to_string(row) + " has no stored logits (eval_window_keep or eval_ms_keep first)");
+    I.check_logits("sample_row", row, sp);
     return I.sampler().sample_row(I.trunk.g.logits + std::size_t(row) * I.cfg.n_vocab, sp, hist, n_hist, seed, index);
 }
 void Engine::sample_rows(const int* rows, int n, const sampling::Params* const* sp, const std::int32_t* const* hist, const int* n_hist, const std::uint64_t* seed,
@@ -2372,7 +2415,7 @@ void Engine::sample_rows(const int* rows, int n, const sampling::Params* const* 
     if (n < 1 || n > 4) throw std::runtime_error("sample_rows: 1..4 rows");
     GpuSampler::Row r[4];
     for (int i = 0; i < n; ++i) {
-        if (!I.win_logits_valid || rows[i] < 0 || rows[i] >= I.win_n) throw std::runtime_error("sample_rows: window position " + std::to_string(rows[i]) + " has no stored logits");
+        I.check_logits("sample_rows", rows[i], *sp[i]);
         for (int j = 0; j < i; ++j)
             if (rows[j] == rows[i]) throw std::runtime_error("sample_rows: a row may appear once (the penalties are applied to it in place)");
         r[i].z = I.trunk.g.logits + std::size_t(rows[i]) * I.cfg.n_vocab;
@@ -2394,7 +2437,8 @@ int Engine::mtp_draft_gated(int pos0, const std::int32_t* ctoks, const int* hsel
 }
 Engine::VerifyResult Engine::spec_verify(int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0) {
     Impl& I = *impl_;
-    if (!I.win_logits_valid || I.win_n != k + 1) throw std::runtime_error("spec_verify: the last window pass must be an eval_window_keep of " + std::to_string(k + 1) + " positions");
+    if (I.win_n != k + 1) throw std::runtime_error("spec_verify: the last window pass must be an eval_window_keep of " + std::to_string(k + 1) + " positions");
+    I.check_logits("spec_verify", k, sp);
     if (k > 0 && I.mtp.draft_epoch != I.mtp.rows_epoch) throw std::runtime_error("spec_verify: the rows of the draft head changed after the drafts were drawn (mtp_request_rows)");
     if (I.win_was_ms) throw std::runtime_error("spec_verify: the last window pass was a multi-session pass (eval_ms); verification of its rows is not implemented");
     const GpuSampler::Verify v = I.sampler().verify(k, I.trunk.g.logits, sp, hist, n_hist, drafts, seed, index0);
@@ -2480,10 +2524,9 @@ void Engine::Impl::round_window(maavo_rnd::RoundVerify a, const std::int32_t* wi
         void* va[1] = {&a};
         MAAVO_HIP(hipModuleLaunchCooperativeKernel(rnd.fver, static_cast<unsigned>(wgs), 1, 1, 256, 1, 1, 0, stream, va));
     };
-    struct Reset { Impl& I; ~Reset() { I.keep_dev_logits = false; I.rnd.verify = nullptr; } } r{*this};
-    keep_dev_logits = true;
+    struct Reset { Impl& I; ~Reset() { I.rnd.verify = nullptr; } } r{*this};
     rnd.verify = &verify;
-    eval_window(win, a.k + 1, start_pos, argmax, nullptr);
+    eval_window(win, a.k + 1, start_pos, argmax, nullptr, a.prm.top_k);   // round_blocker: the request has top_k and no penalties
 }
 bool Engine::round_ready(const sampling::Params& sp) const {
     return (impl_->round_opts & kRoundChain) && !round_blocker(sp);
@@ -2600,7 +2643,7 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
     out.steps = steps;
     std::int32_t win[4] = {pend, drafts[0], k > 1 ? drafts[1] : 0, k > 2 ? drafts[2] : 0};
     if (over) {
-        eval_window_keep(win, k + 1, start_pos, argmax);
+        eval_window_keep(win, k + 1, start_pos, sp, argmax);
         out.v = spec_verify(k, sp, hist, n_hist, drafts, seed, index0);
         return out;
     }
@@ -2748,7 +2791,7 @@ void Engine::Impl::end_window(int n, ExpertCache::PassGuard& pg, const char* who
     }
 }
 
-void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax, float* host_logits) {
+void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax, float* host_logits, int keep) {
     using namespace maavo_pk;
     if (n < 1 || n > kWMax) throw std::runtime_error("eval_window: window of " + std::to_string(n) + " tokens (1.." + std::to_string(kWMax) + " supported)");
     if (start_pos != n_past)
@@ -2759,8 +2802,7 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
         if (tokens[i] < 0 || static_cast<std::uint32_t>(tokens[i]) >= cfg.n_vocab) throw std::runtime_error("eval_window: token id outside the vocabulary");
     PTokenW tk{};
     tk.pos0 = start_pos;
-    tk.want_logits = host_logits || keep_dev_logits;
-    tk.want_head = argmax || tk.want_logits;
+    head_args(tk, argmax != nullptr, host_logits ? kAllLogits : keep);
     tk.prof = opt.prof;
     tk.sched = pass_sched() != nullptr;
     tk.img = image_pos(start_pos, "eval_window");
@@ -2781,7 +2823,7 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     launch(window_kernel(n), trunk, tk);
     if (rnd.verify) (*rnd.verify)();
     if (host_logits) MAAVO_HIP(hipMemcpyAsync(host_logits, trunk.g.logits, std::size_t(n) * cfg.n_vocab * 4, hipMemcpyDeviceToHost, stream));
-    win_logits_valid = false;
+    win_logits = kNoLogits;
     DecodeReply& r = *trunk.reply;
     const int rows = cache ? n * kLogLayers : 0;
     if (!rnd.verify) trunk.read(stream, tk.want_head ? n : 0, rows);
@@ -2816,7 +2858,7 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     win_start = start_pos;
     win_n = n;
     win_head_valid = tk.want_head != 0;
-    win_logits_valid = tk.want_logits != 0;
+    win_logits = tk.want_logits ? tk.top : kNoLogits;
     win_was_ms = false;
     st.ms_last_eval = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     st.win_total_ms += st.ms_last_eval;
@@ -3137,7 +3179,7 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
                 I.win_start = A;
                 I.win_n = 0;
                 I.win_head_valid = false;
-                I.win_logits_valid = false;
+                I.win_logits = Impl::kNoLogits;
                 I.ckpt_drop_after(A);
             }
             tokens = merged.data();
@@ -3174,7 +3216,7 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     I.win_start = I.n_past;
     I.win_n = 0;
     I.win_head_valid = false;
-    I.win_logits_valid = false;
+    I.win_logits = Impl::kNoLogits;
     I.pf_info.chunks = ps.chunks;
     I.pf_info.ms = ps.ms_total;
     I.pf_info.scratch_bytes = ps.scratch_bytes;
@@ -3271,7 +3313,7 @@ int Engine::prefix_restore(const std::int32_t* tokens, int n) {
         I.win_start = kept;
         I.win_n = 0;
         I.win_head_valid = false;
-        I.win_logits_valid = false;
+        I.win_logits = Impl::kNoLogits;
         I.ckpt_drop_after(kept);
     }
     I.pfx.kept = kept;
@@ -3482,7 +3524,7 @@ bool Engine::load_state(const std::string& path, std::vector<std::int32_t>& note
         I.win_start = I.n_past;
         I.win_n = 0;
         I.win_head_valid = false;
-        I.win_logits_valid = false;
+        I.win_logits = Impl::kNoLogits;
         return true;
     } catch (const std::exception& e) {
         error = e.what();
@@ -3746,7 +3788,7 @@ bool Engine::unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& er
         I.win_start = I.n_past;
         I.win_n = 0;
         I.win_head_valid = false;
-        I.win_logits_valid = false;
+        I.win_logits = Impl::kNoLogits;
         for (Impl::Ckpt& c : s.ckpts) I.ckpts.push_back(keep_image ? I.ckpt_dup(c) : std::move(c));
         if (!keep_image) s.ckpts.clear();
         I.blob_pool_trim();
@@ -4423,7 +4465,7 @@ bool Engine::spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo
         I.win_start = I.n_past;
         I.win_n = 0;
         I.win_head_valid = false;
-        I.win_logits_valid = false;
+        I.win_logits = Impl::kNoLogits;
         for (auto& c : cks) I.ckpts.push_back(std::move(c));
         I.blob_pool_trim();
         if (J.into_pool) {
@@ -4803,7 +4845,7 @@ bool Engine::ms_load(int sid, std::string& error) {
         I.win_start = np;
         I.win_n = 0;
         I.win_head_valid = false;
-        I.win_logits_valid = false;
+        I.win_logits = Impl::kNoLogits;
         I.mtp.n = I.mtp.on ? m.mtp_n : 0;
         I.ms.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return true;
@@ -4856,12 +4898,15 @@ void Engine::eval_ms(const MsRun* runs, int nruns, std::int32_t* argmax, float* 
 void Engine::eval_ms_keep(const MsRun* runs, int nruns, std::int32_t* argmax) {
     Impl& I = *impl_;
     if (I.opt.exec != ExecMode::Window) throw std::runtime_error("eval_ms_keep needs the window exec mode");
-    struct Reset { bool& f; ~Reset() { f = false; } } r{I.keep_dev_logits};
-    I.keep_dev_logits = true;
-    I.eval_ms(runs, nruns, argmax, nullptr);
+    int keep = 1;   // as many as the run that needs most
+    for (int r = 0; r < nruns; ++r) {
+        const int k = runs[r].sampling ? best_needed(*runs[r].sampling) : 1;
+        keep = keep == Impl::kAllLogits || k == Impl::kAllLogits ? Impl::kAllLogits : std::max(keep, k);
+    }
+    I.eval_ms(runs, nruns, argmax, nullptr, keep);
 }
 
-void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* argmax, float* host_logits) {
+void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* argmax, float* host_logits, int keep) {
     using namespace maavo_pk;
     if (!ms.on) throw std::runtime_error("eval_ms: ms_configure first");
     if (nruns < 1 || nruns > kWMax) throw std::runtime_error("eval_ms: 1.." + std::to_string(kWMax) + " runs");
@@ -4949,14 +4994,13 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
     window_inputs(N, table);
     PTokenW tk{};
     tk.pos0 = maxp1 - N;   // decides whether a token has more blocks than it attends to: the kernel looks at the last position, pos0 + N - 1
-    tk.want_logits = host_logits || keep_dev_logits;
-    tk.want_head = argmax || tk.want_logits;
+    head_args(tk, argmax != nullptr, host_logits ? kAllLogits : keep);
     tk.prof = opt.prof;
     tk.sched = pass_sched() != nullptr;
     tk.img = kNoImages;
     launch(*ms.window[N - 1], trunk, tk, tm);
     if (host_logits) MAAVO_HIP(hipMemcpyAsync(host_logits, trunk.g.logits, std::size_t(N) * cfg.n_vocab * 4, hipMemcpyDeviceToHost, stream));
-    win_logits_valid = false;
+    win_logits = kNoLogits;
     trunk.read(stream, tk.want_head ? N : 0, cache ? N * kLogLayers : 0);
     const auto tw0 = std::chrono::steady_clock::now();
     MAAVO_HIP(hipStreamSynchronize(stream));
@@ -4987,7 +5031,7 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
     // the hidden states and logits rows of the pass belong to the pass rows; the live sequence's MTP / sampler calls may use them only after a pass that contains it
     win_n = N;
     win_head_valid = primary && tk.want_head != 0;   // the MTP calls of the live sequence (hsel, mtp_keep_hidden) may read the hidden states of its pass rows
-    win_logits_valid = tk.want_logits != 0;           // every pass row's logits are stored: sample_row(row) samples any session's row
+    win_logits = tk.want_logits ? tk.top : kNoLogits;   // of every pass row: sample_row(row) samples any session's row
     win_was_ms = true;
     ++ms.passes;
     st.ms_last_eval = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -5097,7 +5141,7 @@ bool Engine::ms_load_extend(int sid, std::string& error) {
         I.win_start = np;
         I.win_n = 0;
         I.win_head_valid = false;
-        I.win_logits_valid = false;
+        I.win_logits = Impl::kNoLogits;
         I.mtp.n = I.mtp.on ? m.mtp_n : 0;
         I.ms.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return true;

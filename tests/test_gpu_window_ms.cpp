@@ -181,21 +181,21 @@ MAAVO_TEST(window_ms_exact_quick) {
     compare(*e, kPasses, 4, load, start_ms, rows, bad, "F16, depths 2044 / 1021 / 300 / 39");
     CHECK(rows > 0);
     CHECK(bad == 0);
-    // sampling of pass rows (eval_ms_keep + sample_row): a C=4 pass, 8 draws per row at T=0.8 / top_k 40 / top_p 0.95 / repeat penalty 1.1 with the session's own history,
-    // equal to the draws from that session's own eval_window_keep row
-    {
+    // sampling of pass rows (eval_ms_keep + sample_row): a C=4 pass, 8 draws per row at T=0.8 / top_k 40 / top_p 0.95 / repeat penalty 1.1 or none with the session's own history,
+    // equal to the draws from that session's own eval_window_keep row. The penalty needs all logits; without it the pass computes the best 40 only.
+    for (const float penalty : {1.1f, 1.f}) {
         sampling::Params sp;
         sp.temperature = 0.8f;
         sp.top_k = 40;
         sp.top_p = 0.95f;
-        sp.repeat_penalty = 1.1f;
+        sp.repeat_penalty = penalty;
         std::int32_t t[4];
         engine::Engine::MsRun mr[4];
         std::vector<int> np(4);
         for (int s = 0; s < 4; ++s) {
             np[s] = e->ms_n_past(s);
             t[s] = mtok(s, np[s], 31);
-            mr[s] = {s, &t[s], 1};
+            mr[s] = {s, &t[s], 1, &sp};
         }
         std::int32_t am[4];
         e->eval_ms_keep(mr, 4, am);
@@ -213,13 +213,13 @@ MAAVO_TEST(window_ms_exact_quick) {
             if (s > 0) CHECK(e->ms_load(s, err));
             CHECK(e->n_past() == np[s]);
             std::int32_t a1 = 0;
-            e->eval_window_keep(&t[s], 1, np[s], &a1);
+            e->eval_window_keep(&t[s], 1, np[s], sp, &a1);
             CHECK(a1 == am[s]);
             const std::vector<std::int32_t> h = e->sequence();
             for (int k = 0; k < 8; ++k) same += e->sample_row(0, sp, h.data(), static_cast<int>(h.size()), 1234 + s, static_cast<std::uint64_t>(k)) == got[std::size_t(s) * 8 + k];
             e->rollback(np[s]);
         }
-        std::printf("       sampled pass rows: %zu of 32 draws equal to the per-session draws\n", same);
+        std::printf("       sampled pass rows, repeat penalty %.1f: %zu of 32 draws equal to the per-session draws\n", penalty, same);
         CHECK(same == 32);
     }
     // refusals

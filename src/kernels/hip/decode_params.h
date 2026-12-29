@@ -42,6 +42,16 @@ constexpr int down_type(int kind) {
     return t[kind];
 }
 
+// Sketch of an output matrix: a copy with two bits per weight, in which the head looks for the rows that matter before it computes them (decode_head.h, engine/head_sketch.h). Blocks of eight rows:
+//   codes  [8 rows][32 lanes][4] words of two-bit codes h; the weight is about (2h - 3) * step * unit. Bits 2k + 8b, 2k + 8b + 1 of word m of a lane: column 64 * lane + 16 * m + 4 * k + b
+//   steps  [32 lanes][8 rows] bytes: the step of the 64 columns of a lane
+//   rows   [8 rows] PSketchRow
+struct PSketchRow { float unit, err; };          // err: root mean square error of a weight
+constexpr int kSketchRows = 8, kSketchCodes = kE / 4;    // rows of a block, bytes of the codes of a row
+constexpr int kSketchSteps = kSketchRows * kSketchCodes, kSketchUnits = kSketchSteps + 32 * kSketchRows, kSketchBlock = kSketchUnits + kSketchRows * 8;   // offsets in a block, its size
+constexpr int kScreenTop = 48;       // largest number of best rows the screened head is asked for,
+constexpr int kScreenMinWg = 16;     // smallest grid it runs on: every wave names one of the best rows
+
 // ---------------------------------------------------------------------------------------------
 // Phases of the two programs, in the order of a pass. Between two phases stands a grid barrier.
 enum Phase : int {
@@ -52,7 +62,8 @@ enum Phase : int {
     P_QSA_IN, P_QSA_PREP, P_QSA_SCORE, P_QSA_TOPK, P_QSA_ATTN, P_QSA_OUT,   // sparse attention
     P_DOWN_F, P_UP_F,                                 // hyper-connection in front of the experts
     P_ROUTE, P_GATE_UP, P_HIDDEN, P_EXPERT_DOWN,      // mixture of experts
-    P_DOWN_H, P_UP_H, P_HEAD,                         // hyper-connection in front of the head, output head
+    P_DOWN_H, P_UP_H, P_HEAD,                         // hyper-connection in front of the head, output head,
+    P_SCREEN, P_EXACT,                                // or its screened form: bounds of all logits, the logits that can be among the best
     P_CAND, P_DRAW,                                   // draft: candidates of the sampler, the last draw
     P_END
 };
@@ -60,7 +71,7 @@ constexpr int kPhases = P_END;
 inline const char* phase_name(int p) {
     static const char* n[] = {"draft: embedding + norms", "draft: input projection", "ple: engram rows", "ple: key + value", "ple: add", "hc mixer: down", "hc mixer: up", "gdn: q/k/v/gate",
                               "gdn: step", "gdn: out", "qsa: q/k/v/idx", "qsa: norm + rope", "qsa: block scores", "qsa: top-k", "qsa: attention", "qsa: out", "hc experts: down", "hc experts: up",
-                              "moe: router + shared gate/up", "moe: gate/up", "moe: hidden", "moe: down", "hc head: down", "hc head: up", "head", "draft: candidates", "draft: draw"};
+                              "moe: router + shared gate/up", "moe: gate/up", "moe: hidden", "moe: down", "hc head: down", "hc head: up", "head", "head: bounds", "head: best rows", "draft: candidates", "draft: draw"};
     static_assert(sizeof n / sizeof *n == kPhases);
     return p >= 0 && p < kPhases ? n[p] : "?";
 }
@@ -195,6 +206,7 @@ struct PGlobalW {
     int n_layer, n_wg;               // n_wg: workgroups of the launch
     PHc head_hc;
     PLin output;
+    const uint8_t PK_AS * sketch;    // [output.rows / 8][kSketchBlock] of the output matrix; null: no screened head
     float rms_eps, theta_scale;
     int n_rot, idx_top_blocks;       // idx_top_blocks: pooled blocks a token attends to at most
     int n_vocab, score_stride;       // length of a logits row, of a scores row
@@ -227,7 +239,8 @@ struct PGlobalW {
     float PK_AS *ple_eg, *ple_k, *ple_v;     // [W][kE] their values, [W][kHD] and [W][kE] projections
     float PK_AS * ple_hist;          // [kRing][9][kHD]
     float PK_AS * logits;            // [W][n_vocab]
-    float PK_AS * cand_v; int PK_AS * cand_i;   // [W][n_wg] best logit of every workgroup and its row
+    float PK_AS * cand_v; int PK_AS * cand_i;   // [W][n_wg] best logit of every workgroup and its row; screened head: at least the bound of the pass, and no row (INT_MAX) where the workgroup has none that reaches it
+    float PK_AS * lead;              // [W][8 n_wg] screened head: logit of the row with the best estimate of every wave
     int PK_AS * out_token;           // [W]
 };
 
@@ -238,7 +251,7 @@ struct PTokenW {                     // argument of a window pass
     int sched;                       // PGlobalW::sched describes this pass
     unsigned seq;                    // number of the launch: a different one for at least two launches in a row
     PImagePos img;
-    int pad;
+    int top;                         // > 0: the screened head. Only the `top` best logits of a token are asked for: PGlobalW::logits has them, and lower values in all rows that are not among them
 };
 
 // ---- a pass over tokens of several sequences (decode_window_ms*.hip) ------------------------------------------------------------------------------------------------

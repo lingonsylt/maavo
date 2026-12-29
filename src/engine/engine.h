@@ -404,11 +404,16 @@ public:
     int ms_n_past(int sid) const;                       // sid 0: n_past()
     std::vector<std::int32_t> ms_sequence(int sid) const;
     // One run per session: `n` tokens continuing session sid (its n_past is the start). At most 4 tokens in all, each session at most once, secondary runs at most ring - 1 tokens.
-    struct MsRun { int sid = 0; const std::int32_t* tokens = nullptr; int n = 0; };
+    struct MsRun {
+        int sid = 0;
+        const std::int32_t* tokens = nullptr;
+        int n = 0;
+        const sampling::Params* sampling = nullptr;     // eval_ms_keep: what the rows of the run will be sampled with; null: with nothing, their argmax is enough
+    };
     // Writes the greedy token after every evaluated position to argmax[0..N) and, if logits != nullptr, n_vocab floats per position, in run order (pass rows). The window hidden
     // states of the pass rows (mtp_keep_hidden / mtp_draft hsel) are the pass rows too. Throws on error.
     void eval_ms(const MsRun* runs, int nruns, std::int32_t* argmax, float* logits = nullptr);
-    // As eval_window_keep: the logits of every pass row stay on the device; sample_row(row, ...) then samples any session's row (pass the session's own history and RNG
+    // As eval_window_keep, for the sampling parameters of every run: sample_row(row, ...) then samples any session's row (pass the session's own history and RNG
     // index). spec_verify refuses after a multi-session pass (not implemented for pass rows); mtp_draft / mtp_keep_hidden concern the live sequence (its pass rows).
     void eval_ms_keep(const MsRun* runs, int nruns, std::int32_t* argmax);
     // As rollback(), for session sid (0: rollback()): positions >= to_pos are discarded; to_pos must lie in [first position of its last run, n_past].
@@ -465,11 +470,13 @@ public:
     long mtp_rows_audit();
 
     // ---- sampling (M5.3, window mode; semantics: core/sampling.h, kernels/hip/sampler.hip) ------------------------------------------------------------
-    // The window logits of the last eval_window_keep pass stay on the device (row i = the distribution of the token after position start_pos + i).
+    // The window logits of the last eval_window_keep pass stay on the device (row i = the distribution of the token after position start_pos + i), as far as a sampler with the
+    // parameters `sp` looks at them: with top_k and no penalties these are the best top_k of a row (decode_head.h). The calls below throw when their parameters need others.
     // hist[0..n_hist) is what the penalties look at (prompt + generated tokens including the token just fed); index / seed select the RNG draw (core/sampling.h: role 0).
-    void eval_window_keep(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax);
-    // M9.5b debug: top-2 logits (ids, values) and the FNV-1a hash of a stored window row (host copy; only used by MAAVO_M95B_TRACE)
-    void debug_row(int row, std::int32_t id[2], float val[2], std::uint64_t* hash);
+    void eval_window_keep(const std::int32_t* tokens, int n, int start_pos, const sampling::Params& sp, std::int32_t* argmax);
+    // Tests: copies what the pass has left of row `row` to z[0..n_vocab). Returns how many of the best logits are right, the others being lower than these; 0: all are right.
+    int debug_window_logits(int row, float* z);
+    void debug_full_head(bool on);       // tests: compute all logits in every pass
     std::int32_t sample_row(int row, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index);
     // M10.4: sample_row for n (1..4) rows of the last eval_ms_keep / eval_window_keep pass in one sampler launch, each with its own parameters, history, seed and index;
     // out[i] equals sample_row(rows[i], sp[i], hist[i], n_hist[i], seed[i], index[i]).
