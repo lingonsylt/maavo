@@ -30,16 +30,15 @@ struct PExpert {   // == gpu::ExpertPtrsHost
     const void PK_AS * up;
     const void PK_AS * down;
 };
-// M4.1c: address ranges the expert table pointers of one layer must fall in (cache mode only; host_lo == 0: no check). Written by the cache controller
-// (expert_cache.cpp RngRec: same layout, 64 bytes).
+// Address ranges the expert table pointers of one layer must fall in (cache mode only; host_lo == 0: no check). Written by engine/expert_cache.cpp.
 struct PCacheRng {
     unsigned long long host_lo, host_hi;     // pinned host store [256][stride] (device-visible addresses)
-    unsigned long long arena_lo, arena_hi;   // VRAM slots [slots][stride]
+    unsigned long long arena_lo, arena_hi;   // active rows of the VRAM arena
     unsigned long long stride;
     unsigned off[3];                         // gate / up / down offset inside an expert record
     unsigned pad[3];
 };
-static_assert(sizeof(PCacheRng) == 64, "PCacheRng layout is shared with expert_cache.cpp");
+static_assert(sizeof(PCacheRng) == 64);
 
 struct PLayer {
     PHc hc_attn, hc_ffn;

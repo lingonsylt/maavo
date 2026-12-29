@@ -1,5 +1,5 @@
 // Task V2: paired A/B of sampled speculative decode rounds at agent-like depths (T = 1, top-k 20, top-p 0.95, adaptive draft length from the static cost table).
-// One engine; the arms are EngineOptions::round_opts masks switched between runs, so both arms see the same cache policy, clocks and page cache. A run restores the prefix
+// One engine; the arms are settings that can change between runs (--arms: a list of <round_opts>[:<miss lanes>]), so all arms see the same cache policy, clocks and page cache. A run restores the prefix
 // checkpoint of its prompt's group, prefills the tail (as an agent turn does) and decodes N tokens with a fixed seed. Every arm must return the same tokens.
 // Prompts: bench/mtp_study/round_prompts.py. Run from the project root (the draft vocabulary and the cache profile are relative paths).
 // Output on stdout: one "R" line per round and one "S" line per run; scripts: bench/mtp_study/round_ab.py.
@@ -43,8 +43,15 @@ int main(int argc, char** argv) try {
     if (!file) throw std::runtime_error(err);
     auto tk = tok::Tokenizer::from_gguf(*file, err);
     if (!tk) throw std::runtime_error(err);
-    std::vector<unsigned> arms;
-    for (const std::string& s : split(a["arms"])) arms.push_back(static_cast<unsigned>(std::strtoul(s.c_str(), nullptr, 0)));
+    struct Arm { unsigned opts; int lanes; };   // "<round_opts>" or "<round_opts>:<miss lanes>"
+    std::vector<Arm> arm_defs;
+    std::vector<unsigned> arms;                 // their numbers
+    for (const std::string& s : split(a["arms"])) {
+        const std::size_t c = s.find(':');
+        arm_defs.push_back({static_cast<unsigned>(std::strtoul(s.c_str(), nullptr, 0)), c == std::string::npos ? -1 : std::atoi(s.c_str() + c + 1)});
+        arms.push_back(static_cast<unsigned>(arms.size()));
+        std::printf("A %u round_opts:lanes %s\n", arms.back(), s.c_str());
+    }
     const std::vector<std::string> files = split(a["prompts"]);
     std::vector<std::vector<std::int32_t>> prompts;
     for (const std::string& fn : files) {
@@ -88,7 +95,8 @@ int main(int argc, char** argv) try {
     auto one = [&](std::size_t p, unsigned arm, int rep) {
         const std::vector<std::int32_t>& pr = prompts[p];
         const int n = static_cast<int>(pr.size());
-        e->debug_set_round_opts(arm);
+        e->debug_set_round_opts(arm_defs[arm].opts);
+        if (arm_defs[arm].lanes >= 0) e->debug_set_miss_lanes(arm_defs[arm].lanes);
         const int kept = e->prefix_restore(pr.data(), n);
         const std::uint64_t seed = std::strtoull(a["seed"].c_str(), nullptr, 0) + p;
         std::vector<float> row;

@@ -20,6 +20,12 @@
 #if V4_HCF
 #include "hc_fused.h"
 #endif
+#ifndef MAAVO_LANES
+#define MAAVO_LANES 0   // 1: the missing experts of a layer are read by workgroups of their own (moe_lanes.h); windows of 2 or more tokens
+#endif
+#if MAAVO_LANES
+#include "moe_lanes.h"
+#endif
 #ifndef M78_UNION
 #define M78_UNION 3   // default 3; bit mask, 1: GQ, 2: DN: the combine-quantize (GQ) and down (DN) phases reuse the expert union of the gate/up phase kept in LDS instead of rebuilding it
 #endif
@@ -45,6 +51,9 @@ static __device__ __attribute__((noinline, not_tail_called)) int window_phase_fn
     const int il = d & 255, kind = (d >> 8) & 255;
     int cur = (d >> 16) & 1, pend = (d >> 20) & 3, tab0 = -1;
     PTokenW tk{};
+#if MAAVO_LANES
+    tk.sched = (d >> 24) & 1;
+#endif
     tk.pos0 = v6_rfl(pos0);
     tk.ntok = NT;
     tk.want_logits = v6_rfl(want_logits);
@@ -70,7 +79,11 @@ static __device__ __attribute__((noinline, not_tail_called)) int window_phase_fn
 template <int NT, bool SPLITK>
 __device__ __forceinline__ int window_phase_call(const PGlobalW* G, const PTokenW& tk, int il, int kind, int cur, int pend, unsigned target) {
     const unsigned long long gp = (unsigned long long)G;
+#if MAAVO_LANES
+    const int d = il | (kind << 8) | (cur << 16) | (pend << 20) | (tk.sched << 24);
+#else
     const int d = il | (kind << 8) | (cur << 16) | (pend << 20);
+#endif
     int r = 0;
     switch (phase_class(kind)) {
 #define SHELL_CASE(c) case c: r = window_phase_fn<NT, SPLITK && (c) == 10, c>((unsigned)gp, (unsigned)(gp >> 32), d, tk.pos0, tk.want_logits, target); break;

@@ -508,18 +508,18 @@ struct Prefiller::Impl {
     // Slot rows a short call borrows; 0: it gains nothing over the full block (or the short layout is unavailable)
     int short_rows() const {
         if (!short_total || !b.cache) return 0;
-        const std::size_t pitch = b.cache->layer_info(0).pitch;
+        const std::size_t pitch = b.cache->pitch();
         const std::size_t rows = (short_total + stage_bytes + pitch - 1) / pitch;
         return rows < static_cast<std::size_t>(b.cache->lend_slots()) ? static_cast<int>(rows) : 0;
     }
     // The top `rows` rows of the attached block, which is what ExpertCache::lend(rows) hands out. The block must be the cache's current lendable block: KV growth and reset() move it and
     // attach() it again; anything else would put the scratch on live expert slots or on KV rows.
     std::uint8_t* short_base(int rows) const {
-        const ExpertCacheLayer& L = b.cache->layer_info(0);
-        const std::uint8_t* top = L.arena_base + std::size_t(b.cache->active_slots()) * L.pitch;
-        if (ext_mem + ext_bytes != top || ext_bytes != std::size_t(b.cache->lend_slots()) * L.pitch)
+        const std::size_t pitch = b.cache->pitch();
+        const std::uint8_t* top = b.cache->arena() + std::size_t(b.cache->active_slots()) * pitch;
+        if (ext_mem + ext_bytes != top || ext_bytes != std::size_t(b.cache->lend_slots()) * pitch)
             throw std::logic_error("prefill: the attached memory is not the lendable block of the expert cache");
-        return ext_mem + (ext_bytes - std::size_t(rows) * L.pitch);
+        return ext_mem + (ext_bytes - std::size_t(rows) * pitch);
     }
 
     // ---- profiling -------------------------------------------------------------------------------------------------------------------------------------
@@ -1157,7 +1157,7 @@ struct Prefiller::Impl {
         MAAVO_HIP(hipMemsetAsync(bad, 0, 8 * 4, st));
         load_positions(T, pos0);
         if (b.cache) b.cache->check();
-        ExpertCache::PassGuard pg(b.cache);
+        ExpertCache::PassGuard pg(b.cache, st);
         tick("start");
         xn_ready = false;
         const auto te0 = std::chrono::steady_clock::now();
@@ -1208,18 +1208,16 @@ struct Prefiller::Impl {
         if (need_last && !(want && hi_pos == pos0 + T && hi_pos > lo_pos)) *argmax_last = h_tok[0];
         if (last && b.cache) {   // routing records of the last min(total_n, 128) prompt tokens, in position order, layer by layer
             const int n_rec = std::min(total_n, kRouteKeep);
-            std::vector<int> blk, rid;
-            blk.reserve(std::size_t(n_rec) * n_layer);
-            rid.reserve(std::size_t(n_rec) * n_layer * 8);
+            std::vector<int> ids;
+            ids.reserve(std::size_t(n_rec) * n_layer * 8);
             for (int p = pos_first + total_n - n_rec; p < pos_first + total_n; ++p)
                 for (int il = 0; il < n_layer; ++il) {
-                    blk.push_back(il);
                     const int* r = h_route + (std::size_t(il) * kRouteKeep + p % kRouteKeep) * 8;
-                    rid.insert(rid.end(), r, r + 8);
+                    ids.insert(ids.end(), r, r + 8);
                 }
-            pg.end(blk.data(), rid.data(), static_cast<int>(blk.size()));
+            pg.end({ids.data(), n_rec, 0, n_layer, n_layer});
         } else {
-            pg.end(nullptr, nullptr, 0);
+            pg.end();
         }
     }
 };
@@ -1331,7 +1329,6 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
             auto t = Clock::now();
             I.b.cache->lend(short_rows);   // 0: the whole block
             st.lend_ms = since(t);
-            st.lend_sync_ms = I.b.cache->last_lend_sync_ms();
             lent = true;
         }
         if (images && images->encode) {   // M11.3b: the encoder works in the same loan, before the scratch is laid out

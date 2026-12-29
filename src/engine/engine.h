@@ -54,12 +54,8 @@ struct EngineOptions {
     int cache_reserve_mib = 512;        // VRAM left free for the driver, the desktop and the engram / logits staging
     double cache_halflife = 125.0;      // LFU decay half-life in tokens (M2.3)
     std::string cache_profile;          // expert usage profile (config/expert_profile_iq4xs.bin); empty: slots fill on demand
-    bool cache_dma = false;             // refill copies by the DMA engine instead of a shader kernel (coherence A/B only: see the M4.1 report)
-    bool cache_dma_quiesce = false;     // with cache_dma: table writes only while no pass runs (torn-pointer A/B, M4.1c)
-    int cache_refill_wgs = 0;           // ExpertCacheCfg::refill_wgs; environment MAAVO_CACHE_REFILL_WGS
-    double cache_admit_margin = 0;      // ExpertCacheCfg::admit_margin; environment MAAVO_CACHE_ADMIT_MARGIN
+    double cache_admit_margin = 1.0;    // ExpertCacheCfg::admit_margin
     bool cache_audit = false;           // debug: compare the device tables with the policy's view after every pass (slow; off by default)
-    bool cache_thread = true;           // false: the policy runs inside cache_sync() (deterministic tests)
     // M6.1 / M6.2 batched prefill (Engine::prefill): prompt tokens per chunk (default 4096 since M6.3; 0: no prefill scratch, prefill() throws and the caller evaluates teacher-forced). The scratch
     // is about 450 MiB at 2048 tokens plus the expert staging area. In cache mode (prefill_lend) both live in the top slots of the expert cache, lent for the duration of a prefill()
     // call and returned afterwards (ExpertCache::lend / unlend), so decode keeps every slot; otherwise they are allocated in open() before the cache arena is sized.
@@ -227,6 +223,9 @@ public:
     std::vector<ImageSpan> sequence_images() const;         // images of the live sequence
     int prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr, const std::vector<ImageInput>* images = nullptr);
     void debug_set_round_opts(unsigned mask);   // task V2: see EngineOptions::round_opts (A/B of both arms on one engine)
+    // Workgroups that serve missing experts in window passes (moe_lanes.h); 0: off, or the window kernels have no lanes. Default 8, environment MAAVO_MISS_LANES
+    int miss_lanes() const;
+    void debug_set_miss_lanes(int lanes);        // A/B on one engine. Throws when the window kernels have no lanes
     void debug_set_short_lend(bool on);   // test both layouts on one engine without changing the process environment
     void debug_fail_prefill_gather();
     // test: after `skip` passes of the same place, a fused round fails there once, after its kernels have ended: 1 the host's gather, 2 the wait for a draft, 3 the wait for the window
@@ -244,7 +243,6 @@ public:
         std::vector<std::pair<std::string, double>> phase_ms;   // GPU ms per phase (EngineOptions::prefill_prof)
         std::uint64_t staged_experts = 0, zero_copy_experts = 0;   // cache mode: expert records staged / left to zero-copy (per layer and chunk)
         double lend_ms = 0, unlend_ms = 0, zero_ms = 0;            // cache mode: host wall time of lending the slots, returning them and zeroing the scratch
-        double lend_sync_ms = 0;
         double touch_ms = 0;
         double prep_ms = 0;                                        // host time of the embedding / engram row gathers (all chunks)
         int tokens_done = 0;
@@ -468,7 +466,7 @@ public:
     bool has_expert_cache() const;
     ExpertCacheStats cache_stats() const;      // counters since the last cache_reset_stats()
     void cache_reset_stats();
-    void cache_sync();                          // block until the policy has processed every routing record and finished every refill
+    void cache_sync();                          // between passes: digest every routing record, finish every refill copy and write every table change
 
     // ---- MTP draft (EngineOptions::mtp, window mode) ------------------------------------------------------------------------------------------
     // The trunk residual before the final mixer of every position of the last eval_window pass (the one with argmax or logits) stays on the device

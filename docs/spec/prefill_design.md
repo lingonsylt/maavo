@@ -16,7 +16,7 @@ Spec of the math: `docs/spec/qwen4exp_model.md` section 3. Numeric ground truth:
 | KV (F16 `Kc`, `Vc`), indexer raw keys (F16), pooled keys (F16) of the 10 QSA layers | every position `0..p_last`; pooled keys of every completed block | decode / window kernel |
 | `n_past`, `history` (token list for the engram n-gram hash) | updated | engine |
 | MTP block cache (block 40 K/V/indexer) | filled for every prefilled position when `mtp` is on (needs the trunk hidden state of the previous position: available in the chunk, section 7) | `mtp_draft` |
-| expert cache policy | fed with the routing of the last `min(n, 128)` prompt tokens only (so the LFU state resembles the end of a teacher-forced prompt) | policy thread |
+| expert cache policy | fed with the routing of the last `min(n, 128)` prompt tokens only (so the LFU state resembles the end of a teacher-forced prompt) | `ExpertCache` |
 
 `PrefillResult`: the greedy token after the last position (and optionally its logits) and, for the KL gate, a callback that receives logits of a
 position range (the head GEMM runs on the requested positions only). Teacher-forced prefill stays selectable (`maavo-run --prefill teacher`,
@@ -149,7 +149,7 @@ argmax kernel per row. For the speed benchmark only the last position is evaluat
 
 With `ExpertMode::Vram` the table points into VRAM and nothing is special. With `ExpertMode::Cache` the table points to a VRAM slot (hit) or to the pinned host record (miss). Rules (from
 `task_m4.1c_report.md`, all kept):
-- The whole chunk is one cache pass: `PassGuard` brackets the launches of the chunk (no slot is reused while the pass runs; the policy thread refills only from routing records, and records are reported after the pass).
+- The whole chunk is one cache pass: `PassGuard` brackets the launches of the chunk (no slot is reused while the pass runs; refill copies follow from routing records, which are reported after the pass).
 - The GEMM kernels read the table with 64-bit atomic loads and dereference only what the table holds (a host pointer reads over PCIe, a slot pointer reads VRAM: both hold the same bytes). The range
   check of `ld_expert` is applied (pointers outside the allowed ranges are counted and replaced by the host record), the counter is read after the chunk.
 - No DMA writes into anything a kernel reads. Prefetching of the next layer's missing experts into a VRAM scratch ring (shader copies on the cache stream, as `cache_copy`) is the planned

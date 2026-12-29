@@ -116,7 +116,6 @@ struct PrefillStats {
     std::uint64_t launches = 0;
     std::uint64_t staged_experts = 0, zero_copy_experts = 0;   // MoE (layer, chunk) expert records copied to the staging area / left to the zero-copy path (cache mode)
     double lend_ms = 0, unlend_ms = 0, zero_ms = 0;            // host wall time of ExpertCache::lend(), unlend() and the scratch memset (cache mode)
-    double lend_sync_ms = 0;                 // part of lend_ms spent waiting for the cache policy thread
     double touch_ms = 0;                     // host time of the page-in of the next chunk's rows (overlaps the GPU)
     double prep_ms = 0;                      // host time of the embedding / engram gathers
     int tokens_done = 0;                     // tokens evaluated (less than n when cancelled between chunks)

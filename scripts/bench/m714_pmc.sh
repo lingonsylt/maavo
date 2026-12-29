@@ -14,7 +14,7 @@ export LD_LIBRARY_PATH=$PWD/bench/results/m7.14/libshim${LD_LIBRARY_PATH:+:$LD_L
 PB=(); [ -n "$SPEC" ] && PB=(--phase-bench "$SPEC")
 echo "# $TAG N=$N spec '$SPEC' pmc '$PMC' regex $RX start $(date +%T) load $(cut -d' ' -f1-3 /proc/loadavg) MemAvailable $(awk '/MemAvailable/{print $2}' /proc/meminfo) kB" >> "$OUT/runs.log"
 timeout -k 5 ${TMO:-300} scripts/bench/m73_wait_vram.sh $R/bin/rocprofv3 --pmc $PMC --kernel-include-regex "$RX" -d "$OUT/$TAG" -o "$TAG" --output-format csv -- \
-  $B/maavo-run --model "$IQ4" --cache-profile config/expert_profile_iq4xs.bin --no-cache-thread \
+  $B/maavo-run --model "$IQ4" --cache-profile config/expert_profile_iq4xs.bin \
   --prompt "$(cat bench/prompts/chat_1.txt)" --n 40 --quiet --exec window --coop --bench-window $N "${PB[@]}" > "$OUT/$TAG.stdout" 2> "$OUT/$TAG.stderr"
 rc=$?
 echo "# $TAG exit $rc end $(date +%T) load $(cut -d' ' -f1-3 /proc/loadavg)" >> "$OUT/runs.log"

@@ -34,6 +34,18 @@ constexpr int qsa_ncell_max_pos(int pos, int idx_top_blocks) {
 }
 constexpr int kLogLayers = 41;            // M4.1: routing log capacity per token: block index 0..40 (window kernel: [token][block][8]; MTP kernel: [step][8], steps <= 12)
 
+// The expert cache as the host saw it just before a window launch: the device global g_sched of the code objects with miss lanes (moe_lanes.h). It only decides which workgroup computes what
+// and where a missing expert is kept; the weights are always read through the pointers of the expert table.
+constexpr int kLandMax = 96;
+constexpr int kLaneMinWg = 24;   // smallest grid of a code object with lanes: at least 18 workgroups are left for the resident experts (kDnTiles)
+struct PSched {
+    unsigned long long res[kLogLayers][4];   // bit x of layer il: expert x is in VRAM
+    unsigned long long arena;                // address of slot row 0
+    int lanes;                               // workgroups that take the missing experts of a layer
+    int nland;                               // used entries of land
+    unsigned land[kLandMax];                 // free cells the missing experts of the pass are written to, in the order of (layer, first route): (address - arena) / 256
+};
+
 struct PGlobalW {
     const PLayer PK_AS * layers;
     int n_layer, n_wg;
@@ -83,7 +95,8 @@ struct PTokenW {
     int want_head;      // run the output head (argmax for every token)
     int want_logits;    // also store the logits of every token
     int prof;
-    int pad[3];
+    int sched;          // 1: g_sched describes this pass
+    int pad[2];
 };
 
 // M11.3b: kernel argument of the image variants (beside PTokenW / PTokenM): rotary positions of a sequence whose images all end before the tokens of the pass. The rotary position of rank r

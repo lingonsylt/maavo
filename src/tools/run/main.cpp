@@ -79,7 +79,7 @@ struct Args {
     int cache_slots = 0, cache_reserve = 512;
     double cache_halflife = 125.0;
     std::string cache_profile;
-    bool cache_thread = true, cache_dma = false, cache_dma_quiesce = false, cache_audit = false;
+    bool cache_audit = false;
     int n = 64, ctx = 4096, chunks = -1, chunk_start = 0, wgs = 0, cmp_token = -1;
     // M5.3 sampling (with --spec: sampled plain vs sampled speculative instead of the greedy exactness comparison)
     float temp = 0.f, top_p = 1.f, min_p = 0.f, presence = 0.f, frequency = 0.f, repeat = 1.f;
@@ -138,9 +138,6 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--cache-reserve") { if (!next_int(a.cache_reserve)) return false; }   // MiB of VRAM left free
         else if (s == "--cache-profile") { if (!next(a.cache_profile)) return false; }
         else if (s == "--cache-halflife") { std::string t; if (!next(t)) return false; a.cache_halflife = std::atof(t.c_str()); }
-        else if (s == "--no-cache-thread") a.cache_thread = false;
-        else if (s == "--cache-dma") a.cache_dma = true;
-        else if (s == "--cache-dma-quiesce") { a.cache_dma = true; a.cache_dma_quiesce = true; }   // DMA table writes only while no pass runs (M4.1c A/B)
         else if (s == "--cache-audit") a.cache_audit = true;                                        // debug: compare the device tables with the policy's view after every pass
         else if (s == "--temp") { std::string t; if (!next(t)) return false; a.temp = static_cast<float>(std::atof(t.c_str())); }
         else if (s == "--top-p") { std::string t; if (!next(t)) return false; a.top_p = static_cast<float>(std::atof(t.c_str())); }
@@ -217,14 +214,13 @@ void print_cache_stats(engine::Engine& e, const char* label) {
                 c.trunk_selections ? 100.0 * c.trunk_hits / c.trunk_selections : 0.0, ttok > 0 ? double(c.trunk_misses) / ttok : 0.0,
                 static_cast<unsigned long long>(c.selections - c.trunk_selections),
                 c.selections > c.trunk_selections ? 100.0 * (c.hits - c.trunk_hits) / (c.selections - c.trunk_selections) : 0.0);
-    std::printf("  distinct (pass, layer, expert): %llu hit, %llu miss (%.3f misses per pass); PCIe zero-copy reads %.1f MiB (%.1f KiB per pass), VRAM expert reads %.1f MiB; refills %llu (%.1f MiB), evictions %llu, table writes %llu, rejected %llu, dropped %llu\n",
+    std::printf("  distinct (pass, layer, expert): %llu hit, %llu miss (%.3f misses per pass); PCIe zero-copy reads %.1f MiB (%.1f KiB per pass), VRAM expert reads %.1f MiB; landed %llu, refill copies %llu (%.1f MiB), evictions %llu, table writes %llu, rejected %llu, dropped %llu\n",
                 static_cast<unsigned long long>(c.union_hits), static_cast<unsigned long long>(c.union_misses), c.passes ? double(c.union_misses) / c.passes : 0.0,
                 c.zero_copy_bytes / 1048576.0, c.passes ? c.zero_copy_bytes / 1024.0 / c.passes : 0.0, c.vram_expert_bytes / 1048576.0,
-                static_cast<unsigned long long>(c.refills), c.refill_bytes / 1048576.0, static_cast<unsigned long long>(c.evictions), static_cast<unsigned long long>(c.table_writes),
+                static_cast<unsigned long long>(c.landed), static_cast<unsigned long long>(c.refills), c.refill_bytes / 1048576.0, static_cast<unsigned long long>(c.evictions), static_cast<unsigned long long>(c.table_writes),
                 static_cast<unsigned long long>(c.rejected), static_cast<unsigned long long>(c.dropped));
-    std::printf("  table audits %llu (%llu mismatching pointers), device range check: %llu bad pointers\n", static_cast<unsigned long long>(c.audit_runs), static_cast<unsigned long long>(c.audit_bad), static_cast<unsigned long long>(c.device_bad_ptr));
-    std::printf("  refill operations %llu, mean %.2f ms max %.2f ms (start to published), epoch wait %.2f ms total; seeding %.0f MiB in %.0f ms\n", static_cast<unsigned long long>(c.ops_done),
-                c.ops_done ? c.op_ms_sum / c.ops_done : 0.0, c.op_ms_max, c.epoch_wait_ms, c.seed_bytes / 1048576.0, c.seed_ms);
+    std::printf("  table audits %llu (%llu mismatching pointers), device range check: %llu bad pointers; seeding %.0f MiB in %.0f ms\n", static_cast<unsigned long long>(c.audit_runs),
+                static_cast<unsigned long long>(c.audit_bad), static_cast<unsigned long long>(c.device_bad_ptr), c.seed_bytes / 1048576.0, c.seed_ms);
 }
 
 } // namespace
@@ -267,9 +263,6 @@ int main(int argc, char** argv) {
     eo.cache_reserve_mib = a.cache_reserve;
     eo.cache_halflife = a.cache_halflife;
     eo.cache_profile = a.cache_profile;
-    eo.cache_thread = a.cache_thread;
-    eo.cache_dma = a.cache_dma;
-    eo.cache_dma_quiesce = a.cache_dma_quiesce;
     eo.cache_audit = a.cache_audit;
     if (a.prefill == "batched") { eo.prefill_chunk = a.prefill_chunk; eo.prefill_prof = a.prefill_prof; eo.prefill_stage_experts = a.prefill_stage; eo.prefill_lend = a.prefill_lend != 0; }
     else if (a.prefill == "teacher") eo.prefill_chunk = 0;
@@ -506,8 +499,8 @@ int main(int argc, char** argv) {
                     eng->prefill(corpus.data() + P, len, &am);
                     ms[v].push_back((now_s() - t0) * 1000.0);
                     const auto& pi = eng->prefill_info();
-                    std::printf("  run %d%s: %d tokens at %d, %.1f ms, next token %d (lend %.2f of which policy sync %.2f, scratch zero %.2f, unlend %.2f, host embed/engram gathers %.1f ms, next-chunk page-in %.1f ms)\n", r + 1,
-                                nvar == 2 ? (v == 0 ? " A" : " B") : "", len, P, ms[v].back(), am, pi.lend_ms, pi.lend_sync_ms, pi.zero_ms, pi.unlend_ms, pi.prep_ms, pi.touch_ms);
+                    std::printf("  run %d%s: %d tokens at %d, %.1f ms, next token %d (lend %.2f, scratch zero %.2f, unlend %.2f, host embed/engram gathers %.1f ms, next-chunk page-in %.1f ms)\n", r + 1,
+                                nvar == 2 ? (v == 0 ? " A" : " B") : "", len, P, ms[v].back(), am, pi.lend_ms, pi.zero_ms, pi.unlend_ms, pi.prep_ms, pi.touch_ms);
                     last_phase[v] = pi.phase_ms;
                     last_prep[v] = pi.prep_ms;
                     if (r + 1 == runs && a.prefill_prof) {

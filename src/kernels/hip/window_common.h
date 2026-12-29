@@ -2793,9 +2793,8 @@ __device__ __forceinline__ void tab_init_if(int& cur, int id, char* tab) {
     }
 }
 
-// M4.1c: one expert table entry, read as three single 64-bit atomic loads (a pointer is never seen half old, half new), every pointer range-checked in cache
-// mode. A pointer outside [host store) / [slot arena) is not dereferenced: the counter ctl->bad_ptr is incremented (the host reports it as an error after
-// the pass) and the expert's place in the pinned host store is used for this read instead.
+// One expert table entry. The table changes between passes, so the loads are atomic: they do not come from a cache line of an earlier pass. In cache mode every pointer is checked: one outside
+// the host store and the arena is not followed but counted in ctl->bad_ptr, which the host reports as an error after the pass, and the host copy of the expert is read instead.
 __device__ __forceinline__ PExpert ld_expert(const PGlobalW* G, const PLayer* Ly, int id) {
     const unsigned long long* e = reinterpret_cast<const unsigned long long*>(Ly->experts + id);
     unsigned long long v[3];

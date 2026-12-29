@@ -48,7 +48,7 @@ struct Args {
     std::string save_state, load_state, state_dir, qprompts = "bench/prompts/chat_1.txt,bench/prompts/code_1.txt,bench/prompts/math_1.txt", summary_file;
     std::string ns = "1,2,3,4", lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script;
     double halflife = 125.0;
-    int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, wgs = 0, coop = 1, cache_thread = 1, qprefill = 16384, qdepth = 32768;
+    int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, wgs = 0, coop = 1, qprefill = 16384, qdepth = 32768;
     bool spec = true, plain = true, mtp = true, prof = false, hash_logits = false;
 };
 
@@ -89,7 +89,6 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--wgs") { if (!ni(a.wgs)) return false; }     // workgroups of the persistent grid (0: the engine default)
         else if (s == "--coop") { if (!ni(a.coop)) return false; }   // 0: plain launches
         else if (s == "--cache-reserve") { if (!ni(a.cache_reserve)) return false; }
-        else if (s == "--cache-thread") { if (!ni(a.cache_thread)) return false; }   // 0: the cache policy runs inside cache_sync() (no refills concurrent with a kernel)
         else if (s == "--dump-n") { if (!ni(a.dump_n)) return false; }
         else if (s == "--dump-win") { if (!ni(a.dump_win)) return false; }
         else if (s == "--chunk") { if (!ni(a.chunk)) return false; }
@@ -149,7 +148,7 @@ void print_cache(engine::Engine& e, const char* label) {
     const double ttok = c.trunk_records / 40.0;
     std::printf("  cache [%s]: %d slots/layer, trunk hit %.3f%%, %.3f misses per token-evaluation, PCIe zero-copy %.1f KiB per pass\n", label, e.stats().cache_slots,
                 c.trunk_selections ? 100.0 * c.trunk_hits / c.trunk_selections : 0.0, ttok > 0 ? double(c.trunk_misses) / ttok : 0.0, c.passes ? c.zero_copy_bytes / 1024.0 / c.passes : 0.0);
-    std::printf("  cache [%s] policy: %llu passes, %llu refills (%llu evictions), %llu rejected, %llu dropped; distinct missing experts per pass %.2f, per token-evaluation %.3f\n", label, (unsigned long long)c.passes, (unsigned long long)c.refills,
+    std::printf("  cache [%s] policy: %llu passes, %llu landed, %llu refill copies (%llu evictions), %llu rejected, %llu dropped; distinct missing experts per pass %.2f, per token-evaluation %.3f\n", label, (unsigned long long)c.passes, (unsigned long long)c.landed, (unsigned long long)c.refills,
                 (unsigned long long)c.evictions, (unsigned long long)c.rejected, (unsigned long long)c.dropped, c.passes ? double(c.union_misses) / c.passes : 0.0, ttok > 0 ? double(c.union_misses) / ttok : 0.0);
 }
 
@@ -178,7 +177,6 @@ bool open_all(Ctx& c, int max_ctx, bool want_mtp, std::string& err) {
     eo.persistent_wgs = a.wgs;
     eo.cache_slots = a.cache_slots;
     eo.cache_reserve_mib = a.cache_reserve;
-    eo.cache_thread = a.cache_thread != 0;
     eo.cache_profile = a.cache_profile;
     eo.cache_halflife = a.halflife;
     eo.prefill_chunk = a.chunk;

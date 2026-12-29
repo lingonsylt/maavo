@@ -59,12 +59,16 @@ struct DraftSample {
     double first, second;
 };
 
-struct RoundIn {                  // host inputs of a window pass
-    const float* h_emb;           // pinned [kWMax][HC * E]: the first E floats of every row are read
-    const unsigned* h_eng;           // pinned engram rows
+struct WindowIn {                 // host inputs of a window pass, all in pinned memory
+    const float* h_emb;           // [kWMax][HC * E]: the first E floats of every row are read
+    const unsigned* h_eng;        // engram rows
     float* Hb;                    // device [kWMax][HC * E]
     unsigned* eng;
     int ntok, eng_words;          // eng_words: engram bytes of the pass / 4
+    const unsigned* h_sched;      // PSched of the pass, copied to the window object's g_sched
+    unsigned* sched;
+    const unsigned long long* table;   // table changes of the expert cache (table_write.h)
+    int sched_words, ntable;      // sched_words 0: the window runs without miss lanes
 };
 
 struct Bar;

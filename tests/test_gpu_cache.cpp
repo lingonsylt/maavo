@@ -1,7 +1,6 @@
-// Expert cache and miss lane (M4.1) on the real UD-IQ2_XXS model, which also fits all-resident in VRAM:
-//  * cache_miss_lane_bit_exact: a deliberately tiny cache (6 slots per layer, no profile: the slots start empty and churn on every token, so most
-//    selections are zero-copy misses and the policy thread keeps promoting / demoting / reusing slots while the kernel runs) must produce logits that are
-//    bit-identical to the all-resident engine: 24 greedy single-token passes and one 4-token window pass, in policy-thread mode and in manual mode.
+// The expert cache (engine/expert_cache.h) on the real UD-IQ2_XXS model, which also fits all-resident in VRAM:
+//  * cache_miss_lane_bit_exact: a deliberately tiny cache (6 slots per layer, no profile: the slots start empty and churn on every token) must produce logits that are bit-identical to those of
+//    the all-resident engine, over single-token passes (misses are read from host memory and copied by refills) and window passes of 2 to 4 tokens (misses land in free cells).
 //  * cache_spec_exact: speculative decoding on the tiny cache equals plain greedy decoding on the same cache.
 // Skips with a reason when the model file is missing.
 #include <cstdio>
@@ -36,19 +35,21 @@ std::string find_iq2_model() {
 const std::vector<std::int32_t> kPrompt = {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 814, 20139, 1204, 264,
                                            5010, 1898, 13325, 264, 869, 11, 2583, 45776, 321, 799, 2526, 3010, 13, 248046, 198, 248045, 74455, 198, 248068};
 constexpr int kSteps = 24;
+constexpr int kWindows[] = {4, 2, 3, 4, 3, 2, 4, 4};   // tokens of the window passes
+constexpr int kWinTokens = 26;                         // their sum
 
 struct Trace {
-    std::vector<std::int32_t> ids;   // greedy ids of the single-token passes, then the 4 argmax of the window pass
-    std::vector<float> logits;       // (kSteps + 4) x n_vocab
+    std::vector<std::int32_t> ids;   // greedy ids of the single-token passes, then the argmax of every token of the window passes
+    std::vector<float> logits;       // (kSteps + kWinTokens) x n_vocab
 };
 
-// teacher-forced prompt, kSteps greedy single-token passes with logits, one 4-token window pass with logits
-void run_trace(engine::Engine& e, Trace& t, bool manual) {
+// teacher-forced prompt, kSteps greedy single-token passes with logits, then window passes over fixed tokens with logits
+void run_trace(engine::Engine& e, Trace& t, bool sync_each) {
     const std::size_t V = e.config().n_vocab;
     e.reset();
     t.ids.clear();
-    t.logits.assign((kSteps + 4) * V, 0.f);
-    auto sync = [&] { if (manual) e.cache_sync(); };
+    t.logits.assign((kSteps + kWinTokens) * V, 0.f);
+    auto sync = [&] { if (sync_each) e.cache_sync(); };
     int pos = 0;
     for (std::size_t i = 0; i + 1 < kPrompt.size(); ++i, ++pos) { e.eval(kPrompt[i], pos, nullptr, nullptr); sync(); }
     std::int32_t tok = kPrompt.back();
@@ -59,16 +60,21 @@ void run_trace(engine::Engine& e, Trace& t, bool manual) {
         t.ids.push_back(am);
         tok = am;
     }
-    const std::int32_t win[4] = {tok, 13, 198, 248046};
-    std::int32_t am4[4] = {-1, -1, -1, -1};
-    e.eval_window(win, 4, pos, am4, t.logits.data() + std::size_t(kSteps) * V);
-    sync();
-    for (int i = 0; i < 4; ++i) t.ids.push_back(am4[i]);
+    int done = 0;
+    for (const int n : kWindows) {
+        std::int32_t win[4], am[4] = {-1, -1, -1, -1};
+        for (int i = 0; i < n; ++i) win[i] = done + i == 0 ? tok : kPrompt[(std::size_t(done + i) * 7) % kPrompt.size()];
+        e.eval_window(win, n, pos, am, t.logits.data() + std::size_t(kSteps + done) * V);
+        sync();
+        for (int i = 0; i < n; ++i) t.ids.push_back(am[i]);
+        done += n;
+        pos += n;
+    }
+    CHECK(done == kWinTokens);
 }
 
-std::unique_ptr<engine::Engine> open_engine(const gguf::GgufFile& f, engine::ExpertMode m, int slots, bool thread, bool mtp, std::string& err, int refill_wgs = 0, double margin = 0) {
+std::unique_ptr<engine::Engine> open_engine(const gguf::GgufFile& f, engine::ExpertMode m, int slots, bool mtp, std::string& err, double margin = 1.0) {
     engine::EngineOptions eo;
-    eo.cache_refill_wgs = refill_wgs;
     eo.cache_admit_margin = margin;
     eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
     eo.max_ctx = 1024;
@@ -77,10 +83,7 @@ std::unique_ptr<engine::Engine> open_engine(const gguf::GgufFile& f, engine::Exp
     eo.persistent_coop = true;
     eo.experts = m;
     eo.cache_slots = slots;
-    eo.cache_thread = thread;
-    eo.cache_dma = std::getenv("MAAVO_CACHE_DMA") != nullptr;   // A/B of the DMA-engine refills (known to be incoherent with the kernels' L2, see the report)
-    eo.cache_dma_quiesce = std::getenv("MAAVO_CACHE_DMA_QUIESCE") != nullptr;   // with MAAVO_CACHE_DMA: table writes only while no pass runs
-    eo.cache_audit = std::getenv("MAAVO_CACHE_AUDIT") != nullptr;               // table audit after every pass
+    eo.cache_audit = std::getenv("MAAVO_CACHE_AUDIT") != nullptr;   // table audit after every pass
     eo.mtp = mtp;
     eo.mtp_vocab = 8192;
     eo.mtp_vocab_list = "config/draft_vocab_corpus.i32";
@@ -106,32 +109,34 @@ MAAVO_TEST(cache_miss_lane_bit_exact) {
     CHECK(file != nullptr);
     Trace ref;
     {
-        auto e = open_engine(*file, engine::ExpertMode::Vram, 0, true, false, err);
+        auto e = open_engine(*file, engine::ExpertMode::Vram, 0, false, err);
         if (!e) { std::printf("SKIPPED or failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
         CHECK(e->expert_mode() == engine::ExpertMode::Vram);
         run_trace(*e, ref, false);
     }
-    for (const int variant : {0, 1, 2, 3}) {   // 0: policy thread, 1: manual policy, 2: policy thread with the MTP block loaded, 3: as 0 with narrow refill copies and an admission margin
-        const bool thread = variant != 1;
-        auto e = open_engine(*file, engine::ExpertMode::Cache, 6, thread, variant == 2, err, variant == 3 ? 8 : 0, variant == 3 ? 1.0 : 0.0);
+    struct Variant { const char* what; int slots; bool sync, mtp; double margin; };
+    for (const Variant& v : {Variant{"6 slots, every refill admitted", 6, false, false, 0}, Variant{"the same, cache_sync() after every pass", 6, true, false, 0},
+                             Variant{"6 slots, MTP block loaded", 6, false, true, 1}, Variant{"64 slots: room for most routed experts", 64, false, false, 1}}) {
+        auto e = open_engine(*file, engine::ExpertMode::Cache, v.slots, v.mtp, err, v.margin);
         if (!e) { std::printf("failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
         CHECK(e->expert_mode() == engine::ExpertMode::Cache);
-        CHECK(e->stats().cache_slots == 6);
+        CHECK(e->stats().cache_slots == v.slots);
         e->cache_reset_stats();
         Trace t;
-        run_trace(*e, t, !thread);
+        run_trace(*e, t, v.sync);
         e->cache_sync();
         const engine::ExpertCacheStats cs = e->cache_stats();
         std::size_t diff = 0, ids_diff = 0;
         for (std::size_t i = 0; i < t.logits.size(); ++i) diff += std::memcmp(&t.logits[i], &ref.logits[i], 4) != 0;
         for (std::size_t i = 0; i < t.ids.size(); ++i) ids_diff += t.ids[i] != ref.ids[i];
-        std::printf("tiny cache (6 slots/layer, policy %s%s): %llu selections, hit %.1f%%, %llu misses, %llu refills, %llu evictions, %llu table writes; %zu of %zu logits differ, %zu ids differ\n",
-                    thread ? "thread" : "manual", variant == 2 ? ", MTP loaded" : variant == 3 ? ", refills with 8 workgroups, margin 1" : "", (unsigned long long)cs.selections, cs.selections ? 100.0 * double(cs.hits) / double(cs.selections) : 0.0, (unsigned long long)cs.misses,
+        std::printf("%s: %llu selections, hit %.1f%%, %llu distinct misses, %llu landed, %llu refill copies, %llu evictions, %llu table writes; %zu of %zu logits differ, %zu ids differ\n", v.what,
+                    (unsigned long long)cs.selections, cs.selections ? 100.0 * double(cs.hits) / double(cs.selections) : 0.0, (unsigned long long)cs.union_misses, (unsigned long long)cs.landed,
                     (unsigned long long)cs.refills, (unsigned long long)cs.evictions, (unsigned long long)cs.table_writes, diff, t.logits.size(), ids_diff);
-        CHECK(cs.misses > 1000);        // the miss lane really ran
-        CHECK(cs.zero_copy_bytes > 0);
-        CHECK(cs.refills > 10);         // slots churned while the kernels ran
-        CHECK(cs.table_writes > 10);
+        CHECK(cs.misses > 1000);
+        CHECK(cs.refills > 10);         // cells churned while the kernels ran
+        CHECK(cs.evictions > 10);
+        CHECK(e->miss_lanes() == 0 || cs.landed > 100);
+        CHECK(cs.union_misses >= cs.landed);
         CHECK(diff == 0);
         CHECK(ids_diff == 0);
     }
@@ -146,7 +151,7 @@ MAAVO_TEST(cache_spec_exact) {
     CHECK(file != nullptr);
     auto tk = tok::Tokenizer::from_gguf(*file, err);
     CHECK(tk != nullptr);
-    auto e = open_engine(*file, engine::ExpertMode::Cache, 8, true, true, err);
+    auto e = open_engine(*file, engine::ExpertMode::Cache, 8, true, err);
     if (!e) { std::printf("SKIPPED or failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
     CHECK(e->mtp_enabled());
     auto eog = [&](std::int32_t t) { return tk->is_eog(t); };
@@ -337,7 +342,7 @@ MAAVO_TEST(cache_prefill_route_stage_exact) {
                     (unsigned long long)n.zc, d[0], d[2], d[1], d[3], o.a.size());
         CHECK(s.staged > 0 && s.staged + s.zc < o.staged + o.zc);
         CHECK(s.zc <= o.zc);
-        CHECK(n.staged > 0);   // (counts may differ by a few: the cache policy thread runs concurrently)
+        CHECK(n.staged > 0);
         CHECK(d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 0);
         // M6.13b: a staging area far smaller than the need (2 x 16 experts as one buffer): the rest is read zero-copy, same bits
         const Out few = run("1", chunk, 16);

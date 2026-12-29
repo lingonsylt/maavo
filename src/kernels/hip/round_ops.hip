@@ -1,12 +1,13 @@
-// Kernels around the window pass of a sampled speculative round (task V2).
-//   round_in      inputs of the window: embedding rows (one stream per token, replicated to the HC streams here) and engram rows, read from pinned host memory. A shader copy, so the
-//                 stream has no switch to the DMA engine and back in front of the window kernel.
-//   round_verify  exact speculative verification without penalties for 1 <= top_k <= grid: the decision and the draw of sampler.hip mode 1, from candidate lists (small_sampler.h); or of copied drafts (RoundVerify::point). It also
+// Kernels around a window pass.
+//   window_in     host inputs of any window pass: embedding rows (one stream per token, replicated to the HC streams here), engram rows, the table changes of the expert cache and its state.
+//                 A shader copy, so the stream has no switch to the DMA engine and back in front of the window kernel.
+//   round_verify  of a fused sampled round (task V2): exact speculative verification without penalties for 1 <= top_k <= grid: the decision and the draw of sampler.hip mode 1, from candidate lists (small_sampler.h); or of copied drafts (RoundVerify::point). It also
 //                 copies what the host needs from the window launch (control block, argmax, routing log) into the round's mail and publishes it with one flag store.
 #include <hip/hip_runtime.h>
 
 #include "round_params.h"
 #include "small_sampler.h"
+#include "table_write.h"
 
 using namespace maavo_rnd;
 using namespace smp_math;
@@ -38,7 +39,7 @@ __device__ __forceinline__ bool gbar(Bar* b, unsigned target) {
     return s_ok != 0;
 }
 
-extern "C" __global__ __launch_bounds__(256) void round_in(RoundIn A) {
+extern "C" __global__ __launch_bounds__(256) void window_in(WindowIn A) {
     const int id = blockIdx.x * 256 + threadIdx.x, stride = gridDim.x * 256;
     for (int i = id; i < A.ntok * (kE / 4); i += stride) {
         const int n = i / (kE / 4), c = i % (kE / 4);
@@ -47,6 +48,8 @@ extern "C" __global__ __launch_bounds__(256) void round_in(RoundIn A) {
         for (int s = 0; s < kHC; ++s) reinterpret_cast<float4*>(A.Hb + ((size_t)n * kHC + s) * kE)[c] = v;
     }
     for (int i = id; i < A.eng_words; i += stride) A.eng[i] = A.h_eng[i];
+    for (int i = id; i < A.sched_words; i += stride) A.sched[i] = A.h_sched[i];
+    write_table(A.table, A.ntable, id, stride);
 }
 
 extern "C" __global__ __launch_bounds__(256) void round_verify(RoundVerify A) {

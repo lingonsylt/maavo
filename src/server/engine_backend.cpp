@@ -612,7 +612,6 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
             T("pf_zero_copy", static_cast<double>(pf.zero_copy_experts));
             T("pf_resume_inexact", pf.resume_inexact ? 1 : 0);
             T("pf_lend_ms", pf.lend_ms);
-            T("pf_lend_sync_ms", pf.lend_sync_ms);
             T("pf_zero_ms", pf.zero_ms);
             T("pf_prep_ms", pf.prep_ms);
             T("pf_enqueue_ms", pf.enqueue_ms);

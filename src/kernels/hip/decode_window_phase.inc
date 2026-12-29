@@ -164,10 +164,17 @@
             }
             case W_GU: PHASE_ONLY(W_GU) {
                 if (M37_STAMP == 1) ST(0);
+#if MAAVO_LANES
+                build_union_lanes(G, ntok, Ly, il, tk.sched != 0);
+                const int R = __builtin_amdgcn_readfirstlane(s_R), M = __builtin_amdgcn_readfirstlane(s_U) - R;
+#define GU_RUN(P) moe_gu_split<P, NT, WRPW_GU>(G, *Ly, s_tab, R, M)
+#else
+#define GU_RUN(P) moe_gu_run<P, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U)
 #ifdef M717_SPEC_ONLY
                 build_union_ballot(G, ntok, Ly);
 #else
                 build_union(G, ntok, Ly);
+#endif
 #endif
                 const int U = s_U;
                 if (M37_STAMP == 1) ST(1);
@@ -175,24 +182,25 @@
 #ifdef M41_IQ3
                 // UD-IQ3_XXS code object (decode_window_iq3.hip): kinds 0 (IQ4_XS gate/up, layers 24..31), 5 (IQ3_XXS) and 6 (IQ3_S)
                 switch (Ly->moe_kind) {
-                    case 0: tab_init_if<PolIQ4_XS>(tab0, 100, s_tab); moe_gu_run<PolIQ4_XS, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
-                    case 5: tab_init_if<PolIQ3_XXS>(tab0, 106, s_tab); moe_gu_run<PolIQ3_XXS, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
-                    default: tab_init_if<PolIQ3_S>(tab0, 107, s_tab); moe_gu_run<PolIQ3_S, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
+                    case 0: tab_init_if<PolIQ4_XS>(tab0, 100, s_tab); GU_RUN(PolIQ4_XS); break;
+                    case 5: tab_init_if<PolIQ3_XXS>(tab0, 106, s_tab); GU_RUN(PolIQ3_XXS); break;
+                    default: tab_init_if<PolIQ3_S>(tab0, 107, s_tab); GU_RUN(PolIQ3_S); break;
                 }
 #elif M121_VAR
                 switch (Ly->moe_kind) {   // M12.1: kinds 0 and 1 only (the host refuses the others)
-                    case 0: tab_init_if<PolIQ4_XS>(tab0, 100, s_tab); moe_gu_run<PolIQ4_XS, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
-                    default: tab_init_if<PolQ5_K>(tab0, 101, s_tab); moe_gu_run<PolQ5_K, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
+                    case 0: tab_init_if<PolIQ4_XS>(tab0, 100, s_tab); GU_RUN(PolIQ4_XS); break;
+                    default: tab_init_if<PolQ5_K>(tab0, 101, s_tab); GU_RUN(PolQ5_K); break;
                 }
 #else
                 switch (Ly->moe_kind) {
-                    case 0: tab_init_if<PolIQ4_XS>(tab0, 100, s_tab); moe_gu_run<PolIQ4_XS, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
-                    case 1: tab_init_if<PolQ5_K>(tab0, 101, s_tab); moe_gu_run<PolQ5_K, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
-                    case 2: tab_init_if<PolIQ2_XXS>(tab0, 102, s_tab); moe_gu_run<PolIQ2_XXS, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
-                    case 3: tab_init_if<PolIQ2_XS>(tab0, 103, s_tab); moe_gu_run<PolIQ2_XS, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
-                    default: tab_init_if<PolIQ2_S>(tab0, 104, s_tab); moe_gu_run<PolIQ2_S, NT, WRPW_GU>(G, *Ly, s_tab, ntok, U); break;
+                    case 0: tab_init_if<PolIQ4_XS>(tab0, 100, s_tab); GU_RUN(PolIQ4_XS); break;
+                    case 1: tab_init_if<PolQ5_K>(tab0, 101, s_tab); GU_RUN(PolQ5_K); break;
+                    case 2: tab_init_if<PolIQ2_XXS>(tab0, 102, s_tab); GU_RUN(PolIQ2_XXS); break;
+                    case 3: tab_init_if<PolIQ2_XS>(tab0, 103, s_tab); GU_RUN(PolIQ2_XS); break;
+                    default: tab_init_if<PolIQ2_S>(tab0, 104, s_tab); GU_RUN(PolIQ2_S); break;
                 }
 #endif
+#undef GU_RUN
                 if (M37_STAMP == 1) ST(5);
                 break;
             }
@@ -224,27 +232,35 @@
                 if (!(M78_UNION & 2)) build_union(G, ntok);   // M78_UNION bit 1
                 const int U = s_U;
                 if (M37_STAMP == 2) ST(1);
+#if MAAVO_LANES
+                const int R = __builtin_amdgcn_readfirstlane(s_R), nl = n_lanes(__builtin_amdgcn_readfirstlane(s_U) - R);
+                nw = nwg - nl;   // the shared expert's down projection (below) keeps off the lanes
+#define DN_RUN(P) moe_dn_part<P, NT, WRPW_DN>(G, *Ly, s_tab, R, U - R, nl)
+#else
                 float* pr = reinterpret_cast<float*>(s_act);
+#define DN_RUN(P) moe_dn_run<P, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr)
+#endif
 #ifdef M41_IQ3
                 switch (Ly->moe_kind) {
-                    case 0: tab_init_if<PolQ4_K>(tab0, 200, s_tab); moe_dn_run<PolQ4_K, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
-                    case 5: tab_init_if<PolIQ3_S>(tab0, 206, s_tab); moe_dn_run<PolIQ3_S, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
-                    default: tab_init_if<PolIQ4_XS>(tab0, 207, s_tab); moe_dn_run<PolIQ4_XS, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
+                    case 0: tab_init_if<PolQ4_K>(tab0, 200, s_tab); DN_RUN(PolQ4_K); break;
+                    case 5: tab_init_if<PolIQ3_S>(tab0, 206, s_tab); DN_RUN(PolIQ3_S); break;
+                    default: tab_init_if<PolIQ4_XS>(tab0, 207, s_tab); DN_RUN(PolIQ4_XS); break;
                 }
 #elif M121_VAR
                 switch (Ly->moe_kind) {
-                    case 0: tab_init_if<PolQ4_K>(tab0, 200, s_tab); moe_dn_run<PolQ4_K, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
-                    default: tab_init_if<PolQ5_K>(tab0, 201, s_tab); moe_dn_run<PolQ5_K, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
+                    case 0: tab_init_if<PolQ4_K>(tab0, 200, s_tab); DN_RUN(PolQ4_K); break;
+                    default: tab_init_if<PolQ5_K>(tab0, 201, s_tab); DN_RUN(PolQ5_K); break;
                 }
 #else
                 switch (Ly->moe_kind) {
-                    case 0: tab_init_if<PolQ4_K>(tab0, 200, s_tab); moe_dn_run<PolQ4_K, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
-                    case 1: tab_init_if<PolQ5_K>(tab0, 201, s_tab); moe_dn_run<PolQ5_K, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
-                    case 2: tab_init_if<PolIQ2_XS>(tab0, 202, s_tab); moe_dn_run<PolIQ2_XS, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
-                    case 3: tab_init_if<PolIQ2_S>(tab0, 203, s_tab); moe_dn_run<PolIQ2_S, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
-                    default: tab_init_if<PolIQ3_XXS>(tab0, 204, s_tab); moe_dn_run<PolIQ3_XXS, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr); break;
+                    case 0: tab_init_if<PolQ4_K>(tab0, 200, s_tab); DN_RUN(PolQ4_K); break;
+                    case 1: tab_init_if<PolQ5_K>(tab0, 201, s_tab); DN_RUN(PolQ5_K); break;
+                    case 2: tab_init_if<PolIQ2_XS>(tab0, 202, s_tab); DN_RUN(PolIQ2_XS); break;
+                    case 3: tab_init_if<PolIQ2_S>(tab0, 203, s_tab); DN_RUN(PolIQ2_S); break;
+                    default: tab_init_if<PolIQ3_XXS>(tab0, 204, s_tab); DN_RUN(PolIQ3_XXS); break;
                 }
 #endif
+#undef DN_RUN
                 if (M37_STAMP == 2) ST(5);
                 pend = 2;
                 break;
@@ -258,6 +274,14 @@
             PHASE_JOBS(G, Ly, kind, ntok, head ? 0 : il, wg0, nw, tk.want_logits, bv, bi);   // M10.3: the conv epilogue (EpConvN) takes the block index in place of pos0
 #else
             PHASE_JOBS(G, Ly, kind, ntok, pos0, wg0, nw, tk.want_logits, bv, bi);
+#endif
+#if MAAVO_LANES
+            if (PHASE_HAS(W_DN) && kind == W_DN) {
+                const int R = __builtin_amdgcn_readfirstlane(s_R), M = __builtin_amdgcn_readfirstlane(s_U) - R;
+                if (M > 0) { if (!gsync(S)) PHASE_ABORT; }
+                else __syncthreads();
+                moe_dn_combine<NT>(G, R, M, nwg - nw);
+            }
 #endif
 
             if constexpr (M36_PREFETCH != 0) {

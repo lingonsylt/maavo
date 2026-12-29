@@ -305,6 +305,12 @@ struct Engine::Impl {
     maavo_pk::PGlobalW pgw{};
     float* h_Hw = nullptr;                         // pinned: embeddings of the window [kWMax][8192]
     std::uint8_t* h_engw = nullptr;                // pinned: engram rows of the window [kWMax][16]
+    // miss lanes (moe_lanes.h): the missing experts of a layer get workgroups of their own. Both null when the N >= 2 window object has no lanes
+    maavo_pk::PSched* h_sched = nullptr;           // pinned
+    void* sched_dev = nullptr;                     // g_sched of the object
+    std::unique_ptr<gpu::Module> ops_mod;          // round_ops
+    hipFunction_t f_window_in = nullptr;
+    void window_inputs(int n, const ExpertCache::Updates& table, bool lanes);
     // ---- M9.3: host gathers of a window token ------------------------------------------------------------------------------------------
     const platform::MappedFile* engram_map = nullptr;   // the shard mapping that holds the engram table (prefetch hints)
     platform::RandomReader engram_rd;                    // engram_read = 1: positional reads of the shard that holds the table
@@ -332,7 +338,7 @@ struct Engine::Impl {
             platform::prefetch_mapped(*engram_map, ptrs, m, engram_row_bytes);
         }
     }
-    // embedding row (dequantized, copied to the HC streams) and the 16 engram rows of `tok` at a position whose two predecessors are p1, p2 (-1: none)
+    // embedding row (dequantized; window_inputs copies it to the HC streams) and the 16 engram rows of `tok` at a position whose two predecessors are p1, p2 (-1: none)
     void gather_token(std::int32_t tok, std::int32_t p1, std::int32_t p2, float* h, std::uint8_t* eng, bool prefetch = false) const {
         std::int64_t rows[16];
         cpu::ref::ple_rows(cfg, tok, p1, p2, rows);
@@ -343,7 +349,6 @@ struct Engine::Impl {
             engram_prefetch_rows(ok, m);
         }
         embd_deq(tok_embd->data + std::size_t(tok) * embd_row_bytes, h, E);
-        for (int s = 1; s < HC; ++s) std::memcpy(h + s * E, h, sizeof(float) * E);
         for (int hh = 0; hh < 16; ++hh) {
             if (rows[hh] < 0 || static_cast<std::uint64_t>(rows[hh]) >= engram->ne[1]) throw std::runtime_error("engram row out of range");
             engram_row(rows[hh], eng + std::size_t(hh) * engram_row_bytes);
@@ -481,9 +486,8 @@ struct Engine::Impl {
     bool draft_coop() const { return opt.persistent_coop && !(round_opts & kRoundPlainDraft); }
     // Task V2 (kRoundChain): kernels and buffers of the fused sampled round, made at its first use
     struct Round {
-        std::unique_ptr<gpu::Module> mod;
         std::unique_ptr<gpu::Module> mmod;
-        hipFunction_t fin = nullptr, fver = nullptr, fmtp = nullptr;
+        hipFunction_t fver = nullptr, fmtp = nullptr;
         DeviceBuffer buf;                             // [4] draft lists, [4] target lists, Bar
         maavo_rnd::CandList *cd = nullptr, *cv = nullptr;
         maavo_rnd::Bar* bar = nullptr;
@@ -587,6 +591,7 @@ struct Engine::Impl {
         if (h_prof) (void)hipHostFree(h_prof);
         if (h_Hw) (void)hipHostFree(h_Hw);
         if (h_engw) (void)hipHostFree(h_engw);
+        if (h_sched) (void)hipHostFree(h_sched);
         if (h_win) (void)hipHostFree(h_win);
         if (stream) (void)hipStreamDestroy(stream);
     }
@@ -2373,7 +2378,6 @@ void Engine::Impl::setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::
         win_hcur = flips & 1;
     }
     constexpr std::size_t W = kWMax;
-    (void)W;
     PGlobalW g{};
     make_window_scratch(g, ps_dev, cfg.n_vocab);
     const std::size_t total = total_scratch;
@@ -2391,6 +2395,22 @@ void Engine::Impl::setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::
     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_prof), std::size_t(kProfWords) * 8, hipHostMallocDefault));
     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_Hw), W * HD * 4, hipHostMallocDefault));
     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_engw), W * 16 * engram_row_bytes, hipHostMallocDefault));
+    ops_mod = std::make_unique<gpu::Module>("round_ops");
+    f_window_in = ops_mod->function("window_in");
+    if (wm2.has_global("g_sched")) {
+        if (pwgs < kLaneMinWg) throw std::runtime_error("unavailable: the window kernels with miss lanes need a grid of at least " + std::to_string(kLaneMinWg) + " workgroups");
+        const char* e = std::getenv("MAAVO_MISS_LANES");   // workgroups; 0: off
+        const int lanes = e && *e ? std::atoi(e) : 8;
+        if (lanes < 0 || lanes > pwgs / 4) throw std::runtime_error("MAAVO_MISS_LANES: expected 0 to " + std::to_string(pwgs / 4));
+        if (mode == ExpertMode::Cache) {
+            std::size_t bytes = 0;
+            sched_dev = wm2.global("g_sched", &bytes);
+            if (bytes != sizeof(PSched)) throw std::runtime_error("window kernels: g_sched has " + std::to_string(bytes) + " bytes, expected " + std::to_string(sizeof(PSched)));
+            MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_sched), sizeof(PSched), hipHostMallocDefault));
+            std::memset(static_cast<void*>(h_sched), 0, sizeof(PSched));
+            h_sched->lanes = lanes;
+        }
+    }
     if (opt.verbose)
         std::fprintf(stderr, "engine: window decode kernel (1..%d tokens per pass), %d workgroups (occupancy %d per multiprocessor x %d), scratch %.1f MiB\n",
                      kWMax, pwgs, occ, nmp, total / 1048576.0);
@@ -2711,28 +2731,25 @@ void Engine::Impl::report_window_route(int ntok, int pos0, ExpertCache::PassGuar
             std::fflush(f);
         }
     }
-    std::vector<int> blk, ids;
-    blk.reserve(ntok * 40);
-    ids.reserve(ntok * 40 * 8);
-    for (int i = 0; i < ntok; ++i)
-        for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
-            blk.push_back(il);
-            ids.insert(ids.end(), h_win->routes + (std::size_t(i) * kLogLayers + il) * 8, h_win->routes + (std::size_t(i) * kLogLayers + il) * 8 + 8);
-        }
-    pg.end(blk.data(), ids.data(), static_cast<int>(blk.size()));
+    pg.end({h_win->routes, ntok, 0, static_cast<int>(cfg.n_layer), kLogLayers});
     if (opt.cache_audit) cache->audit();
 }
 
 void Engine::Impl::report_mtp_route(int first, int steps, ExpertCache::PassGuard& pg) {
-    std::vector<int> blk(static_cast<std::size_t>(steps), static_cast<int>(cfg.n_layer));
-    pg.end(blk.data(), mtp.reply->routes + std::size_t(first) * 8, steps);
+    pg.end({mtp.reply->routes + std::size_t(first) * 8, steps, static_cast<int>(cfg.n_layer), 1, 1});
     if (opt.cache_audit) cache->audit();
 }
 
 // Arena of S slots per layer from the free VRAM that is left after everything else is allocated; seeds it from the usage profile.
 void Engine::Impl::setup_cache() {
-    std::size_t sum_stride = 0;
-    for (const CacheGeom& g : cgeom) sum_stride += g.g.stride;
+    // a row: one cell per layer. The trunk layers share their cells, so each of these holds the largest trunk expert.
+    std::size_t cell = 0, sum_stride = 0;
+    std::vector<std::size_t> cell_off;
+    for (std::size_t il = 0; il < cfg.n_layer; ++il) cell = std::max(cell, cgeom[il].g.stride);
+    for (std::size_t il = 0; il < cgeom.size(); ++il) {
+        cell_off.push_back(sum_stride);
+        sum_stride += il < cfg.n_layer ? cell : cgeom[il].g.stride;
+    }
     std::size_t free_b = 0, total_b = 0;
     gpu::vram_info(free_b, total_b);
     const std::size_t reserve = std::size_t(opt.cache_reserve_mib) << 20;
@@ -2756,56 +2773,33 @@ void Engine::Impl::setup_cache() {
     slot_vmm.map_new(0, slot_vmm.chunks());                       // mapped once, here; retire / unretire never touch the driver
     ph("cache: VMM arena create + map");
     std::vector<ExpertCacheLayer> cl;
-    std::size_t loff = std::size_t(slots - lend) * sum_stride;   // loff: start of the lendable block (the top `lend` slot rows)
-    std::size_t lprefix = 0;
     for (std::size_t il = 0; il < cgeom.size(); ++il) {
         ExpertCacheLayer L;
         L.host_dev = cgeom[il].host_dev;
-        L.host_cpu = static_cast<const std::uint8_t*>(cgeom[il].host_cpu);
-        L.arena = slot_vmm.base() + lprefix;   // slot-major: slot s of layer il at base + s * sum_stride + lprefix
-        L.pitch = sum_stride;
-        L.arena_base = slot_vmm.base();
-        lprefix += cgeom[il].g.stride;
         L.table = const_cast<ExpertPtrsHost*>(layers[il].experts);
-        L.geom = cgeom[il].g;
         L.rng_dev = cache_rng.as<std::uint8_t>() + il * sizeof(maavo_pk::PCacheRng);
-        L.has_profile = static_cast<int>(il) < static_cast<int>(cfg.n_layer);
+        L.geom = cgeom[il].g;
+        L.cell_off = cell_off[il];
+        L.pool = il < cfg.n_layer ? 0 : 1;
         cl.push_back(L);
     }
     ExpertCacheCfg cc;
+    cc.arena = slot_vmm.base();
+    cc.pitch = sum_stride;
     cc.slots = slots;
     cc.lend_slots = lend;
-    cc.arena_base = slot_vmm.base();
     cc.halflife = opt.cache_halflife;
-    cc.thread = opt.cache_thread;
-    cc.dma = opt.cache_dma;
-    cc.dma_quiesce = opt.cache_dma_quiesce;
-    cc.refill_wgs = opt.cache_refill_wgs;
     cc.admit_margin = opt.cache_admit_margin;
-    // The whole value must be a finite number: a typing error must not turn a switch off unseen. ExpertCache checks the ranges.
-    const auto env_number = [](const char* name, double fallback) {
-        const char* v = std::getenv(name);
-        if (!v || !*v) return fallback;
-        char* end = nullptr;
-        const double x = std::strtod(v, &end);
-        if (end == v || *end || !std::isfinite(x)) throw std::runtime_error(std::string(name) + ": expected a number, got '" + v + "'");
-        return x;
-    };
-    const double wgs = env_number("MAAVO_CACHE_REFILL_WGS", cc.refill_wgs);
-    if (wgs != std::floor(wgs) || wgs < 0 || wgs > 64) throw std::runtime_error("MAAVO_CACHE_REFILL_WGS: expected a whole number from 0 to 64");
-    cc.refill_wgs = static_cast<int>(wgs);
-    cc.admit_margin = env_number("MAAVO_CACHE_ADMIT_MARGIN", cc.admit_margin);
+    if (h_sched && h_sched->lanes > 0) cc.land_cells = 80;   // a window misses about 30 distinct experts, after a prefill more; every free cell is one resident expert less
     cc.audit = opt.cache_audit;
     cc.profile = opt.cache_profile;
     cc.verbose = opt.verbose;
-    int dev = 0;
-    MAAVO_HIP(hipGetDevice(&dev));
-    cache = std::make_unique<ExpertCache>(cc, std::move(cl), dev);
+    cache = std::make_unique<ExpertCache>(cc, std::move(cl));
     ph("cache: controller ctor (module, zero arena)");
     cache->seed();
     ph("cache: seed (shader copy of resident experts)");
     if (lend > 0) {
-        pf->attach(slot_vmm.base() + loff, std::size_t(lend) * sum_stride);
+        pf->attach(slot_vmm.base() + std::size_t(cache->lend_first()) * sum_stride, std::size_t(lend) * sum_stride);
         pf->bind_cache(cache.get());
     }
     st.vram_cache_bytes = arena_b;
@@ -2970,8 +2964,7 @@ int Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const i
     MAAVO_HIP(hipStreamSynchronize(stream));
     if (last_w) qmax[1] = S.draft_max_prob(1);
     if (cache) {
-        std::vector<int> blk(static_cast<std::size_t>(route_steps), static_cast<int>(cfg.n_layer));
-        pg.end(blk.data(), M.reply->routes, route_steps);
+        pg.end({M.reply->routes, route_steps, static_cast<int>(cfg.n_layer), 1, 1});
         if (opt.cache_audit) cache->audit();
         check_bad_ptr(&M.reply->ctl);
     }
@@ -3067,10 +3060,7 @@ unsigned Engine::round_opts() const { return impl_->round_opts; }
 // ---- fused sampled round (task V2, kRoundChain) ----------------------------------------------------------------------------------------
 void Engine::Impl::setup_round() {
     using namespace maavo_rnd;
-    if (rnd.mod) return;
-    auto mod = std::make_unique<gpu::Module>("round_ops");
-    rnd.fin = mod->function("round_in");
-    rnd.fver = mod->function("round_verify");
+    if (rnd.fver) return;
     rnd.buf.alloc(8 * sizeof(CandList) + sizeof(Bar));
     rnd.buf.zero();
     rnd.cd = rnd.buf.as<CandList>();
@@ -3080,7 +3070,7 @@ void Engine::Impl::setup_round() {
     std::memset(static_cast<void*>(rnd.mail), 0, sizeof(RoundMail));
     rnd.mmod = std::make_unique<gpu::Module>("decode_mtp_smp");
     rnd.fmtp = rnd.mmod->function("decode_mtp_smp");
-    rnd.mod = std::move(mod);
+    rnd.fver = ops_mod->function("round_verify");
     kvg_push();
 }
 // Waits until (*tag >> shift) is the current sequence number. The kernels publish it with a system-scope release after everything the host reads. sleep_ms: the first part of a long wait
@@ -3112,7 +3102,7 @@ bool Engine::Impl::round_wait(const unsigned long long* tag, int shift, const ch
 // as the ordinary path does before it throws. The next request can then run after reset(). When the stream itself fails the pass stays open, and its guard poisons the cache as for any HIP error.
 void Engine::Impl::round_abandon(ExpertCache::PassGuard& pg, const maavo_pk::PGlobalW& g) noexcept {
     if (hipStreamSynchronize(stream) != hipSuccess || hipMemset(g.ctl, 0, sizeof(maavo_pk::Ctl)) != hipSuccess || hipMemset(pgw.xm_h, 0, kHcRecordBytes) != hipSuccess || hipMemset(rnd.buf.data(), 0, rnd.buf.size()) != hipSuccess) return;
-    try { pg.end(nullptr, nullptr, 0); } catch (...) {}   // it throws only when the cache has already failed, and every later use reports that
+    try { pg.end(); } catch (...) {}   // it throws only when the cache has already failed, and every later use reports that
 }
 // Host rows of one window position of a fused round. p1, p2: the tokens before it; moved on to the next position.
 void Engine::Impl::round_gather(int slot, std::int32_t tok, std::int32_t& p1, std::int32_t& p2) {
@@ -3248,6 +3238,7 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
         const auto prev = [&](int back) { return start_pos >= back ? I.history[static_cast<std::size_t>(start_pos - back)] : -1; };
         std::int32_t p2 = prev(2), p1 = prev(1);
         const auto gather = [&](int slot, std::int32_t tok) { I.round_gather(slot, tok, p1, p2); };
+        if (I.cache) I.cache->poll();   // the routes of the last window pass, while the draft runs
         gather(0, pend);
         for (int j = 0; j < k; ++j) {
             I.round_wait(&mail.draft[j].tag, 32, "MTP", 0);
@@ -3266,9 +3257,8 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
                 steps = j + 1;
                 out.draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 if (I.cache) {   // the last draft is published after the kernel's last expert read, so the pass is over for the cache
-                    const int ncut = tk.cut_catch ? ncatch - 1 : 0, recs = ncatch + steps - 1 - ncut;
-                    std::vector<int> blk(static_cast<std::size_t>(recs), static_cast<int>(I.cfg.n_layer));
-                    pg.end(blk.data(), mail.mtp_routes + ncut * 8, recs);
+                    const int ncut = tk.cut_catch ? ncatch - 1 : 0;
+                    pg.end({mail.mtp_routes + ncut * 8, ncatch + steps - 1 - ncut, static_cast<int>(I.cfg.n_layer), 1, 1});
                     if (mail.mtp_bad_ptr) {
                         MAAVO_HIP(hipStreamSynchronize(I.stream));
                         MAAVO_HIP(hipMemcpy(&M.reply->ctl, M.pg.ctl, sizeof(Ctl), hipMemcpyDeviceToHost));
@@ -3376,6 +3366,7 @@ Engine::RoundResult Engine::copy_round(int cpos0, const std::int32_t* ctoks, con
         (void)hipStreamSynchronize(I.stream);   // the kernel reads the staged embedding rows
         throw;
     }
+    if (I.cache) I.cache->poll();   // the routes of the last window pass, while the MTP block runs
     MAAVO_HIP(hipStreamSynchronize(I.stream));   // nothing below needs the result, but a window queued behind the running kernel made the round 0.4 ms slower (docs/reports/drafting_2026-12.md)
     out.draft_ms = I.st.mtp_ms_last = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     maavo_rnd::RoundVerify a = I.round_verify_args(k, seed, index0);
@@ -3405,6 +3396,24 @@ Engine::VerifyResult Engine::verify_copied(int k, const sampling::Params& sp, co
     }
 }
 unsigned long long Engine::sampler_residual_empty() const { return impl_->smp ? impl_->smp->residual_empty_total() : 0; }
+
+// Launches the copy of the host's inputs of a window pass: the embedding and engram rows of h_Hw and h_engw, the table changes of the expert cache and, with lanes, its state (h_sched)
+void Engine::Impl::window_inputs(int n, const ExpertCache::Updates& table, bool lanes) {
+    maavo_rnd::WindowIn in{};
+    in.h_emb = h_Hw;
+    in.h_eng = reinterpret_cast<const unsigned*>(h_engw);
+    in.Hb = pgw.Hb;   // buffer 0, token-major
+    in.eng = reinterpret_cast<unsigned*>(const_cast<std::uint8_t*>(pgw.eng_dev));
+    in.ntok = n;
+    in.eng_words = static_cast<int>((std::size_t(n) * 16 * engram_row_bytes + 3) / 4);
+    in.h_sched = reinterpret_cast<const unsigned*>(h_sched);
+    in.sched = static_cast<unsigned*>(sched_dev);
+    in.sched_words = lanes ? static_cast<int>(sizeof(maavo_pk::PSched) / 4) : 0;
+    in.table = table.list;
+    in.ntable = table.n;
+    void* args[] = {&in};
+    MAAVO_HIP(hipModuleLaunchKernel(f_window_in, 16, 1, 1, 256, 1, 1, 0, stream, args, nullptr));
+}
 
 void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax, float* host_logits) {
     using namespace maavo_pk;
@@ -3455,24 +3464,20 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     }
     ++st.win_calls;
     m94();   // 0: gathers done
-    if (rnd.verify) {   // task V2: a shader copy of the same bytes
-        maavo_rnd::RoundIn ri{h_Hw, reinterpret_cast<const unsigned*>(h_engw), pgw.Hb, reinterpret_cast<unsigned*>(const_cast<std::uint8_t*>(pgw.eng_dev)), n,
-                              static_cast<int>((std::size_t(n) * 16 * engram_row_bytes + 3) / 4)};
-        void* ra[1] = {&ri};
-        MAAVO_HIP(hipModuleLaunchKernel(rnd.fin, 16, 1, 1, 256, 1, 1, 0, stream, ra, nullptr));
-    } else {
-        MAAVO_HIP(hipMemcpyAsync(pgw.Hb, h_Hw, std::size_t(n) * HD * 4, hipMemcpyHostToDevice, stream));   // buffer 0, token-major
-        MAAVO_HIP(hipMemcpyAsync(const_cast<std::uint8_t*>(pgw.eng_dev), h_engw, std::size_t(n) * 16 * engram_row_bytes, hipMemcpyHostToDevice, stream));
-    }
-    m94();   // 1: input copies queued
     if (cache) cache->check();
-    m94();   // 2: cache->check
+    const bool lanes = cache && h_sched && h_sched->lanes > 0 && n > 1 && !with_images;
+    ExpertCache::Updates table;
+    ExpertCache::PassGuard pg(cache.get(), table, lanes ? h_sched : nullptr);
+    window_inputs(n, table, lanes);
+    m94();   // 1: input copies queued
+    m94();   // 2
     PTokenW tk{};
     tk.pos0 = start_pos;
     tk.ntok = n;
     tk.want_head = (argmax || host_logits || keep_dev_logits) ? 1 : 0;
     tk.want_logits = (host_logits != nullptr || keep_dev_logits) ? 1 : 0;
     tk.prof = opt.persistent_prof;
+    tk.sched = lanes ? 1 : 0;
     const PGlobalW* gp = reinterpret_cast<const PGlobalW*>(pgw_dev.data());
     void* argv[3] = {&gp, &tk, &ip};   // ip: only the image kernels have this parameter
     hipFunction_t fn = (with_images ? ik.wfn : wfn)[n - 1];   // 1..4 tokens: decode_window_n1 .. n4
@@ -3481,8 +3486,7 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
         for (int i = 0; i < n; ++i) all_short = all_short && qsa_ncell_max_pos(start_pos + i, static_cast<int>(pgw.idx_top_blocks)) < M73_THR;
         if (all_short) fn = fn_ns;
     }
-    ExpertCache::PassGuard pg(cache.get());
-    m94();   // 3: pass_begin
+    m94();   // 3
     if (rnd.fail(4)) MAAVO_HIP(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(&pgw.ctl->abort), 1, 1, stream));   // test: every workgroup gives up at its first barrier
     if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
     else MAAVO_HIP(hipModuleLaunchKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
@@ -3516,7 +3520,8 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
         MAAVO_HIP(hipStreamSynchronize(stream));
     const auto tw1 = std::chrono::steady_clock::now();
     m94();   // 6: sync returned
-    if (cache) { report_window_route(n, start_pos, pg); check_bad_ptr(&h_win->ctl); }
+    if (h_win->ctl.abort) pg.end();   // the pass gave up: nothing it landed counts, the error is thrown below
+    else if (cache) { report_window_route(n, start_pos, pg); check_bad_ptr(&h_win->ctl); }
     m94();   // 7: route report (pass_end) done
     st.win_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
     st.win_post_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw1).count();
@@ -3832,6 +3837,13 @@ void Engine::debug_set_round_opts(unsigned mask) {
     if ((mask & kRoundChain) && I.mtp.on && !I.mtp.full && I.mtp.moe_kind != 8) I.setup_round();
     if (I.smp) I.smp->set_coop(I.draft_coop());
 }
+int Engine::miss_lanes() const { return impl_->h_sched ? impl_->h_sched->lanes : 0; }
+void Engine::debug_set_miss_lanes(int lanes) {
+    Impl& I = *impl_;
+    if (!I.h_sched) throw std::runtime_error("debug_set_miss_lanes: the window kernels of this engine have no miss lanes");
+    if (lanes < 0 || lanes > I.pwgs / 4) throw std::invalid_argument("debug_set_miss_lanes: expected 0 to " + std::to_string(I.pwgs / 4));
+    I.h_sched->lanes = lanes;
+}
 void Engine::debug_fail_round(int where, int skip) { impl_->rnd.fail_at = where; impl_->rnd.fail_skip = skip; }
 int Engine::debug_hc_records() const {
     std::vector<unsigned long long> r(Impl::kHcRecordBytes / 8);
@@ -4071,7 +4083,6 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     I.pf_info.zero_ms = ps.zero_ms;
     I.pf_info.prep_ms = ps.prep_ms;
     I.pf_info.touch_ms = ps.touch_ms;
-    I.pf_info.lend_sync_ms = ps.lend_sync_ms;
     I.pf_info.tokens_done = std::max(0, done - rerun);
     I.pf_info.rerun_tokens = rerun;
     I.pf_info.resume_inexact = inexact;
@@ -5873,9 +5884,10 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
         st.win_rows += static_cast<std::uint64_t>(N) * 16;
         ++st.win_calls;
     }
-    MAAVO_HIP(hipMemcpyAsync(pgw.Hb, h_Hw, std::size_t(N) * HD * 4, hipMemcpyHostToDevice, stream));
-    MAAVO_HIP(hipMemcpyAsync(const_cast<std::uint8_t*>(pgw.eng_dev), h_engw, std::size_t(N) * 16 * engram_row_bytes, hipMemcpyHostToDevice, stream));
     if (cache) cache->check();
+    ExpertCache::Updates table;
+    ExpertCache::PassGuard pg(cache.get(), table, nullptr);
+    window_inputs(N, table, false);
     PTokenW tk{};
     tk.pos0 = maxp1 - N;   // the kernel's top-k skip test reads (pos0 + ntok) >> 2: the largest position of the pass + 1
     tk.ntok = N;
@@ -5885,7 +5897,6 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
     const PGlobalW* gp = reinterpret_cast<const PGlobalW*>(pgw_dev.data());
     void* argv[3] = {&gp, &tk, &tm};
     hipFunction_t fn = ms.fn[N - 1];
-    ExpertCache::PassGuard pg(cache.get());
     if (opt.persistent_coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv));
     else MAAVO_HIP(hipModuleLaunchKernel(fn, pwgs, 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
     if (host_logits) MAAVO_HIP(hipMemcpyAsync(host_logits, wlogits, std::size_t(N) * cfg.n_vocab * 4, hipMemcpyDeviceToHost, stream));
@@ -5894,7 +5905,8 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
     const auto tw0 = std::chrono::steady_clock::now();
     MAAVO_HIP(hipStreamSynchronize(stream));
     const auto tw1 = std::chrono::steady_clock::now();
-    if (cache) { report_window_route(N, tk.pos0, pg); check_bad_ptr(&h_win->ctl); }
+    if (h_win->ctl.abort) pg.end();
+    else if (cache) { report_window_route(N, tk.pos0, pg); check_bad_ptr(&h_win->ctl); }
     st.win_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
     st.win_post_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw1).count();
     if (h_win->ctl.abort) {
