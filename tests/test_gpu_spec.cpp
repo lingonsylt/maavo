@@ -144,7 +144,7 @@ static void check_draft_counts(Fx& f) {
     }
 }
 
-MAAVO_TEST(spec_exact_reduced_head) {
+MAAVO_TEST(spec_exact) {
     Fx f;
     std::string err;
     if (!open_fx(f, 8192, err)) {
@@ -156,24 +156,8 @@ MAAVO_TEST(spec_exact_reduced_head) {
     check_draft_counts(f);
     long rounds = 0;
     const int bad = exact_case(f, 192, {1, 2, 3}, true, 0, sizeof(kPrompts) / sizeof(kPrompts[0]), &rounds);
-    std::printf("reduced head (V = %d): %ld speculative rounds, %d mismatching runs\n", f.eng->mtp_head_rows(), rounds, bad);
+    std::printf("draft head of %d rows: %ld speculative rounds, %d mismatching runs\n", f.eng->mtp_head_rows(), rounds, bad);
     CHECK(rounds > 100);
-    CHECK(bad == 0);
-}
-
-MAAVO_TEST(spec_exact_full_head) {
-    Fx f;
-    std::string err;
-    if (!open_fx(f, 0, err)) {
-        if (!err.empty()) std::printf("SKIPPED or failed: %s\n", err.c_str());
-        CHECK(err.empty());
-        return;
-    }
-    CHECK(f.eng->mtp_head_rows() == static_cast<int>(f.eng->config().n_vocab));
-    check_draft_counts(f);
-    long rounds = 0;
-    const int bad = exact_case(f, 96, {3}, true, 0, 12, &rounds);
-    std::printf("full head: %ld speculative rounds, %d mismatching runs\n", rounds, bad);
     CHECK(bad == 0);
 }
 
@@ -203,7 +187,7 @@ MAAVO_TEST(spec_iq4xs_q5k_hc_up) {
 }
 
 // Quick tier only (M7.5; not part of the gpu_spec ctest entry, whose prefix is spec_): the same exactness property on 3 prompts, fixed k = 2 and adaptive k, 64 tokens, on the shared engine.
-// spec_exact_reduced_head covers 12 prompts, k = 1, 2, 3 and adaptive with 192 tokens each.
+// spec_exact covers 12 prompts, k = 1, 2, 3 and adaptive with 192 tokens each.
 MAAVO_TEST(quick_spec_exact) {
     Fx f;
     std::string err;
@@ -291,63 +275,59 @@ MAAVO_TEST(quick_spec_end_state) {
     CHECK(bad == 0);
 }
 
-// V7: the rows of the draft head that follow the request. Every row must hold the model file's bytes for its token after any sequence of requests, the rows must depend on the request only,
-// quantized embedding rows must give the drafts of the F32 table, and the greedy output must stay the plain one.
+// The rows of the draft head that follow the request. Every row must hold the model file's bytes for its token after any sequence of requests, the rows must depend on the request only,
+// and the greedy output must stay the plain one.
 static void request_rows_case(const std::string& path) {
-    std::vector<std::vector<std::int32_t>> drafts[2], rows[2];
-    for (int q = 0; q < 2; ++q) {
-        engine::EngineOptions eo = gputest::iq2w_options(8192);
-        eo.mtp_request_rows = 512;
-        eo.mtp_quant_emb = q == 1;
-        std::string err;
-        Fx f;
-        f.eng = gputest::pool_engine(path, eo, err);
-        if (!f.eng) std::printf("open failed: %s\n", err.c_str());
-        CHECK(f.eng != nullptr);
-        f.tk = gputest::pool_tokenizer(err);
-        engine::Engine& e = *f.eng;
-        CHECK(e.mtp_rows_audit() == 0);
-        const auto base = e.mtp_row_tokens();
-        auto eog = [&](std::int32_t t) { return f.tk->is_eog(t); };
-        for (int pass = 0; pass < 2; ++pass)                    // the second pass meets rows left by other requests
-            for (std::size_t pi : {std::size_t(3), std::size_t(10), std::size_t(11), std::size_t(3)}) {
-                const auto ids = prompt_ids(f, kPrompts[pi]);
-                const auto ref = engine::generate_plain(e, ids, 48, eog);
-                engine::SpecConfig sc;
-                sc.k = 3;
-                engine::SpecStats st;
-                CHECK(engine::generate_spec(e, ids, 48, eog, sc, st) == ref);
-                CHECK(e.mtp_rows_audit() == 0);
-                rows[q].push_back(e.mtp_row_tokens());
-                drafts[q].push_back({static_cast<std::int32_t>(st.rounds), static_cast<std::int32_t>(st.accepted[1]), static_cast<std::int32_t>(st.accepted[2]), static_cast<std::int32_t>(st.accepted[3])});
-                for (std::int32_t t : ids) CHECK(std::find(rows[q].back().begin(), rows[q].back().end(), t) != rows[q].back().end());   // fewer than 512 new tokens: all have a row
-                engine::GenParams gp;                          // sampled: creates the sampler's maps on the first pass, updates them later
-                gp.max_new = 24;
-                gp.sampling.temperature = 1.0f;
-                gp.seed = 5;
-                std::vector<std::int32_t> a, b;
-                engine::generate(e, ids, gp, eog, &sc, nullptr, {}, &a);
-                CHECK(e.mtp_rows_audit() == 0);
-                e.mtp_request_rows(nullptr, 0);                // back to the plain list
-                CHECK(e.mtp_row_tokens() == base && e.mtp_rows_audit() == 0);
-                engine::generate(e, ids, gp, eog, &sc, nullptr, {}, &b);
-                CHECK(a == b);
-            }
-        for (std::size_t i = 0; i < 4; ++i) CHECK(rows[q][i] == rows[q][i + 4] && drafts[q][i] == drafts[q][i + 4]);
-        CHECK(rows[q][0] == rows[q][3]);
-        // ids outside the vocabulary (image positions) are skipped; more new tokens than rows: the latest ones win
-        std::vector<std::int32_t> many;
-        for (std::int32_t t = 100000; t < 101000; ++t) many.push_back(t);
-        many.push_back(-1);
-        many.push_back(static_cast<std::int32_t>(e.config().n_vocab));
-        e.mtp_request_rows(many.data(), static_cast<int>(many.size()));
-        const auto r = e.mtp_row_tokens();
-        CHECK(e.mtp_rows_audit() == 0 && std::count_if(r.begin(), r.end(), [](std::int32_t t) { return t >= 100488 && t < 101000; }) == 512);
-    }
-    CHECK(rows[0] == rows[1] && drafts[0] == drafts[1]);
+    std::vector<std::vector<std::int32_t>> drafts, rows;
+    engine::EngineOptions eo = gputest::iq2w_options(8192);
+    eo.mtp_request_rows = 512;
+    std::string err;
+    Fx f;
+    f.eng = gputest::pool_engine(path, eo, err);
+    if (!f.eng) std::printf("open failed: %s\n", err.c_str());
+    CHECK(f.eng != nullptr);
+    f.tk = gputest::pool_tokenizer(err);
+    engine::Engine& e = *f.eng;
+    CHECK(e.mtp_rows_audit() == 0);
+    const auto base = e.mtp_row_tokens();
+    auto eog = [&](std::int32_t t) { return f.tk->is_eog(t); };
+    for (int pass = 0; pass < 2; ++pass)                    // the second pass meets rows left by other requests
+        for (std::size_t pi : {std::size_t(3), std::size_t(10), std::size_t(11), std::size_t(3)}) {
+            const auto ids = prompt_ids(f, kPrompts[pi]);
+            const auto ref = engine::generate_plain(e, ids, 48, eog);
+            engine::SpecConfig sc;
+            sc.k = 3;
+            engine::SpecStats st;
+            CHECK(engine::generate_spec(e, ids, 48, eog, sc, st) == ref);
+            CHECK(e.mtp_rows_audit() == 0);
+            rows.push_back(e.mtp_row_tokens());
+            drafts.push_back({static_cast<std::int32_t>(st.rounds), static_cast<std::int32_t>(st.accepted[1]), static_cast<std::int32_t>(st.accepted[2]), static_cast<std::int32_t>(st.accepted[3])});
+            for (std::int32_t t : ids) CHECK(std::find(rows.back().begin(), rows.back().end(), t) != rows.back().end());   // fewer than 512 new tokens: all have a row
+            engine::GenParams gp;                          // sampled: creates the sampler's maps on the first pass, updates them later
+            gp.max_new = 24;
+            gp.sampling.temperature = 1.0f;
+            gp.seed = 5;
+            std::vector<std::int32_t> a, b;
+            engine::generate(e, ids, gp, eog, &sc, nullptr, {}, &a);
+            CHECK(e.mtp_rows_audit() == 0);
+            e.mtp_request_rows(nullptr, 0);                // back to the plain list
+            CHECK(e.mtp_row_tokens() == base && e.mtp_rows_audit() == 0);
+            engine::generate(e, ids, gp, eog, &sc, nullptr, {}, &b);
+            CHECK(a == b);
+        }
+    for (std::size_t i = 0; i < 4; ++i) CHECK(rows[i] == rows[i + 4] && drafts[i] == drafts[i + 4]);
+    CHECK(rows[0] == rows[3]);
+    // ids outside the vocabulary (image positions) are skipped; more new tokens than rows: the latest ones win
+    std::vector<std::int32_t> many;
+    for (std::int32_t t = 100000; t < 101000; ++t) many.push_back(t);
+    many.push_back(-1);
+    many.push_back(static_cast<std::int32_t>(e.config().n_vocab));
+    e.mtp_request_rows(many.data(), static_cast<int>(many.size()));
+    const auto r = e.mtp_row_tokens();
+    CHECK(e.mtp_rows_audit() == 0 && std::count_if(r.begin(), r.end(), [](std::int32_t t) { return t >= 100488 && t < 101000; }) == 512);
 }
 
-MAAVO_TEST(spec_request_rows) {   // token_embd Q5_K; the IQ2_XXS file has IQ4_NL there, which mtp_quant_emb refuses
+MAAVO_TEST(spec_request_rows) {   // token_embd Q5_K
     const std::string path = find_iq4xs_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing (set MAAVO_IQ4XS_MODEL)\n"); return; }
     request_rows_case(path);
@@ -401,8 +381,7 @@ MAAVO_TEST(quick_spec_round_opts) {
                 gp.seed = 77 + pi;
                 std::vector<std::int32_t> ref;
                 int np = 0;
-                for (unsigned mask : {0u, engine::kRoundCutCatch, engine::kRoundChain, engine::kRoundChain | engine::kRoundCutCatch, engine::kRoundCutCatch | engine::kRoundPlainDraft,
-                                      engine::kRoundChain | engine::kRoundCutCatch | engine::kRoundDbgOverflow}) {
+                for (unsigned mask : {0u, engine::kRoundCutCatch, engine::kRoundChain, engine::kRoundChain | engine::kRoundCutCatch, engine::kRoundChain | engine::kRoundCutCatch | engine::kRoundDbgOverflow}) {
                     f.eng->debug_set_round_opts(mask);
                     std::vector<std::int32_t> out;
                     engine::SpecStats st;
@@ -429,11 +408,11 @@ MAAVO_TEST(quick_spec_round_opts) {
 }
 
 // The confidence gate inside the fused round (the kernel decides) against the gate of the ordinary path (the host decides between two launches): same tokens, same rounds, same numbers of
-// computed and verified drafts at the same seed, and the same end state. request_rows / quant_emb: the draft head of V7, which the sampled chain must read like the ordinary draft.
-static void round_gate_case(const std::string& path, int request_rows, bool quant_emb, const std::vector<std::size_t>& prompts) {
+// computed and verified drafts at the same seed, and the same end state.
+// request_rows: rows of the draft head that follow the request, which the sampled chain must read like the ordinary draft.
+static void round_gate_case(const std::string& path, int request_rows, const std::vector<std::size_t>& prompts) {
     engine::EngineOptions eo = gputest::iq2w_options(8192);
     eo.mtp_request_rows = request_rows;
-    eo.mtp_quant_emb = quant_emb;
     std::string err;
     Fx f;
     f.eng = gputest::pool_engine(path, eo, err);
@@ -493,8 +472,8 @@ static void round_gate_case(const std::string& path, int request_rows, bool quan
             }
     }
     const engine::EngineStats& s1 = e.stats();
-    std::printf("round gate (request rows %d%s): %d runs, %ld rounds, %llu fused, %llu repeated on the ordinary path, %llu not fused; fused rounds with 1 / 2 / 3 verified drafts %ld / %ld / %ld, %ld drafts computed; "
-                "%d mismatching\n", request_rows, quant_emb ? ", quantized embedding rows" : "", runs, rounds, static_cast<unsigned long long>(s1.round_fused - s0.round_fused),
+    std::printf("round gate (request rows %d): %d runs, %ld rounds, %llu fused, %llu repeated on the ordinary path, %llu not fused; fused rounds with 1 / 2 / 3 verified drafts %ld / %ld / %ld, %ld drafts computed; "
+                "%d mismatching\n", request_rows, runs, rounds, static_cast<unsigned long long>(s1.round_fused - s0.round_fused),
                 static_cast<unsigned long long>(s1.round_fallbacks - s0.round_fallbacks), static_cast<unsigned long long>(s1.round_ordinary - s0.round_ordinary), by_k[1], by_k[2], by_k[3], steps, bad);
     CHECK(by_k[1] > 50 && by_k[2] > 50 && by_k[3] > 50);
     CHECK(steps > by_k[1] + 2 * by_k[2] + 3 * by_k[3]);     // second drafts that were computed and then dropped occur
@@ -505,17 +484,17 @@ static void round_gate_case(const std::string& path, int request_rows, bool quan
 MAAVO_TEST(spec_round_gate_plain) {
     const std::string path = find_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
-    round_gate_case(path, 0, false, {0, 3, 9});
+    round_gate_case(path, 0, {0, 3, 9});
 }
 MAAVO_TEST(spec_round_gate_rows) {
     const std::string path = find_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
-    round_gate_case(path, 512, false, {0, 3, 9});
+    round_gate_case(path, 512, {0, 3, 9});
 }
-MAAVO_TEST(spec_round_gate_quant) {   // token_embd Q5_K: the sampled chain dequantizes the embedding rows itself
+MAAVO_TEST(spec_round_gate_iq4xs) {   // token_embd Q5_K instead of IQ4_NL
     const std::string path = find_iq4xs_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing (set MAAVO_IQ4XS_MODEL)\n"); return; }
-    round_gate_case(path, 512, true, {3, 11});
+    round_gate_case(path, 512, {3, 11});
 }
 
 // The first round after the request rows of the draft head changed (two prompts in turn), with 0, 1 and 2 drafts allowed by the context limit and with a gate that nothing passes (one verified
@@ -633,8 +612,7 @@ MAAVO_TEST(spec_round_error_recovers) {
             e.debug_fail_round(std::min(where, 4), skip);
             std::string what;
             try { go(out); } catch (const std::exception& ex) { what = ex.what(); }
-            const int stale = where >= 4 ? e.debug_hc_records() : 0;   // a record left by the aborted pass could be taken by the next one (hc_fused.h)
-            const bool hit = what.find(where == 1 ? "injected failure" : where == 2 ? "MTP kernel of a fused round" : where >= 4 ? "grid barrier timed out" : "window kernel of a fused round") != std::string::npos;
+            const bool hit = what.find(where == 1 ? "injected failure" : where == 2 ? "MTP kernel of a fused round" : where >= 4 ? "a grid barrier of the window kernel timed out" : "window kernel of a fused round") != std::string::npos;
             const bool stopped = out.size() < ref.size() && std::equal(out.begin(), out.end(), ref.begin());
             std::string after;
             std::size_t diff = 0;
@@ -647,9 +625,9 @@ MAAVO_TEST(spec_round_error_recovers) {
                     diff += s[i].name != state[i].name || s[i].layer != state[i].layer || s[i].data.size() != state[i].data.size() || std::memcmp(s[i].data.data(), state[i].data.data(), s[i].data.size() * 4) != 0;
             } catch (const std::exception& ex) { after = ex.what(); }
             ++cases;
-            if (!hit || !stopped || !after.empty() || out != ref || diff || stale || e.stats().round_fused - f0 != static_cast<std::uint64_t>(fused ? rounds : 0)) {
+            if (!hit || !stopped || !after.empty() || out != ref || diff || e.stats().round_fused - f0 != static_cast<std::uint64_t>(fused ? rounds : 0)) {
                 ++bad;
-                std::printf("MISMATCH where %d skip %d: error '%s', next request '%s', tokens %s, %zu tensors differ, %d records left\n", where, skip, what.c_str(), after.c_str(), out == ref ? "equal" : "DIFFERENT", diff, stale);
+                std::printf("MISMATCH where %d skip %d: error '%s', next request '%s', tokens %s, %zu tensors differ\n", where, skip, what.c_str(), after.c_str(), out == ref ? "equal" : "DIFFERENT", diff);
             }
         }
     std::printf("error inside a fused round, then reset and the same request: %d cases, %d mismatching\n", cases, bad);

@@ -73,14 +73,14 @@ void run_trace(engine::Engine& e, Trace& t, bool sync_each) {
     CHECK(done == kWinTokens);
 }
 
-std::unique_ptr<engine::Engine> open_engine(const gguf::GgufFile& f, engine::ExpertMode m, int slots, bool mtp, std::string& err, double margin = 1.0) {
+std::unique_ptr<engine::Engine> open_engine(const gguf::GgufFile& f, engine::ExpertMode m, int slots, bool mtp, std::string& err, double margin = 1.0, int lanes = 8) {
     engine::EngineOptions eo;
+    eo.miss_lanes = lanes;
     eo.cache_admit_margin = margin;
     eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
     eo.max_ctx = 1024;
     eo.verbose = false;
     eo.exec = engine::ExecMode::Window;
-    eo.persistent_coop = true;
     eo.experts = m;
     eo.cache_slots = slots;
     eo.cache_audit = std::getenv("MAAVO_CACHE_AUDIT") != nullptr;   // table audit after every pass
@@ -114,10 +114,11 @@ MAAVO_TEST(cache_miss_lane_bit_exact) {
         CHECK(e->expert_mode() == engine::ExpertMode::Vram);
         run_trace(*e, ref, false);
     }
-    struct Variant { const char* what; int slots; bool sync, mtp; double margin; };
-    for (const Variant& v : {Variant{"6 slots, every refill admitted", 6, false, false, 0}, Variant{"the same, cache_sync() after every pass", 6, true, false, 0},
-                             Variant{"6 slots, MTP block loaded", 6, false, true, 1}, Variant{"64 slots: room for most routed experts", 64, false, false, 1}}) {
-        auto e = open_engine(*file, engine::ExpertMode::Cache, v.slots, v.mtp, err, v.margin);
+    struct Variant { const char* what; int slots; bool sync, mtp; double margin; int lanes; };
+    for (const Variant& v : {Variant{"6 slots", 6, false, false, 1, 8}, Variant{"6 slots, no lanes, every refill admitted", 6, false, false, 0, 0},
+                             Variant{"the same, cache_sync() after every pass", 6, true, false, 0, 0}, Variant{"6 slots, MTP block loaded", 6, false, true, 1, 8},
+                             Variant{"64 slots: room for most routed experts", 64, false, false, 1, 8}}) {
+        auto e = open_engine(*file, engine::ExpertMode::Cache, v.slots, v.mtp, err, v.margin, v.lanes);
         if (!e) { std::printf("failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
         CHECK(e->expert_mode() == engine::ExpertMode::Cache);
         CHECK(e->stats().cache_slots == v.slots);
@@ -133,9 +134,9 @@ MAAVO_TEST(cache_miss_lane_bit_exact) {
                     (unsigned long long)cs.selections, cs.selections ? 100.0 * double(cs.hits) / double(cs.selections) : 0.0, (unsigned long long)cs.union_misses, (unsigned long long)cs.landed,
                     (unsigned long long)cs.refills, (unsigned long long)cs.evictions, (unsigned long long)cs.table_writes, diff, t.logits.size(), ids_diff);
         CHECK(cs.misses > 1000);
-        CHECK(cs.refills > 10);         // cells churned while the kernels ran
+        CHECK(e->miss_lanes() == v.lanes);
+        CHECK(v.lanes > 0 ? cs.landed > 100 : cs.refills > 10);   // cells churned while the kernels ran
         CHECK(cs.evictions > 10);
-        CHECK(e->miss_lanes() == 0 || cs.landed > 100);
         CHECK(cs.union_misses >= cs.landed);
         CHECK(diff == 0);
         CHECK(ids_diff == 0);
@@ -228,7 +229,6 @@ MAAVO_TEST(cache_prefill_stage_threshold_exact) {
         eo.max_ctx = 1024;
         eo.verbose = false;
         eo.exec = engine::ExecMode::Window;
-        eo.persistent_coop = true;
         eo.experts = engine::ExpertMode::Cache;
         eo.cache_slots = 64;
         eo.prefill_chunk = 2048;
@@ -286,7 +286,6 @@ MAAVO_TEST(cache_prefill_route_stage_exact) {
         eo.max_ctx = 1024;
         eo.verbose = false;
         eo.exec = engine::ExecMode::Window;
-        eo.persistent_coop = true;
         eo.experts = engine::ExpertMode::Cache;
         eo.cache_slots = 64;
         eo.prefill_chunk = chunk;

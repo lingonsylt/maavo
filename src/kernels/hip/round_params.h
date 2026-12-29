@@ -1,9 +1,9 @@
-// Parameter structs of the sampled speculative round (task V2): the sampled draft chain inside decode_mtp.hip and the kernels of round_ops.hip. Plain C layout, shared by host and device.
+// Parameter structs of a speculative round: the draft chain (decode_mtp.hip) and the kernels around the window pass (round_ops.hip). Plain C layout, shared by host and device.
 #pragma once
 #include <stdint.h>
 
+#include "decode_params.h"
 #include "sampler_params.h"
-#include "window_params.h"
 
 namespace maavo_rnd {
 
@@ -32,7 +32,7 @@ static_assert(sizeof(DraftMail) == 64, "DraftMail is one cache line");
 // Host-coherent pinned memory written by the kernels and polled by the host.
 struct RoundMail {
     DraftMail draft[4];
-    int mtp_routes[16 * 8];       // [step][8] routing log of the draft chain
+    int mtp_routes[16 * 8];       // PTokenM::route_log
     unsigned mtp_bad_ptr;         // Ctl::bad_ptr of the draft kernel's control block before the last draft was published
     unsigned _p0[15];
     // verify
@@ -46,12 +46,11 @@ struct RoundMail {
     int routes[maavo_pk::kWMax * maavo_pk::kLogLayers * 8];
 };
 
-// Sampled draft chain (PTokenM::ds). mail == nullptr: off.
+// Sampled draft chain (PTokenM::ds). mail == nullptr: off, the drafts are the best rows.
 struct DraftSample {
     maavo_smp::Prm prm;
     unsigned long long seed, index0;
-    maavo_smp::State* qst;        // [draft] processed distribution of every draft row (input of the verify step)
-    float* qbuf;                  // [draft][n_rows] logits the states refer to
+    maavo_smp::State* qst;        // [draft] processed distribution of every draft row (input of the verify step); it refers to PTokenM::logits
     CandList* cand;               // [draft]
     RoundMail* mail;
     unsigned seq;
@@ -60,12 +59,12 @@ struct DraftSample {
 };
 
 struct WindowIn {                 // host inputs of a window pass, all in pinned memory
-    const float* h_emb;           // [kWMax][HC * E]: the first E floats of every row are read
+    const float* h_emb;           // [kWMax][E]
     const unsigned* h_eng;        // engram rows
     float* Hb;                    // device [kWMax][HC * E]
     unsigned* eng;
     int ntok, eng_words;          // eng_words: engram bytes of the pass / 4
-    const unsigned* h_sched;      // PSched of the pass, copied to the window object's g_sched
+    const unsigned* h_sched;      // PSched of the pass, copied to PGlobalW::sched
     unsigned* sched;
     const unsigned long long* table;   // table changes of the expert cache (table_write.h)
     int sched_words, ntable;      // sched_words 0: the window runs without miss lanes
@@ -100,3 +99,30 @@ struct Bar {                      // device memory, zero at allocation
 };
 
 } // namespace maavo_rnd
+
+namespace maavo_pk {
+
+constexpr int kMaxCatch = 8;      // catch-up tokens per launch of the draft chain
+constexpr int kMaxDraft = 4;      // drafts per launch
+
+// Argument of a draft chain. A step runs the MTP block once: for a token and the hidden state of the position before it. The first ncatch steps take known tokens with the hidden states of the trunk
+// (catch-up), the later ones the draft of the step before with the block's own hidden state.
+struct PTokenM {
+    int pos0;                     // position of the first token
+    int ncatch, nd;               // catch-up tokens; drafts, the first one from the last catch-up token (0: only fill the caches)
+    int prof;                     // stamp the phases
+    int cut_catch;                // 1: a step whose hidden state nobody reads (every catch-up step in front of the first head) ends when its K, V and indexer rows are stored; it logs no experts
+    int skip_out;                 // 1: d_tok and d_row are not written
+    unsigned seq;                 // as PTokenW::seq
+    int pad;
+    const int PK_AS * chain_row;  // not null: the first token is row *chain_row of the draft vocabulary, and emb_cat is not read
+    const float PK_AS * emb_cat;  // [kMaxCatch][kE] embeddings of the catch-up tokens
+    const float PK_AS * hsrc[kMaxCatch];     // [kHD] each: their hidden states
+    float PK_AS * logits;         // [nd][n_rows]; null: nobody wants them
+    int PK_AS * route_log;        // [step][8] the experts of every step; null: off
+    PImagePos img;
+    int pad2;
+    maavo_rnd::DraftSample ds;
+};
+
+} // namespace maavo_pk

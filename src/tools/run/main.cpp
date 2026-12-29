@@ -30,9 +30,7 @@
 #include "engine/engine.h"
 #include "core/sampling.h"
 #include "engine/spec.h"
-#include "kernels/hip/persistent_params.h"
-#include "kernels/hip/mtp_params.h"
-#include "kernels/hip/window_params.h"
+#include "tools/phase_profile.h"
 
 using namespace maavo;
 
@@ -55,7 +53,7 @@ double now_s() {
 }
 
 struct Args {
-    std::string model, prompt, tokens, kl_base, report, kld_out, compare_ref, taps_in, taps_out, cmp_tap = "l_last", experts = "auto", exec = "ops";
+    std::string model, prompt, tokens, kl_base, report, kld_out, compare_ref, experts = "auto", exec = "ops";
     std::string spec, study, mtp_list = "config/draft_vocab_corpus.i32", mtp_file;
     std::string prefill = "batched";   // M6.2: batched (Engine::prefill, the default) | teacher (one token at a time through the decode kernel)
     int kv_int8 = -1;   // M7.2: 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
@@ -73,19 +71,17 @@ struct Args {
     std::string bench_text;            // M6.4: corpus text of --prefill-bench (default bench/corpus/parity_all.txt)
     int study_from = 0;
     int mtp_vocab = 32768, mtp_request_rows = 0, runs = 3;
-    bool mtp_quant_emb = false;
     int bench_window = 0, bench_pre = 3;
-    std::string phase_bench;   // M3.8: MODE,REPS,HOT,U,FLUSH_MB (ntok = --bench-window N, run after the replay)
     int cache_slots = 0, cache_reserve = 512;
     double cache_halflife = 125.0;
     std::string cache_profile;
     bool cache_audit = false;
-    int n = 64, ctx = 4096, chunks = -1, chunk_start = 0, wgs = 0, cmp_token = -1;
+    int n = 64, ctx = 4096, chunks = -1, chunk_start = 0, wgs = 0;
     // M5.3 sampling (with --spec: sampled plain vs sampled speculative instead of the greedy exactness comparison)
     float temp = 0.f, top_p = 1.f, min_p = 0.f, presence = 0.f, frequency = 0.f, repeat = 1.f;
     int top_k = 0, repeat_last_n = 64;
     unsigned long long seed = 1;
-    bool raw = false, no_think = false, ids = false, quiet = false, prof = false, coop = false, hash_logits = false;
+    bool raw = false, no_think = false, ids = false, quiet = false, prof = false, hash_logits = false;
 };
 
 void usage() {
@@ -93,8 +89,8 @@ void usage() {
                  "usage: maavo-run --model <gguf shard1> (--prompt TEXT | --tokens FILE | --kl-base FILE | --compare-ref FILE)\n"
                  "                 [--n N] [--raw] [--no-think] [--experts auto|vram|host|cache] [--ctx N] [--chunks N] [--chunk-start K]\n"
                  "                 [--report FILE] [--kld-out FILE] [--ids] [--quiet]\n"
-                 "                 [--exec ops|persistent|window] [--wgs N] [--prof] [--coop]   (persistent decode kernel, M3.2 / window kernel M3.4)\n"
-                 "                 [--spec 1,2,3,a] [--mtp-vocab V] [--mtp-request-rows N] [--mtp-quant-emb] [--mtp-list FILE] [--mtp-file GGUF] [--runs N]   (window mode: plain vs speculative with the MTP draft, exactness check, tok/s)\n"
+                 "                 [--exec ops|window] [--wgs N] [--prof]   (one launch per operation / the window kernel)\n"
+                 "                 [--spec 1,2,3,a] [--mtp-vocab V] [--mtp-request-rows N] [--mtp-list FILE] [--mtp-file GGUF] [--runs N]   (window mode: plain vs speculative with the MTP draft, exactness check, tok/s)\n"
                  "                 [--temp T --top-p P --top-k K --min-p P --presence X --frequency X --repeat X --repeat-last-n N --seed S]   (with --spec: sampled plain vs\n"
                  "                 sampled speculative, tok/s and acceptance; no exactness comparison, the outputs differ by design)\n"
                  "                 [--prefill teacher|batched] [--prefill-chunk N] [--prefill-prof] [--prefill-bench N1,N2,..] [--cmp-prefill N]   (M6.1 batched prefill)\n"
@@ -115,10 +111,6 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--kld-out") { if (!next(a.kld_out)) return false; }
         else if (s == "--compare-ref") { if (!next(a.compare_ref)) return false; }
         else if (s == "--experts") { if (!next(a.experts)) return false; }
-        else if (s == "--taps-in") { if (!next(a.taps_in)) return false; }
-        else if (s == "--taps-out") { if (!next(a.taps_out)) return false; }
-        else if (s == "--cmp-tap") { if (!next(a.cmp_tap)) return false; }
-        else if (s == "--cmp-token") { if (!next_int(a.cmp_token)) return false; }
         else if (s == "--exec") { if (!next(a.exec)) return false; }
         else if (s == "--prefill") { if (!next(a.prefill)) return false; }
         else if (s == "--prefill-chunk") { if (!next_int(a.prefill_chunk)) return false; }
@@ -153,15 +145,12 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--study-from") { if (!next_int(a.study_from)) return false; }
         else if (s == "--mtp-vocab") { if (!next_int(a.mtp_vocab)) return false; }
         else if (s == "--mtp-request-rows") { if (!next_int(a.mtp_request_rows)) return false; }
-        else if (s == "--mtp-quant-emb") a.mtp_quant_emb = true;
         else if (s == "--mtp-list") { if (!next(a.mtp_list)) return false; }
         else if (s == "--mtp-file") { if (!next(a.mtp_file)) return false; }   // M5.4: block 40 from this GGUF
         else if (s == "--runs") { if (!next_int(a.runs)) return false; }
         else if (s == "--prof") a.prof = true;
-        else if (s == "--coop") a.coop = true;
         else if (s == "--hash-logits") a.hash_logits = true;   // M3.5: with --bench-window, FNV-1a hash of the logits of replay positions 0..83 (same set for N = 1..4)
         else if (s == "--bench-window") { if (!next_int(a.bench_window)) return false; }
-        else if (s == "--phase-bench") { if (!next(a.phase_bench)) return false; }
         else if (s == "--n") { if (!next_int(a.n)) return false; }
         else if (s == "--ctx") { if (!next_int(a.ctx)) return false; }
         else if (s == "--chunks") { if (!next_int(a.chunks)) return false; }
@@ -252,12 +241,10 @@ int main(int argc, char** argv) {
     eo.max_ctx = a.ctx;
     eo.experts = em;
     if (a.exec == "ops") eo.exec = engine::ExecMode::Ops;
-    else if (a.exec == "persistent") eo.exec = engine::ExecMode::Persistent;
     else if (a.exec == "window") eo.exec = engine::ExecMode::Window;
-    else { std::fprintf(stderr, "unknown --exec %s (ops, persistent or window)\n", a.exec.c_str()); return 2; }
-    eo.persistent_wgs = a.wgs;
-    eo.persistent_prof = a.prof;
-    eo.persistent_coop = a.coop;
+    else { std::fprintf(stderr, "unknown --exec %s (ops or window)\n", a.exec.c_str()); return 2; }
+    eo.wgs = a.wgs;
+    eo.prof = a.prof;
     eo.kv_int8 = a.kv_int8;
     eo.cache_slots = a.cache_slots;
     eo.cache_reserve_mib = a.cache_reserve;
@@ -557,7 +544,7 @@ int main(int argc, char** argv) {
         eo.prefill_chunk = a.prefill_chunk;
         eo.prefill_stage_experts = a.prefill_stage;
         eo.prefill_lend = a.prefill_lend != 0;
-        if (!a.spec.empty()) { eo.mtp = true; eo.mtp_vocab = a.mtp_vocab; eo.mtp_request_rows = a.mtp_request_rows; eo.mtp_quant_emb = a.mtp_quant_emb; eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file; }
+        if (!a.spec.empty()) { eo.mtp = true; eo.mtp_vocab = a.mtp_vocab; eo.mtp_request_rows = a.mtp_request_rows; eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file; }
         auto eng = engine::Engine::open(*file, eo, err);
         if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
         if (!a.spec.empty()) {   // MTP cache fill: windowed prefill + mtp_draft catch-up (what spec.cpp does) vs Engine::prefill, then three drafts from each state
@@ -650,200 +637,31 @@ int main(int argc, char** argv) {
         eo.max_ctx = std::max<int>(eo.max_ctx, static_cast<int>(toks.size()) + 8);
         std::map<std::pair<std::string, int>, std::vector<float>> rt;
         std::vector<float> ref_logits;
-        const bool use_ref = a.taps_in.empty() && a.taps_out.empty();
-        if (!a.taps_in.empty()) {
-            // l_last taps of an earlier run of the per-op engine (--taps-out): int32 ntok, int32 nlayer, floats [tok][layer][8192]
-            std::ifstream f(a.taps_in, std::ios::binary);
-            std::int32_t nt = 0, nl = 0;
-            f.read(reinterpret_cast<char*>(&nt), 4);
-            f.read(reinterpret_cast<char*>(&nl), 4);
-            if (!f || nt != static_cast<int>(toks.size())) { std::fprintf(stderr, "taps-in: %s does not match the token list\n", a.taps_in.c_str()); return 1; }
-            for (int il = 0; il < nl; ++il) {
-                rt[{"l_last", il}].resize(std::size_t(nt) * 8192);
-                rt[{"mixer_out", il}].resize(std::size_t(nt) * 2048);
-                rt[{"ffn_out", il}].resize(std::size_t(nt) * 2048);
-                rt[{"a_attn", il}].resize(std::size_t(nt) * 2048);
-                rt[{"a_ffn", il}].resize(std::size_t(nt) * 2048);
-                rt[{"z_attn", il}].resize(std::size_t(nt) * 272);
-                rt[{"z_ffn", il}].resize(std::size_t(nt) * 272);
-                rt[{"xq_attn", il}].resize(std::size_t(nt) * 4096);
-                rt[{"xm_attn", il}].resize(std::size_t(nt) * 1024);
+        cpu::ref::RefOptions ro;
+        auto ref = cpu::ref::RefModel::open(*file, ro, err);
+        if (!ref) { std::fprintf(stderr, "ref: %s\n", err.c_str()); return 1; }
+        cpu::ref::Hooks hooks;
+        hooks.tensor = [&](const char* name, int il, int, int n, int width, const float* data) {
+            const std::string nm = name;
+            if (nm == "mixer_out" || nm == "ffn_out" || nm == "l_last" || nm == "result_norm" || nm == "inp_hc") {
+                auto& v = rt[{nm, il}];
+                v.insert(v.end(), data, data + static_cast<std::size_t>(n) * width);
             }
-            for (int t = 0; t < nt; ++t)
-                for (int il = 0; il < nl; ++il) {
-                    f.read(reinterpret_cast<char*>(rt[{"l_last", il}].data() + std::size_t(t) * 8192), 8192 * 4);
-                    f.read(reinterpret_cast<char*>(rt[{"mixer_out", il}].data() + std::size_t(t) * 2048), 2048 * 4);
-                    f.read(reinterpret_cast<char*>(rt[{"ffn_out", il}].data() + std::size_t(t) * 2048), 2048 * 4);
-                    f.read(reinterpret_cast<char*>(rt[{"a_attn", il}].data() + std::size_t(t) * 2048), 2048 * 4);
-                    f.read(reinterpret_cast<char*>(rt[{"a_ffn", il}].data() + std::size_t(t) * 2048), 2048 * 4);
-                    f.read(reinterpret_cast<char*>(rt[{"z_attn", il}].data() + std::size_t(t) * 272), 272 * 4);
-                    f.read(reinterpret_cast<char*>(rt[{"z_ffn", il}].data() + std::size_t(t) * 272), 272 * 4);
-                    f.read(reinterpret_cast<char*>(rt[{"xq_attn", il}].data() + std::size_t(t) * 4096), 4096 * 4);
-                    f.read(reinterpret_cast<char*>(rt[{"xm_attn", il}].data() + std::size_t(t) * 1024), 1024 * 4);
-                }
-            if (!f) { std::fprintf(stderr, "taps-in: short file\n"); return 1; }
-        }
-        if (use_ref) {
-            cpu::ref::RefOptions ro;
-            auto ref = cpu::ref::RefModel::open(*file, ro, err);
-            if (!ref) { std::fprintf(stderr, "ref: %s\n", err.c_str()); return 1; }
-            cpu::ref::Hooks hooks;
-            hooks.tensor = [&](const char* name, int il, int, int n, int width, const float* data) {
-                const std::string nm = name;
-                if (nm == "mixer_out" || nm == "ffn_out" || nm == "l_last" || nm == "result_norm" || nm == "inp_hc") {
-                    auto& v = rt[{nm, il}];
-                    v.insert(v.end(), data, data + static_cast<std::size_t>(n) * width);
-                }
-            };
-            ref->set_hooks(hooks);
-            std::vector<std::int32_t> pos(toks.size());
-            for (std::size_t i = 0; i < toks.size(); ++i) pos[i] = static_cast<std::int32_t>(i);
-            std::vector<std::uint8_t> want(toks.size(), 1);
-            std::printf("running the CPU reference on %zu tokens...\n", toks.size());
-            ref->eval(toks.data(), pos.data(), static_cast<int>(toks.size()), want.data(), &ref_logits);
-        }
+        };
+        ref->set_hooks(hooks);
+        std::vector<std::int32_t> pos(toks.size());
+        for (std::size_t i = 0; i < toks.size(); ++i) pos[i] = static_cast<std::int32_t>(i);
+        std::vector<std::uint8_t> want(toks.size(), 1);
+        std::printf("running the CPU reference on %zu tokens...\n", toks.size());
+        ref->eval(toks.data(), pos.data(), static_cast<int>(toks.size()), want.data(), &ref_logits);
         auto eng = engine::Engine::open(*file, eo, err);
         if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
         const auto& cfg = eng->config();
-        if (eng->exec_mode() == engine::ExecMode::Persistent) {
-            // The persistent kernel has no per-layer taps. For each layer L: reset, replay the prefix, then run the last
-            // token up to layer L and compare H after that layer with the reference "l_last" tap.
-            const int last = a.cmp_token >= 0 ? a.cmp_token : static_cast<int>(toks.size()) - 1;
-            const bool a1h = a.cmp_tap == "h_a1";   // H written by A1 of layer il vs ops l_last of layer il - 1
-            const bool zt = a.cmp_tap == "z_attn" || a.cmp_tap == "z_ffn";
-            const bool half = a.cmp_tap != "l_last" && !a1h;
-            const int width = zt ? 272 : half ? 2048 : 8192;
-            std::vector<float> h(8192);
-            std::printf("persistent: %s vs %s, token %d (prefix replayed per layer)\n  il  rel-rms   max|diff|  elements differing (of %d)\n", a.cmp_tap.c_str(),
-                        use_ref ? "the CPU reference" : "the per-op taps", last, width);
-            if (a.cmp_tap == "scale") {   // rms scales of the attention-half hc mix: persistent vs a host emulation of rmsnorm_rows on the per-op H
-                std::printf("  il  stream  persistent scale  emulated(ops H) scale  bits equal\n");
-                for (int il = 1; il < static_cast<int>(cfg.n_layer); ++il) {
-                    eng->reset();
-                    for (int i = 0; i < last; ++i) eng->eval(toks[i], i, nullptr, nullptr);
-                    eng->eval_debug_layer(toks[last], last, il, h.data(), 300 + static_cast<int>(maavo_pk::K_A1A));
-                    const float* H = rt[{"l_last", il - 1}].data() + std::size_t(last) * 8192;
-                    for (int s2 = 0; s2 < 4; ++s2) {
-                        float partf[256], partu[256];
-                        for (int t2 = 0; t2 < 256; ++t2) {
-                            float acc = 0.f, accu = 0.f;
-                            for (int m2 = 0; m2 < 8; ++m2) { const float x = H[s2 * 2048 + t2 + 256 * m2]; acc = std::fmaf(x, x, acc); const volatile float pr = x * x; accu = accu + pr; }
-                            partf[t2] = acc; partu[t2] = accu;
-                        }
-                        float emu[2];
-                        for (int v2 = 0; v2 < 2; ++v2) {
-                            float* part = v2 ? partu : partf;
-                            float wsum[8];
-                            for (int w2 = 0; w2 < 8; ++w2) {
-                                float lane[32];
-                                for (int l2 = 0; l2 < 32; ++l2) lane[l2] = part[w2 * 32 + l2];
-                                for (int m2 = 16; m2 > 0; m2 >>= 1) { float nl[32]; for (int l2 = 0; l2 < 32; ++l2) nl[l2] = lane[l2] + lane[l2 ^ m2]; for (int l2 = 0; l2 < 32; ++l2) lane[l2] = nl[l2]; }
-                                wsum[w2] = lane[0];
-                            }
-                            float tot = 0.f;
-                            for (int w2 = 0; w2 < 8; ++w2) tot += wsum[w2];
-                            emu[v2] = 1.0f / std::sqrt(tot / 2048.0f + 9.99999997e-07f);
-                        }
-                        std::printf("      unfused-emulation scale %.9g\n", emu[1]);
-                        float part[256];
-                        for (int t2 = 0; t2 < 256; ++t2) part[t2] = partf[t2];
-                        float wsum[8];
-                        for (int w2 = 0; w2 < 8; ++w2) {   // xor-butterfly over the 32 lanes of the wave, every lane ends with the total (lane 0 kept)
-                            float lane[32];
-                            for (int l2 = 0; l2 < 32; ++l2) lane[l2] = part[w2 * 32 + l2];
-                            for (int m2 = 16; m2 > 0; m2 >>= 1) { float nl[32]; for (int l2 = 0; l2 < 32; ++l2) nl[l2] = lane[l2] + lane[l2 ^ m2]; for (int l2 = 0; l2 < 32; ++l2) lane[l2] = nl[l2]; }
-                            wsum[w2] = lane[0];
-                        }
-                        float tot = 0.f;
-                        for (int w2 = 0; w2 < 8; ++w2) tot += wsum[w2];
-                        const float em = 1.0f / std::sqrt(tot / 2048.0f + 9.99999997e-07f);
-                        std::uint32_t bp, be;
-                        std::memcpy(&bp, &h[s2], 4); std::memcpy(&be, &em, 4);
-                        std::printf(" %3d  %d  %.9g  %.9g  %s\n", il, s2, h[s2], em, bp == be ? "yes" : "NO");
-                    }
-                    if (il >= 4) break;
-                }
-                return 0;
-            }
-            if (a.cmp_tap == "xq_attn") {   // quantized hc input of the attention half: bytes of xq [2][8192] and xm [2][256] x 8 B
-                std::printf("  il  differing xq bytes (of 16384)  differing xm bytes (of 4096)  first xq mismatch (term, element)\n");
-                for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
-                    eng->reset();
-                    for (int i = 0; i < last; ++i) eng->eval(toks[i], i, nullptr, nullptr);
-                    eng->eval_debug_layer(toks[last], last, il, h.data(), 200 + static_cast<int>(maavo_pk::K_A1A));
-                    const auto* pq = reinterpret_cast<const unsigned char*>(h.data());
-                    const auto* rq = reinterpret_cast<const unsigned char*>(rt[{"xq_attn", il}].data() + std::size_t(last) * 4096);
-                    const auto* pm = reinterpret_cast<const unsigned char*>(h.data() + 4096);
-                    const auto* rm = reinterpret_cast<const unsigned char*>(rt[{"xm_attn", il}].data() + std::size_t(last) * 1024);
-                    int dq = 0, dm = 0, first = -1;
-                    for (int i = 0; i < 16384; ++i) if (pq[i] != rq[i]) { ++dq; if (first < 0) first = i; }
-                    for (int i = 0; i < 4096; ++i) dm += pm[i] != rm[i];
-                    if (il == 2) {   // debug: list the differing meta fields of layer 2
-                        for (int b = 0; b < 512; ++b) {
-                            float dp, dr;
-                            std::memcpy(&dp, pm + b * 8, 4); std::memcpy(&dr, rm + b * 8, 4);
-                            int16_t sp0, sp1, sr0, sr1;
-                            std::memcpy(&sp0, pm + b * 8 + 4, 2); std::memcpy(&sp1, pm + b * 8 + 6, 2);
-                            std::memcpy(&sr0, rm + b * 8 + 4, 2); std::memcpy(&sr1, rm + b * 8 + 6, 2);
-                            if (std::memcmp(pm + b * 8, rm + b * 8, 8) != 0)
-                                std::printf("    meta %3d (term %d block %3d): d persistent %.9g ops %.9g  s0 %d/%d  s1 %d/%d\n", b, b / 256, b % 256, dp, dr, sp0, sr0, sp1, sr1);
-                        }
-                    }
-                    std::printf(" %3d  %d  %d  %d\n", il, dq, dm, first);
-                }
-                return 0;
-            }
-            for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
-                eng->reset();
-                for (int i = 0; i < last; ++i) eng->eval(toks[i], i, nullptr, nullptr);
-                int stop = -1;
-                if (a1h) stop = static_cast<int>(maavo_pk::K_A1A);
-                if (zt) stop = 100 + (a.cmp_tap == "z_attn" ? static_cast<int>(maavo_pk::K_A1A) : static_cast<int>(maavo_pk::K_A1F));
-                if (half && !zt) stop = a.cmp_tap == "ffn_out" ? static_cast<int>(maavo_pk::K_DN) : a.cmp_tap == "a_attn" ? static_cast<int>(maavo_pk::K_A2A) : a.cmp_tap == "a_ffn" ? static_cast<int>(maavo_pk::K_A2F) : (cfg.is_recurrent(il) ? static_cast<int>(maavo_pk::K_G3) : static_cast<int>(maavo_pk::K_Q6));
-                eng->eval_debug_layer(toks[last], last, il, h.data(), stop);
-                auto it = rt.find({a1h ? std::string("l_last") : a.cmp_tap, a1h ? il - 1 : il});
-                if (it == rt.end()) { std::printf(" %3d  (no reference tap)\n", il); continue; }
-                const float* r = it->second.data() + static_cast<std::size_t>(last) * width;
-                double d2 = 0, r2 = 0, mx = 0;
-                int ndiff = 0;
-                for (int i = 0; i < width; ++i) {
-                    const double df = h[i] - r[i];
-                    d2 += df * df; r2 += double(r[i]) * r[i];
-                    mx = std::max(mx, std::fabs(df));
-                    ndiff += h[i] != r[i];
-                }
-                std::printf(" %3d  %.6f  %.3e  %d  %s\n", il, std::sqrt(d2 / r2), mx, ndiff, cfg.is_recurrent(il) ? "GDN" : "QSA");
-            }
-            return 0;
-        }
         // per tap: sum of squared diff and ref squared over tokens, reported per token index too for the first token that deviates
         struct Acc { double d2 = 0, r2 = 0; };
         std::map<std::pair<std::string, int>, std::vector<Acc>> acc;
         int cur = 0;
-        std::map<std::pair<std::string, int>, std::vector<float>> tap_store;
         eng->set_debug_hook([&](const char* name, int il, const float* d, int n) {
-            if (std::string(name) == "router_logits") {   // debug aid: routing margin 8th/9th expert (softmax probabilities)
-                std::vector<std::pair<float, int>> v(n);
-                float mx = d[0];
-                for (int i = 0; i < n; ++i) mx = std::max(mx, d[i]);
-                double sum = 0;
-                for (int i = 0; i < n; ++i) sum += std::exp(double(d[i]) - mx);
-                for (int i = 0; i < n; ++i) v[i] = {float(std::exp(double(d[i]) - mx) / sum), i};
-                std::sort(v.begin(), v.end(), [](auto& x, auto& y) { return x.first > y.first; });
-                const double gap = double(v[7].first - v[8].first) / v[7].first;
-                if (gap < 2e-3) std::printf("  router near-tie: token %d layer %d  p8=%.9g (expert %d)  p9=%.9g (expert %d)  relative gap %.3e\n", cur, il, v[7].first, v[7].second, v[8].first, v[8].second, gap);
-                return;
-            }
-            if (!a.taps_out.empty()) {
-                const std::string nm = name;
-                const int w = nm == "l_last" ? 8192 : (nm == "mixer_out" || nm == "ffn_out" || nm == "a_attn" || nm == "a_ffn") ? 2048 : (nm == "z_attn" || nm == "z_ffn") ? 272 : nm == "xq_attn" ? 4096 : nm == "xm_attn" ? 1024 : 0;
-                if (w) {
-                    auto& v = tap_store[{nm, il}];
-                    v.resize(toks.size() * w);
-                    std::copy(d, d + n, v.begin() + static_cast<std::size_t>(cur) * w);
-                }
-                return;
-            }
             auto it = rt.find({name, il});
             if (it == rt.end()) return;
             const float* r = it->second.data() + static_cast<std::size_t>(cur) * n;
@@ -858,8 +676,7 @@ int main(int argc, char** argv) {
         for (std::size_t i = 0; i < toks.size(); ++i) {
             cur = static_cast<int>(i);
             eng->eval(toks[i], static_cast<int>(i), g_logits.data(), nullptr);
-            if (!use_ref) continue;
-            double kl_num = 0, d2 = 0, r2 = 0;
+            double d2 = 0, r2 = 0;
             const float* rl = ref_logits.data() + i * cfg.n_vocab;
             int ia = 0, ib = 0;
             for (std::uint32_t k = 0; k < cfg.n_vocab; ++k) {
@@ -867,28 +684,7 @@ int main(int argc, char** argv) {
                 if (g_logits[k] > g_logits[ia]) ia = static_cast<int>(k);
                 if (rl[k] > rl[ib]) ib = static_cast<int>(k);
             }
-            (void)kl_num;
             std::printf("token %3zu logits rel-rms %.4f  argmax gpu %d ref %d %s\n", i, std::sqrt(d2 / r2), ia, ib, ia == ib ? "" : "<-- differs");
-        }
-        if (!a.taps_out.empty()) {
-            std::ofstream f(a.taps_out, std::ios::binary);
-            const std::int32_t nt = static_cast<std::int32_t>(toks.size()), nl = static_cast<std::int32_t>(cfg.n_layer);
-            f.write(reinterpret_cast<const char*>(&nt), 4);
-            f.write(reinterpret_cast<const char*>(&nl), 4);
-            for (int t = 0; t < nt; ++t)
-                for (int il = 0; il < nl; ++il) {
-                    f.write(reinterpret_cast<const char*>(tap_store[{"l_last", il}].data() + std::size_t(t) * 8192), 8192 * 4);
-                    f.write(reinterpret_cast<const char*>(tap_store[{"mixer_out", il}].data() + std::size_t(t) * 2048), 2048 * 4);
-                    f.write(reinterpret_cast<const char*>(tap_store[{"ffn_out", il}].data() + std::size_t(t) * 2048), 2048 * 4);
-                    f.write(reinterpret_cast<const char*>(tap_store[{"a_attn", il}].data() + std::size_t(t) * 2048), 2048 * 4);
-                    f.write(reinterpret_cast<const char*>(tap_store[{"a_ffn", il}].data() + std::size_t(t) * 2048), 2048 * 4);
-                    f.write(reinterpret_cast<const char*>(tap_store[{"z_attn", il}].data() + std::size_t(t) * 272), 272 * 4);
-                    f.write(reinterpret_cast<const char*>(tap_store[{"z_ffn", il}].data() + std::size_t(t) * 272), 272 * 4);
-                    f.write(reinterpret_cast<const char*>(tap_store[{"xq_attn", il}].data() + std::size_t(t) * 4096), 4096 * 4);
-                    f.write(reinterpret_cast<const char*>(tap_store[{"xm_attn", il}].data() + std::size_t(t) * 1024), 1024 * 4);
-                }
-            std::printf("wrote %s (%d tokens, %d layers)\n", a.taps_out.c_str(), nt, nl);
-            return 0;
         }
         std::printf("\nper-tap relative rms difference (sqrt(sum diff^2 / sum ref^2) over all tokens):\n  il   mixer_out    ffn_out     l_last\n");
         for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
@@ -931,7 +727,7 @@ int main(int argc, char** argv) {
         if (ids.size() < 16) { std::fprintf(stderr, "cannot read token file %s\n", a.study.c_str()); return 1; }
         eo.exec = engine::ExecMode::Window;
         eo.mtp = true;
-        eo.mtp_vocab = a.mtp_vocab; eo.mtp_request_rows = a.mtp_request_rows; eo.mtp_quant_emb = a.mtp_quant_emb;
+        eo.mtp_vocab = a.mtp_vocab; eo.mtp_request_rows = a.mtp_request_rows;
         eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file;
         eo.max_ctx = std::max<int>(eo.max_ctx, static_cast<int>(ids.size()) + 8);
         auto eng = engine::Engine::open(*file, eo, err);
@@ -992,7 +788,7 @@ int main(int argc, char** argv) {
     eo.max_ctx = std::max<int>(eo.max_ctx, static_cast<int>(prompt_ids.size()) + a.n + 8);
     if (!a.spec.empty()) {
         eo.mtp = true;
-        eo.mtp_vocab = a.mtp_vocab; eo.mtp_request_rows = a.mtp_request_rows; eo.mtp_quant_emb = a.mtp_quant_emb;
+        eo.mtp_vocab = a.mtp_vocab; eo.mtp_request_rows = a.mtp_request_rows;
         eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file;
     }
     auto eng = engine::Engine::open(*file, eo, err);
@@ -1190,7 +986,7 @@ int main(int argc, char** argv) {
             std::vector<std::int32_t> tmp = engine::generate_spec(*eng, prompt_ids, 8, eog, sc, dummy);
             const int P = eng->mtp_past();
             const std::int32_t ct = tmp.empty() ? prompt_ids.back() : tmp.back();
-            std::map<int, std::pair<double, int>> agg;
+            tools::PhaseProfile prof;
             double total_ms = 0;
             int calls = 0, steps = 0;
             unsigned bars = 0;
@@ -1203,16 +999,10 @@ int main(int argc, char** argv) {
                 steps = eng->stats().mtp_steps_last;
                 bars = eng->stats().mtp_barriers_last;
                 ++calls;
-                std::map<int, int> occ;
-                for (const auto& pr : eng->stats().mtp_phase_us_last) { auto& g = agg[pr.first]; g.first += pr.second; g.second += 1; }
+                prof.add(eng->stats().mtp_phase_us_last);
             }
-            std::printf("MTP draft kernel profile (ncatch=1, nd=3: %d steps, %u barriers per call, host wall %.3f ms per call, mean of %d calls); per phase: us per call, count per call, us each\n", steps, bars, total_ms / calls, calls);
-            double sum = 0;
-            for (const auto& kv : agg) {
-                std::printf("  %-40s %9.1f %7.2f %8.2f\n", maavo_pk::phase_name_m(kv.first), kv.second.first / calls, double(kv.second.second) / calls, kv.second.first / kv.second.second);
-                sum += kv.second.first / calls;
-            }
-            std::printf("  total phase time %.1f us per call\n", sum);
+            std::printf("MTP draft kernel profile (ncatch=1, nd=3: %d steps, %u barriers per call, host wall %.3f ms per call, mean of %d calls):\n", steps, bars, total_ms / calls, calls);
+            prof.print();
         }
         std::printf("exactness: %s\n", bad == 0 ? "all speculative outputs equal the plain greedy output" : "MISMATCH (see above)");
         return bad == 0 ? 0 : 3;
@@ -1235,41 +1025,7 @@ int main(int argc, char** argv) {
     std::vector<double> tok_ms;
     int pos = static_cast<int>(prompt_ids.size());
     std::string text;
-    const bool wmode = eng->exec_mode() == engine::ExecMode::Window;
-    std::map<int, double> phase_sum, phase_cnt, phase_wait;
-    int prof_tokens = 0;
-    unsigned prof_barriers = 0;
-    // per-workgroup timeline aggregates per phase kind (all decode tokens): mean own-work time, max own-work time, imbalance (last arrival minus mean arrival),
-    // barrier latency (release seen minus last arrival, mean over workgroups), release spread (last minus first workgroup released)
-    struct WgAgg { double work_mean = 0, work_max = 0, lag = 0, lat = 0, spread = 0, n = 0; };
-    std::map<int, WgAgg> wg_agg;
-    // accumulates the per-workgroup timeline of the last evaluation (window kernel) into agg (M3.6: also used by the --bench-window replay profile)
-    auto wg_accumulate = [&](const engine::EngineStats& st, std::map<int, WgAgg>& agg, int mk0, int mk3) {
-        if (st.wg_timeline_us.empty()) return;
-        std::vector<int> kinds;
-        for (const auto& pr : st.phase_us_last_eval)
-            if (pr.first < mk0 && pr.first != mk3) kinds.push_back(pr.first);
-        const int nw = st.wg_timeline_wgs;
-        const std::size_t nb = std::min<std::size_t>(kinds.size(), st.wg_timeline_us.size() / (2 * nw));
-        auto T = [&](std::size_t b, int w, int k) { return st.wg_timeline_us[(b * nw + w) * 2 + k]; };
-        for (std::size_t b = 0; b < nb; ++b) {
-            double mean_end = 0, max_end = -1e30, wmean = 0, wmax = 0, lat = 0, rmin = 1e30, rmax = -1e30;
-            for (int w = 0; w < nw; ++w) {
-                const double e = T(b, w, 0), r = T(b, w, 1);
-                const double st0 = b == 0 ? 0.0 : T(b - 1, w, 1);
-                mean_end += e / nw;
-                max_end = std::max(max_end, e);
-                wmean += (e - st0) / nw;
-                wmax = std::max(wmax, e - st0);
-                rmin = std::min(rmin, r);
-                rmax = std::max(rmax, r);
-            }
-            for (int w = 0; w < nw; ++w) lat += (T(b, w, 1) - max_end) / nw;
-            WgAgg& a = agg[kinds[b]];
-            a.work_mean += wmean; a.work_max += wmax; a.lag += max_end - mean_end; a.lat += lat; a.spread += rmax - rmin; a.n += 1;
-        }
-    };
-    double prof_span = 0;
+    tools::PhaseProfile profile;
     for (int i = 0; i < a.n; ++i) {
         if (tk->is_eog(next)) break;
         gen.push_back(next);
@@ -1281,48 +1037,7 @@ int main(int argc, char** argv) {
         eng->eval(next, pos++, nullptr, &next);
         tok_ms.push_back((now_s() - te0) * 1e3);
         launches = eng->stats().launches_last_eval;
-        if (a.prof && (eng->exec_mode() == engine::ExecMode::Persistent || eng->exec_mode() == engine::ExecMode::Window)) {
-            const auto& st = eng->stats();
-            const int mk0 = wmode ? static_cast<int>(maavo_pk::W_MARK0) : static_cast<int>(maavo_pk::K_MARK0);
-            const int mk3 = wmode ? static_cast<int>(maavo_pk::W_MARK3) : static_cast<int>(maavo_pk::K_MARK3);
-            // entries: [K_MARKn ...] kind. A K_MARK3 entry is "WG 0 finished its work"; the kind entry after it is the barrier wait.
-            double held = 0;
-            for (const auto& pr : st.phase_us_last_eval) {
-                prof_span += pr.second;
-                if (pr.first == mk3) { held = pr.second; continue; }
-                if (pr.first >= mk0) { phase_sum[pr.first] += pr.second; phase_cnt[pr.first] += 1; continue; }
-                phase_sum[pr.first] += pr.second + held;   // total of the phase = work + barrier wait (+ marks inside it)
-                phase_wait[pr.first] += pr.second;
-                phase_cnt[pr.first] += 1;
-                held = 0;
-            }
-            if (!st.wg_timeline_us.empty()) {
-                std::vector<int> kinds;
-                for (const auto& pr : st.phase_us_last_eval)
-                    if (pr.first < mk0 && pr.first != mk3) kinds.push_back(pr.first);
-                const int nw = st.wg_timeline_wgs;
-                const std::size_t nb = std::min<std::size_t>(kinds.size(), st.wg_timeline_us.size() / (2 * nw));
-                auto T = [&](std::size_t b, int w, int k) { return st.wg_timeline_us[(b * nw + w) * 2 + k]; };
-                for (std::size_t b = 0; b < nb; ++b) {
-                    double mean_end = 0, max_end = -1e30, wmean = 0, wmax = 0, lat = 0, rmin = 1e30, rmax = -1e30;
-                    for (int w = 0; w < nw; ++w) {
-                        const double e = T(b, w, 0), r = T(b, w, 1);
-                        const double st0 = b == 0 ? 0.0 : T(b - 1, w, 1);
-                        mean_end += e / nw;
-                        max_end = std::max(max_end, e);
-                        wmean += (e - st0) / nw;
-                        wmax = std::max(wmax, e - st0);
-                        rmin = std::min(rmin, r);
-                        rmax = std::max(rmax, r);
-                    }
-                    for (int w = 0; w < nw; ++w) lat += (T(b, w, 1) - max_end) / nw;
-                    WgAgg& a = wg_agg[kinds[b]];
-                    a.work_mean += wmean; a.work_max += wmax; a.lag += max_end - mean_end; a.lat += lat; a.spread += rmax - rmin; a.n += 1;
-                }
-            }
-            prof_tokens += 1;
-            prof_barriers = st.barriers_last_eval;
-        }
+        if (a.prof) profile.add(eng->stats());
     }
     const double t_dec = now_s() - td0;
     const int n_dec = std::max<int>(0, static_cast<int>(gen.size()) - 1);   // the first generated token comes from the prefill
@@ -1346,21 +1061,9 @@ int main(int argc, char** argv) {
         std::printf("per-token decode latency (host wall around eval, %zu tokens): min %.3f  median %.3f  p99 %.3f  max %.3f ms\n", v.size(), v.front(), v[v.size() / 2],
                     v[std::min(v.size() - 1, static_cast<std::size_t>(v.size() * 0.99))], v.back());
     }
-    if (prof_tokens > 0) {
-        std::printf("persistent phase profile (mean over %d decode tokens; barriers per token %u; phase time = wall time between consecutive barriers seen by WG0):\n", prof_tokens, prof_barriers);
-        std::printf("  %-34s %9s %9s %9s %9s\n", "phase", "us/token", "count/tok", "us/each", "wait/each");
-        for (const auto& kv : phase_sum)
-            std::printf("  %-34s %9.1f %9.2f %9.2f %9.2f\n", (wmode ? maavo_pk::phase_name_w(kv.first) : maavo_pk::phase_name(kv.first)), kv.second / prof_tokens, phase_cnt[kv.first] / prof_tokens, kv.second / phase_cnt[kv.first], phase_wait[kv.first] / phase_cnt[kv.first]);
-        std::printf("  total phase time %.1f us/token (sum of the phases above)\n", prof_span / prof_tokens);
-        if (!wg_agg.empty()) {
-            std::printf("per-workgroup timeline (mean per occurrence, us): work = a workgroup's own work between two barriers (mean / slowest), lag = last arrival - mean arrival, barrier = release seen - last arrival, spread = release skew\n");
-            std::printf("  %-34s %9s %9s %9s %9s %9s %9s %9s\n", "phase", "us/token", "work mean", "work max", "lag", "barrier", "spread", "count");
-            for (const auto& kv : wg_agg) {
-                const WgAgg& a = kv.second;
-                std::printf("  %-34s %9.1f %9.2f %9.2f %9.2f %9.2f %9.2f %9.2f\n", (wmode ? maavo_pk::phase_name_w(kv.first) : maavo_pk::phase_name(kv.first)), (a.work_max + a.lat) / prof_tokens, a.work_mean / a.n, a.work_max / a.n, a.lag / a.n,
-                            a.lat / a.n, a.spread / a.n, a.n / prof_tokens);
-            }
-        }
+    if (profile.launches() > 0) {
+        std::printf("phase profile of the decode kernel (%ld tokens, %u barriers per token):\n", profile.launches(), eng->stats().barriers_last_eval);
+        profile.print();
     }
     if (a.bench_window > 0) {
         if (eng->exec_mode() != engine::ExecMode::Window) { std::fprintf(stderr, "--bench-window needs --exec window\n"); return 2; }
@@ -1370,11 +1073,7 @@ int main(int argc, char** argv) {
         std::int32_t nx = -1;
         for (std::size_t i = 0; i < prompt_ids.size(); ++i) eng->eval(prompt_ids[i], static_cast<int>(i), nullptr, i + 1 == prompt_ids.size() ? &nx : nullptr);
         std::vector<double> ms, kms;
-        std::map<int, double> bprof, bprof_c;
-        std::map<int, WgAgg> bwg;
-        double bstamp[8] = {};
-        int bprof_n = 0;
-        unsigned bprof_bar = 0;
+        tools::PhaseProfile wprofile;
         int mism = 0, checked = 0;
         std::uint64_t lhash = 1469598103934665603ull;
         std::vector<float> hl(a.hash_logits ? std::size_t(N) * eng->config().n_vocab : 0);
@@ -1392,27 +1091,7 @@ int main(int argc, char** argv) {
                 }
             }
             ms.push_back((now_s() - t0) * 1e3);
-            if (a.prof && ms.size() > static_cast<std::size_t>(a.bench_pre)) {
-                ++bprof_n;
-                for (const auto& pr : eng->stats().phase_us_last_eval) { bprof[pr.first] += pr.second; bprof_c[pr.first] += 1; }
-                bprof_bar = eng->stats().barriers_last_eval;
-                for (int i = 0; i < 8; ++i) bstamp[i] += eng->stats().stamp_us_last_eval[i];
-                wg_accumulate(eng->stats(), bwg, maavo_pk::W_MARK0, maavo_pk::W_MARK3);
-                if (const char* dk = std::getenv("MAAVO_WGDUMP")) {   // M3.6 debug: per-workgroup own-work time (us) of the first barrier of phase kind `dk` in every profiled pass
-                    const auto& st = eng->stats();
-                    const int want = std::atoi(dk);
-                    std::vector<int> kinds;
-                    for (const auto& pr : st.phase_us_last_eval) if (pr.first < maavo_pk::W_MARK0) kinds.push_back(pr.first);
-                    const int nw = st.wg_timeline_wgs;
-                    for (std::size_t b = 0; b < kinds.size() && (b + 1) * nw * 2 <= st.wg_timeline_us.size(); ++b) {
-                        if (kinds[b] != want) continue;
-                        std::printf("WGDUMP kind %d barrier %zu:", want, b);
-                        for (int w = 0; w < nw; ++w) std::printf(" %.1f", st.wg_timeline_us[(b * nw + w) * 2] - (b == 0 ? 0.0 : st.wg_timeline_us[((b - 1) * nw + w) * 2 + 1]));
-                        std::printf("\n");
-                        break;
-                    }
-                }
-            }
+            if (a.prof && ms.size() > static_cast<std::size_t>(a.bench_pre)) wprofile.add(eng->stats());
             for (int i = 0; i < N; ++i) { ++checked; mism += am[i] != gen[j + i + 1]; }
             j += N;
             p0 += N;
@@ -1428,53 +1107,9 @@ int main(int argc, char** argv) {
         if (!v.empty())
             std::printf("window N=%d ms per pass (host wall around eval_window, n=%zu): min %.4f  median %.4f  mean %.4f  p90 %.4f  max %.4f\n", N, v.size(), v.front(), v[v.size() / 2], sum / v.size(),
                         v[std::min(v.size() - 1, static_cast<std::size_t>(v.size() * 0.9))], v.back());
-        if (bprof_n > 0) {
-            std::printf("window N=%d phase profile (mean over %d passes, %u barriers per pass; time = wall time between consecutive barriers seen by WG0, attributed to the phase that ended):\n", N, bprof_n, bprof_bar);
-            std::printf("  %-34s %9s %9s %9s\n", "phase", "us/pass", "count", "us/each");
-            double tot = 0;
-            for (const auto& kv : bprof) {
-                tot += kv.second;
-                if (kv.first >= maavo_pk::W_MARK0) continue;
-                std::printf("  %-34s %9.1f %9.2f %9.2f\n", maavo_pk::phase_name_w(kv.first), kv.second / bprof_n, bprof_c[kv.first] / bprof_n, kv.second / bprof_c[kv.first]);
-            }
-            std::printf("  total %.1f us/pass\n", tot / bprof_n);
-            if (!bwg.empty()) {
-                std::printf("  per-workgroup timeline of the replay passes (mean per occurrence, us): work = own work between two barriers (mean / slowest), lag = last - mean arrival, barrier = release - last arrival\n");
-                std::printf("  %-34s %9s %9s %9s %9s %9s %9s\n", "phase", "us/pass", "work mean", "work max", "lag", "barrier", "count");
-                for (const auto& kv : bwg) {
-                    const WgAgg& g = kv.second;
-                    std::printf("  %-34s %9.1f %9.2f %9.2f %9.2f %9.2f %9.2f\n", maavo_pk::phase_name_w(kv.first), (g.work_max + g.lat) / bprof_n, g.work_mean / g.n, g.work_max / g.n, g.lag / g.n, g.lat / g.n, g.n / bprof_n);
-                }
-            }
-            if (bstamp[1] > 0) {
-                std::printf("  in-kernel stamps (WG 0, last stamped layer, us after stamp 0, mean over passes):");
-                for (int i = 1; i < 8; ++i) std::printf(" %.2f", bstamp[i] / bprof_n);
-                std::printf("\n");
-            }
-        }
-    }
-    if (!a.phase_bench.empty()) {   // M3.8 attribution harness: list of MODE,REPS,HOT,U,FLUSH_MB separated by ';' ; ntok = --bench-window N (the replay above has just run, so the buffers hold real data)
-        const int N = a.bench_window > 0 ? a.bench_window : 1;
-        std::size_t spos = 0;
-        while (spos < a.phase_bench.size()) {
-            const std::size_t se = a.phase_bench.find(';', spos);
-            const std::string spec = a.phase_bench.substr(spos, se == std::string::npos ? std::string::npos : se - spos);
-            spos = se == std::string::npos ? a.phase_bench.size() : se + 1;
-            int f[5] = {0, 400, 0, 8, 0};
-            std::size_t pos = 0;
-            for (int k = 0; k < 5 && pos <= spec.size(); ++k) {
-                const std::size_t e = spec.find(',', pos);
-                f[k] = std::atoi(spec.substr(pos, e == std::string::npos ? std::string::npos : e - pos).c_str());
-                if (e == std::string::npos) break;
-                pos = e + 1;
-            }
-            const std::vector<double> us = eng->phase_bench(f[0], N, f[1], f[2] != 0, f[3], f[4]);
-            std::vector<double> v(us.begin() + std::min<std::size_t>(8, us.size() / 2), us.end());   // the first repetitions include the start skew of the grid
-            std::sort(v.begin(), v.end());
-            double sum = 0;
-            for (double x : v) sum += x;
-            std::printf("phase_bench mode=%d N=%d reps=%d hot=%d U=%d flush_mb=%d: n=%zu us per repetition: min %.3f p25 %.3f median %.3f mean %.3f p75 %.3f max %.3f\n", f[0], N, f[1], f[2], f[3], f[4], v.size(), v.front(),
-                        v[v.size() / 4], v[v.size() / 2], sum / v.size(), v[v.size() * 3 / 4], v.back());
+        if (wprofile.launches() > 0) {
+            std::printf("window N=%d phase profile (%ld passes, %u barriers per pass):\n", N, wprofile.launches(), eng->stats().barriers_last_eval);
+            wprofile.print();
         }
     }
     if (!a.report.empty()) {

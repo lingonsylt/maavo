@@ -1,5 +1,4 @@
-// V7: fills rows [first, first + n) of the reduced draft head for the tokens ids[0 .. n): the output head's row (from the full head in VRAM), the embedding row and
-// the row <-> token maps. Everything is written by shader stores (like cache_ops.hip), so the draft and sampler kernels never read a stale L2 line.
+// Fills rows of the draft head for the tokens ids[0 .. n): the output head's row (from the full head in VRAM), the embedding row and the row <-> token maps. Everything is written by shader stores (like cache_ops.hip), so the draft and sampler kernels never read a stale L2 line.
 // A head or embedding row owns the bytes [row * row_bytes, (row + 1) * row_bytes) and nothing else: the tables are the GGUF rows, one after the other.
 #include <hip/hip_runtime.h>
 #include <stdint.h>

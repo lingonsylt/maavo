@@ -683,11 +683,6 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
             T("dec_gather_rows", static_cast<double>(sd1.win_rows - sd0.win_rows));
             T("dec_gather_majflt", static_cast<double>(sd1.win_gather_major - sd0.win_gather_major));
             T("dec_gather_minflt", static_cast<double>(sd1.win_gather_minor - sd0.win_gather_minor));
-            T("dec_prestage_jobs", static_cast<double>(sd1.prestage_jobs - sd0.prestage_jobs));
-            T("dec_prestage_hits", static_cast<double>(sd1.prestage_hits - sd0.prestage_hits));
-            T("dec_prestage_ms", sd1.prestage_ms - sd0.prestage_ms);
-            T("dec_prestage_wait_ms", sd1.prestage_wait_ms - sd0.prestage_wait_ms);
-            T("dec_prestage_majflt", static_cast<double>(sd1.prestage_major - sd0.prestage_major));
             // M13.1: draft acceptance and expert cache hits of this decode. The cache's policy thread counts a pass shortly after it ran, so the last passes of a request may be counted in the next one.
             if (opt_.speculative) {
                 long drafted = 0, accepted = 0;
@@ -706,12 +701,6 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
                 T("dec_expert_selections", static_cast<double>(ec1.trunk_selections - ec0.trunk_selections));
                 T("dec_expert_hits", static_cast<double>(ec1.trunk_hits - ec0.trunk_hits));
                 T("cache_slots", sd1.cache_slots);
-            }
-            if (const char* sv = std::getenv("MAAVO_M101_SPECSTATS"); sv && *sv == '1') {   // M10.1 debug: acceptance counts (reached / accepted per draft position, accepted-drafts histogram per draft length)
-                T("spec_committed", static_cast<double>(ss.committed));
-                for (int j = 1; j <= 3; ++j) { T(("spec_reached" + std::to_string(j)).c_str(), static_cast<double>(ss.reached[j])); T(("spec_accepted" + std::to_string(j)).c_str(), static_cast<double>(ss.accepted[j])); }
-                for (int kk = 1; kk <= 3; ++kk)
-                    for (int m = 0; m <= kk; ++m) T(("spec_h" + std::to_string(kk) + "_" + std::to_string(m)).c_str(), static_cast<double>(ss.accepted_hist[kk][m]));
             }
         }
         r.n_generated = static_cast<int>(o.n_generated);

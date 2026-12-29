@@ -22,7 +22,6 @@ public:
         const std::int32_t* idmap_dev = nullptr; // the same on the device (written into d_tok)
         int max_ctx = 4096;
         int wgs = 60;
-        bool coop = false;
         hipStream_t stream = nullptr;
         std::int32_t* d_tok = nullptr;       // device [>= 4]: draft token ids (output of draft_step, input of verify)
         std::int32_t* d_row = nullptr;       // device [>= 4]: draft head rows
@@ -56,7 +55,6 @@ public:
     struct DraftBuffers { maavo_smp::State* qst = nullptr; float* qbuf = nullptr; const int* inv = nullptr; };
     DraftBuffers draft_buffers() const;
     static void fill_params(const sampling::Params& p, maavo_smp::Prm& out);
-    void set_coop(bool on);   // launch call of the following launches (task V2)
     unsigned long long residual_empty_total() const { return resid_empty_; }
     void count_residual_empty() { ++resid_empty_; }   // of a fused round (Engine::sampled_round)
 

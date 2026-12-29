@@ -69,7 +69,6 @@ MAAVO_TEST(smpgpu_sample_matches_cpu_reference) {
     c.n_vocab = kNV;
     c.max_ctx = 1024;
     c.wgs = 60;
-    c.coop = true;
     c.stream = d.stream;
     engine::GpuSampler smp(c);
     std::mt19937_64 g(2024);
@@ -107,7 +106,6 @@ MAAVO_TEST(smpgpu_sample_rows_batched) {
     c.n_vocab = kNV;
     c.max_ctx = 1024;
     c.wgs = 60;
-    c.coop = true;
     c.stream = d.stream;
     engine::GpuSampler smp(c);
     std::mt19937_64 g(4104);
@@ -205,7 +203,6 @@ MAAVO_TEST(smpgpu_verify_matches_cpu_reference) {
     c.idmap_dev = d.idm.as<std::int32_t>();
     c.max_ctx = 1024;
     c.wgs = 60;
-    c.coop = true;
     c.stream = d.stream;
     c.d_tok = d.dtok.as<std::int32_t>();
     c.d_row = d.drow.as<std::int32_t>();
@@ -322,7 +319,6 @@ MAAVO_TEST(smpgpu_scan_boundaries) {
     c.n_vocab = n;
     c.max_ctx = 16;
     c.wgs = 1;
-    c.coop = true;
     c.stream = d.stream;
     engine::GpuSampler smp(c);
     std::vector<float> z(n);
@@ -389,7 +385,6 @@ MAAVO_TEST(smpgpu_slice_intervals) {
     c.n_vocab = c.draft_rows = n;
     c.max_ctx = 16;
     c.wgs = 7;
-    c.coop = true;
     c.stream = d.stream;
     c.d_tok = d.dtok.as<std::int32_t>();
     c.d_row = d.drow.as<std::int32_t>();
@@ -443,7 +438,6 @@ MAAVO_TEST(smpgpu_timing) {
     c.idmap_dev = d.idm.as<std::int32_t>();
     c.max_ctx = 1024;
     c.wgs = 60;
-    c.coop = true;
     c.stream = d.stream;
     c.d_tok = d.dtok.as<std::int32_t>();
     c.d_row = d.drow.as<std::int32_t>();

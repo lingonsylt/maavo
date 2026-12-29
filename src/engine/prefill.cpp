@@ -729,23 +729,6 @@ struct Prefiller::Impl {
         tick("qsa score");
         lo(!topk2 ? "pf_qsa_topk" : packed_topk ? "pf_qsa_topk3" : "pf_qsa_topk2", dim3(T), 1024, static_cast<const float*>(scores), score_stride, pos0, kTop, sel, kSelStride, nsel);
         tick("qsa topk");
-        {   // M10.1 debug (MAAVO_M101_SEL=file, off by default): the selected pooled blocks of every token of this chunk, per QSA layer, for the decode-churn study.
-            // Record: int32 layer, pos0, T, then per token int32 nsel and nsel x int32 block ids (the topk order, unsorted). The file is appended; every record is flushed.
-            static std::FILE* m101_f = [] { const char* pth = std::getenv("MAAVO_M101_SEL"); return (pth && *pth) ? std::fopen(pth, "wb") : static_cast<std::FILE*>(nullptr); }();
-            if (m101_f && (pos0 + T) / 4 > kTop) {
-                MAAVO_HIP(hipStreamSynchronize(st));
-                std::vector<int> hs(std::size_t(T) * kSelStride), hn(T);
-                MAAVO_HIP(hipMemcpy(hs.data(), sel, hs.size() * 4, hipMemcpyDeviceToHost));
-                MAAVO_HIP(hipMemcpy(hn.data(), nsel, T * 4, hipMemcpyDeviceToHost));
-                const std::int32_t hdr[3] = {static_cast<std::int32_t>(&L - &b.layers[0]), pos0, T};
-                std::fwrite(hdr, 4, 3, m101_f);
-                for (int t = 0; t < T; ++t) {
-                    std::fwrite(&hn[t], 4, 1, m101_f);
-                    std::fwrite(hs.data() + std::size_t(t) * kSelStride, 4, hn[t], m101_f);
-                }
-                std::fflush(m101_f);
-            }
-        }
         if (std::getenv("MAAVO_PF_SELSTAT") && pos0 >= 12000 && (pos0 + T) / 4 > kTop) {   // debug: overlap of the selected blocks of consecutive tokens
             MAAVO_HIP(hipStreamSynchronize(st));
             std::vector<int> hs(std::size_t(T) * kSelStride), hn(T);

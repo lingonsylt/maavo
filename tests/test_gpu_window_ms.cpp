@@ -1,4 +1,4 @@
-// M10.3: the multi-session window (Engine::eval_ms, decode_window_ms.co). One pass evaluates tokens of up to four sessions: the live sequence (session 0, flat KV) and
+// The window kernel over several sessions (Engine::eval_ms, decode_window_ms1..ms4). One pass evaluates tokens of up to four sessions: the live sequence (session 0, flat KV) and
 // secondaries (paged KV, own recurrent-state rings). Acceptance (a) of docs/design/m10_concurrency.md section 7: every token's logits and argmax equal those of the same
 // session's own eval_window passes, bit for bit, for C = 1..4 sessions per pass at different depths, with per-session rollback in between.
 //   window_ms_exact_quick   UD-IQ2_XXS, the canonical pooled engine (F16 KV, max_ctx 2304): depths 2044 / 1021 / 300 / 39, so passes cross a KV page boundary and
@@ -246,7 +246,6 @@ MAAVO_TEST(window_ms_exact_depths) {
     if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing (set MAAVO_IQ4XS_MODEL)\n"); return; }
     engine::EngineOptions eo;
     eo.exec = engine::ExecMode::Window;
-    eo.persistent_coop = true;
     eo.experts = engine::ExpertMode::Cache;
     eo.cache_profile = "config/expert_profile_iq4xs.bin";
     eo.max_ctx = 36864;

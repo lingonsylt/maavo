@@ -1393,7 +1393,6 @@ MAAVO_TEST(prefill_split_identity) {
         engine::EngineOptions eo;
         eo.verbose = false;
         eo.exec = engine::ExecMode::Window;
-        eo.persistent_coop = true;
         eo.kv_int8 = 0;
         eo.max_ctx = 1024;
         eo.prefill_chunk = chunk;
@@ -1764,7 +1763,6 @@ MAAVO_TEST(prefill_short_lend_exact) {
     engine::EngineOptions eo;
     eo.verbose = false;
     eo.exec = engine::ExecMode::Window;
-    eo.persistent_coop = true;
     eo.experts = engine::ExpertMode::Cache;
     eo.cache_audit = true;
     eo.max_ctx = 16384;

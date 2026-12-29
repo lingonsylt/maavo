@@ -55,7 +55,7 @@ __device__ __forceinline__ void moe_gu(const MoeParams& P) {
     __shared__ __attribute__((aligned(16))) char lds[TGU::LDS_BYTES > 0 ? TGU::LDS_BYTES : 16];
     const int p = blockIdx.y;
     if (owner_of(P.ids, p) != p) return;           // duplicate expert in the window: its owner computes it
-    if constexpr (TGU::LDS_BYTES > 0) { TGU::init_lds(lds); __syncthreads(); }
+    if constexpr (TGU::LDS_BYTES > 0) { TGU::init_lds(lds, threadIdx.x); __syncthreads(); }
     const ExpertPtrs ep = P.experts[P.ids[p]];
     const uint8_t* wb[2] = {ep.gate, ep.up};
     SwigluEp e{P.h + (size_t)p * N * P.rows_gu, P.rows_gu, P.ntok, N};
@@ -79,7 +79,7 @@ __device__ __forceinline__ void moe_down(const MoeParams& P) {
     __shared__ XMeta sm[2 * N * 16];
     const int p = blockIdx.y;
     if (owner_of(P.ids, p) != p) return;
-    if constexpr (TD::LDS_BYTES > 0) TD::init_lds(lds);
+    if constexpr (TD::LDS_BYTES > 0) TD::init_lds(lds, threadIdx.x);
     // quantize h[p][n][0..511] (F32) into LDS: two terms, same code as quantize_x (8 lanes per 32-block)
     const float* h = P.h + (size_t)p * N * P.rows_gu;
     {

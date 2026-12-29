@@ -5,16 +5,16 @@
 | command | what runs | wall time (measured, build_m75) |
 |---|---|---|
 | `ctest -L quick` | the 6 CPU tests plus `gpu_quick` | 112.7 s |
-| `ctest -L full` | the CPU tests plus every per-area GPU entry (`gpu_gemv`, `gpu_moe`, `gpu_ops`, `gpu_forward`, `gpu_persistent`, `gpu_window`, `gpu_spec`, `gpu_cache`, `gpu_prefill`, `gpu_sampling`, `gpu_spec_sampling`, `gpu_backend`, `gpu_images`) | see docs/reports/task_m7.5_report.md |
+| `ctest -L full` | the CPU tests plus every per-area GPU entry (`gpu_gemv`, `gpu_moe`, `gpu_ops`, `gpu_forward`, `gpu_window`, `gpu_spec`, `gpu_cache`, `gpu_prefill`, `gpu_sampling`, `gpu_spec_sampling`, `gpu_backend`, `gpu_images`) | see docs/reports/task_m7.5_report.md |
 
 `gpu_quick` is ONE `maavo_gpu_tests` process with a curated, ordered subtest list (`MAAVO_GPU_QUICK_FILTER` in CMakeLists.txt). It has at least one GPU test per subsystem
-(gemv, moe, ops, prefill kernels, sampling, persistent, window, spec, backend, forward, cache). It is a smoke tier, not a replacement for `full`: run `full` once on the final build.
+(gemv, moe, ops, prefill kernels, sampling, window, spec, backend, forward, cache). It is a smoke tier, not a replacement for `full`: run `full` once on the final build.
 
-Test engines that size themselves by the free VRAM leave room for the desktop, as `maavo start monitors` does (`tests/gpu_room.h`): what other programs hold plus 3072 MiB, at least 5120 MiB. `MAAVO_TEST_RESERVE_MIB=512` gives the old behaviour, only for a card without a desktop: on 2026-12-29 a test without this room took the VRAM of the compositor, and the desktop session ended.
+Test engines that size themselves by the free VRAM leave room for the desktop, as `maavo start monitors` does (`tests/gpu_room.h`): what other programs hold plus 3072 MiB, at least 5120 MiB. They run on 52 workgroups. `MAAVO_TEST_RESERVE_MIB=512` and `MAAVO_TEST_WGS=60` test the headless settings, only for a card without a desktop: on 2026-12-29 a test without this room took the VRAM of the compositor, and the desktop session ended.
 
 Do not run GPU tests while a model server (maavo or Strata) runs. Go through `scripts/gpu_run.sh`, for example
 `scripts/gpu_run.sh ctest -L quick` (from the build directory: `../scripts/gpu_run.sh ctest -L quick`). Keep one lock hold under about 15 minutes: run `full` in two chunks,
-`ctest -R 'gpu_(gemv|moe|ops|forward|persistent|window|prefill|sampling|backend)$'` and then `ctest -R 'gpu_(spec|cache|spec_sampling)$'`.
+`ctest -R 'gpu_(gemv|moe|ops|forward|window|prefill|sampling|backend)$'` and then `ctest -R 'gpu_(spec|cache|spec_sampling)$'`.
 
 ## Keeping a kernel change
 
@@ -52,9 +52,9 @@ Sharing the pinned store between engines (`MAAVO_STORE_SHARE=1`) is off: it hung
 It takes the GPU lock itself (`MAAVO_GPU_LOCKED=1` if the caller holds it). Environment: `RUNS`, `N`, `QPREFILL`, `QDEPTH`, `MODEL`, `MTP_FILE`, `EXTRA`.
 The spec output must equal the plain output (the `exact` column).
 
-## Comparing two builds of a window kernel
+## Comparing two builds of the decode kernels
 
-`maavo-long --mode ab --ab a.co,b.co` loads other builds of the N = 2 to 4 window object beside the built-in one and alternates between them pass by pass on the same state. It prints the difference per window size with a 95% interval; `--prof` adds the time per phase, `--hash-logits` counts windows with other logits. The options are listed at the top of `src/tools/long/main.cpp`.
+`maavo-long --mode ab --ab DIR[,DIR]` loads other builds of the decode kernels (`decode_window_n1.co` .. `decode_window_n4.co`, `decode_mtp.co`; a directory needs only the objects that differ) beside the built-in ones and alternates between them pass by pass on the same state. It prints the difference per window size with a 95% interval; `--prof` adds the time per phase, `--hash-logits` counts windows with other logits. The options are listed at the top of `src/tools/long/main.cpp`.
 
 ## maavo-long state files
 

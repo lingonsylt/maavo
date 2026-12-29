@@ -96,8 +96,7 @@ struct GpuSampler::Impl {
     }
     void launch(SmpArgs& a) {
         void* argv[1] = {&a};
-        if (c.coop) MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn, wgs, 1, 1, 256, 1, 1, 0, c.stream, argv));
-        else MAAVO_HIP(hipModuleLaunchKernel(fn, wgs, 1, 1, 256, 1, 1, 0, c.stream, argv, nullptr));
+        MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn, wgs, 1, 1, 256, 1, 1, 0, c.stream, argv));
     }
     Reply* reply_d() { return &scr.as<Scr>()->reply; }
     void read_reply() {
@@ -112,7 +111,6 @@ struct GpuSampler::Impl {
 
 GpuSampler::GpuSampler(const Config& c) : impl_(new Impl(c)) {}
 GpuSampler::~GpuSampler() = default;
-void GpuSampler::set_coop(bool on) { impl_->c.coop = on; }
 GpuSampler::DraftBuffers GpuSampler::draft_buffers() const { return {impl_->qst.as<State>(), impl_->qbuf.as<float>(), impl_->inv_d.as<int>()}; }
 void GpuSampler::fill_params(const sampling::Params& p, Prm& out) { out = Impl::make_prm(p); }
 

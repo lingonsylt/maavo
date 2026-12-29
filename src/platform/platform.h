@@ -241,7 +241,7 @@ void unmap_file(MappedFile& f);
 // a no-op where the platform has no such call.
 void release_mapped_pages(const MappedFile& f);
 // M7.5: asks the OS to drop the file's clean pages from its page cache (pages that are still mapped by a process stay: call release_mapped_pages first). Pinning 17 GB for the GPU takes 28 s
-// instead of 9 to 15 s while another 17 GB of clean page cache fills the memory (bench/spikes/m7.5/open_probe.cpp); the pinned copy of the experts makes the cache copy useless anyway.
+// instead of 9 to 15 s while another 17 GB of clean page cache fills the memory; the pinned copy of the experts makes the cache copy useless anyway.
 // A hint; a no-op where the platform has no such call.
 void evict_file_cache(const std::string& path);
 // M7.11: the same two hints for a byte range. release_mapped_range drops the page-table entries of the whole pages inside [p, p + bytes) of a mapping made by map_file_readonly;

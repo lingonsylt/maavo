@@ -42,14 +42,13 @@ Engine* open_with_images(tok::Tokenizer** tk) {
     engine::EngineOptions eo;
     eo.exec = engine::ExecMode::Window;
     eo.experts = engine::ExpertMode::Cache;
-    eo.persistent_coop = true;
     eo.verbose = false;
     eo.max_ctx = 8192;
     eo.kv_int8 = 1;
     eo.mtp = true;
     eo.mtp_vocab = 8192;
     eo.mtp_vocab_list = "config/draft_vocab_corpus.i32";
-    gputest::draft_head_env(eo, true);
+    gputest::draft_head_env(eo);
     eo.prefix_cache_mib = 640;
     eo.mmproj = find_mmproj(model);
     if (eo.mmproj.empty()) { std::printf("SKIPPED: mmproj-BF16.gguf missing (set MAAVO_MMPROJ)\n"); return nullptr; }

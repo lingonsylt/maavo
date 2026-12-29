@@ -276,7 +276,6 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
             k = rr.k;
             steps = rr.steps;
         } else {
-            e.prestage_window(pend, P);   // M9.3: the verify window starts with pend at P: its rows are gathered on a host thread while the MTP draft runs
             if (gate.on()) k = e.mtp_draft_gated(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), gate, drafts, &steps);
             else if (sampled) e.mtp_draft_sampled(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), drafts);
             else e.mtp_draft(cpos0, ctoks, hsel, nc, k, drafts);

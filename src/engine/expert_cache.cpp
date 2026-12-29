@@ -11,8 +11,7 @@
 #include "gpu/hip_check.h"
 #include "gpu/module.h"
 #include "gpu/moe.h"   // ExpertPtrsHost
-#include "kernels/hip/persistent_params.h"   // PCacheRng
-#include "kernels/hip/window_params.h"       // PSched
+#include "kernels/hip/decode_params.h"   // PCacheRng, PSched
 
 namespace maavo::engine {
 

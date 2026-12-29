@@ -1,8 +1,9 @@
 // Kernels around a window pass.
 //   window_in     host inputs of any window pass: embedding rows (one stream per token, replicated to the HC streams here), engram rows, the table changes of the expert cache and its state.
 //                 A shader copy, so the stream has no switch to the DMA engine and back in front of the window kernel.
-//   round_verify  of a fused sampled round (task V2): exact speculative verification without penalties for 1 <= top_k <= grid: the decision and the draw of sampler.hip mode 1, from candidate lists (small_sampler.h); or of copied drafts (RoundVerify::point). It also
-//                 copies what the host needs from the window launch (control block, argmax, routing log) into the round's mail and publishes it with one flag store.
+//   round_verify  the verification of a fused sampled round, without penalties and for 1 <= top_k <= grid: the decision and the draw of the general sampler (sampler.hip, mode 1), from candidate
+//                 lists (small_sampler.h); or of copied drafts (RoundVerify::point). It also copies what the host needs from the window launch (control block, argmax, routing log) into the round's
+//                 mail and publishes it with one flag store.
 #include <hip/hip_runtime.h>
 
 #include "round_params.h"
@@ -43,7 +44,7 @@ extern "C" __global__ __launch_bounds__(256) void window_in(WindowIn A) {
     const int id = blockIdx.x * 256 + threadIdx.x, stride = gridDim.x * 256;
     for (int i = id; i < A.ntok * (kE / 4); i += stride) {
         const int n = i / (kE / 4), c = i % (kE / 4);
-        const float4 v = reinterpret_cast<const float4*>(A.h_emb + (size_t)n * kE * kHC)[c];
+        const float4 v = reinterpret_cast<const float4*>(A.h_emb + (size_t)n * kE)[c];
 #pragma unroll
         for (int s = 0; s < kHC; ++s) reinterpret_cast<float4*>(A.Hb + ((size_t)n * kHC + s) * kE)[c] = v;
     }
@@ -57,19 +58,19 @@ extern "C" __global__ __launch_bounds__(256) void round_verify(RoundVerify A) {
     const maavo_smp::Prm& P = A.prm;
     // candidates of every row
     for (int r = 0; r < nr; ++r) {
-        const float bound = small_smp::cand_bound(A.cand_v + r * nwg, nwg, P.top_k, &s_l);
+        const float bound = small_smp::cand_bound(A.cand_v + r * nwg, nwg, P.top_k, t, &s_l);
         const int per = ((A.n_vocab >> 2) + nwg - 1) / nwg * 4, lo = min(A.n_vocab, wg * per), hi = min(A.n_vocab, lo + per);
-        small_smp::cand_scan(A.z + (size_t)r * A.n_vocab, nullptr, lo, hi, bound, A.cand + r);
+        small_smp::cand_scan(A.z + (size_t)r * A.n_vocab, lo, hi, bound, t, A.cand + r);
     }
     if (!gbar(A.bar, nwg)) return;
     if (wg < nr) {
         // workgroup r: the outcome of the round if the acceptance chain stops at row r (r < k: rejected, residual draw; r = k: bonus draw)
         const int r = wg;
-        const small_smp::Cut c = small_smp::cand_cut(A.cand + r, P, A.n_vocab, &s_l);
+        const small_smp::Cut c = small_smp::cand_cut(A.cand + r, P, A.n_vocab, t, &s_l);
         int acc = 0, empty = 0, tok;
         if (r == A.k || A.point) {
             // A fixed draft is accepted when it is the token drawn from the row, with the draw of plain sampling: every token is then the one that plain sampling draws from these logits.
-            const int h = small_smp::cand_draw(c.n, rng64(A.seed, A.index0 + (u64)r, 0), c.W, &s_l);
+            const int h = small_smp::cand_draw(c.n, rng64(A.seed, A.index0 + (u64)r, 0), c.W, t, &s_l);
             tok = h >= 0 ? s_l.idx[h] : c.zarg;
             acc = r < A.k && tok == A.pt[r];
         } else {
@@ -93,9 +94,8 @@ extern "C" __global__ __launch_bounds__(256) void round_verify(RoundVerify A) {
             __syncthreads();
             s_l.w[t] = w;
             __syncthreads();
-            u64 W = 0;
-            for (int j = 0; j < c.n; ++j) W += s_l.w[j];
-            const int h = small_smp::cand_draw(c.n, rng64(A.seed, A.index0 + (u64)r, 3), W, &s_l);
+            const u64 W = small_smp::cand_mass(c.n, &s_l);
+            const int h = small_smp::cand_draw(c.n, rng64(A.seed, A.index0 + (u64)r, 3), W, t, &s_l);
             tok = h >= 0 ? s_l.idx[h] : c.zarg;
             empty = W == 0;
         }

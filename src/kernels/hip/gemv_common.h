@@ -25,7 +25,6 @@
 #include <hip/hip_runtime.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "tid.h"
 
 #include "core/quant/blocks.h"
 
@@ -43,19 +42,9 @@ typedef unsigned u32x4a __attribute__((ext_vector_type(4), aligned(16), may_alia
 typedef unsigned u32x2a __attribute__((ext_vector_type(2), aligned(8), may_alias));
 __device__ __forceinline__ u32x4 ldx16(const void* p) { return *reinterpret_cast<const u32x4a*>(p); }
 __device__ __forceinline__ u32x2 ldx8(const void* p) { return *reinterpret_cast<const u32x2a*>(p); }
-// weight loads: M3.3 experiment, non-temporal (streaming) hint so the weight stream does not evict hot lines from L2
-#ifndef MAAVO_NT_W
-#define MAAVO_NT_W 0
-#endif
-__device__ __forceinline__ u32x4 ldw16(const void* p) {
-    if constexpr (MAAVO_NT_W) return __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(p));
-    else return *reinterpret_cast<const u32x4*>(p);
-}
-__device__ __forceinline__ u32x2 ldw8(const void* p) {
-    if constexpr (MAAVO_NT_W) return __builtin_nontemporal_load(reinterpret_cast<const u32x2*>(p));
-    else return *reinterpret_cast<const u32x2*>(p);
-}
-__device__ __forceinline__ u32x2 ld8(const void* p) { return *reinterpret_cast<const u32x2*>(p); }
+// weight loads
+__device__ __forceinline__ u32x4 ldw16(const void* p) { return *reinterpret_cast<const u32x4*>(p); }
+__device__ __forceinline__ u32x2 ldw8(const void* p) { return *reinterpret_cast<const u32x2*>(p); }
 __device__ __forceinline__ unsigned ld4(const void* p) { return *reinterpret_cast<const u32u*>(p); }
 __device__ __forceinline__ unsigned ld2(const void* p) { return *reinterpret_cast<const u16u*>(p); }
 
@@ -169,7 +158,7 @@ struct PolQ8_0 {
     static constexpr int BE = 32, BB = 34, LPB = 2, LDS_BYTES = 0;
     struct W { u32x4 q; float d; };
     struct X { u32x4 q; float d; };
-    __device__ static void init_lds(char*) {}
+    __device__ static void init_lds(char*, int) {}
     __device__ static W load_w(const uint8_t* bp, int sub) {
         W w;
         w.q = ldw16(bp + 2 + 16 * sub);
@@ -206,7 +195,7 @@ struct PolK45 {
         float dxl, dxh;
         int sl, sh;     // sums of the 16 elements of this lane's half
     };
-    __device__ static void init_lds(char*) {}
+    __device__ static void init_lds(char*, int) {}
     __device__ static W load_w(const uint8_t* bp, int sub) {
         W w;
         const int c = sub >> 1;
@@ -294,7 +283,7 @@ struct PolQ6_K {
         float d[4];
         int s[4];
     };
-    __device__ static void init_lds(char*) {}
+    __device__ static void init_lds(char*, int) {}
     __device__ static W load_w(const uint8_t* bp, int sub) {
         W w;
         const int n = sub >> 1, is = sub & 1;
@@ -357,7 +346,7 @@ struct PolIQ4_XS {
     static constexpr int BE = 256, BB = 136, LPB = 8, LDS_BYTES = 0;
     struct W { u32x4 q; float dl; };
     struct X { u32x4 lo, hi; float d; };
-    __device__ static void init_lds(char*) {}
+    __device__ static void init_lds(char*, int) {}
     // kvalues_iq4nl {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113}, 4 int8 per word
     __device__ static unsigned lut(unsigned q4) {
         constexpr unsigned T0 = 0xbfad9881u, T1 = 0xf6eaddcfu, T2 = 0x26190d01u, T3 = 0x71594535u;
@@ -408,7 +397,7 @@ struct PolIQ3_XXS {
     static constexpr int BE = 256, BB = 98, LPB = 8, LDS_BYTES = 256 * 4 + 128 * 8;
     struct W { u32x2 idx; unsigned aux; float d; };
     struct X { u32x4 lo, hi; float d; };
-    __device__ static void init_lds(char* lds);
+    __device__ static void init_lds(char* lds, int t);
     __device__ static W load_w(const uint8_t* bp, int sub) {
         W w;
         w.idx = ldw8(bp + 2 + 8 * sub);
@@ -450,7 +439,7 @@ struct PolIQ3_S {
     static constexpr int BE = 256, BB = 110, LPB = 8, LDS_BYTES = 512 * 4 + 256 * 8;
     struct W { u32x2 idx; unsigned qh, sg; float db; };
     struct X { u32x4 lo, hi; float d; };
-    __device__ static void init_lds(char* lds);
+    __device__ static void init_lds(char* lds, int t);
     __device__ static W load_w(const uint8_t* bp, int sub) {
         W w;
         w.idx = ldw8(bp + 2 + 8 * sub);
@@ -490,7 +479,7 @@ struct PolIQ2_XXS {
     static constexpr int BE = 256, BB = 66, LPB = 8, LDS_BYTES = 256 * 8 + 128 * 8;
     struct W { unsigned aux0, aux1; float d; };
     struct X { u32x4 lo, hi; float d; };
-    __device__ static void init_lds(char* lds);
+    __device__ static void init_lds(char* lds, int t);
     __device__ static W load_w(const uint8_t* bp, int sub) {
         W w;
         const u32x2 a = ldw8(bp + 2 + 8 * sub);
@@ -530,7 +519,7 @@ struct PolIQ2_XS {
     static constexpr int BE = 256, BB = 74, LPB = 8, LDS_BYTES = 512 * 8 + 128 * 8;
     struct W { u32x2 q; unsigned sc; float d; };
     struct X { u32x4 lo, hi; float d; };
-    __device__ static void init_lds(char* lds);
+    __device__ static void init_lds(char* lds, int t);
     __device__ static W load_w(const uint8_t* bp, int sub) {
         W w;
         w.q = ldw8(bp + 2 + 8 * sub);
@@ -574,7 +563,7 @@ struct PolIQ2_S {
     static constexpr int BE = 256, BB = 82, LPB = 8, LDS_BYTES = 1024 * 8;
     struct W { unsigned qs, sg, qh, sc; float d; };
     struct X { u32x4 lo, hi; float d; };
-    __device__ static void init_lds(char* lds);
+    __device__ static void init_lds(char* lds, int t);
     __device__ static W load_w(const uint8_t* bp, int sub) {
         W w;
         w.qs = ld4(bp + 2 + 4 * sub);
@@ -667,13 +656,6 @@ __device__ __forceinline__ QBlock quant_block8(const float4 v, int terms) {
 // =================================================================================================
 
 constexpr int kWaves = 8;   // 256 threads per workgroup
-#ifndef MAAVO_GEMV_N2_UNR1
-#define MAAVO_GEMV_N2_UNR1 0   // M3.4 experiment: no compiler unrolling of the column-block loop for N >= 2
-#endif
-// M3.4 experiment: unroll factor of the column-block loop of gemv_wg (more weight loads in flight per wave before the first use).
-#ifndef MAAVO_GEMV_UNR
-#define MAAVO_GEMV_UNR 1
-#endif
 
 // y[n][row] = value
 struct DenseEp {
@@ -687,23 +669,15 @@ struct DenseEp {
 // One workgroup: RG = kWaves/KS row groups of waves; every wave has RS = 32/LROW row slots, each
 // slot RPW rows; KS waves share the same rows and split the column blocks.
 // NMAT weight matrices with identical shape are walked together (gate+up of the MoE kernel).
-// Optional row remap (M3.2): the matrix row read for virtual row r is rm(r); the epilogue still receives r.
-struct IdentityRemap {
-    __device__ __forceinline__ int operator()(int r) const { return r; }
-};
-
-// rg_force >= 0 (M3.2, persistent kernel): every wave works as row group `rg_force` (all waves compute the same rows,
-// typically from different weight pointers / activations); only valid with KS == 1.
-template <class T, int N, int RPW, int KS, int NMAT, class Ep, class Remap = IdentityRemap>
+template <class T, int N, int RPW, int KS, int NMAT, class Ep>
 __device__ __forceinline__ void gemv_wg(const uint8_t* const (&wbase)[NMAT], size_t row_bytes,
                                         const int8_t* xq, const XMeta* xm, int cols, int ntok, int rows,
-                                        int lrow_log2, int terms, int wg_row0, const char* lds, const Ep& ep,
-                                        const Remap& rm = Remap(), int rg_force = -1) {
+                                        int lrow_log2, int terms, int wg_row0, const char* lds, const Ep& ep) {
     static_assert(kWaves % KS == 0, "KS");
     constexpr int RG = kWaves / KS;
     constexpr int NA = NMAT * RPW * N;
-    const int lane = M76_TG & 31, wave = M76_TG >> 5;
-    const int rg = rg_force >= 0 ? rg_force : wave / KS, ks = wave % KS;
+    const int lane = (int)threadIdx.x & 31, wave = (int)threadIdx.x >> 5;
+    const int rg = wave / KS, ks = wave % KS;
     const int lr = lane & ((1 << lrow_log2) - 1), rs = lane >> lrow_log2;
     const int RS = 32 >> lrow_log2;
     const int bslot = lr / T::LPB, sub = lr % T::LPB;
@@ -716,7 +690,7 @@ __device__ __forceinline__ void gemv_wg(const uint8_t* const (&wbase)[NMAT], siz
         int row = wg_row0 + (rg * RPW + i) * RS + rs;
         row = row < rows ? row : rows - 1;
 #pragma unroll
-        for (int m = 0; m < NMAT; ++m) wp[m][i] = wbase[m] + (size_t)rm(row) * row_bytes;
+        for (int m = 0; m < NMAT; ++m) wp[m][i] = wbase[m] + (size_t)row * row_bytes;
     }
 
     float acc[NA];
@@ -771,12 +745,7 @@ __device__ __forceinline__ void gemv_wg(const uint8_t* const (&wbase)[NMAT], siz
             }
         }
     };
-    if constexpr (N >= 2 && MAAVO_GEMV_N2_UNR1) {
-#pragma unroll 1
-        for (int b = bslot + bpi * ks; b < nblk; b += bpi * KS) block_body(b);
-    } else {
-        for (int b = bslot + bpi * ks; b < nblk; b += bpi * KS) block_body(b);
-    }
+    for (int b = bslot + bpi * ks; b < nblk; b += bpi * KS) block_body(b);
 
     reduce_slot<NA>(acc, lrow_log2);
 
@@ -804,7 +773,7 @@ __device__ __forceinline__ void gemv_wg(const uint8_t* const (&wbase)[NMAT], siz
         }
         __syncthreads();
         const int V = RS * NA;
-        for (int t = M76_TG; t < RG * V; t += blockDim.x) {
+        for (int t = (int)threadIdx.x; t < RG * V; t += blockDim.x) {
             const int g = t / V, v = t % V;
             const int a = v / RS, s = v % RS;
             float sum = 0.f;
@@ -826,7 +795,7 @@ template <class T, int N, int RPW, int KS>
 __device__ __forceinline__ void gemv_dense(const GemvParams& p) {
     __shared__ __attribute__((aligned(16))) char lds[T::LDS_BYTES > 0 ? T::LDS_BYTES : 16];
     if constexpr (T::LDS_BYTES > 0) {
-        T::init_lds(lds);
+        T::init_lds(lds, threadIdx.x);
         __syncthreads();
     }
     constexpr int RG = kWaves / KS;

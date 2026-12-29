@@ -1,9 +1,6 @@
 #pragma once
-// Engine: the first correct GPU forward pass of Qwen4-35B-A3B (M2.2). Simple and launch-per-op on purpose.
-// Decode / teacher-forced sequential prefill: one token at a time (N = 1). Dense weights live in one VRAM arena;
-// routed experts are either all resident in VRAM or in pinned host memory read zero-copy by the MoE kernel.
-// KV and indexer caches are F16 (int8 KV is later work). State is for one sequence.
-// Spec: docs/spec/qwen4exp_model.md; CPU oracle: src/cpu/ref.
+// Engine: Qwen4-35B-A3B on one GPU. One live sequence, decoded by the window kernel (1..4 positions per pass) and fed by the batched prefill; around it the expert cache,
+// the MTP draft, sampling, the prefix cache and parked sessions. Spec: docs/spec/qwen4exp_model.md; CPU oracle: src/cpu/ref.
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -24,31 +21,27 @@ namespace maavo::engine {
 // the window and MTP kernels read, and a policy thread that refills the slots (src/engine/expert_cache.h). Auto: Vram when all experts fit, else Cache in
 // window mode, else HostPinned (everything read zero-copy).
 enum class ExpertMode { Auto, Vram, HostPinned, Cache };
-// Execution model of one decode step. Ops: one kernel launch per op (the M2.2 path). Persistent: one persistent kernel
-// launch per token (M3.2, decision D4); every op is a phase over a co-resident grid. Selected explicitly, never silently.
-// Window: the persistent kernel of M3.4 evaluating 1..4 consecutive positions per launch (decode_window.hip) with a ring of recurrent-state
-// snapshots, so that a speculative window can be rolled back.
-enum class ExecMode { Ops, Persistent, Window };
+// How decode runs. Window: a pass of 1..4 consecutive positions is one launch of a persistent kernel (decode_window.hip, all phases over one grid of workgroups); a ring of recurrent-state
+// snapshots lets a speculative window be rolled back. Ops: one kernel launch per operation, one position at a time: slow, the reference the window kernel is tested against.
+enum class ExecMode { Ops, Window };
 
 struct EngineOptions {
     int max_ctx = 4096;                 // positions of KV / indexer storage per QSA layer
     ExpertMode experts = ExpertMode::Auto;
     bool verbose = true;                // load summary on stderr
     ExecMode exec = ExecMode::Ops;
-    int persistent_wgs = 0;             // workgroups of the persistent grid (0: 60, one per CU)
-    bool persistent_coop = false;       // launch the persistent grid with hipModuleLaunchCooperativeKernel (runtime-checked co-residency)
-    bool persistent_prof = false;       // record per-phase timestamps (persistent mode)
+    int wgs = 0;                        // workgroups of the window and draft kernels' grid (0: 60, one per compute unit)
+    bool prof = false;                  // window mode: record the time of every phase and workgroup of a pass (EngineStats::phase_us_last_eval, wg_timeline_us)
+    int miss_lanes = 8;                 // workgroups that serve the missing experts of a window pass (decode_moe.h); 0: off. At most a quarter of the grid, none below 24 workgroups
     // M5.2: native MTP draft (window mode only). Loads block 40 (own experts, own KV / indexer cache), the eh_proj / enorm / hnorm / hc_head tensors and a
     // reduced-vocabulary draft head (the mtp_vocab most frequent tokens, gathered rows of the output head, built at load time).
     bool mtp = false;
-    int mtp_vocab = 32768;              // rows (M5.2: 32768 measured best) of the draft head; 0 or >= n_vocab: the full output head (no device-side chaining: each draft step is its own launch)
+    int mtp_vocab = 32768;              // rows of the draft head: a multiple of 4 below the size of the vocabulary (32768 measured best)
     std::string mtp_file;               // M5.4: GGUF holding block 40 (dense weights, experts, nextn tensors) used instead of the main model's MTP block; empty: the main model's. Checked tensor by tensor (shape, type), nothing is rewritten
     std::string mmproj;                 // M11.3b: GGUF of the vision encoder (mmproj-BF16.gguf); empty: no images. Read at open; device and pinned memory of the encoder are taken with the first image
-    std::string mtp_vocab_list;         // little-endian int32 token ids, most frequent first (config/draft_vocab_*.i32); required unless the full head is used
+    std::string mtp_vocab_list;         // little-endian int32 token ids, most frequent first (config/draft_vocab_*.i32)
     int mtp_request_rows = 0;           // V7: of the mtp_vocab rows, this many follow the request: decode() gives them to tokens of its prompt that are not among the first
                                         // mtp_vocab - mtp_request_rows entries of the list (see Engine::mtp_request_rows). 0: the whole head is the list. Multiple of 4 not required
-    bool mtp_quant_emb = false;         // V7: keep the draft vocabulary's embedding rows in the file's type (Q5_K, Q8_0) and dequantize them in the kernel to the same F32 bits
-                                        // (32768 rows: 44 or 68 MiB instead of 256 MiB). Throws for any other type
     // M4.1 expert cache (ExpertMode::Cache)
     int cache_slots = 0;                // slots per layer; 0: as many as the free VRAM allows after everything else (minus cache_reserve_mib)
     int cache_reserve_mib = 512;        // VRAM left free for the driver, the desktop and the engram / logits staging
@@ -86,9 +79,6 @@ struct EngineOptions {
     // Open drops the page cache of the model files before it pins the expert store (M7.5). M10.2b: false keeps the shard with the engram table (a restarted server starts with a
     // partly warm table). Default true (M7.5): the kernel reclaimed 5-6 of the 6.4 GB anyway while the store was pinned, open took 0.6-1.0 s longer, and no prefill gain was measured.
     bool evict_engram_cache = true;
-    // Decode: gather the embedding and engram rows of the first token of the next window on a host thread while the GPU runs the MTP draft (Engine::prestage_window). Same bytes either way.
-    // Default off: with engram_prefetch on it gave no measurable gain in the agent replay (M9.3 report, ab5).
-    bool engram_prestage = false;
     // Window passes and batched prefill: start the reads of all engram rows of a gather together (platform::prefetch_mapped) before copying them, so cold rows cost about one read
     // time per gather instead of one per row. Same bytes either way.
     bool engram_prefetch = true;
@@ -98,14 +88,13 @@ struct EngineOptions {
     // HIP device schedule flag set at open (hipSetDeviceFlags): 0 leave the runtime default, 1 spin, 2 yield, 3 blocking sync, 4 auto (explicit). Logged at open; a failure is an open error.
     int hip_sched = 0;
     // Task V2, sampled speculative rounds: bit mask of the round-path changes (kRound* below). 0: off. MAAVO_ROUND_OPTS=<mask> in the environment overrides it at open (logged).
-    // Supported: 0, 4, 8, 12, 20, and 1036 for tests. Any other value, or one that is not a whole decimal number, is an open error.
+    // Supported: 0, 4, 8, 12, and 1036 for tests. Any other value, or one that is not a whole decimal number, is an open error.
     unsigned round_opts = 0;
 };
 constexpr unsigned kRoundCutCatch = 4;      // MTP catch-up steps before the first head stop once their K / V / indexer rows are stored
 constexpr unsigned kRoundChain = 8;         // sampled drafts are drawn inside one MTP launch and published to the host one by one; the host gathers the window's rows meanwhile; inputs and
                                             // replies go through pinned memory without the DMA engine; the verification runs behind the window from candidate lists
                                             // (no penalties, 1 <= top_k <= grid; other requests use the ordinary path)
-constexpr unsigned kRoundPlainDraft = 16;   // the draft's MTP and sampler kernels use the plain launch call (no co-residency check by the runtime); the window keeps the cooperative one
 constexpr unsigned kRoundDbgOverflow = 1024; // test: every fifth fused round behaves as if the draft's candidate list had overflowed, the next one as if the verification's had
 
 struct EngineStats {
@@ -113,18 +102,12 @@ struct EngineStats {
     double ms_last_eval = 0;                // host wall time of the last eval() including the final sync
     std::size_t vram_dense_bytes = 0, vram_expert_bytes = 0, vram_state_bytes = 0, vram_scratch_bytes = 0;
     std::size_t host_pinned_bytes = 0;
-    // persistent mode (last eval)
+    // the last window pass
     unsigned barriers_last_eval = 0;
-    unsigned long long moe_union_sum = 0, moe_union_cnt = 0;   // M3.6: cumulative expert-union sizes of the window kernel (sum, number of MoE layers)
-    int persistent_wgs = 0;
-    bool persistent_coop = false;
-    int persistent_occupancy = 0;       // workgroups per WGP the compiler allows (queried)
-    std::vector<double> wg_timeline_us;       // [barrier][wg][2]: end of the workgroup's own work / barrier released, us since kernel start (--prof)
-    int wg_timeline_wgs = 0;
-    std::vector<double> wg_stamp78_us;        // M7.8 (-DM78_STAMP=1 builds, --prof): [barrier][wg][4] in-phase stamps, us since kernel start, negative = not written
-
-    double stamp_us_last_eval[8] = {};   // M3.6: in-kernel stamps of WG 0 (microseconds after stamp 0), written by the last GDN layer (--prof only; 0 = unused)
-    std::vector<std::pair<int, double>> phase_us_last_eval;   // (phase kind, microseconds until its barrier completed)
+    unsigned long long moe_union_sum = 0, moe_union_cnt = 0;   // cumulative: distinct experts per MoE layer of the window kernel (sum, number of layers)
+    int wgs = 0;                        // workgroups of the grid
+    std::vector<double> wg_timeline_us;       // EngineOptions::prof: [phase][wg][2]: end of the workgroup's own work / barrier seen open, us since kernel start
+    std::vector<std::pair<int, double>> phase_us_last_eval;   // EngineOptions::prof: (phase, microseconds until its barrier opened), maavo_pk::Phase
     // MTP draft (last mtp_draft call): host wall time (launch to result), kernel barriers, steps run, per-phase times of WG 0 (--prof)
     double mtp_ms_last = 0;
     unsigned mtp_barriers_last = 0;
@@ -152,7 +135,7 @@ struct EngineStats {
     double open_total_ms = 0;
     bool shared_store_reused = false;   // M7.5: the pinned expert store (cache mode) came from another engine of this process (Engine::expert_store_handle)
     // M9.3: window passes (eval_window), cumulative since open. gather: host gathers of the embedding / engram rows on the calling thread (critical path); its page faults are the
-    // calling thread's (getrusage per thread). prestage: slot-0 rows gathered ahead on the helper thread (hits: used by the next window, wait_ms: time the window waited for the helper).
+    // calling thread's (getrusage per thread).
     // wait_ms: launch to the end of the final stream synchronize (the GPU time as the host sees it); post_ms: route report after the sync.
     // task V2: a fused round gathers while its draft runs, so its gather time lies inside the draft time and not inside win_total_ms.
     std::uint64_t win_calls = 0, win_rows = 0;
@@ -161,9 +144,6 @@ struct EngineStats {
     std::uint64_t round_fused = 0, round_fallbacks = 0, round_ordinary = 0;
     double win_gather_ms = 0, win_wait_ms = 0, win_post_ms = 0, win_total_ms = 0;
     unsigned long long win_gather_major = 0, win_gather_minor = 0;
-    std::uint64_t prestage_jobs = 0, prestage_hits = 0;
-    double prestage_ms = 0, prestage_wait_ms = 0;
-    unsigned long long prestage_major = 0, prestage_minor = 0;
     std::string engram_advice_applied;   // what open did with the engram mapping (logged)
     std::string hip_sched_applied;       // what open did with the HIP schedule flag (logged)
 };
@@ -223,19 +203,17 @@ public:
     std::vector<ImageSpan> sequence_images() const;         // images of the live sequence
     int prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr, const std::vector<ImageInput>* images = nullptr);
     void debug_set_round_opts(unsigned mask);   // task V2: see EngineOptions::round_opts (A/B of both arms on one engine)
-    // Workgroups that serve missing experts in window passes (moe_lanes.h); 0: off, or the window kernels have no lanes. Default 8, environment MAAVO_MISS_LANES
-    int miss_lanes() const;
-    void debug_set_miss_lanes(int lanes);        // A/B on one engine. Throws when the window kernels have no lanes
-    // A/B of window kernels on one engine (maavo-long --mode ab): loads another build of the object of the N = 2..4 windows and returns its number (1, 2, ..); debug_select_window: the
-    // passes from now on run it (0: the engine's own). Both builds must agree on window_params.h
-    int debug_add_window(const std::string& file);
-    void debug_select_window(int arm);
+    int miss_lanes() const;                      // workgroups that serve missing experts in window passes (EngineOptions::miss_lanes)
+    void debug_set_miss_lanes(int lanes);        // A/B on one engine; needs the expert cache
+    // A/B of kernel builds on one engine (maavo-long --mode ab): loads the objects decode_window_n1..n4.co and decode_mtp.co that the directory holds and returns the number of the build
+    // (1, 2, ..). debug_select_kernels: passes from now on run that build, and build 0 (the engine's own) for the objects it lacks. The builds must agree on decode_params.h
+    int debug_add_kernels(const std::string& dir);
+    void debug_select_kernels(int build);
     void debug_set_short_lend(bool on);   // test both layouts on one engine without changing the process environment
     void debug_fail_prefill_gather();
     // test: after `skip` passes of the same place, a fused round fails there once, after its kernels have ended: 1 the host's gather, 2 the wait for a draft, 3 the wait for the window
     // 4: any window pass, fused or not, starts with its abort flag set, as if a grid barrier had timed out
     void debug_fail_round(int where, int skip);
-    int debug_hc_records() const;   // test: words of the record area of the fused hyper-connection phases that are not 0
     void set_prefill_cancel(std::function<bool()> f);
     // M13.1: f(position after the chunk) after every finished prefill chunk, on the calling thread. Empty: off.
     void set_prefill_progress(std::function<void(int)> f);
@@ -387,10 +365,8 @@ public:
     // position), "K", "V" ([n_past][512]), "idxraw" ([n_past][128]) and "pooled" ([n_past / 4][128]) of every QSA layer (F16 widened), "ple_hist" (9 x 8192, layer -1). Synchronises the stream.
     struct StateTensor { std::string name; int layer = -1; std::vector<float> data; };
     std::vector<StateTensor> state_snapshot(bool mtp = false) const;   // mtp: also the K / V / indexer rows of the MTP block, as layer n_layer, [mtp_past()] rows
-    // Persistent mode debugging: after eval of the first `layer + 1` layers of the token (pending update applied) copy H
-    // (8192 floats) to `h`. Runs the persistent kernel for that token only up to that layer (state is updated as usual).
     // Window mode (ExecMode::Window): evaluates tokens[0..n) at positions start_pos .. start_pos + n - 1 (start_pos must equal n_past(),
-    // n = 1..4, start_pos + n <= 2048: the indexer top-k path is not part of the window kernel). Writes the greedy token after every
+    // n = 1..4). Writes the greedy token after every
     // position to argmax[0..n) (lower id on ties) and, if logits != nullptr, n_vocab floats per position. Throws on error.
     void eval_window(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax, float* logits = nullptr);
     // Window mode: discards the positions >= to_pos (KV length and the recurrent states are those after position to_pos - 1).
@@ -398,11 +374,11 @@ public:
     void rollback(int to_pos);
     int window_start() const;            // first position of the last window (rollback limit)
 
-    // ---- multi-session window (M10.3, docs/design/m10_concurrency.md section 2; window mode, expert kinds of decode_window.co) ------------------------------------------
+    // ---- multi-session window (docs/design/m10_concurrency.md section 2; window mode) ------------------------------------------
     // Session 0 is the live sequence (the primary: its KV stays in the engine's per-layer regions). Sessions 1..S are secondaries: resident copies of a sequence, each with its own
     // recurrent-state ring of R snapshots and its KV / indexer rows (all QSA layers, the MTP block's included) in pages of kMsPage positions of a page pool, plus its history, its
-    // MTP position count and kept MTP hidden state. eval_ms() evaluates tokens of up to four sessions in ONE pass of the decode_window_ms kernel (a separate code object; the C=1
-    // kernels are unchanged); every token's logits and argmax are bit-identical to that session's own eval_window passes.
+    // MTP position count and kept MTP hidden state. eval_ms() evaluates tokens of up to four sessions in ONE pass of the decode_window_ms kernels (the window kernel built for several
+    // sequences); every token's logits and argmax are bit-identical to that session's own eval_window passes.
     // ms_configure: allocates the S rings (S x R x 63.1 MiB) and the page pool (pool_bytes, whole pages) from free VRAM with hipMalloc (in cache mode leave room with
     // cache_reserve_mib or cache_slots: the expert arena takes the free VRAM at open). R = 2..kRing (a secondary takes at most R - 1 tokens per pass). Fails with a reason; repeated
     // calls with the same S / R / pool keep everything, other values need every secondary dropped.
@@ -458,14 +434,6 @@ public:
     // kept hidden state is h_{n_past() - 1}, as after a speculative round that settled there.
     void mtp_catchup(const float* const* rows, int n);
 
-    void eval_debug_layer(std::int32_t token, int pos, int layer, float* h, int stop_kind = -1);
-
-    // M3.8 attribution harness (window mode, resident experts): loops one phase of the window kernel `reps` times in its own cooperative launch
-    // (phase_bench.hip) over the real buffers and weights and returns the per-repetition time in microseconds (WG 0, barrier included).
-    // mode = maavo_pk::PhaseBenchMode; hot: same layer / experts every repetition; U: expert union size of the MoE modes; flush_mb > 0 streams that many
-    // MiB through the caches before each repetition (not timed). The engine state (recurrent states, scratch) is NOT preserved: use it last, in its own run.
-    std::vector<double> phase_bench(int mode, int ntok, int reps, bool hot, int U, int flush_mb);
-
     // ---- expert cache (ExpertMode::Cache) ---------------------------------------------------------------------------------------------------------
     bool has_expert_cache() const;
     ExpertCacheStats cache_stats() const;      // counters since the last cache_reset_stats()
@@ -478,32 +446,28 @@ public:
     // of the position before it (zeros at position 0).
     bool mtp_enabled() const;
     int n_vocab() const;                 // rows of the output head (M9.2)
-    int mtp_head_rows() const;           // rows of the draft head (= mtp_vocab, or n_vocab for the full head)
+    int mtp_head_rows() const;           // rows of the draft head (= EngineOptions::mtp_vocab)
     int mtp_past() const;                // MTP cache positions evaluated with true hidden states (the next mtp_draft starts there)
     // Copy the hidden state of window position i of the last eval_window pass into the "previous hidden" buffer (hsel = -1 below).
     void mtp_keep_hidden(int i);
     // Evaluates the MTP block for ncatch (1..8) tokens at positions pos0 .. pos0 + ncatch - 1 (pos0 <= mtp_past(): positions from pos0 on are recomputed); hsel[i] selects the hidden
     // state paired with ctoks[i]: >= 0 position hsel[i] of the last window pass, -1 the kept hidden state. Then nd (0..4) drafts: nd = 0 only fills the
     // cache; otherwise drafts[0] is the greedy token of the draft head after the last catch-up token and drafts[1..nd) come from further steps chained
-    // on the device (no host round trip; with the full head each chained step is a separate launch). mtp_past() becomes pos0 + ncatch.
+    // on the device (no host round trip). mtp_past() becomes pos0 + ncatch.
     void mtp_draft(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, std::int32_t* drafts);
 
     // V7 (EngineOptions::mtp_request_rows > 0, otherwise a no-op): gives the request rows of the draft head to the tokens of prompt[0..n) that have no row of their own yet,
     // latest use first; rows that are left keep the next entries of the list. The rows are a function of the list and of these tokens only, not of what the head held before.
     // decode() calls it once, before its first draft. Drafts of an earlier call cannot be verified afterwards: spec_verify throws.
     void mtp_request_rows(const std::int32_t* prompt, int n);
-    std::vector<std::int32_t> mtp_row_tokens() const;   // token id of every row of the reduced draft head
-    // Debug: compares every row of the reduced draft head on the device (head, embedding, both token maps) with the model file. Returns the number of wrong rows or map entries.
+    std::vector<std::int32_t> mtp_row_tokens() const;   // token id of every row of the draft head
+    // Debug: compares every row of the draft head on the device (head, embedding, both token maps) with the model file. Returns the number of wrong rows or map entries.
     long mtp_rows_audit();
 
     // ---- sampling (M5.3, window mode; semantics: core/sampling.h, kernels/hip/sampler.hip) ------------------------------------------------------------
     // The window logits of the last eval_window_keep pass stay on the device (row i = the distribution of the token after position start_pos + i).
     // hist[0..n_hist) is what the penalties look at (prompt + generated tokens including the token just fed); index / seed select the RNG draw (core/sampling.h: role 0).
     void eval_window_keep(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax);
-    // M9.3: the next window pass will start at position `pos` with `token` (pos must be n_past(): positions pos - 1 and pos - 2 are evaluated). Gathers that token's embedding and
-    // engram rows on a host thread now, while the caller runs other GPU work (the MTP draft); the next eval_window / eval_window_keep uses them when its first token and position match
-    // and gathers them itself otherwise. A no-op unless EngineOptions::engram_prestage. Output is identical either way.
-    void prestage_window(std::int32_t token, int pos);
     // M9.5b debug: top-2 logits (ids, values) and the FNV-1a hash of a stored window row (host copy; only used by MAAVO_M95B_TRACE)
     void debug_row(int row, std::int32_t id[2], float val[2], std::uint64_t* hash);
     std::int32_t sample_row(int row, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index);
@@ -511,8 +475,8 @@ public:
     // out[i] equals sample_row(rows[i], sp[i], hist[i], n_hist[i], seed[i], index[i]).
     void sample_rows(const int* rows, int n, const sampling::Params* const* sp, const std::int32_t* const* hist, const int* n_hist, const std::uint64_t* seed, const std::uint64_t* index,
                      std::int32_t* out);
-    // Like mtp_draft, but the drafts are drawn from the draft distribution q (temperature, filters and penalties of `sp` applied to the reduced head's logits) by the
-    // GPU sampler. nd = 1..3, reduced draft head only. hist includes the pending token; draft j sees hist + the drafts before it. The draw of draft j uses RNG index
+    // Like mtp_draft, but the drafts are drawn from the draft distribution q (temperature, filters and penalties of `sp` applied to the draft head's logits) by the
+    // GPU sampler. nd = 1..3. hist includes the pending token; draft j sees hist + the drafts before it. The draw of draft j uses RNG index
     // index0 + j (role 1). The chain runs without host round trips (with penalties: one per step, the next history needs the previous draft).
     void mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist,
                            std::uint64_t seed, std::uint64_t index0, std::int32_t* drafts);

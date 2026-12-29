@@ -104,7 +104,7 @@ start() {
     local key
     local -a overrides=()
     for key in MAAVO_PF_SHORT_LEND MAAVO_IMAGE_REUSE \
-        MAAVO_SHELL_KERNELS MAAVO_HC_FUSED MAAVO_SPEC_GATE MAAVO_ROUND_OPTS MAAVO_SPEC_COPY MAAVO_MISS_LANES; do   # defaults: scripts/serve_env.sh, and 8 miss lanes
+        MAAVO_SPEC_GATE MAAVO_ROUND_OPTS MAAVO_SPEC_COPY MAAVO_MISS_LANES; do   # defaults: scripts/serve_env.sh, and 8 miss lanes (scripts/serve.sh)
         [[ -v $key ]] || continue
         [[ $key != MAAVO_PF_SHORT_LEND && $key != MAAVO_IMAGE_REUSE || ${!key} == 0 || ${!key} == 1 ]] || die "$key must be 0 or 1"
         overrides+=("--setenv=$key=${!key}")

@@ -10,7 +10,7 @@ cmake --build build_release -j4
 systemd-run --user --unit=maavo-server --working-directory=$PWD scripts/serve.sh      # stop: systemctl --user stop maavo-server
 ```
 `scripts/serve.sh` runs UD-IQ4_XS with the expert cache, adaptive MTP speculation, batched prefill (chunk 4096), ctx 131344 and prefix reuse across turns, on 127.0.0.1:8081 (extra arguments are passed on, e.g. `--host 0.0.0.0 --api-key KEY`). It holds the GPU lock while it runs, so GPU tests and benchmarks wait. Open takes about 21 s. Checked 2026-12-15: chat, tool calls, Anthropic streaming, a 20,558-token prompt (8.8 s cold) and its follow-up turn with 20,558 tokens reused (0.77 s).
-It also switches on the changes of 2026-12-24 (`scripts/serve_env.sh`, `docs/reports/round_2026-12.md`). To turn one off until the next start, for example when the desktop stutters: `MAAVO_SHELL_KERNELS=0 maavo restart` (this also turns off `MAAVO_HC_FUSED`, which needs it). The others are `MAAVO_HC_FUSED=0`, `MAAVO_SPEC_GATE=0`, `MAAVO_ROUND_OPTS=0`, `MAAVO_SPEC_COPY=0` (drafts copied from the text, `docs/reports/drafting_2026-12.md`; a number from 4 to 1024 is the match length, 24 in production) and `MAAVO_MISS_LANES=0` (missing experts are read by all workgroups and refilled by copies). A restart drops all sessions.
+It also switches on the changes of 2026-12-24 (`scripts/serve_env.sh`, `docs/reports/round_2026-12.md`). To turn one off until the next start, for example: `MAAVO_SPEC_GATE=0 maavo restart`. The others are `MAAVO_ROUND_OPTS=0`, `MAAVO_SPEC_COPY=0` (drafts copied from the text, `docs/reports/drafting_2026-12.md`; a number from 4 to 1024 is the match length, 24 in production) and `MAAVO_MISS_LANES=0` (missing experts are read by all workgroups and refilled by copies). A restart drops all sessions.
 Clients: OpenAI base URL `http://127.0.0.1:8081/v1`, Anthropic base URL `http://127.0.0.1:8081`, any API key. One request at a time (FIFO queue).
 The "Limits" section below predates M6 and M7: window mode now runs to 131344 positions, and prefix reuse works with speculation (engine checkpoints, M7.1).
 
@@ -53,14 +53,14 @@ All GPU commands go through `scripts/gpu_run.sh`. Model: UD-IQ4_XS shard 1 (the 
 
 Plain greedy decode, the configuration closest to what `maavo-run` tested in M2.2:
 ```
-scripts/gpu_run.sh build/linux-release/maavo-server --model "$MODEL" --exec window --coop --experts auto --ctx 4096 --port 8081
+scripts/gpu_run.sh build/linux-release/maavo-server --model "$MODEL" --exec window --experts auto --ctx 4096 --port 8081
 ```
 
 **Defaults since M5.5 (real engine, `--exec window`):** speculative decoding is ON (adaptive draft length k <= 3, `--mtp-list config/draft_vocab_corpus.i32` relative to the working directory, `--mtp-vocab 32768`); `--no-spec` or `--spec 0` turns it off, `--spec K` selects a fixed k. The updated MTP block (M5.4) is looked up explicitly: with speculative decoding on and no `--mtp-file`, `~/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf` is used when it exists and the model's own block 40 experts are not already Q4_K (the IQ2_XXS file has the updated block); every decision is logged at start (`mtp-file lookup: ...`); `--no-mtp-file` disables the lookup. A client disconnect or cancel aborts a long batched prefill between chunks (about 0.8 s at 16K context).
 
 Speculative decode (MTP, k = 3), the M5.2 configuration:
 ```
-scripts/gpu_run.sh build/linux-release/maavo-server --model "$MODEL" --exec window --coop --experts auto --ctx 4096 \
+scripts/gpu_run.sh build/linux-release/maavo-server --model "$MODEL" --exec window --experts auto --ctx 4096 \
     --spec 3 --mtp-vocab 32768 --mtp-list config/draft_vocab_corpus.i32 --port 8081
 ```
 
@@ -180,7 +180,7 @@ Still refused with 400 (`unsupported_parameter`): `n > 1`, `best_of > 1`, `logpr
 
 - **Memory:** nothing changes until the first image comes: same expert slots, same VRAM. The encoder works inside the expert slots that the prefill borrows anyway and gives them back with it. Its kernels and pinned staging memory are created with the first image and stay until the server stops; the numbers are in `docs/reports/task_m11.3b_report.md`.
 - **Follow-up questions** reuse the image's part of the session like any text, also after the session was parked or spilled. When a prompt has to be read again, the encoder's output of recent images is still in host memory (at most 64 MiB, about 8,000 image tokens), so they are not encoded again.
-- **Not with `--concurrent`:** the server refuses to start with both options. It also refuses to start when the vision file does not fit the model or the server's image preprocessing, when the model uses the UD-IQ3_XXS kernels (the regular UD-IQ4_XS file and the abliterated AD-IQ4_XS file both work), and when `--prefill-chunk` is so small that the largest image does not fit into the borrowed memory; the message says which.
+- **Not with `--concurrent`:** the server refuses to start with both options. It also refuses to start when the vision file does not fit the model or the server's image preprocessing, and when `--prefill-chunk` is so small that the largest image does not fit into the borrowed memory; the message says which.
 - **Cancelling** a request works between two images and between prefill chunks, not inside one image.
 
 `maavo-server --fake --fake-images` tries out the server side without a model: images are checked, decoded, resized and counted, but nothing looks at them.

@@ -53,7 +53,6 @@ struct Args {
     bool spec_adaptive = false;
     int mtp_vocab = 32768;
     int mtp_request_rows = 0;         // V7
-    bool mtp_quant_emb = false;       // V7
     std::string mtp_list, mtp_file;
     std::string mmproj;                // M11.3b: vision encoder; empty: requests with images are refused
     bool spec_set = false, no_spec = false;   // M5.5: speculative decoding is on by default (adaptive k <= 3, --exec window); --spec K sets it explicitly, --no-spec / --spec 0 turn it off
@@ -70,8 +69,7 @@ struct Args {
     int spill_gib = 16, spill_ckpts = -1, spill_threads = 4;   // M10.6a NVMe tier of parked sessions (0 GiB = off)
     std::string spill_dir;
     bool spill_explicit = false;
-    bool coop = false;
-    int wgs = 0;
+    int wgs = 0, miss_lanes = 8;
     int kv_int8 = -1;   // M7.2: 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
     int cache_slots = 0, cache_reserve = 512;
     std::string cache_profile;
@@ -79,7 +77,7 @@ struct Args {
     // M9.3
     std::string engram_advice = "normal";   // random | normal | keep
     bool evict_engram_cache = true;
-    bool engram_prestage = false, engram_prefetch = true;
+    bool engram_prefetch = true;
     std::string engram_read = "map";        // map | pread
     std::string hip_sched = "default";      // default | spin | yield | blocking | auto
     // M10.4 concurrent scheduler (0 = off: one request at a time, the M10.2 behaviour)
@@ -101,11 +99,12 @@ void usage() {
         "  --thinking on|off         thinking default for OpenAI-style requests that do not say (default on)\n"
         "  --max-tokens-cap N        upper limit for max_tokens (0: only the context limits)\n"
         "engine options (real backend):\n"
-        "  --ctx N (4096)  --experts auto|vram|host|cache  --exec ops|persistent|window (window)\n"
-        "  --coop  --wgs N   persistent-kernel launch options (as maavo-run; the M5.2 benchmarks used --exec window --coop)\n"
+        "  --ctx N (4096)  --experts auto|vram|host|cache  --exec ops|window (window)\n"
+        "  --wgs N           workgroups of the window kernel (0: 60, one per compute unit)\n"
+        "  --miss-lanes N    with the expert cache: this many of them compute the missing experts and keep them (8); 0: all read them, and copies refill the cache\n"
         "  --spec K          speculative decoding with the MTP draft, K = 1..3 fixed (0: off); sampled requests use exact\n"
         "                    DEFAULT (M5.5, --exec window): adaptive k <= 3 with --mtp-list config/draft_vocab_corpus.i32 (relative to the working directory); --no-spec turns it off\n"
-        "                    speculative rejection sampling (needs the reduced draft head, --mtp-vocab 32768)\n"
+        "                    speculative rejection sampling (--mtp-vocab 32768)\n"
         "  --spec-static-cost  reproducible sampled output: a sampled request never shares its passes with other requests\n"
         "  --spec-clock-cost  adaptive draft length from measured round times instead of the static cost table (the default before M7.21b)\n"
         "  --spec-sampled-k N  sampled requests use a fixed draft length N (1..K) instead of the adaptive one; makes sampled output reproducible (a sampled request then never shares its passes). Greedy requests are unaffected\n"
@@ -113,7 +112,6 @@ void usage() {
         "  --mmproj FILE     accept images: the vision encoder of the model (mmproj-BF16.gguf); it uses no memory before the first image. Not with --concurrent\n"
         "  --mtp-vocab V (32768)  --mtp-list FILE  --mtp-file GGUF (block 40 from this file instead of the model)\n"
         "  --mtp-request-rows N (0)  this many of the V draft rows follow the request: they go to tokens of its prompt that the list leaves out\n"
-        "  --mtp-quant-emb           keep the draft vocabulary's embedding rows quantized (Q5_K, Q8_0): less VRAM, same values\n"
         "  --no-mtp-file     with --spec and no --mtp-file: do not use ~/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf (the updated MTP block, M5.4) even\n"
         "                    when it exists; by default it is used when it exists and the model's own block 40 is not already Q4_K (logged at start)\n"
         "  --cache-slots N  --cache-reserve MiB  --cache-profile FILE  --cache-halflife X     (expert cache, --experts cache)\n"
@@ -133,7 +131,6 @@ void usage() {
         "  --park-spill-ckpts N must match --park-ckpts (inherited by default); --park-spill-threads N requests in flight (default 4)\n"
         "  --keep-engram-cache    M10.2b: do not drop the page cache of the engram shard at open (default drops it, as M7.5; no measured prefill gain)\n"
         "  --engram-advice random|normal|keep   read advice for the 11.5 GB engram table mapping (default normal; random makes the kernel evict its pages first)\n"
-        "  --engram-prestage     decode: gather the next window's first-token rows on a host thread during the MTP draft (M9.3; default off, no measured gain)\n"
         "  --engram-read pread|map  host reads of engram rows: copies from the model file mapping (default) or positional reads without read-ahead (M9.3: the kernel evicts pread pages first)\n"
         "  --no-engram-prefetch  decode and prefill: do not start the reads of a gather's engram rows together before copying them (M9.3)\n"
         "  --hip-sched default|spin|yield|blocking|auto   HIP device schedule flag (hipSetDeviceFlags) at open; default: not set\n"
@@ -176,7 +173,6 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--spec-sampled-k") { if (!next_int(a.spec_sampled_k)) return false; }
         else if (s == "--mtp-vocab") { if (!next_int(a.mtp_vocab)) return false; }
         else if (s == "--mtp-request-rows") { if (!next_int(a.mtp_request_rows)) return false; }
-        else if (s == "--mtp-quant-emb") a.mtp_quant_emb = true;
         else if (s == "--mtp-list") { if (!next(a.mtp_list)) return false; }
         else if (s == "--mtp-file") { if (!next(a.mtp_file)) return false; }
         else if (s == "--no-mtp-file") a.no_mtp_file = true;
@@ -199,16 +195,14 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--park-spill-threads") { if (!next_int(a.spill_threads) || a.spill_threads < 1 || a.spill_threads > 16) return false; }
         else if (s == "--park-full") a.park_full = true;
         else if (s == "--evict-policy") { std::string v; if (!next(v) || (v != "lru" && v != "predict")) return false; a.evict_lru = v == "lru"; }
-        else if (s == "--coop") a.coop = true;
         else if (s == "--wgs") { if (!next_int(a.wgs)) return false; }
+        else if (s == "--miss-lanes") { if (!next_int(a.miss_lanes)) return false; }
         else if (s == "--kv-int8") { if (!next_int(a.kv_int8)) return false; }
         else if (s == "--cache-slots") { if (!next_int(a.cache_slots)) return false; }
         else if (s == "--cache-reserve") { if (!next_int(a.cache_reserve)) return false; }
         else if (s == "--cache-profile") { if (!next(a.cache_profile)) return false; }
         else if (s == "--cache-halflife") { std::string t; if (!next(t)) return false; a.cache_halflife = std::atof(t.c_str()); }
         else if (s == "--engram-advice") { if (!next(a.engram_advice) || (a.engram_advice != "random" && a.engram_advice != "normal" && a.engram_advice != "keep")) return false; }
-        else if (s == "--no-engram-prestage") a.engram_prestage = false;
-        else if (s == "--engram-prestage") a.engram_prestage = true;
         else if (s == "--keep-engram-cache") a.evict_engram_cache = false;
         else if (s == "--no-engram-prefetch") a.engram_prefetch = false;
         else if (s == "--engram-read") { if (!next(a.engram_read) || (a.engram_read != "pread" && a.engram_read != "map")) return false; }
@@ -231,8 +225,8 @@ bool parse(int argc, char** argv, Args& a) {
 int main(int argc, char** argv) {
     Args a;
     if (!parse(argc, argv, a)) { usage(); return 2; }
-    if (a.fake && (a.spec > 0 || a.prefix_reuse || a.sessions > 1 || a.concurrent > 1 || a.coop || a.experts != "auto" || a.exec != "window" || !a.mtp_list.empty() || !a.mtp_file.empty() || !a.mmproj.empty())) {
-        std::fprintf(stderr, "engine options (--spec, --prefix-reuse, --coop, --experts, --exec, --mtp-list, --mtp-file, --mmproj) do nothing with --fake: refusing to ignore them\n");
+    if (a.fake && (a.spec > 0 || a.prefix_reuse || a.sessions > 1 || a.concurrent > 1 || a.experts != "auto" || a.exec != "window" || !a.mtp_list.empty() || !a.mtp_file.empty() || !a.mmproj.empty())) {
+        std::fprintf(stderr, "engine options (--spec, --prefix-reuse, --experts, --exec, --mtp-list, --mtp-file, --mmproj) do nothing with --fake: refusing to ignore them\n");
         return 2;
     }
     if (a.spec_clock_cost && a.spec_static_cost) { std::fprintf(stderr, "--spec-clock-cost contradicts --spec-static-cost\n"); return 2; }
@@ -288,7 +282,6 @@ int main(int argc, char** argv) {
         else if (a.experts == "cache") eo.experts = engine::ExpertMode::Cache;
         else { std::fprintf(stderr, "unknown --experts %s\n", a.experts.c_str()); return 2; }
         if (a.exec == "ops") eo.exec = engine::ExecMode::Ops;
-        else if (a.exec == "persistent") eo.exec = engine::ExecMode::Persistent;
         else if (a.exec == "window") eo.exec = engine::ExecMode::Window;
         else { std::fprintf(stderr, "unknown --exec %s\n", a.exec.c_str()); return 2; }
         if (a.spec == 0 && !a.mtp_file.empty()) { std::fprintf(stderr, "--mtp-file needs --spec\n"); return 2; }
@@ -310,7 +303,6 @@ int main(int argc, char** argv) {
             eo.mtp = true;
             eo.mtp_vocab = a.mtp_vocab;
             eo.mtp_request_rows = a.mtp_request_rows;
-            eo.mtp_quant_emb = a.mtp_quant_emb;
             eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file;
         }
         if (a.prefill == "batched") { eo.prefill_chunk = a.prefill_chunk; eo.prefill_stage_experts = a.prefill_stage; eo.prefill_stage_min = a.prefill_stage_min; }
@@ -318,8 +310,8 @@ int main(int argc, char** argv) {
         else if (a.prefill != "teacher") { std::fprintf(stderr, "unknown --prefill %s (batched or teacher)\n", a.prefill.c_str()); return 2; }
         if (!a.mmproj.empty() && a.concurrent > 1) { std::fprintf(stderr, "--mmproj does not work with --concurrent: the concurrent scheduler has no images. Leave one of them out\n"); return 2; }
         eo.mmproj = a.mmproj;
-        eo.persistent_coop = a.coop;
-        eo.persistent_wgs = a.wgs;
+        eo.wgs = a.wgs;
+        eo.miss_lanes = a.miss_lanes;
         eo.kv_int8 = a.kv_int8;
         eo.cache_slots = a.cache_slots;
         eo.cache_reserve_mib = a.cache_reserve;
@@ -333,7 +325,6 @@ int main(int argc, char** argv) {
         eo.cache_halflife = a.cache_halflife;
         if (a.prefix_reuse) { eo.prefix_cache_mib = a.prefix_cache_mib; eo.prefix_interval = a.prefix_interval; }
         eo.engram_advice = a.engram_advice == "random" ? 2 : a.engram_advice == "normal" ? 1 : 0;
-        eo.engram_prestage = a.engram_prestage;
         eo.engram_prefetch = a.engram_prefetch;
         eo.evict_engram_cache = a.evict_engram_cache;
         eo.engram_read = a.engram_read == "pread" ? 1 : 0;

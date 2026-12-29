@@ -4,7 +4,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
-#include "persistent_params.h"
+#include "decode_params.h"
 #include "prefill_common.h"
 #include "kv_guard.h"
 

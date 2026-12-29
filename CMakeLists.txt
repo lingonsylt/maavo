@@ -212,9 +212,8 @@ endif()
 # GPU runtime, offline-compiled HIP kernels (M3.1), GPU tests and kernel benchmarks.
 include(cmake/maavo_gpu.cmake)
 if(MAAVO_GPU)
-    add_subdirectory(bench/kernels)
     # Engine (M2.2): simple GPU model runner, the maavo-run tool and the GPU op / forward-pass tests.
-    add_library(maavo_engine STATIC src/engine/engine.cpp src/engine/spec.cpp src/engine/expert_cache.cpp src/engine/prefill.cpp src/engine/vision_gpu.cpp)
+    add_library(maavo_engine STATIC src/engine/engine.cpp src/engine/decode_program.cpp src/engine/spec.cpp src/engine/expert_cache.cpp src/engine/prefill.cpp src/engine/vision_gpu.cpp)
     target_include_directories(maavo_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(maavo_engine PUBLIC maavo_gpu maavo_ref maavo_formats)
     target_compile_options(maavo_engine PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
@@ -238,7 +237,6 @@ if(MAAVO_GPU)
         tests/test_gpu_moe.cpp
         tests/test_gpu_ops.cpp
         tests/test_gpu_forward.cpp
-        tests/test_gpu_persistent.cpp
         tests/test_gpu_window.cpp
         tests/test_gpu_window_ms.cpp
         tests/test_gpu_spec.cpp
@@ -258,8 +256,6 @@ if(MAAVO_GPU)
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME gpu_forward COMMAND maavo_gpu_tests ^forward_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    add_test(NAME gpu_persistent COMMAND maavo_gpu_tests ^persistent_
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME gpu_window COMMAND maavo_gpu_tests ^window_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME gpu_spec COMMAND maavo_gpu_tests ^spec_
@@ -272,7 +268,7 @@ if(MAAVO_GPU)
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME gpu_variant COMMAND maavo_gpu_tests ^variant_   # M12.1
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(gpu_gemv gpu_moe gpu_ops gpu_forward gpu_persistent gpu_window gpu_spec gpu_cache gpu_prefill gpu_vision gpu_variant PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
+    set_tests_properties(gpu_gemv gpu_moe gpu_ops gpu_forward gpu_window gpu_spec gpu_cache gpu_prefill gpu_vision gpu_variant PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
 endif()
 
 # HTTP inference server, task M9.1 (needs maavo_tests and, with the GPU build, maavo_engine: keep this last).
@@ -289,7 +285,7 @@ include(cmake/maavo_sampling.cmake)
 #   ctest -L full    everything: the CPU tests and every per-area GPU entry (gpu_quick is not part of it: its subtests are all inside the per-area entries)
 # The per-area entries stay separate processes (a failing area is named by ctest, and `ctest -R gpu_spec` still works).
 set(MAAVO_CPU_TESTS unit_tests tokenizer_parity chat_template_parity schema_validation sampling_cpu server_api dashboard)
-set(MAAVO_GPU_AREA_TESTS gpu_gemv gpu_moe gpu_ops gpu_forward gpu_persistent gpu_window gpu_spec gpu_cache gpu_prefill gpu_vision gpu_variant gpu_sampling gpu_spec_sampling gpu_backend gpu_images)
+set(MAAVO_GPU_AREA_TESTS gpu_gemv gpu_moe gpu_ops gpu_forward gpu_window gpu_spec gpu_cache gpu_prefill gpu_vision gpu_variant gpu_sampling gpu_spec_sampling gpu_backend gpu_images)
 foreach(t ${MAAVO_CPU_TESTS})
     if(TEST ${t})
         set_tests_properties(${t} PROPERTIES LABELS "quick;full")
@@ -303,7 +299,7 @@ endforeach()
 if(MAAVO_GPU)
     # The quick tier: the subtests of the list, in this order (grouped by engine configuration so that the pooled engine is opened as few times as possible; tests/gpu_pool.h).
     # Filter items are name substrings, comma separated.
-    set(MAAVO_GPU_QUICK_FILTER "gemv_quantize_x,gemv_synthetic_q4_k,gemv_synthetic_iq2_xxs,gemv_real_ud_iq4_xs,moe_real_experts_iq2_xxs,ops_rmsnorm,ops_gdn_step,ops_gemv_f32_bf16,prefill_sgemm_f32,prefill_gdn_scan,prefill_hc_ops,vision_gpu_matches_reference,smpgpu_sample_matches_cpu_reference,smpgpu_verify_matches_cpu_reference,smpgpu_sample_rows_batched,persistent_matches_ops_iq2xxs,window_matches_sequential,window_rollback,window_state_roundtrip,quick_spec_exact,quick_spec_end_state,specsmp_window_rows_follow_the_model,backend_draft_controller_settles,backend_session_park_exact,backend_session_spill_exact,forward_vs_ref_iq4xs,cache_spec_exact,window_ms_exact_quick,sched_prefill_part_exact,sched_extend_catchup_exact,sched_concurrent_exact")
+    set(MAAVO_GPU_QUICK_FILTER "gemv_quantize_x,gemv_synthetic_q4_k,gemv_synthetic_iq2_xxs,gemv_real_ud_iq4_xs,moe_real_experts_iq2_xxs,ops_rmsnorm,ops_gdn_step,ops_gemv_f32_bf16,prefill_sgemm_f32,prefill_gdn_scan,prefill_hc_ops,vision_gpu_matches_reference,smpgpu_sample_matches_cpu_reference,smpgpu_verify_matches_cpu_reference,smpgpu_sample_rows_batched,window_matches_ops,window_matches_sequential,window_rollback,window_state_roundtrip,quick_spec_exact,quick_spec_end_state,specsmp_window_rows_follow_the_model,backend_draft_controller_settles,backend_session_park_exact,backend_session_spill_exact,forward_vs_ref_iq4xs,cache_spec_exact,window_ms_exact_quick,sched_prefill_part_exact,sched_extend_catchup_exact,sched_concurrent_exact")
     add_test(NAME gpu_quick COMMAND maavo_gpu_tests "${MAAVO_GPU_QUICK_FILTER}"
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(gpu_quick PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE LABELS "quick")

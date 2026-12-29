@@ -8,9 +8,9 @@
 // (retire). The trunk layers share their cells: the policy is global and a layer has as many experts in VRAM as it earns. The MTP block has larger experts and keeps its own cell in every row.
 //
 // How an expert gets into a cell:
-//   * Landing. A window kernel with miss lanes (moe_lanes.h) copies every expert it misses into a free cell it was given and computes from the copy. The expert crosses the link once, and after
+//   * Landing. A window kernel with miss lanes (decode_moe.h) copies every expert it misses into a free cell it was given and computes from the copy. The expert crosses the link once, and after
 //     the pass it only has to be published. Every landed expert is kept until its cell is needed.
-//   * A refill copy beside the next passes, after a miss of a pass without lanes (the draft, N = 1, several sessions, images, prefill). It slows those passes down, so an expert replaces another
+//   * A refill copy beside the next passes, after a miss of a pass without lanes (the draft, the prefill, or every pass when the lanes are off). It slows those passes down, so an expert replaces another
 //     one only when its score is clearly higher (admit_margin).
 //
 // Policy: LFU with decay. The score of an expert is the number of its selections, each of them worth half after `halflife` tokens. The weakest experts of the pool leave when cells are needed.

@@ -94,7 +94,6 @@ engine::EngineOptions base_opts(engine::ExpertMode m) {
     engine::EngineOptions eo;
     eo.verbose = false;
     eo.exec = engine::ExecMode::Window;
-    eo.persistent_coop = true;
     eo.experts = m;
     eo.kv_int8 = 0;
     eo.mtp = true;

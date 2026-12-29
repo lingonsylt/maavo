@@ -21,6 +21,7 @@ Since then (the table was not measured again):
 
 - Drafts copied from the text (`MAAVO_SPEC_COPY=24`): 3.24% less time per token when a reply rewrites a file, no change elsewhere (`docs/reports/drafting_2026-12.md`).
 - Code, weights and missing experts of the decode window arrive ahead of time: 20.48% less time per round, 137 → 172 tokens/s on 8 prompts of 19K to 40K tokens, regular model, monitors settings (`docs/reports/task_hotpath_report.md`).
+- One set of decode kernels for every model file, window size and the draft chain: 7.07% less time per round, 172 → 185 tokens/s on the same prompts; the abliterated model 31.10% less, 96 → 140 (`docs/reports/task_decode_shell_report.md`).
 
 The original target was a median of 180 tokens/s on short prompts. No recorded result reaches it.
 
@@ -35,7 +36,7 @@ These items are unscheduled.
 
 - **56 or 60 workgroups with monitors:** untested, needs somebody at the screen.
 - **Snapshots of the recurrent state (V5):** stopped early, no result.
-- **Abliterated model:** has no shell or fused kernels, and uses the regular model's expert profile.
+- **Abliterated model:** uses the regular model's expert profile.
 - **Windows port:** the platform layer covers `doctor`; file mapping and other calls the engine needs report `unavailable`. Never run on a Windows target.
 
 Not verified:
@@ -43,9 +44,10 @@ Not verified:
 - copied drafts headless and with the abliterated model;
 - stutter with a screen attached since the December round;
 - speed with images, or with `--concurrent`, with all December switches on;
-- headless speed since the decode window changed (`task_hotpath_report.md`).
+- headless speed since the decode window changed (`task_hotpath_report.md`, `task_decode_shell_report.md`);
+- images with UD-IQ3_XXS (no longer refused).
 
-Known limits: images do not work with `--concurrent` or UD-IQ3_XXS. The release package has no expert profile.
+Known limits: images do not work with `--concurrent`. The release package has no expert profile.
 
 ## Rejected or shelved
 
@@ -68,7 +70,7 @@ Do not retry these without a new reason.
 | Concurrent decode as the default (M10.4) | time-slicing stays the production default | `task_m10.4_report.md` |
 | Sharing the pinned store (`MAAVO_STORE_SHARE`) | hung in the driver | `task_m7.5_report.md` |
 | Holding refills after a prefill, permanent scratch rows | help only very short replies | `pi_refill_after_loan.md` |
-| Block verification, `--engram-prestage`, plain launches, other gate thresholds | below the bar or slower | `round_2026-12.md` |
+| Block verification, engram prestaging, plain launches, other gate thresholds | below the bar or slower | `round_2026-12.md` |
 
 Reports are in `docs/reports/`.
 
@@ -79,10 +81,11 @@ Reports are in `docs/reports/`.
 - End prefill chunks and place checkpoints at multiples of 64 positions; anywhere else the recurrent scan rounds differently and prefix reuse stops being exact.
 - A persistent kernel does not share the GPU with other work.
 - Logits depend on the number of workgroups at long context: attention adds up in chunks, and their number follows the grid. Compare only runs with equal grids.
-- `scripts/serve_env.sh` switches the production options on; the engine's own defaults stay off.
+- `scripts/serve_env.sh` switches the production options of a speculative round on; the engine's own defaults stay off.
 - Background disk work during decode needs a rate limit and its own decode A/B.
 
 ## Historical sources (require the original Git history)
 
 - 120 one-off bench scripts of finished tasks: `git show 6bba657:scripts/bench/<name>`.
 - 74 more of them, the sources in `bench/spikes/` and `bench/sdma_litmus/`, the isolated-phase benchmark (`phase_bench.hip`) and the switched-off experiments of the window kernel: `git show c02fbea:<path>`.
+- The decode kernels before there was one set of them, `--exec persistent`, engram prestaging, `bench/kernels/`: `git show c02fbea:<path>`.

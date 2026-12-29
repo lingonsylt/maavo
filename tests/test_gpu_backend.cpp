@@ -45,7 +45,6 @@ MAAVO_TEST(backend_prefill_cancel) {
     eo.max_ctx = 2048;
     eo.prefill_chunk = 256;
     eo.exec = engine::ExecMode::Window;
-    eo.persistent_coop = true;
     auto eng = gputest::open_engine(*file, eo, err);
     if (!eng) { std::printf("SKIPPED or failed: %s\n", err.c_str()); return; }
     server::EngineBackendOptions bo;

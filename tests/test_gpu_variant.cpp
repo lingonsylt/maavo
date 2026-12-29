@@ -111,7 +111,6 @@ MAAVO_TEST(variant_prefill_full_chunk_ad) {
         eo.max_ctx = 4096;
         eo.verbose = false;
         eo.exec = engine::ExecMode::Window;
-        eo.persistent_coop = true;
         eo.experts = engine::ExpertMode::Cache;
         eo.cache_slots = 64;
         eo.prefill_chunk = T;

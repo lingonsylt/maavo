@@ -11,9 +11,9 @@
 //   --mode statecheck  prefill L tokens, save the state, decode 32 tokens and hash their logits; reset, load the state, decode again: the logits and tokens must be bit-identical
 //   --mode passes   M7.7: ms per window pass at fixed N (--ns 1,2,3,4) at depth --lens L, replaying the greedy continuation (all drafts "accepted"), with cache counters and, with --prof,
 //                   the per-phase profile; --fixk K (1..3) in depth mode runs fixed-k speculation and prints draft / verify ms per round
-//   --mode ab       paired comparison of window kernels in one process: --ab FILE[,FILE..] names other builds of the N = 2..4 object. Every window of the
-//                   replay runs once cold (its experts may be missing) and then once per object from the same state, in rotated order; prints the paired differences, with --prof per phase,
-//                   and counts windows whose tokens (with --hash-logits: logits) differ from the engine's own object
+//   --mode ab       paired comparison of kernel builds in one process: --ab DIR[,DIR..] names directories with other builds of the decode objects. Every pass of the
+//                   replay runs once cold (its experts may be missing) and then once per build from the same state, in rotated order; the draft chain likewise. Prints the paired
+//                   differences, with --prof per phase (--wg-prof: per workgroup), and counts passes whose tokens (with --hash-logits: logits) differ from the engine's own build
 //   --mode mspasses M10.3: ms per pass of the multi-session window (C=2 k=1, C=4 k=0) against the single-session window passes at depth --lens L (run_mspasses)
 //   --mode quick    M7.5: the quick benchmark in ONE engine process (scripts/bench/quick.sh): plain and adaptive-spec decode on short prompts, prefill, plain and spec decode at depth
 // Corpus: --text FILE (default bench/long/long_corpus.txt, multilingual text, specifications and technical reports).
@@ -36,8 +36,7 @@
 #include "engine/engine.h"
 #include "engine/spec.h"
 #include "platform/platform_spill.h"
-#include "kernels/hip/persistent_params.h"
-#include "kernels/hip/window_params.h"
+#include "tools/phase_profile.h"
 #include <map>
 
 using namespace maavo;
@@ -51,8 +50,8 @@ struct Args {
     std::string save_state, load_state, state_dir, qprompts = "bench/prompts/chat_1.txt,bench/prompts/code_1.txt,bench/prompts/math_1.txt", summary_file;
     std::string ns = "1,2,3,4", lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script, ab;
     double halflife = 125.0;
-    int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, wgs = 0, coop = 1, qprefill = 16384, qdepth = 32768;
-    bool spec = true, plain = true, mtp = true, prof = false, hash_logits = false;
+    int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, wgs = 0, qprefill = 16384, qdepth = 32768;
+    bool spec = true, plain = true, mtp = true, prof = false, wg_prof = false, hash_logits = false;
 };
 
 bool parse(int argc, char** argv, Args& a) {
@@ -90,8 +89,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--runs") { if (!ni(a.runs)) return false; }
         else if (s == "--ctx") { if (!ni(a.ctx)) return false; }
         else if (s == "--cache-slots") { if (!ni(a.cache_slots)) return false; }
-        else if (s == "--wgs") { if (!ni(a.wgs)) return false; }     // workgroups of the persistent grid (0: the engine default)
-        else if (s == "--coop") { if (!ni(a.coop)) return false; }   // 0: plain launches
+        else if (s == "--wgs") { if (!ni(a.wgs)) return false; }     // workgroups of the window kernel (0: the engine default)
         else if (s == "--cache-reserve") { if (!ni(a.cache_reserve)) return false; }
         else if (s == "--dump-n") { if (!ni(a.dump_n)) return false; }
         else if (s == "--dump-win") { if (!ni(a.dump_win)) return false; }
@@ -104,6 +102,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--no-plain") a.plain = false;
         else if (s == "--no-mtp") a.mtp = false;
         else if (s == "--prof") a.prof = true;
+        else if (s == "--wg-prof") a.prof = a.wg_prof = true;
         else if (s == "--hash-logits") a.hash_logits = true;   // mode passes: hash of the logits of all replayed positions (the same set for every N); the times then include the logits
         else return false;
     }
@@ -177,8 +176,7 @@ bool open_all(Ctx& c, int max_ctx, bool want_mtp, std::string& err) {
     eo.max_ctx = max_ctx;
     eo.experts = engine::ExpertMode::Cache;
     eo.exec = engine::ExecMode::Window;
-    eo.persistent_coop = a.coop != 0;
-    eo.persistent_wgs = a.wgs;
+    eo.wgs = a.wgs;
     eo.cache_slots = a.cache_slots;
     eo.cache_reserve_mib = a.cache_reserve;
     eo.cache_profile = a.cache_profile;
@@ -186,7 +184,7 @@ bool open_all(Ctx& c, int max_ctx, bool want_mtp, std::string& err) {
     eo.prefill_chunk = a.chunk;
     if (want_mtp) { eo.mtp = true; eo.mtp_vocab = 32768; eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file; }
     eo.kv_int8 = a.kv_int8;
-    eo.persistent_prof = a.prof;
+    eo.prof = a.prof;
     eo.prefix_cache_mib = a.prefix_mib;
     eo.prefix_interval = a.prefix_interval;
     c.eng = engine::Engine::open(*c.file, eo, err);
@@ -469,7 +467,8 @@ int run_cmp(Ctx& c) {
 
 // ---- prefix: multi-turn agentic replay ----------------------------------------------------------------------------------------------------------------------
 int run_prefix(Ctx& c) {
-    const Args& a = c.a;
+    Args& a = c.a;
+    if (a.reuse && a.prefix_mib <= 0) a.prefix_mib = 1024;
     int turns = 5, tool_chars = 12000, sys_chars = 6000;
     if (const char* v = std::getenv("TURNS")) turns = std::atoi(v);
     if (const char* v = std::getenv("TOOL_CHARS")) tool_chars = std::atoi(v);
@@ -610,10 +609,8 @@ int run_prof(Ctx& c) {
         std::int32_t next = -1;
         e.prefill(prompt.data(), L, &next);
         // warm the expert cache with a few tokens, then profile
-        std::map<int, double> sum;
-        std::map<int, long> cnt;
-        double span = 0, wall = 0, stamps[8] = {};
-        int prof_tokens = 0;
+        tools::PhaseProfile profile;
+        double wall = 0;
         const int warm = 64;
         for (int i = 0; i < a.n + warm; ++i) {
             std::int32_t am = -1;
@@ -623,25 +620,11 @@ int run_prof(Ctx& c) {
             next = am;
             if (i < warm) continue;
             wall += dt;
-            ++prof_tokens;
-            for (int k = 0; k < 8; ++k) stamps[k] += e.stats().stamp_us_last_eval[k];
-            for (const auto& pr : e.stats().phase_us_last_eval) {
-                if (pr.first >= maavo_pk::W_MARK0) continue;
-                sum[pr.first] += pr.second;
-                cnt[pr.first] += 1;
-                span += pr.second;
-            }
+            profile.add(e.stats());
         }
-        std::printf("PROF depth %d: %d tokens, wall %.3f ms/token (%.1f tok/s), sum of phases %.1f us/token\n", L, prof_tokens, 1000.0 * wall / prof_tokens, prof_tokens / wall, span / prof_tokens);
-        std::vector<std::pair<double, int>> order;
-        for (const auto& kv : sum) order.push_back({kv.second, kv.first});
-        std::sort(order.rbegin(), order.rend());
-        for (const auto& o : order) std::printf("  %-34s %9.1f us/token  x%.2f  %.2f us each\n", maavo_pk::phase_name_w(o.second), o.first / prof_tokens, double(cnt[o.second]) / prof_tokens, o.first / cnt[o.second]);
-        if (stamps[1] > 0 || stamps[7] > 0) {   // in-kernel stamps of a -DM37_STAMP build (WG 0, last stamped layer), us after stamp 0
-            std::printf("  in-kernel stamps (WG 0, us after stamp 0, mean):");
-            for (int k = 1; k < 8; ++k) std::printf(" %.2f", stamps[k] / prof_tokens);
-            std::printf("\n");
-        }
+        const double n = static_cast<double>(profile.launches());
+        std::printf("PROF depth %d: %ld tokens, wall %.3f ms/token (%.1f tok/s)\n", L, profile.launches(), 1000.0 * wall / n, n / wall);
+        profile.print();
         print_cache(e, "prof");
         std::fflush(stdout);
     }
@@ -767,14 +750,7 @@ int run_passes(Ctx& c) {
                 else { e.reset(); e.prefill(prompt.data(), L, &am); }
                 if (e.has_expert_cache()) e.cache_sync();
                 std::vector<double> ms;
-                std::map<int, double> psum;
-                std::map<int, long> pcnt;
-                struct WgAgg { double work_mean = 0, work_max = 0, work_min = 0, work_med = 0, lag = 0, lat = 0, spread = 0, first_lag = 0, n = 0, cs[4] = {0, 0, 0, 0}, cn[4] = {0, 0, 0, 0}; };   // M7.8 census: per-workgroup timeline per phase kind
-                std::map<int, WgAgg> wgagg;
-                const int wg79_kind = std::getenv("MAAVO_WG_KIND") ? std::atoi(std::getenv("MAAVO_WG_KIND")) : -1;
-                std::vector<double> wg79_sum;
-                int wg79_n = 0;
-                double span = 0, stamps[8] = {};
+                tools::PhaseProfile profile;
                 int measured = 0;
                 int fed = 0;
                 const int warm_passes = (a.warm + N - 1) / N;
@@ -797,53 +773,7 @@ int run_passes(Ctx& c) {
                     if (p < warm_passes) continue;
                     ms.push_back(dt);
                     ++measured;
-                    if (a.prof) for (int q = 0; q < 8; ++q) stamps[q] += e.stats().stamp_us_last_eval[q];
-                    if (a.prof) for (const auto& pr : e.stats().phase_us_last_eval) { if (pr.first >= maavo_pk::W_MARK0) continue; psum[pr.first] += pr.second; pcnt[pr.first] += 1; span += pr.second; }
-                    if (a.prof && !e.stats().wg_timeline_us.empty()) {
-                        const auto& st = e.stats();
-                        std::vector<int> kinds;
-                        for (const auto& pr : st.phase_us_last_eval) if (pr.first < maavo_pk::W_MARK0) kinds.push_back(pr.first);
-                        {   // the split-K attention has one barrier inside the phase: the timeline then has one more entry after every attention phase (shown as "mark0")
-                            const std::size_t nq5 = std::count(kinds.begin(), kinds.end(), (int)maavo_pk::W_Q5);
-                            if (st.barriers_last_eval == kinds.size() + nq5 && nq5 > 0) {
-                                std::vector<int> k2;
-                                for (int kd : kinds) { if (kd == maavo_pk::W_Q5) k2.push_back((int)maavo_pk::W_MARK0); k2.push_back(kd); }
-                                kinds.swap(k2);
-                            }
-                        }
-                        const int nw = st.wg_timeline_wgs;
-                        const std::size_t nb = std::min<std::size_t>(kinds.size(), st.wg_timeline_us.size() / (2 * nw));
-                        auto T = [&](std::size_t b, int w, int k) { return st.wg_timeline_us[(b * nw + w) * 2 + k]; };
-                        std::vector<double> prev_rel(nw, 0.0);
-                        for (std::size_t b = 0; b < nb; ++b) {
-                            double mean_end = 0, max_end = -1e30, min_end = 1e30, wmean = 0, wmax = 0, lat = 0, rmin = 1e30, rmax = -1e30;
-                            std::vector<double> wk;
-                            const std::vector<double> prev0 = prev_rel;
-                            if (T(b, 0, 1) > 1e12 || T(b, 0, 1) <= 0.0) continue;   // barrier without a stamp (the in-phase barrier of the split-K attention)
-                            for (int w = 0; w < nw; ++w) {
-                                const double en = T(b, w, 0), r = T(b, w, 1), st0 = prev_rel[w];
-                                wk.push_back(en - st0);
-                                mean_end += en / nw; max_end = std::max(max_end, en); min_end = std::min(min_end, en);
-                                wmean += (en - st0) / nw; wmax = std::max(wmax, en - st0);
-                                rmin = std::min(rmin, r); rmax = std::max(rmax, r);
-                            }
-                            for (int w = 0; w < nw; ++w) { lat += (T(b, w, 1) - max_end) / nw; prev_rel[w] = T(b, w, 1); }
-                            if (wg79_kind >= 0 && kinds[b] == wg79_kind) {   // M7.9 diagnostic (env MAAVO_WG_KIND=<phase kind number>): per-workgroup mean work time of that phase kind
-                                if ((int)wg79_sum.size() != nw) wg79_sum.assign(nw, 0.0);
-                                for (int w = 0; w < nw; ++w) wg79_sum[w] += wk[w];
-                                wg79_n += 1;
-                            }
-                            std::sort(wk.begin(), wk.end());
-                            WgAgg& g = wgagg[kinds[b]];
-                            if (st.wg_stamp78_us.size() >= (b + 1) * nw * 4) {   // M7.8 stamps of the critical (slowest) workgroup, relative to its phase start
-                                int cw = 0;
-                                for (int w = 0; w < nw; ++w) if (T(b, w, 0) - prev0[w] > T(b, cw, 0) - prev0[cw]) cw = w;
-                                for (int q = 0; q < 4; ++q) { const double v = st.wg_stamp78_us[(b * nw + cw) * 4 + q]; if (v >= 0) { g.cs[q] += v - prev0[cw]; g.cn[q] += 1; } }
-                            }
-                            g.work_min += wk.front(); g.work_med += wk[wk.size() / 2];
-                            g.work_mean += wmean; g.work_max += wmax; g.lag += max_end - mean_end; g.first_lag += max_end - min_end; g.lat += lat; g.spread += rmax - rmin; g.n += 1;
-                        }
-                    }
+                    if (a.prof) profile.add(e.stats());
                 }
                 double mean = 0;
                 for (double x : ms) mean += x;
@@ -862,42 +792,8 @@ int run_passes(Ctx& c) {
                 }
                 std::printf("\n");
                 if (a.prof && r + 1 == a.runs && measured > 0) {
-                    std::printf("  PROF L=%d N=%d: sum of phases %.1f us/pass (host mean %.1f us)\n", L, N, span / measured, mean * 1000.0);
-                    if (stamps[1] > 0 || stamps[7] > 0) {   // -DM37_STAMP=5 builds: WG 0 stamps in the top-k of the last QSA layer, us after the top-k entry
-                        std::printf("  STAMPS L=%d N=%d (us after the entry of the top-k phase, WG 0): top-k call %.2f | hist0 %.2f scan0 %.2f hist2 %.2f passes-done %.2f end %.2f | barrier released %.2f\n", L, N, stamps[1] / measured, stamps[2] / measured, stamps[3] / measured,
-                                    stamps[4] / measured, stamps[5] / measured, stamps[6] / measured, stamps[7] / measured);
-                    }
-                    if (wg79_n > 0) {
-                        std::printf("  WG79 kind %d (%s): per-workgroup mean work us over %d occurrences:", wg79_kind, maavo_pk::phase_name_w(wg79_kind), wg79_n);
-                        for (std::size_t w = 0; w < wg79_sum.size(); ++w) std::printf(" %zu:%.1f", w, wg79_sum[w] / wg79_n);
-                        std::printf("\n");
-                    }
-                    std::vector<std::pair<double, int>> order;
-                    for (const auto& kv : psum) order.push_back({kv.second, kv.first});
-                    std::sort(order.rbegin(), order.rend());
-                    for (const auto& o : order) std::printf("    PH %-34s %9.1f us/pass  x%.2f  %.2f us each\n", maavo_pk::phase_name_w(o.second), o.first / measured, double(pcnt[o.second]) / measured, o.first / pcnt[o.second]);
-                    if (!wgagg.empty()) {   // M7.8 census: per phase kind, mean per occurrence (us): work of a WG between two barriers (mean / slowest), last arrival - mean arrival, last - first arrival, release seen - last arrival, release spread
-                        std::printf("  WGC L=%d N=%d: per-workgroup timeline per occurrence (us): work mean / work max / lag (last-mean arrival) / skew (last-first arrival) / barrier (release - last arrival) / spread; count per pass; fixed = skew-free barrier+lag per pass\n", L, N);
-                        double tb = 0, tl = 0;
-                        bool st78 = false;
-                        for (const auto& kv : wgagg) for (int q = 0; q < 4; ++q) if (kv.second.cn[q] > 0) st78 = true;
-                        for (const auto& kv : wgagg) {
-                            const WgAgg& g = kv.second;
-                            std::printf("    WGC %-34s work min %6.2f med %6.2f mean %6.2f max %6.2f  lag %6.2f  skew %6.2f  barrier %5.2f  spread %5.2f  x%.2f  barrier+lag per pass %7.1f us\n", maavo_pk::phase_name_w(kv.first), g.work_min / g.n, g.work_med / g.n, g.work_mean / g.n, g.work_max / g.n, g.lag / g.n, g.first_lag / g.n,
-                                        g.lat / g.n, g.spread / g.n, g.n / measured, (g.lat + g.lag) / measured);
-                            tb += g.lat / measured; tl += g.lag / measured;
-                        }
-                        if (st78) {
-                            std::printf("  WG78 L=%d N=%d: critical (slowest) workgroup per phase kind, mean us after the phase start (previous release): slot0 end of the phase-specific code / run_jobs entry, slot1 job plan done, slot2 activations staged, slot3 MoE union built; n = occurrences stamped\n", L, N);
-                            for (const auto& kv : wgagg) {
-                                const WgAgg& g = kv.second;
-                                std::printf("    WG78 %-34s work max %7.2f |", maavo_pk::phase_name_w(kv.first), g.work_max / g.n);
-                                for (int q = 0; q < 4; ++q) { if (g.cn[q] > 0) std::printf(" slot%d %6.2f (n %.0f)", q, g.cs[q] / g.cn[q], g.cn[q]); else std::printf(" slot%d    -   ", q); }
-                                std::printf("\n");
-                            }
-                        }
-                        std::printf("    WGC total: barrier latency %.1f us/pass, arrival lag %.1f us/pass\n", tb, tl);
-                    }
+                    std::printf("  PROF L=%d N=%d (host mean %.1f us)\n", L, N, mean * 1000.0);
+                    profile.print();
                 }
                 std::fflush(stdout);
             }
@@ -1230,28 +1126,29 @@ int run_spillcheck(Ctx& c) {
     return all_ok ? 0 : 3;
 }
 
-// ---- ab: window kernels against each other in one process ---------------------------------------------------------------------------------------------------------------
-// The replay of --mode passes, but every window runs 1 + K times from the same state (rollback in between): first cold by the objects in turn, then by all K objects in rotated order with
-// every expert of the window resident. The warm runs are paired, so a few hundred windows resolve differences of some tens of microseconds.
+// ---- ab: kernel builds against each other in one process ---------------------------------------------------------------------------------------------------------------
+// The replay of --mode passes, but every pass runs 1 + 2 K times from the same state (rollback in between): first cold by the builds in turn, then by all K builds in rotated order with every
+// expert of the pass resident, twice each, and the second one counts: it finds in the caches of the card what a pass of the same build left there, as in production. The runs are paired, so a
+// few hundred passes resolve differences of some tens of microseconds. Then the same for the draft chain (one catch-up token, three drafts). --ab: directories with decode_window_n1..n4.co and decode_mtp.co (Engine::debug_add_kernels); build 0 is the engine's own.
 int run_ab(Ctx& c) {
     const Args& a = c.a;
-    std::vector<std::string> files;
+    std::vector<std::string> dirs;
     for (std::size_t p0 = 0; p0 < a.ab.size();) {
         const std::size_t p1 = std::min(a.ab.find(',', p0), a.ab.size());
-        files.push_back(a.ab.substr(p0, p1 - p0));
+        dirs.push_back(a.ab.substr(p0, p1 - p0));
         p0 = p1 + 1;
     }
-    if (files.empty()) { std::fprintf(stderr, "--mode ab needs --ab FILE[,FILE..]\n"); return 1; }
+    if (dirs.empty()) { std::fprintf(stderr, "--mode ab needs --ab DIR[,DIR..]\n"); return 1; }
     const int L = split_ints(a.lens).at(0), total = a.warm + a.n;
     std::string err;
     if (!open_all(c, a.ctx > 0 ? a.ctx : L + total + 16, a.spec, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     engine::Engine& e = *c.eng;
-    for (const std::string& f : files) e.debug_add_window(f);
-    const int K = static_cast<int>(files.size()) + 1;
+    for (const std::string& d : dirs) e.debug_add_kernels(d);
+    const int K = static_cast<int>(dirs.size()) + 1;
     const std::vector<std::int32_t> prompt = build_prompt(c, L, a.text_off, kQuestion, err);
     if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     std::int32_t first = -1;
-    auto rewind = [&] {
+    const auto rewind = [&] {
         e.reset();
         e.prefill(prompt.data(), L, &first);
         if (e.has_expert_cache()) e.cache_sync();
@@ -1263,39 +1160,38 @@ int run_ab(Ctx& c) {
         e.eval_window(&seq.back(), 1, e.n_past(), &nx, nullptr);
         seq.push_back(nx);
     }
-    std::printf("AB L=%d, %d slots/layer, %d workgroups; object 0: the engine's own", L, e.stats().cache_slots, e.stats().persistent_wgs);
-    for (int k = 1; k < K; ++k) std::printf(", %d: %s", k, files[static_cast<std::size_t>(k) - 1].c_str());
+    std::printf("AB L=%d, %d slots/layer, %d workgroups; build 0: the engine's own", L, e.stats().cache_slots, e.stats().wgs);
+    for (int k = 1; k < K; ++k) std::printf(", %d: %s", k, dirs[static_cast<std::size_t>(k) - 1].c_str());
     std::printf("\n");
     const std::size_t V = e.config().n_vocab;
-    for (const int N : split_ints(a.ns)) {
-        rewind();
-        struct Arm { std::vector<double> warm, cold; std::map<int, double> phase; long token_diff = 0, logit_diff = 0; };
+    std::vector<float> ref, got;   // logits of the cold and of the last run of a group
+
+    struct Run { double ms = 0; std::int32_t tokens[4] = {-1, -1, -1, -1}; };
+    // `runs` groups of launches: next(g) prepares group g, launch() does it once and can be repeated. `skip`: groups that only warm up
+    const auto compare = [&](const std::string& what, int groups, int skip, const auto& next, const auto& launch, const auto& profile_of) {
+        struct Arm { std::vector<double> warm, cold; tools::PhaseProfile profile; long token_diff = 0, logit_diff = 0; double logit_max = 0; };
         std::vector<Arm> arms(static_cast<std::size_t>(K));
-        std::vector<float> ref(a.hash_logits ? std::size_t(N) * V : 0), got(ref.size());
-        int fed = 0;
-        for (int p = 0; fed + N <= total; ++p, fed += N) {
-            const int pos = e.n_past();
-            const bool count = fed >= a.warm;
-            std::int32_t am0[4] = {};
+        for (int g = 0; g < groups; ++g) {
+            next(g);
+            Run cold;
             for (int q = 0; q <= K; ++q) {
-                const int k = q == 0 ? p % K : (p + q) % K;
+                const int k = q == 0 ? g % K : (g + q) % K;
                 Arm& arm = arms[static_cast<std::size_t>(k)];
-                e.debug_select_window(k);
-                if (q > 0) e.rollback(pos);
-                std::int32_t am[4] = {};
-                const double t0 = now_s();
-                e.eval_window(seq.data() + fed, N, pos, am, a.hash_logits ? got.data() : nullptr);
-                const double ms = (now_s() - t0) * 1000.0;
-                if (!count) continue;
-                (q == 0 ? arm.cold : arm.warm).push_back(ms);
-                if (q > 0 && a.prof) for (const auto& pr : e.stats().phase_us_last_eval) if (pr.first < maavo_pk::W_MARK0) arm.phase[pr.first] += pr.second;
-                if (q == 0) { std::copy(am, am + 4, am0); ref.swap(got); continue; }   // the cold run is the reference of the group
-                arm.token_diff += !std::equal(am, am + N, am0);
-                if (a.hash_logits) arm.logit_diff += std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) != 0;
+                e.debug_select_kernels(k);
+                if (q > 0) launch();
+                const Run r = launch();
+                if (g < skip) continue;
+                (q == 0 ? arm.cold : arm.warm).push_back(r.ms);
+                if (q == 0) { cold = r; ref.swap(got); got.resize(ref.size()); continue; }
+                if (a.prof) profile_of(arm.profile);
+                arm.token_diff += !std::equal(r.tokens, r.tokens + 4, cold.tokens);
+                if (ref.empty() || std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0) continue;
+                ++arm.logit_diff;
+                for (std::size_t i = 0; i < ref.size(); ++i) arm.logit_max = std::max(arm.logit_max, double(std::fabs(ref[i] - got[i])));
             }
         }
-        e.debug_select_window(0);
-        auto stat = [](const std::vector<double>& v, double& mean, double& ci) {   // 95% interval of the mean
+        e.debug_select_kernels(0);
+        const auto stat = [](const std::vector<double>& v, double& mean, double& ci) {   // 95% interval of the mean
             mean = ci = 0;
             for (double x : v) mean += x / static_cast<double>(v.size());
             for (double x : v) ci += (x - mean) * (x - mean);
@@ -1308,32 +1204,64 @@ int run_ab(Ctx& c) {
             for (std::size_t i = 0; i < np; ++i) d[i] = arm.warm[i] - arms[0].warm[i];
             double m = 0, ci = 0, dm = 0, dci = 0, cm = 0, cci = 0;
             stat(arm.warm, m, ci); stat(d, dm, dci); stat(arm.cold, cm, cci);
-            std::printf("AB N=%d object %d: %.3f ms resident, difference %+.3f [%+.3f, %+.3f], median %+.3f (%zu windows); cold %.3f +- %.3f; windows with other tokens %ld%s\n", N, k, m, dm, dm - dci, dm + dci, qmed(d), np,
-                        cm, cci, arm.token_diff, a.hash_logits ? (", other logits " + std::to_string(arm.logit_diff)).c_str() : "");
+            std::printf("AB %s build %d: %.3f ms resident, difference %+.3f [%+.3f, %+.3f], median %+.3f (%zu groups); cold %.3f +- %.3f; other tokens %ld%s\n", what.c_str(), k, m, dm, dm - dci, dm + dci,
+                        qmed(d), np, cm, cci, arm.token_diff, ref.empty() ? "" : (", other logits " + std::to_string(arm.logit_diff) + " (by " + std::to_string(arm.logit_max) + " at most)").c_str());
         }
-        if (a.prof) {
-            std::vector<std::pair<double, int>> order;
-            for (const auto& kv : arms[0].phase) order.push_back({kv.second, kv.first});
-            std::sort(order.rbegin(), order.rend());
-            for (const auto& o : order) {
-                std::printf("  PH N=%d %-34s %8.1f us", N, maavo_pk::phase_name_w(o.second), o.first / static_cast<double>(np));
-                for (int k = 1; k < K; ++k) std::printf(" %+8.1f", (arms[static_cast<std::size_t>(k)].phase[o.second] - o.first) / static_cast<double>(np));
-                std::printf("\n");
-            }
+        if (a.prof) for (const int phase : arms[0].profile.phases()) {
+            std::printf("  PH %s %-34s %8.1f us", what.c_str(), maavo_pk::phase_name(phase), arms[0].profile.us(phase));
+            for (int k = 1; k < K; ++k) std::printf(" %+8.1f", arms[static_cast<std::size_t>(k)].profile.us(phase) - arms[0].profile.us(phase));
+            std::printf("\n");
         }
+        if (a.wg_prof) for (int k = 0; k < K; ++k) { std::printf("  build %d:\n", k); arms[static_cast<std::size_t>(k)].profile.print(); }
         std::fflush(stdout);
+    };
+    for (const int N : split_ints(a.ns)) {
+        rewind();
+        ref.assign(a.hash_logits ? std::size_t(N) * V : 0, 0.f);
+        got = ref;
+        int fed = -N, pos = 0;
+        compare("N=" + std::to_string(N), total / N, a.warm / N, [&](int) { fed += N; pos = e.n_past(); },
+                [&] {
+                    if (e.n_past() != pos) e.rollback(pos);
+                    Run r;
+                    const double t0 = now_s();
+                    e.eval_window(seq.data() + fed, N, pos, r.tokens, a.hash_logits ? got.data() : nullptr);
+                    r.ms = (now_s() - t0) * 1000.0;
+                    return r;
+                },
+                [&](tools::PhaseProfile& p) { a.wg_prof ? p.add(e.stats()) : p.add(e.stats().phase_us_last_eval); });
+    }
+    ref.clear();
+    got.clear();
+    if (e.mtp_enabled()) {
+        rewind();
+        const int kept = -1, row = 0;
+        e.mtp_draft(L, &seq[0], &kept, 1, 0, nullptr);
+        int at = 0;
+        compare("draft", total, a.warm, [&](int g) {
+                    std::int32_t am = -1;
+                    e.eval_window(&seq[static_cast<std::size_t>(g)], 1, L + g, &am, nullptr);   // the hidden state of position L + g, which the draft at L + g + 1 takes
+                    at = g + 1;
+                },
+                [&] {
+                    Run r;
+                    e.mtp_draft(L + at, &seq[static_cast<std::size_t>(at)], &row, 1, 3, r.tokens);
+                    r.ms = e.stats().mtp_ms_last;
+                    return r;
+                },
+                [&](tools::PhaseProfile& p) { p.add(e.stats().mtp_phase_us_last); });
     }
     return 0;
 }
 
 // ---- mspasses (M10.3) -----------------------------------------------------------------------------------------------------------------------------------
-// ms per pass of the multi-session window (Engine::eval_ms, decode_window_ms.co) against the single-session window passes, at depth --lens L, in ONE engine process.
+// ms per pass of the multi-session window (Engine::eval_ms, decode_window_ms1..4) against the single-session window passes, at depth --lens L, in ONE engine process.
 // Four sessions: chat prompts of exactly L tokens around different parts of the corpus (corpus offsets 0, 50000, 100000, 150000 + --text-off), each with its own
 // request (summary, review, program, explanation: different answers, so the cross-session expert union is not that of one formulaic opening). Each session decodes
 // kMsSkip greedy tokens after its prompt (the replay depth is L + kMsSkip), then its greedy continuation is generated once (N=1 passes); every measured block then restores all four sessions to their prompt state (save_state files under --state-dir,
 // secondaries 1..3 via ms_store) and replays the continuations (all tokens "accepted", as in --mode passes). Configurations, interleaved in a rotated order in
 // every round (--runs rounds, --warm warm-up and --n measured passes per block):
-//   W1 / W2 / W4  eval_window of session 0 alone, N = 1 / 2 / 4 (decode_window.co: T(1), the C=1 k=1 pass, T(4))
+//   W1 / W2 / W4  eval_window of session 0 alone, N = 1 / 2 / 4
 //   M4            eval_ms of session 0 alone, N=4 (the multi-session code object without other sessions: its own overhead against W4)
 //   C2k1          eval_ms, sessions 0 and 1, 2 tokens each (N=4)
 //   C2k1s         eval_ms, secondaries 1 and 2, 2 tokens each (N=4, no live sequence)

@@ -135,7 +135,6 @@ void run_gpu(const Args& a, const gguf::GgufFile& f) {
     engine::EngineOptions o;   // as scripts/serve.sh, with a smaller context (its int8 KV cache is kept)
     o.exec = engine::ExecMode::Window;
     o.experts = engine::ExpertMode::Cache;
-    o.persistent_coop = true;
     o.max_ctx = 16384;
     o.kv_int8 = 1;
     o.cache_profile = a.profile;

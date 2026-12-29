@@ -1,7 +1,7 @@
 #pragma once
-// VRAM that a test engine leaves to other programs. hipMemGetInfo does not see what they hold, so an engine that takes "the free VRAM" also takes the desktop's:
+// Reserve VRAM and compute units as in maavo start monitors. Relying on
 // hipMemGetInfo alone can starve the display compositor and crash the desktop.
-// The same room as `maavo start monitors`: what others hold plus 3072 MiB, at least 5120 MiB. MAAVO_TEST_RESERVE_MIB=N overrides it, for a card without a desktop.
+// The VRAM: what others hold plus 3072 MiB, at least 5120 MiB. MAAVO_TEST_RESERVE_MIB=N overrides it, for a card without a desktop.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +25,12 @@ inline int reserve_mib() {
         return r;
     }();
     return mib;
+}
+
+// Workgroups of an engine whose test does not say how many: 52 of 60 compute units. MAAVO_TEST_WGS=60 tests the headless setting, for a card without a desktop.
+inline int workgroups() {
+    static const int n = [] { const char* e = std::getenv("MAAVO_TEST_WGS"); return e ? std::atoi(e) : 52; }();
+    return n;
 }
 
 } // namespace gputest

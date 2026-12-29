@@ -34,7 +34,7 @@ def machine():
 
 class Server:
     def __init__(self, build, out, name, *extra, spec=True):
-        cmd = [f"{build}/maavo-server", "--model", os.environ["MODEL"], "--exec", "window", "--coop", "--experts", "cache", "--cache-profile", os.environ["PROFILE"], "--ctx", "131344",
+        cmd = [f"{build}/maavo-server", "--model", os.environ["MODEL"], "--exec", "window", "--experts", "cache", "--cache-profile", os.environ["PROFILE"], "--ctx", "131344",
                "--mtp-vocab", "32768", "--mtp-list", "config/draft_vocab_corpus.i32", "--prefix-reuse", "--port", str(PORT), "--thinking", "off"]
         cmd += ["--spec", "3", "--spec-adaptive"] if spec else ["--no-spec"]
         cmd += ["--sessions", "4"] if "--sessions" not in extra else []

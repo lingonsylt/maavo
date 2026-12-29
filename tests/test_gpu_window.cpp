@@ -1,4 +1,4 @@
-// Window kernel (M3.4) on the real UD-IQ2_XXS model: a pass over N = 2..4 consecutive positions must give exactly the argmax ids and
+// Window kernel on the real UD-IQ2_XXS model: greedy decoding must give the tokens of the engine that launches one kernel per operation (ExecMode::Ops), a pass over N = 2..4 consecutive positions must give exactly the argmax ids and
 // the logits of N sequential single-token passes (same arithmetic per token, tested bit for bit), and rolling back inside a window
 // must restore the recurrent state and the KV length (re-evaluating different tokens after a rollback equals a fresh sequential run).
 // Skips with a reason when the model file is missing.
@@ -331,4 +331,52 @@ MAAVO_TEST(window_state_roundtrip) {
     CHECK(!err.empty());
     CHECK(f.eng->n_past() == 0);
     std::remove(state_file.c_str());
+}
+
+// The window kernel against the reference path of the engine: the same greedy tokens, logits that agree up to rounding, and one launch per token
+MAAVO_TEST(window_matches_ops) {
+    gputest::pool_close();   // this test opens engines of its own
+    const std::string path = find_iq2_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
+    std::string err;
+    auto file = gguf::GgufFile::open(path, err);
+    CHECK(file != nullptr);
+    constexpr int kGen = 24;
+    struct Run {
+        std::vector<std::int32_t> ids;
+        std::vector<float> logits;   // of the last evaluated token
+        std::uint64_t launches = 0;
+        unsigned barriers = 0;
+    } run[2];
+    for (int m = 0; m < 2; ++m) {
+        engine::EngineOptions eo;
+        eo.prefill_chunk = 0;
+        eo.max_ctx = 128;
+        eo.verbose = false;
+        eo.exec = m ? engine::ExecMode::Window : engine::ExecMode::Ops;
+        auto eng = gputest::open_engine(*file, eo, err);
+        if (!eng) std::printf("open failed: %s\n", err.c_str());
+        CHECK(eng != nullptr);
+        std::int32_t next = -1;
+        int pos = 0;
+        for (std::int32_t t : kPrompt) eng->eval(t, pos++, nullptr, &next);
+        run[m].logits.assign(eng->config().n_vocab, 0.f);
+        for (int i = 0; i < kGen; ++i) {
+            run[m].ids.push_back(next);
+            eng->eval(next, pos++, run[m].logits.data(), &next);
+        }
+        run[m].launches = eng->stats().launches_last_eval;
+        run[m].barriers = eng->stats().barriers_last_eval;
+    }
+    double dd = 0, rr = 0;
+    for (std::size_t k = 0; k < run[0].logits.size(); ++k) {
+        const double df = double(run[1].logits[k]) - run[0].logits[k];
+        dd += df * df;
+        rr += double(run[0].logits[k]) * run[0].logits[k];
+    }
+    std::printf("       %d greedy tokens %s, final logits rel-rms %.3e; window: %llu launch, %u barriers per token; ops: %llu launches\n", kGen, run[0].ids == run[1].ids ? "equal" : "DIFFERENT", std::sqrt(dd / rr),
+                static_cast<unsigned long long>(run[1].launches), run[1].barriers, static_cast<unsigned long long>(run[0].launches));
+    CHECK(run[0].ids == run[1].ids);
+    CHECK(std::sqrt(dd / rr) < 2e-2);   // the two paths round differently (one or two hyper-connection phases, attention in chunks), and a routing near-tie can fall the other way
+    CHECK(run[1].launches == 1 && run[1].barriers > 100);
 }

@@ -61,4 +61,4 @@ Not run: 60 workgroups (headless; a monitor is attached), and any timing of seve
 
 - Phases that still start with scattered loads or scratch reloads: the output projections (`ssm_out`, `o`), q/k/v, the gate/up phase of the experts, the head.
 - The N = 1 window is still one large kernel without lanes or code fetching.
-- The memory bus is idle for almost half of a pass. An experiment that streams weights into the Infinity Cache ahead of the phases is on branch `hotpath`.
+- The memory bus is idle for almost half of a pass. An experiment that streams weights into the Infinity Cache ahead of the phases is on branch `parked/streamer`.

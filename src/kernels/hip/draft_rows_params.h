@@ -1,4 +1,4 @@
-// Arguments of draft_rows.hip (V7). Plain C layout.
+// Arguments of draft_rows.hip. Plain C layout.
 #pragma once
 #include <stdint.h>
 
