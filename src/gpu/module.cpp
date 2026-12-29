@@ -1,7 +1,9 @@
 #include "gpu/module.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
@@ -19,24 +21,104 @@ const EmbeddedCode* find_embedded(const std::string& name) {
     return nullptr;
 }
 
+void Module::load() {
+    const hipError_t e = hipModuleLoadData(&m_, data_);
+    if (e != hipSuccess)
+        throw std::runtime_error("hipModuleLoadData('" + name_ + "') failed: " + hipGetErrorString(e) + " (code object built for another architecture?)");
+}
+
+void Module::load_file(const std::string& file) {
+    std::ifstream f(file, std::ios::binary);
+    if (!f) throw std::runtime_error("module " + name_ + ": cannot open " + file);
+    own_.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    data_ = own_.data();
+    size_ = own_.size();
+    std::fprintf(stderr, "module %s: code object overridden by %s (%zu bytes)\n", name_.c_str(), file.c_str(), size_);
+    load();
+}
+
+Module::Module(const std::string& name, const std::string& file) : name_(name) { load_file(file); }
+
 Module::Module(const std::string& name) : name_(name) {
-    // Developer override (M3.4 experiments): MAAVO_CODE_<name>=/path/to/file.co loads that code object instead of the embedded
-    // one. Explicit and logged; never set in normal runs.
-    if (const char* ov = std::getenv(("MAAVO_CODE_" + name).c_str())) {
-        std::ifstream f(ov, std::ios::binary);
-        if (!f) throw std::runtime_error(std::string("MAAVO_CODE_") + name + ": cannot open " + ov);
-        std::vector<char> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        std::fprintf(stderr, "module %s: code object overridden by %s (%zu bytes)\n", name.c_str(), ov, buf.size());
-        hipError_t e = hipModuleLoadData(&m_, buf.data());
-        if (e != hipSuccess) throw std::runtime_error(std::string("hipModuleLoadData(override) failed: ") + hipGetErrorString(e));
-        return;
-    }
+    // Developer override: MAAVO_CODE_<name>=/path/to/file.co loads that code object instead of the embedded one. Explicit and logged; never set in normal runs.
+    if (const char* ov = std::getenv(("MAAVO_CODE_" + name).c_str())) { load_file(ov); return; }
     const EmbeddedCode* c = find_embedded(name);
     if (!c) throw std::runtime_error("no embedded code object named '" + name + "'");
-    hipError_t e = hipModuleLoadData(&m_, c->data);
-    if (e != hipSuccess)
-        throw std::runtime_error("hipModuleLoadData('" + name + "') failed: " + hipGetErrorString(e) +
-                                 " (code object built for another architecture?)");
+    data_ = c->data;
+    size_ = c->size;
+    load();
+}
+
+namespace {
+// The parts of the ELF64 format the symbol table needs. Read by offset: <elf.h> is not everywhere.
+class Image {
+public:
+    Image(const unsigned char* p, std::size_t n) : p_(p), n_(n) {
+        constexpr char kBundle[] = "__CLANG_OFFLOAD_BUNDLE__";
+        if (n < 32 || std::memcmp(p, kBundle, 24) != 0) return;
+        std::size_t at = 32;
+        for (std::uint64_t left = get<std::uint64_t>(24); left > 0; --left) {   // entries: offset, size, length of the target name, target name
+            const auto off = get<std::uint64_t>(at), size = get<std::uint64_t>(at + 8), len = get<std::uint64_t>(at + 16);
+            if (text(at + 24, len).find("amdgcn") != std::string::npos) {
+                need(off, size);
+                p_ = p + off;
+                n_ = size;
+                return;
+            }
+            at += 24 + len;
+        }
+        throw std::runtime_error("code object: the bundle has no amdgcn entry");
+    }
+    template <class T>
+    T get(std::size_t at) const {
+        need(at, sizeof(T));
+        T v;
+        std::memcpy(&v, p_ + at, sizeof(T));
+        return v;
+    }
+    std::string text(std::size_t at, std::size_t len) const {
+        need(at, len);
+        return {reinterpret_cast<const char*>(p_ + at), len};
+    }
+    std::string text(std::size_t at) const {   // zero-terminated
+        need(at, 1);
+        const void* end = std::memchr(p_ + at, 0, n_ - at);
+        if (!end) throw std::runtime_error("code object: truncated string table");
+        return {reinterpret_cast<const char*>(p_ + at), static_cast<std::size_t>(static_cast<const unsigned char*>(end) - (p_ + at))};
+    }
+
+private:
+    void need(std::size_t at, std::size_t len) const {
+        if (at > n_ || len > n_ - at) throw std::runtime_error("code object: truncated image");
+    }
+    const unsigned char* p_;
+    std::size_t n_;
+};
+} // namespace
+
+std::vector<CodeFunction> code_functions(const unsigned char* data, std::size_t size, const std::string& prefix, const std::string& anchor) {
+    const Image f(data, size);
+    if (f.text(0, 5) != "\x7f" "ELF\x02") throw std::runtime_error("code object: not an ELF64 image");
+    const auto sections = f.get<std::uint64_t>(0x28);
+    const auto header = f.get<std::uint16_t>(0x3A), count = f.get<std::uint16_t>(0x3C);
+    std::vector<CodeFunction> out;
+    long long base = -1;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::size_t s = sections + i * header;
+        if (f.get<std::uint32_t>(s + 4) != 2) continue;   // SHT_SYMTAB
+        const std::size_t strings = f.get<std::uint64_t>(sections + f.get<std::uint32_t>(s + 0x28) * std::size_t(header) + 0x18);
+        const auto first = f.get<std::uint64_t>(s + 0x18), bytes = f.get<std::uint64_t>(s + 0x20);
+        for (std::size_t at = first; at + 24 <= first + bytes; at += 24) {   // Elf64_Sym: name, info, other, section, value, size
+            const std::string name = f.text(strings + f.get<std::uint32_t>(at));
+            const auto value = static_cast<long long>(f.get<std::uint64_t>(at + 8));
+            if (name == anchor) base = value;
+            if ((f.get<std::uint8_t>(at + 4) & 15) == 2 && name.compare(0, prefix.size(), prefix) == 0)   // STT_FUNC
+                out.push_back({name, value, static_cast<std::size_t>(f.get<std::uint64_t>(at + 16))});
+        }
+    }
+    if (base < 0) throw std::runtime_error("code object: no symbol '" + anchor + "'");
+    for (CodeFunction& c : out) c.at -= base;
+    return out;
 }
 
 Module::~Module() {
@@ -67,10 +149,6 @@ void* Module::global(const char* symbol, std::size_t* bytes) const {
     if (bytes) *bytes = n;
     return p;
 }
-
-} // namespace maavo::gpu
-
-namespace maavo::gpu {
 
 bool Module::has_global(const char* symbol) const {
     hipDeviceptr_t p = nullptr;

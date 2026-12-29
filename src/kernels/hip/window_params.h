@@ -87,6 +87,7 @@ struct PGlobalW {
     unsigned long long PK_AS * prof;     // kProfWords u64
     float PK_AS * apart;                 // M7.3: split-K attention partials (kAttnPartFloats floats, window_common.h)
     int PK_AS * route_log;               // M4.1: [kWMax][kLogLayers][8] router top-8 ids of every MoE layer and token of the pass (window kernel) / [step][8] (MTP kernel); null = off
+    unsigned long long gdn_layers, ple_layers;   // bit il: block il is a GDN block / has the PLE phases
 };
 
 struct PTokenW {
@@ -163,6 +164,34 @@ struct PBench {
 enum PhaseKindW {
     W_PLE0, W_PLE1, W_PLE2, W_A0A, W_A1A, W_A2A, W_G1, W_G2, W_G3, W_Q1, W_Q2, W_Q3, W_Q4, W_Q5, W_Q6, W_A0F, W_A1F, W_A2F,
     W_R, W_T, W_GU, W_GQ, W_DN, W_A0H, W_A1H, W_A2H, W_HEAD, W_FIN, W_MARK0, W_MARK1, W_MARK2, W_MARK3, W_COUNT
+};
+// The function that holds a phase kind in the code objects made of phase functions (window_shell.h)
+constexpr int phase_class(int kind) {
+    switch (kind) {
+        case W_PLE0: case W_PLE1: case W_PLE2: return 0;
+        case W_A0A: case W_A0F: case W_A0H: return 1;
+        case W_A1A: case W_A1F: case W_A1H: return 2;
+        case W_A2A: case W_A2F: case W_A2H: return 3;
+        case W_G1: return 4;
+        case W_G2: return 5;
+        case W_G3: case W_Q6: return 6;
+        case W_Q1: return 7;
+        case W_Q2: return 8;
+        case W_Q3: case W_Q4: return 9;
+        case W_Q5: return 10;
+        case W_R: return 11;
+        case W_T: return 12;
+        case W_GU: return 13;
+        case W_GQ: return 14;
+        case W_DN: return 15;
+        default: return 16;
+    }
+}
+// Entry [N - 1][s][kind] of the device global g_code of such an object: the function of a phase in the kernels for windows of N tokens, without (s = 0) or with (s = 1) split-K attention.
+// The host fills it when it loads the object.
+struct PCode {
+    int at;             // bytes from g_code
+    int lines;          // length in lines of 128 bytes; 0: the object has no such function
 };
 inline const char* phase_name_w(int k) {
     static const char* n[] = {"ple: engram dequant", "ple: key/value gemv", "ple: inject", "hc attn: prep streams", "hc attn: down", "hc attn: up+mix+quant",

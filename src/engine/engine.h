@@ -226,6 +226,10 @@ public:
     // Workgroups that serve missing experts in window passes (moe_lanes.h); 0: off, or the window kernels have no lanes. Default 8, environment MAAVO_MISS_LANES
     int miss_lanes() const;
     void debug_set_miss_lanes(int lanes);        // A/B on one engine. Throws when the window kernels have no lanes
+    // A/B of window kernels on one engine (maavo-long --mode ab): loads another build of the object of the N = 2..4 windows and returns its number (1, 2, ..); debug_select_window: the
+    // passes from now on run it (0: the engine's own). Both builds must agree on window_params.h
+    int debug_add_window(const std::string& file);
+    void debug_select_window(int arm);
     void debug_set_short_lend(bool on);   // test both layouts on one engine without changing the process environment
     void debug_fail_prefill_gather();
     // test: after `skip` passes of the same place, a fused round fails there once, after its kernels have ended: 1 the host's gather, 2 the wait for a draft, 3 the wait for the window

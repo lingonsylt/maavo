@@ -308,6 +308,8 @@ struct Engine::Impl {
     // miss lanes (moe_lanes.h): the missing experts of a layer get workgroups of their own. Both null when the N >= 2 window object has no lanes
     maavo_pk::PSched* h_sched = nullptr;           // pinned
     void* sched_dev = nullptr;                     // g_sched of the object
+    struct WindowArm { std::unique_ptr<gpu::Module> mod; hipFunction_t fn[3], fn_ns[3]; void* sched; };   // N = 2..4
+    std::vector<WindowArm> win_arms;               // Engine::debug_add_window; [0]: the engine's own kernels
     std::unique_ptr<gpu::Module> ops_mod;          // round_ops
     hipFunction_t f_window_in = nullptr;
     void window_inputs(int n, const ExpertCache::Updates& table, bool lanes);
@@ -2289,6 +2291,29 @@ void Engine::Impl::make_window_scratch(maavo_pk::PGlobalW& g, DeviceBuffer& buf,
     total_scratch = total;
 }
 
+// Loads a window code object (from `file` when it is not empty). An object made of phase functions (window_shell.h) is told where they are: its g_code.
+static std::unique_ptr<gpu::Module> load_window(const std::string& name, const std::string& file = "") {
+    using namespace maavo_pk;
+    auto m = file.empty() ? std::make_unique<gpu::Module>(name) : std::make_unique<gpu::Module>(name, file);
+    if (!m->has_global("g_code")) return m;
+    PCode table[kWMax][2][W_FIN] = {};
+    int found = 0;
+    for (const gpu::CodeFunction& f : m->functions("_ZL15window_phase_fnILi", "g_code")) {
+        int n = 0, split = 0, cls = 0;
+        if (std::sscanf(f.name.c_str(), "_ZL15window_phase_fnILi%dELb%dELi%dEE", &n, &split, &cls) != 3 || n < 1 || n > kWMax) throw std::runtime_error("module " + name + ": unexpected phase function " + f.name);
+        for (int s = 0; s < 2; ++s)
+            for (int kind = 0; kind < W_FIN; ++kind)   // only the attention has two functions
+                if (phase_class(kind) == cls && split == (s == 1 && kind == W_Q5)) table[n - 1][s][kind] = {static_cast<int>(f.at), static_cast<int>((f.bytes + 127) / 128)};
+        ++found;
+    }
+    if (found == 0) throw std::runtime_error("module " + name + ": the object has g_code but no phase functions");
+    std::size_t bytes = 0;
+    void* p = m->global("g_code", &bytes);
+    if (bytes != sizeof table) throw std::runtime_error("module " + name + ": g_code has " + std::to_string(bytes) + " bytes, expected " + std::to_string(sizeof table));
+    MAAVO_HIP(hipMemcpyHtoD(p, table, sizeof table));
+    return m;
+}
+
 void Engine::Impl::setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::PLin& output_p) {
     using namespace maavo_pk;
     {
@@ -2337,8 +2362,8 @@ void Engine::Impl::setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::
                 std::fprintf(stderr, "engine: MAAVO_HC_FUSED: unavailable: %s; all windows keep the default phases (%s, %s)\n", hcf.why.c_str(), base_obj, spec_obj ? spec_obj : base_obj);
             }
         }
-        wmod = std::make_unique<gpu::Module>(base_obj);
-        if (spec_obj) smod = std::make_unique<gpu::Module>(spec_obj);
+        wmod = load_window(base_obj);
+        if (spec_obj) smod = load_window(spec_obj);
     }
     const gpu::Module& wm2 = smod ? *smod : *wmod;   // the module of the N >= 2 kernels
     wfn[0] = wmod->function("decode_window_n1");
@@ -2383,6 +2408,11 @@ void Engine::Impl::setup_window(const maavo_pk::PHc& head_hc_p, const maavo_pk::
     const std::size_t total = total_scratch;
     g.layers = reinterpret_cast<const PLayer*>(pl_dev.data());
     g.n_layer = static_cast<int>(cfg.n_layer);
+    if (g.n_layer > 63) throw std::runtime_error("unsupported: " + std::to_string(g.n_layer) + " blocks (the window kernel holds one bit per block in 64-bit words)");
+    for (int il = 0; il < g.n_layer; ++il) {
+        if (layers[il].gdn) g.gdn_layers |= 1ull << il;
+        if (layers[il].has_ple) g.ple_layers |= 1ull << il;
+    }
     g.head_hc = head_hc_p;
     if (g.head_hc.down.rows != 256) throw std::runtime_error("unsupported: head hc projection shape");
     g.output = output_p;
@@ -3844,6 +3874,31 @@ void Engine::debug_set_miss_lanes(int lanes) {
     if (lanes < 0 || lanes > I.pwgs / 4) throw std::invalid_argument("debug_set_miss_lanes: expected 0 to " + std::to_string(I.pwgs / 4));
     I.h_sched->lanes = lanes;
 }
+int Engine::debug_add_window(const std::string& file) {
+    Impl& I = *impl_;
+    if (!I.smod) throw std::runtime_error("debug_add_window: the N = 2..4 windows of this engine have no object of their own");
+    auto arm = [&](const gpu::Module& m) {
+        Impl::WindowArm a{};
+        for (int n = 2; n <= 4; ++n) {
+            a.fn[n - 2] = m.function(("decode_window_n" + std::to_string(n)).c_str());
+            if (I.wfn_ns[n - 1]) a.fn_ns[n - 2] = m.function(("decode_window_ns" + std::to_string(n)).c_str());
+        }
+        a.sched = I.sched_dev ? m.global("g_sched") : nullptr;
+        return a;
+    };
+    if (I.win_arms.empty()) I.win_arms.push_back(arm(*I.smod));
+    auto m = load_window(I.smod->name(), file);
+    I.win_arms.push_back(arm(*m));
+    I.win_arms.back().mod = std::move(m);
+    return static_cast<int>(I.win_arms.size()) - 1;
+}
+void Engine::debug_select_window(int k) {
+    Impl& I = *impl_;
+    if (k == 0 && I.win_arms.empty()) return;
+    const Impl::WindowArm& a = I.win_arms.at(static_cast<std::size_t>(k));
+    for (int i = 0; i < 3; ++i) { I.wfn[i + 1] = a.fn[i]; I.wfn_ns[i + 1] = a.fn_ns[i]; }
+    I.sched_dev = a.sched;
+}
 void Engine::debug_fail_round(int where, int skip) { impl_->rnd.fail_at = where; impl_->rnd.fail_skip = skip; }
 int Engine::debug_hc_records() const {
     std::vector<unsigned long long> r(Impl::kHcRecordBytes / 8);
@@ -3889,8 +3944,8 @@ void Engine::Impl::open_vision() {
 
 void Engine::Impl::load_image_kernels() {
     if (ik.mfn || (ik.n1 && !mtp.on)) return;
-    ik.n1 = std::make_unique<gpu::Module>(hcf.base ? std::string(hcf.img_base) : std::string(wobj.base) + "_img");
-    ik.spec = std::make_unique<gpu::Module>(hcf.base ? std::string(hcf.img_spec) : std::string(wobj.spec) + "_img");
+    ik.n1 = load_window(hcf.base ? std::string(hcf.img_base) : std::string(wobj.base) + "_img");
+    ik.spec = load_window(hcf.base ? std::string(hcf.img_spec) : std::string(wobj.spec) + "_img");
     if (shell_windows && !hcf.base) std::fprintf(stderr, "engine: MAAVO_SHELL_KERNELS: unavailable: %s_img has no shell build; the N = 2..4 windows of sessions with an image run %s_img\n", wobj.spec, wobj.spec);
     for (int n = 1; n <= maavo_pk::kWMax; ++n) {
         const gpu::Module& m = n == 1 ? *ik.n1 : *ik.spec;
@@ -5390,7 +5445,7 @@ void Engine::Impl::ms_setup(int S, int R, std::size_t pool_bytes) {
                                  std::to_string((std::size_t(ms.npages) * ms.page_bytes) >> 20) + " MiB), " + std::to_string(free_b >> 20) + " MiB free");
     if (!ms.mod) {
         if (!wobj.ms) throw std::runtime_error("unsupported: the multi-session window kernel has no code object for this file");
-        ms.mod = std::make_unique<gpu::Module>(hcf.base ? hcf.ms : wobj.ms);
+        ms.mod = load_window(hcf.base ? hcf.ms : wobj.ms);
         for (int k = 0; k < 4; ++k) { const std::string nm = "decode_window_ms" + std::to_string(k + 1); ms.fn[k] = ms.mod->function(nm.c_str()); }
         int dev = 0, nmp = 0;
         MAAVO_HIP(hipGetDevice(&dev));

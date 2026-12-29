@@ -25,8 +25,9 @@ __device__ __forceinline__ unsigned long long* hcf_sq(const PGlobalW* G, int n, 
 }
 __device__ __forceinline__ float cub(unsigned w, int k) { return (float)((w >> (8 * k)) & 0xFFu); }
 
-template <int NT>
-__device__ __forceinline__ void hcf_down(const PGlobalW* G, const PHc& hc, int hidx, int pend, int cur, int ntok, int phase) {
+template <int NT, class Wait>
+__device__ __forceinline__ void hcf_down(const PGlobalW* G, const PHc& hc, int hidx, int pend, int cur, int phase, const Wait& wait) {
+    constexpr bool early = !std::is_same_v<Wait, NoWait>;   // the weights are requested in front of the barrier
     const int t = M76_T, lane = t & 31;
     const int nw = (int)gridDim.x * 8, W = (int)blockIdx.x * 8 + (int)__builtin_amdgcn_readfirstlane(t >> 5);
     const int cg = W * kHcfG / nw, w0 = (cg * nw + kHcfG - 1) / kHcfG, w1 = ((cg + 1) * nw + kHcfG - 1) / kHcfG, nc = w1 - w0, j = W - w0;
@@ -48,11 +49,13 @@ __device__ __forceinline__ void hcf_down(const PGlobalW* G, const PHc& hc, int h
         }
         asm volatile("" ::: "memory");   // the loads stay ahead of the arithmetic below
     };
+    if constexpr (early) issue(r0);
 #pragma unroll
     for (int k = 0; k < 16; k += 4) {
         const float4 v = *reinterpret_cast<const float4*>((const float*)hc.norm + si + k);
         gn[k] = v.x; gn[k + 1] = v.y; gn[k + 2] = v.z; gn[k + 3] = v.w;
     }
+    wait();
     // tokens in batches of two (registers)
 #pragma unroll
     for (int b = 0; b < NT; b += 2) {
@@ -80,7 +83,7 @@ __device__ __forceinline__ void hcf_down(const PGlobalW* G, const PHc& hc, int h
                 }
             }
         }
-        if (b + 2 >= NT) issue(r0); else asm volatile("" ::: "memory");
+        if (!early && b + 2 >= NT) issue(r0); else asm volatile("" ::: "memory");
 #pragma unroll
         for (int m = 0; m < BM; ++m) {
             const int n = b + m;
@@ -267,8 +270,9 @@ __device__ __forceinline__ void hcf_up(const PGlobalW* G, const PHc& hc, int hid
 
 // The up phase for Q6_K matrices with every load issued at the start of the phase (partials of lo, weights, H', norm: all addresses are known) and the one or two
 // tiles of a workgroup computed together. Same arithmetic as hcf_up (low-rank vector quantized per 32, V2<PolQ6_K>::dotu in the order token term 0, 1).
-template <int NT>
-__device__ __forceinline__ void hcf_up2(const PGlobalW* G, const PHc& hc, int hidx, int cur, int ntok) {
+template <int NT, class Wait>
+__device__ __forceinline__ void hcf_up2(const PGlobalW* G, const PHc& hc, int hidx, int cur, const Wait& wait) {
+    constexpr bool early = !std::is_same_v<Wait, NoWait>;   // the weights are requested in front of the barrier
     using V = V2<PolQ6_K>;
     constexpr int TL = 2, RW = 2;     // tiles together, rows per wave and tile and slot
     const int t = M76_T, lane = t & 31, nwg = gridDim.x, wg = blockIdx.x;
@@ -280,6 +284,24 @@ __device__ __forceinline__ void hcf_up2(const PGlobalW* G, const PHc& hc, int hi
         const int nt = base + nwg < 64 ? 2 : 1;
         float4 p[NT][4], pi[4];
         const bool inj = base == nwg - 1 && w == 0 && hc.down.rows > 256;   // the inject values for the update of the next half layer
+        V::Raw raw[TL][RW];
+        const auto weights = [&] {   // row r = (w * RW + i) * 8 + slot of a tile's 128 virtual rows (stream = r >> 5, channel = r & 31)
+#pragma unroll
+            for (int q = 0; q < TL; ++q) {
+                if (q < nt) {
+#pragma unroll
+                    for (int i = 0; i < RW; ++i) {
+                        const int r = (w * RW + i) * 8 + (lane >> 2);
+                        raw[q][i] = V::load_raw((const uint8_t*)hc.up.w + (size_t)((r >> 5) * kE + (base + q * nwg) * 32 + (r & 31)) * PolQ6_K::BB, lane & 3);
+                    }
+                }
+            }
+        };
+        if constexpr (early) {
+            weights();
+            asm volatile("" ::: "memory");
+            wait();
+        }
         if (base == wg) {
 #pragma unroll
             for (int n = 0; n < NT; ++n) {
@@ -293,18 +315,7 @@ __device__ __forceinline__ void hcf_up2(const PGlobalW* G, const PHc& hc, int hi
                 for (int k = 0; k < 4; ++k) pi[k] = *reinterpret_cast<const float4*>(src + 4 * k);
             }
         }
-        // weights: row r = (w * RW + i) * 8 + slot of a tile's 128 virtual rows (stream = r >> 5, channel = r & 31)
-        V::Raw raw[TL][RW];
-#pragma unroll
-        for (int q = 0; q < TL; ++q) {
-            if (q < nt) {
-#pragma unroll
-                for (int i = 0; i < RW; ++i) {
-                    const int r = (w * RW + i) * 8 + (lane >> 2);
-                    raw[q][i] = V::load_raw((const uint8_t*)hc.up.w + (size_t)((r >> 5) * kE + (base + q * nwg) * 32 + (r & 31)) * PolQ6_K::BB, lane & 3);
-                }
-            }
-        }
+        if constexpr (!early) weights();
         // inputs of the mix: wave (tile q, token n)
         const int mq = w / NT, mn = w - mq * NT, mt = base + (mq < nt ? mq : 0) * nwg;
         const bool mix = mq < nt;

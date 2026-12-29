@@ -17,6 +17,9 @@
 //    top-k path (more than 512 pooled blocks) is not implemented here (the host refuses such contexts).
 //  * Head: candidate / argmax per token, optional logits for every token.
 #include "window_common.h"
+#ifndef VP26_SHELL
+#define VP26_SHELL 0   // 1: every phase class is a function of its own (window_shell.h)
+#endif
 #if V4_HCF
 #include "hc_fused.h"
 #endif
@@ -30,75 +33,13 @@
 #define M78_UNION 3   // default 3; bit mask, 1: GQ, 2: DN: the combine-quantize (GQ) and down (DN) phases reuse the expert union of the gate/up phase kept in LDS instead of rebuilding it
 #endif
 
-#ifndef VP26_SHELL
-#define VP26_SHELL 0
-#endif
-#if VP26_SHELL
-// The per-pass tables of the multi-session and image variants (s_ms, s_img) are workgroup variables, so the phase functions read what window_kernel stored.
-// a pointer to memory that nobody writes while passes run (address space 4: uniform reads become scalar loads). Through an integer: a direct cast folds away.
-#define SHELL_CONST(T, p) ((const T*)(const T __attribute__((address_space(4)))*)(uintptr_t)(p))
-// V6 thin shell: every phase class is a function of its own (own register allocation and schedule). window_kernel keeps only scalars across the calls. The
-// arguments are uniform; they arrive in VGPRs (C calling convention) and are moved back to SGPRs, and the parameter tables are read as constant memory, so that the
-// function's control flow and table loads stay scalar.
-__device__ __forceinline__ int v6_rfl(int v) { return __builtin_amdgcn_readfirstlane(v); }
-// Keep all three of static, noinline and not_tail_called: without not_tail_called LLVM marks the calls as tail calls and every call saves up to 112 callee-saved VGPRs to scratch
-// (seen in the ISA; its time was not measured alone), without any warning. prof is null in here: the stamps inside a phase are absent in this build, the barrier timeline of window_kernel stays.
-template <int NT, bool SPLITK, int CL>
-static __device__ __attribute__((noinline, not_tail_called)) int window_phase_fn(unsigned glo, unsigned ghi, int d, int pos0, int want_logits, unsigned target) {
-    const unsigned long long gp = ((unsigned long long)(unsigned)v6_rfl((int)ghi) << 32) | (unsigned)v6_rfl((int)glo);
-    const PGlobalW* G = SHELL_CONST(PGlobalW, gp);
-    d = v6_rfl(d);
-    const int il = d & 255, kind = (d >> 8) & 255;
-    int cur = (d >> 16) & 1, pend = (d >> 20) & 3, tab0 = -1;
-    PTokenW tk{};
-#if MAAVO_LANES
-    tk.sched = (d >> 24) & 1;
-#endif
-    tk.pos0 = v6_rfl(pos0);
-    tk.ntok = NT;
-    tk.want_logits = v6_rfl(want_logits);
-    Sync S;
-    S.c = G->ctl;
-    S.G = gridDim.x;
-    S.target = (unsigned)v6_rfl((int)target);
-    S.barriers = 0;
-    const int nl = G->n_layer;
-    const bool head = il == nl;
-    const PLayer* Ly = SHELL_CONST(PLayer, &G->layers[head ? nl - 1 : il]);
-    const int wg = blockIdx.x, nwg = gridDim.x, t = M76_T, w = t >> 5, lane = t & 31;
-    const float kq_scale = 1.0f / sqrtf(256.0f);
-    constexpr int ntok = NT;
-    unsigned long long* const prof = nullptr;
-#define PHASE_ABORT return -1
-#define PHASE_ONLY(k) if constexpr (phase_class(k) != CL) __builtin_unreachable();
-#define PHASE_HAS(k) (phase_class(k) == CL)
-#define PHASE_JOBS run_jobs<NT, CL>
-#include "decode_window_phase.inc"
-    return (int)S.barriers | (cur << 16) | (pend << 20);   // the state of the residual stream after the phase and the grid barriers passed inside it
-}
-template <int NT, bool SPLITK>
-__device__ __forceinline__ int window_phase_call(const PGlobalW* G, const PTokenW& tk, int il, int kind, int cur, int pend, unsigned target) {
-    const unsigned long long gp = (unsigned long long)G;
-#if MAAVO_LANES
-    const int d = il | (kind << 8) | (cur << 16) | (pend << 20) | (tk.sched << 24);
-#else
-    const int d = il | (kind << 8) | (cur << 16) | (pend << 20);
-#endif
-    int r = 0;
-    switch (phase_class(kind)) {
-#define SHELL_CASE(c) case c: r = window_phase_fn<NT, SPLITK && (c) == 10, c>((unsigned)gp, (unsigned)(gp >> 32), d, tk.pos0, tk.want_logits, target); break;
-        SHELL_CASE(0) SHELL_CASE(1) SHELL_CASE(2) SHELL_CASE(3) SHELL_CASE(4) SHELL_CASE(5) SHELL_CASE(6) SHELL_CASE(7) SHELL_CASE(8) SHELL_CASE(9) SHELL_CASE(10) SHELL_CASE(11) SHELL_CASE(12) SHELL_CASE(13) SHELL_CASE(14) SHELL_CASE(15)
-        default: r = window_phase_fn<NT, false, 16>((unsigned)gp, (unsigned)(gp >> 32), d, tk.pos0, tk.want_logits, target); break;
-#undef SHELL_CASE
-    }
-    return v6_rfl(r);
-}
-#endif
-
 // ---------------------------------------------------------------------------------------------
 // SPLITK = false (M7.6): the variant without the split-K attention code. The host launches it only when every token of the window has fewer than
 // M73_THR cells, i.e. when the split-K kernels would run the per-head path for all tokens (and no barrier): the same qsa_attn_head calls, so the
 // same bits, with the register budget of the kernel before M7.3.
+#if VP26_SHELL
+#include "window_shell.h"
+#else
 #if M103_MS
 #if M77_SCORE
 #error "M10.3: the multi-session window has no one-sweep score loop (M77_SCORE)"
@@ -175,19 +116,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
                 const PLayer* nLy;
                 if (next_phase(G, tk, il, k, nkind, nLy)) pfp = pf_plan<NT>(G, nLy, nkind, ntok, pos0);
             }
-#if VP26_SHELL
-            {
-                const int r = window_phase_call<NT, SPLITK>(G, tk, il, kind, cur, pend, S.target);
-                if (r < 0) return;
-                const unsigned more = (unsigned)r & 0xFFFFu;   // grid barriers passed inside the phase (split-K attention)
-                S.target += more * S.G;
-                S.barriers += more;
-                cur = (r >> 16) & 1;
-                pend = (r >> 20) & 3;
-            }
-#else
 #include "decode_window_phase.inc"
-#endif
             if (prof) {   // per-workgroup timeline: [barrier][wg][end of own work, barrier released]
                 __syncthreads();
                 if (t == 0 && S.barriers < kProfBar) prof[2 * kProfPairs + ((size_t)S.barriers * kProfWg + wg) * 2] = wall_clock64();
@@ -201,22 +130,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
             if (M77_STAMP && kind == W_Q4 && wg == 0 && t == 0) s_stp[7] = wall_clock64();   // slot 7: barrier after the top-k released
             if (prof && wg == 0 && t == 0 && nprof < kProfPairs - 1) { prof[2 * nprof] = wall_clock64(); prof[2 * nprof + 1] = kind; ++nprof; }
 
-            if (kind == W_HEAD && wg == 0 && w < ntok) {
-                // final argmax per token over the workgroup candidates (lowest row on ties): one wave per token
-                float v = -INFINITY;
-                int ix = 0x7fffffff;
-                for (int c = lane; c < nwg; c += 32) {
-                    const float cv = G->cand_v[w * nwg + c];
-                    const int ci = G->cand_i[w * nwg + c];
-                    if (cv > v || (cv == v && ci < ix)) { v = cv; ix = ci; }
-                }
-                for (int mm = 16; mm > 0; mm >>= 1) {
-                    const float ov = xs(v, mm);
-                    const int oi = xs(ix, mm);
-                    if (ov > v || (ov == v && oi < ix)) { v = ov; ix = oi; }
-                }
-                if (lane == 0) G->out_token[w] = ix;
-            }
+            if (kind == W_HEAD) head_argmax(G, ntok);
         }
     }
     if (M37_BAR != 0 && t == 0) gsync_exit(S);
@@ -225,6 +139,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* __restrict__ G, PT
         if (prof) { prof[2 * nprof] = wall_clock64(); prof[2 * nprof + 1] = 0xFFFE; }
     }
 }
+#endif
 
 #if M103_MS
 // M10.3: decode_window_ms.hip: the multi-session kernels only (split-K attention variant; its per-head path covers tokens below M73_THR cells with the same bits)

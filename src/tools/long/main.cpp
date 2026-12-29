@@ -11,6 +11,9 @@
 //   --mode statecheck  prefill L tokens, save the state, decode 32 tokens and hash their logits; reset, load the state, decode again: the logits and tokens must be bit-identical
 //   --mode passes   M7.7: ms per window pass at fixed N (--ns 1,2,3,4) at depth --lens L, replaying the greedy continuation (all drafts "accepted"), with cache counters and, with --prof,
 //                   the per-phase profile; --fixk K (1..3) in depth mode runs fixed-k speculation and prints draft / verify ms per round
+//   --mode ab       paired comparison of window kernels in one process: --ab FILE[,FILE..] names other builds of the N = 2..4 object. Every window of the
+//                   replay runs once cold (its experts may be missing) and then once per object from the same state, in rotated order; prints the paired differences, with --prof per phase,
+//                   and counts windows whose tokens (with --hash-logits: logits) differ from the engine's own object
 //   --mode mspasses M10.3: ms per pass of the multi-session window (C=2 k=1, C=4 k=0) against the single-session window passes at depth --lens L (run_mspasses)
 //   --mode quick    M7.5: the quick benchmark in ONE engine process (scripts/bench/quick.sh): plain and adaptive-spec decode on short prompts, prefill, plain and spec decode at depth
 // Corpus: --text FILE (default bench/long/long_corpus.txt, multilingual text, specifications and technical reports).
@@ -46,7 +49,7 @@ double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock:
 struct Args {
     std::string model, mode = "depth", text = "bench/long/long_corpus.txt", cache_profile, mtp_file, mtp_list = "config/draft_vocab_corpus.i32";
     std::string save_state, load_state, state_dir, qprompts = "bench/prompts/chat_1.txt,bench/prompts/code_1.txt,bench/prompts/math_1.txt", summary_file;
-    std::string ns = "1,2,3,4", lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script;
+    std::string ns = "1,2,3,4", lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script, ab;
     double halflife = 125.0;
     int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, wgs = 0, coop = 1, qprefill = 16384, qdepth = 32768;
     bool spec = true, plain = true, mtp = true, prof = false, hash_logits = false;
@@ -73,6 +76,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--qdepth") { if (!ni(a.qdepth)) return false; }
         else if (s == "--cache-halflife") { std::string t; if (!nx(t)) return false; a.halflife = std::atof(t.c_str()); }
         else if (s == "--ns") { if (!nx(a.ns)) return false; }
+        else if (s == "--ab") { if (!nx(a.ab)) return false; }
         else if (s == "--fixk") { if (!ni(a.fixk)) return false; }
         else if (s == "--warm") { if (!ni(a.warm)) return false; }
         else if (s == "--lens") { if (!nx(a.lens)) return false; }
@@ -1226,6 +1230,102 @@ int run_spillcheck(Ctx& c) {
     return all_ok ? 0 : 3;
 }
 
+// ---- ab: window kernels against each other in one process ---------------------------------------------------------------------------------------------------------------
+// The replay of --mode passes, but every window runs 1 + K times from the same state (rollback in between): first cold by the objects in turn, then by all K objects in rotated order with
+// every expert of the window resident. The warm runs are paired, so a few hundred windows resolve differences of some tens of microseconds.
+int run_ab(Ctx& c) {
+    const Args& a = c.a;
+    std::vector<std::string> files;
+    for (std::size_t p0 = 0; p0 < a.ab.size();) {
+        const std::size_t p1 = std::min(a.ab.find(',', p0), a.ab.size());
+        files.push_back(a.ab.substr(p0, p1 - p0));
+        p0 = p1 + 1;
+    }
+    if (files.empty()) { std::fprintf(stderr, "--mode ab needs --ab FILE[,FILE..]\n"); return 1; }
+    const int L = split_ints(a.lens).at(0), total = a.warm + a.n;
+    std::string err;
+    if (!open_all(c, a.ctx > 0 ? a.ctx : L + total + 16, a.spec, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    engine::Engine& e = *c.eng;
+    for (const std::string& f : files) e.debug_add_window(f);
+    const int K = static_cast<int>(files.size()) + 1;
+    const std::vector<std::int32_t> prompt = build_prompt(c, L, a.text_off, kQuestion, err);
+    if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    std::int32_t first = -1;
+    auto rewind = [&] {
+        e.reset();
+        e.prefill(prompt.data(), L, &first);
+        if (e.has_expert_cache()) e.cache_sync();
+    };
+    rewind();
+    std::vector<std::int32_t> seq{first};   // greedy continuation, one token per pass
+    while (static_cast<int>(seq.size()) < total + 8) {
+        std::int32_t nx = -1;
+        e.eval_window(&seq.back(), 1, e.n_past(), &nx, nullptr);
+        seq.push_back(nx);
+    }
+    std::printf("AB L=%d, %d slots/layer, %d workgroups; object 0: the engine's own", L, e.stats().cache_slots, e.stats().persistent_wgs);
+    for (int k = 1; k < K; ++k) std::printf(", %d: %s", k, files[static_cast<std::size_t>(k) - 1].c_str());
+    std::printf("\n");
+    const std::size_t V = e.config().n_vocab;
+    for (const int N : split_ints(a.ns)) {
+        rewind();
+        struct Arm { std::vector<double> warm, cold; std::map<int, double> phase; long token_diff = 0, logit_diff = 0; };
+        std::vector<Arm> arms(static_cast<std::size_t>(K));
+        std::vector<float> ref(a.hash_logits ? std::size_t(N) * V : 0), got(ref.size());
+        int fed = 0;
+        for (int p = 0; fed + N <= total; ++p, fed += N) {
+            const int pos = e.n_past();
+            const bool count = fed >= a.warm;
+            std::int32_t am0[4] = {};
+            for (int q = 0; q <= K; ++q) {
+                const int k = q == 0 ? p % K : (p + q) % K;
+                Arm& arm = arms[static_cast<std::size_t>(k)];
+                e.debug_select_window(k);
+                if (q > 0) e.rollback(pos);
+                std::int32_t am[4] = {};
+                const double t0 = now_s();
+                e.eval_window(seq.data() + fed, N, pos, am, a.hash_logits ? got.data() : nullptr);
+                const double ms = (now_s() - t0) * 1000.0;
+                if (!count) continue;
+                (q == 0 ? arm.cold : arm.warm).push_back(ms);
+                if (q > 0 && a.prof) for (const auto& pr : e.stats().phase_us_last_eval) if (pr.first < maavo_pk::W_MARK0) arm.phase[pr.first] += pr.second;
+                if (q == 0) { std::copy(am, am + 4, am0); ref.swap(got); continue; }   // the cold run is the reference of the group
+                arm.token_diff += !std::equal(am, am + N, am0);
+                if (a.hash_logits) arm.logit_diff += std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) != 0;
+            }
+        }
+        e.debug_select_window(0);
+        auto stat = [](const std::vector<double>& v, double& mean, double& ci) {   // 95% interval of the mean
+            mean = ci = 0;
+            for (double x : v) mean += x / static_cast<double>(v.size());
+            for (double x : v) ci += (x - mean) * (x - mean);
+            ci = v.size() > 1 ? 1.96 * std::sqrt(ci / static_cast<double>(v.size() - 1) / static_cast<double>(v.size())) : 0;
+        };
+        const std::size_t np = arms[0].warm.size();
+        for (int k = 0; k < K; ++k) {
+            const Arm& arm = arms[static_cast<std::size_t>(k)];
+            std::vector<double> d(np);
+            for (std::size_t i = 0; i < np; ++i) d[i] = arm.warm[i] - arms[0].warm[i];
+            double m = 0, ci = 0, dm = 0, dci = 0, cm = 0, cci = 0;
+            stat(arm.warm, m, ci); stat(d, dm, dci); stat(arm.cold, cm, cci);
+            std::printf("AB N=%d object %d: %.3f ms resident, difference %+.3f [%+.3f, %+.3f], median %+.3f (%zu windows); cold %.3f +- %.3f; windows with other tokens %ld%s\n", N, k, m, dm, dm - dci, dm + dci, qmed(d), np,
+                        cm, cci, arm.token_diff, a.hash_logits ? (", other logits " + std::to_string(arm.logit_diff)).c_str() : "");
+        }
+        if (a.prof) {
+            std::vector<std::pair<double, int>> order;
+            for (const auto& kv : arms[0].phase) order.push_back({kv.second, kv.first});
+            std::sort(order.rbegin(), order.rend());
+            for (const auto& o : order) {
+                std::printf("  PH N=%d %-34s %8.1f us", N, maavo_pk::phase_name_w(o.second), o.first / static_cast<double>(np));
+                for (int k = 1; k < K; ++k) std::printf(" %+8.1f", (arms[static_cast<std::size_t>(k)].phase[o.second] - o.first) / static_cast<double>(np));
+                std::printf("\n");
+            }
+        }
+        std::fflush(stdout);
+    }
+    return 0;
+}
+
 // ---- mspasses (M10.3) -----------------------------------------------------------------------------------------------------------------------------------
 // ms per pass of the multi-session window (Engine::eval_ms, decode_window_ms.co) against the single-session window passes, at depth --lens L, in ONE engine process.
 // Four sessions: chat prompts of exactly L tokens around different parts of the corpus (corpus offsets 0, 50000, 100000, 150000 + --text-off), each with its own
@@ -1392,7 +1492,7 @@ int run_mspasses(Ctx& c) {
 int main(int argc, char** argv) {
     Ctx c;
     if (!parse(argc, argv, c.a)) {
-        std::fprintf(stderr, "usage: maavo-long --model GGUF --mode depth|needle|dump|cmp|prefix|quick [options]\n");
+        std::fprintf(stderr, "usage: maavo-long --model GGUF --mode depth|needle|dump|cmp|prefix|passes|ab|quick [options]\n");
         return 2;
     }
     if (c.a.mode == "depth") return run_depth(c);
@@ -1403,6 +1503,7 @@ int main(int argc, char** argv) {
     if (c.a.mode == "kvstat") return run_kvstat(c);
     if (c.a.mode == "prof") return run_prof(c);
     if (c.a.mode == "passes") return run_passes(c);
+    if (c.a.mode == "ab") return run_ab(c);
     if (c.a.mode == "mspasses") return run_mspasses(c);
     if (c.a.mode == "dump") return run_dump(c);
     if (c.a.mode == "cmp") return run_cmp(c);

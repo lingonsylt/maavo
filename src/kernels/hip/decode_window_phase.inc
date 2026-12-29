@@ -2,6 +2,7 @@
 // class. In scope: G, tk, Ly, il, nl, head, kind, ntok, pos0, wg, nwg, t, w, lane, kq_scale, cur, pend, tab0, S, prof.
 #ifndef PHASE_ABORT
 #define PHASE_ABORT return
+#define PHASE_WAIT NoWait{}
 #define PHASE_ONLY(k)
 #define PHASE_HAS(k) true
 #define PHASE_JOBS run_jobs<NT>
@@ -35,7 +36,7 @@
                 const int hidx = kind == W_A0A ? 0 : kind == W_A0F ? 1 : 2;
                 const PHc& hc = head ? G->head_hc : (hidx == 0 ? Ly->hc_attn : Ly->hc_ffn);
 #if V4_HCF
-                hcf_down<NT>(G, hc, hidx, pend, cur, ntok, il * 32 + kind);
+                hcf_down<NT>(G, hc, hidx, pend, cur, il * 32 + kind, PHASE_WAIT);
 #else
                 constexpr int AP = NT <= 3 ? 4 : 2;   // M78_A0SPLIT: parts per unit
                 if (M78_A0SPLIT && nwg >= 4 * ntok * AP) {
@@ -56,8 +57,12 @@
                 const int hidx = kind == W_A2A ? 0 : kind == W_A2F ? 1 : 2;
                 const PHc& hc = head ? G->head_hc : (hidx == 0 ? Ly->hc_attn : Ly->hc_ffn);
 #if V4_HCF
-                if (hc.up.type == 2) hcf_up2<NT>(G, hc, hidx, cur, ntok);
-                else hcf_up<NT>(G, hc, hidx, cur, ntok);
+                if (hc.up.type == 2) hcf_up2<NT>(G, hc, hidx, cur, PHASE_WAIT);
+                else {
+                    const auto wait = PHASE_WAIT;
+                    wait();
+                    hcf_up<NT>(G, hc, hidx, cur, ntok);
+                }
 #else
                 a2_phase<NT>(G, hc, hidx, cur, ntok, (M36_STAMP_A2 && prof && wg == 0) ? G->prof + 2 * kProfPairs + (size_t)kProfBar * kProfWg * 2 : nullptr);
 #endif

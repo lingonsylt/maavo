@@ -225,6 +225,51 @@ __device__ __forceinline__ bool gsync_new(Sync& S) {
     inv_l0_l1();
     return s_ok != 0;
 }
+// The two halves of gsync_new, for the shell build: a phase requests its first weights (immutable, at addresses known beforehand) between its predecessor's arrival and the wait, so that they
+// are on their way while the slower workgroups finish.
+__shared__ unsigned long long s_rel;   // --prof: when the workgroup saw the barrier released
+__device__ __forceinline__ void gsync_arrive(Sync& S) {
+    wait_lds_stores();
+    wg_barrier();
+    ++S.barriers;
+    S.target += S.G;
+    if (M76_T == 0) __hip_atomic_fetch_add(&S.c->count, 1u, __ATOMIC_RELAXED, AGENT);
+}
+__device__ __forceinline__ bool gsync_wait(const Sync& S, bool prof) {
+    if (__builtin_amdgcn_readfirstlane(M76_T >> 5) == 0) {
+        int ok = 1;
+        if (sload_glc(&S.c->count) < S.target) {
+            unsigned spins = 0;
+            const unsigned long long t0 = wall_clock64();
+            while (sload_glc(&S.c->count) < S.target) {
+                if (((++spins) & 63u) == 0) {
+                    if (sload_glc(&S.c->abort) || wall_clock64() - t0 > M37_BAR_TIMEOUT) {
+                        if ((M76_T & 31) == 0) __hip_atomic_store(&S.c->abort, 1u, __ATOMIC_RELAXED, SYSTEM);
+                        ok = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        if ((M76_T & 31) == 0) s_ok = ok;
+        if (prof) { const unsigned long long now = wall_clock64(); if ((M76_T & 31) == 0) s_rel = now; }
+    }
+    wait_lds_stores();
+    wg_barrier();
+    inv_l0_l1();
+    return s_ok != 0;
+}
+struct NoWait { __device__ __forceinline__ void operator()() const {} };   // the phase starts behind its barrier (the monolithic builds)
+// The grid barrier in front of a phase; pass() may be called at several places, the first call waits
+struct Gate {
+    const Sync& S;
+    bool prof, passed, ok;
+    __device__ __forceinline__ void pass() {
+        if (passed) return;
+        passed = true;
+        ok = gsync_wait(S, prof);
+    }
+};
 // last workgroup to leave resets the counters (nobody polls any more); called once at the end of a launch by thread 0 of every workgroup
 __device__ __forceinline__ void gsync_exit(Sync& S) {
     const unsigned old = __hip_atomic_fetch_add(&S.c->gen, 1u, __ATOMIC_RELAXED, AGENT);
@@ -667,32 +712,14 @@ __device__ __forceinline__ void tile_bf16(const JobW& jb, int ntok, int tile) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// V6: phase classes (the thin shell compiles one function per class). JOB_ONLY prunes the kinds of other classes; CL = -1: all kinds in one body.
-__host__ __device__ constexpr int phase_class(int kind) {
-    switch (kind) {
-        case W_PLE0: case W_PLE1: case W_PLE2: return 0;
-        case W_A0A: case W_A0F: case W_A0H: return 1;
-        case W_A1A: case W_A1F: case W_A1H: return 2;
-        case W_A2A: case W_A2F: case W_A2H: return 3;
-        case W_G1: return 4;
-        case W_G2: return 5;
-        case W_G3: case W_Q6: return 6;
-        case W_Q1: return 7;
-        case W_Q2: return 8;
-        case W_Q3: case W_Q4: return 9;
-        case W_Q5: return 10;
-        case W_R: return 11;
-        case W_T: return 12;
-        case W_GU: return 13;
-        case W_GQ: return 14;
-        case W_DN: return 15;
-        default: return 16;
-    }
-}
+// The window shell compiles one function per phase class (phase_class in window_params.h); CL = -1 is the monolith with all kinds in one body.
+// JOB_ONLY prunes the kinds of the other classes.
 #define JOB_ONLY(k) if constexpr (CL >= 0 && phase_class(k) != CL) __builtin_unreachable();
 #ifndef V4_HCF
 #define V4_HCF 0   // 1: stream preparation and hc down projection in one phase, up phase with early loads (hc_fused.h); not bit-identical to 0
 #endif
+// Classes whose functions pass the barrier in front of them themselves, after their first weight loads
+__host__ __device__ constexpr bool phase_early(int cl) { return V4_HCF && (cl == 1 || cl == 3 || cl == 4); }
 // Jobs of a phase kind, rebuilt on demand
 template <int CL = -1>
 __device__ __forceinline__ int n_jobs(int kind) {
@@ -995,6 +1022,25 @@ __device__ __forceinline__ void run_jobs(const PGlobalW* G, const PLayer* Ly, in
     else run_jobs_t<NT, 1>(G, Ly, kind, ntok, pos0, wg0, nw, want_logits, bv, bi);
 }
 
+
+// Output head: the best row of the grid for every token (lowest row on ties), one wave of workgroup 0 per token
+__device__ __forceinline__ void head_argmax(const PGlobalW* G, int ntok) {
+    const int w = M76_T >> 5, lane = M76_T & 31, nwg = gridDim.x;
+    if (blockIdx.x != 0 || w >= ntok) return;
+    float v = -INFINITY;
+    int ix = 0x7fffffff;
+    for (int c = lane; c < nwg; c += 32) {
+        const float cv = G->cand_v[w * nwg + c];
+        const int ci = G->cand_i[w * nwg + c];
+        if (cv > v || (cv == v && ci < ix)) { v = cv; ix = ci; }
+    }
+    for (int m = 16; m > 0; m >>= 1) {
+        const float ov = xs(v, m);
+        const int oi = xs(ix, m);
+        if (ov > v || (ov == v && oi < ix)) { v = ov; ix = oi; }
+    }
+    if (lane == 0) G->out_token[w] = ix;
+}
 
 // ---------------------------------------------------------------------------------------------
 // M3.6: weight prefetch by idle workgroups. Many phases keep part of the grid idle (hc down uses 34 of 60 workgroups, GDN step 32, QSA attention
