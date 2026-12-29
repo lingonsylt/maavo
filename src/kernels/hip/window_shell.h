@@ -5,12 +5,12 @@
 // one as data while the others are still busy.
 #pragma once
 #include "window_phases.h"
+#include "moe_flow.h"
 
 __device__ PCode g_code[kWMax][2][W_FIN];   // load_window in engine.cpp
 
 // A pointer to memory that nobody writes while a pass runs (address space 4: uniform reads become scalar loads). Through an integer: a direct cast folds away.
 #define SHELL_CONST(T, p) ((const T*)(const T __attribute__((address_space(4)))*)(uintptr_t)(p))
-__device__ __forceinline__ int uniform(int v) { return __builtin_amdgcn_readfirstlane(v); }
 
 // Arguments of a phase function in one word: block, kind, state of the residual stream (cur, pend), expert schedule valid, profiling
 __device__ __forceinline__ int pack_phase(int il, int kind, int cur, int pend, bool sched, bool prof) {
@@ -49,6 +49,11 @@ static __device__ __attribute__((noinline, not_tail_called)) int window_phase_fn
         return result();
     }
 #endif
+    if constexpr (CL == 15) {
+        phase_down<NT>(G, Ly, [&] { gate.pass(); }, [&] { return gsync(S); });
+        pend = 2;
+        return result();
+    }
     const int wg = blockIdx.x, nwg = gridDim.x, t = M76_T, w = t >> 5, lane = t & 31;
     const float kq_scale = 1.0f / sqrtf(256.0f);
     constexpr int ntok = NT;
@@ -195,9 +200,7 @@ __device__ __forceinline__ void window_kernel(const PGlobalW* G_, PTokenW tk IMG
         if (next.kind < 0) break;
         gsync_arrive(S);
         int last = nwg;
-#if MAAVO_LANES
         if (p.kind == W_GU) last -= n_lanes(s_U - s_R);   // lanes with missing experts are the last to finish
-#endif
         if (wg >= last - kWarmers && wg < last) warm(next.kind);
         before = p.kind;
         p = next;

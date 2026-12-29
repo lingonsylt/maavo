@@ -169,7 +169,7 @@
             }
             case W_GU: PHASE_ONLY(W_GU) {
                 if (M37_STAMP == 1) ST(0);
-#if MAAVO_LANES
+#if VP26_SHELL
                 build_union_lanes(G, ntok, Ly, il, tk.sched != 0);
                 const int R = __builtin_amdgcn_readfirstlane(s_R), M = __builtin_amdgcn_readfirstlane(s_U) - R;
 #define GU_RUN(P) moe_gu_split<P, NT, WRPW_GU>(G, *Ly, s_tab, R, M)
@@ -237,14 +237,8 @@
                 if (!(M78_UNION & 2)) build_union(G, ntok);   // M78_UNION bit 1
                 const int U = s_U;
                 if (M37_STAMP == 2) ST(1);
-#if MAAVO_LANES
-                const int R = __builtin_amdgcn_readfirstlane(s_R), nl = n_lanes(__builtin_amdgcn_readfirstlane(s_U) - R);
-                nw = nwg - nl;   // the shared expert's down projection (below) keeps off the lanes
-#define DN_RUN(P) moe_dn_part<P, NT, WRPW_DN>(G, *Ly, s_tab, R, U - R, nl)
-#else
                 float* pr = reinterpret_cast<float*>(s_act);
 #define DN_RUN(P) moe_dn_run<P, NT, WRPW_DN>(G, *Ly, s_tab, ntok, U, pr)
-#endif
 #ifdef M41_IQ3
                 switch (Ly->moe_kind) {
                     case 0: tab_init_if<PolQ4_K>(tab0, 200, s_tab); DN_RUN(PolQ4_K); break;
@@ -279,14 +273,6 @@
             PHASE_JOBS(G, Ly, kind, ntok, head ? 0 : il, wg0, nw, tk.want_logits, bv, bi);   // M10.3: the conv epilogue (EpConvN) takes the block index in place of pos0
 #else
             PHASE_JOBS(G, Ly, kind, ntok, pos0, wg0, nw, tk.want_logits, bv, bi);
-#endif
-#if MAAVO_LANES
-            if (PHASE_HAS(W_DN) && kind == W_DN) {
-                const int R = __builtin_amdgcn_readfirstlane(s_R), M = __builtin_amdgcn_readfirstlane(s_U) - R;
-                if (M > 0) { if (!gsync(S)) PHASE_ABORT; }
-                else __syncthreads();
-                moe_dn_combine<NT>(G, R, M, nwg - nw);
-            }
 #endif
 
             if constexpr (M36_PREFETCH != 0) {

@@ -19,11 +19,12 @@
 #define FLOW_G1_DEP 2
 #endif
 
+__device__ __forceinline__ int uniform(int v) { return __builtin_amdgcn_readfirstlane(v); }
 // A uniform address in global memory, computed here and not where it is used first
 template <class T>
 __device__ __forceinline__ T PK_AS* pin(T PK_AS* p) {
     unsigned long long v = (unsigned long long)p;
-    unsigned lo = (unsigned)__builtin_amdgcn_readfirstlane((int)(unsigned)v), hi = (unsigned)__builtin_amdgcn_readfirstlane((int)(unsigned)(v >> 32));
+    unsigned lo = (unsigned)uniform((int)(unsigned)v), hi = (unsigned)uniform((int)(unsigned)(v >> 32));
     asm volatile("" : "+s"(lo), "+s"(hi));
     return (T PK_AS*)(((unsigned long long)hi << 32) | lo);
 }
@@ -382,7 +383,7 @@ struct HeadJob {
 template <class T, int COLS, int N, int RPW, int DEP, class Job, class Wait>
 __device__ __forceinline__ int dense_flow(const Job& job, const int8_t PK_AS* xq, const void PK_AS* xm, int tile, int step, const Wait& wait) {
     using Src = DenseSrc<T, COLS, N, RPW, Job>;
-    const Src src{job, tile, step, __builtin_amdgcn_readfirstlane((int)(M76_TG >> 5))};
+    const Src src{job, tile, step, uniform(M76_TG >> 5)};
     Flow<T, COLS, N, RPW, 1, DEP, Src> f(src, M76_TG & 31);
     const bool any = src.more(0);
     if (any) f.begin();
@@ -395,7 +396,7 @@ __device__ __forceinline__ int dense_flow(const Job& job, const int8_t PK_AS* xq
 template <class T, int COLS, int N, int RPW, int DEP, class Job>
 __device__ __forceinline__ void dense_more(const Job& job, int tile, int step) {
     using Src = DenseSrc<T, COLS, N, RPW, Job>;
-    const Src src{job, tile, step, __builtin_amdgcn_readfirstlane((int)(M76_TG >> 5))};
+    const Src src{job, tile, step, uniform(M76_TG >> 5)};
     if (!src.more(0)) return;
     Flow<T, COLS, N, RPW, 1, DEP, Src> f(src, M76_TG & 31);
     f.begin();

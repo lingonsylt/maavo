@@ -23,10 +23,7 @@
 #if V4_HCF
 #include "hc_fused.h"
 #endif
-#ifndef MAAVO_LANES
-#define MAAVO_LANES 0   // 1: the missing experts of a layer are read by workgroups of their own (moe_lanes.h); windows of 2 or more tokens
-#endif
-#if MAAVO_LANES
+#if VP26_SHELL
 #include "moe_lanes.h"
 #endif
 #ifndef M78_UNION

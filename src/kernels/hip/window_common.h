@@ -719,7 +719,7 @@ __device__ __forceinline__ void tile_bf16(const JobW& jb, int ntok, int tile) {
 #define V4_HCF 0   // 1: stream preparation and hc down projection in one phase, up phase with early loads (hc_fused.h); not bit-identical to 0
 #endif
 // Classes whose functions pass the barrier in front of them themselves, after their first weight loads
-__host__ __device__ constexpr bool phase_early(int cl) { return V4_HCF && (cl == 1 || cl == 3 || cl == 4); }
+__host__ __device__ constexpr bool phase_early(int cl) { return cl == 15 || (V4_HCF && (cl == 1 || cl == 3 || cl == 4)); }
 // Jobs of a phase kind, rebuilt on demand
 template <int CL = -1>
 __device__ __forceinline__ int n_jobs(int kind) {

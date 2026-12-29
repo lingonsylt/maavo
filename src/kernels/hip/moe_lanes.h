@@ -1,4 +1,4 @@
-// Miss lanes: the MoE phases of a window whose expert cache does not hold every routed expert (MAAVO_LANES = 1, windows of 2..kWMax tokens).
+// Miss lanes: the MoE phases of a window whose expert cache does not hold every routed expert (shell build).
 //
 // Vector loads of one wave return in the order they were issued, so a wave that reads a missing expert over PCIe stalls on it, however many VRAM loads it issued after it. When the tiles of
 // the missing experts are spread over the whole grid, as moe_gu_run / moe_dn_run do, every workgroup stalls and the layer takes the time of the VRAM work plus that of the link. Here a few
@@ -21,6 +21,7 @@ __device__ __forceinline__ const PSched __attribute__((address_space(4)))* sched
 __shared__ int s_R;               // the first s_R experts of the union are resident, the others are missing
 __shared__ int s_land, s_lnext;   // landing cells taken by the missing experts of the earlier layers; the same including this layer
 __shared__ unsigned s_kof[kMaxU]; // byte n: rank of the expert in the top-8 of token n, 0xFF: not routed
+__shared__ float s_rwt[kMaxU];    // weight of route q (8 * token + rank)
 
 template <class P>
 __host__ __device__ constexpr int lrow_cx(int cols) {
@@ -39,6 +40,7 @@ __device__ __forceinline__ void build_union_lanes(const PGlobalW* G, int ntok, c
         for (int i = 0; i < 4; ++i) rw[i] = on ? Q->res[il][i] : ~0ull;
         const bool act = l < ntok * 8;
         const int id = act ? G->ids[l] : -1 - l;
+        const float wt = act ? G->wts[l] : 0.f;
         unsigned peers = (unsigned)__ballot(act);
 #pragma unroll
         for (int bit = 0; bit < 8; ++bit) {
@@ -55,6 +57,7 @@ __device__ __forceinline__ void build_union_lanes(const PGlobalW* G, int ntok, c
             const unsigned below = (1u << f) - 1u;
             const int idx = res ? __popc(mr & below) : __popc(mr) + __popc(mm & below);
             s_umap[l] = idx;
+            s_rwt[l] = wt;
             if (first) {
                 s_uid[idx] = id;
                 unsigned mk = 0;
@@ -169,36 +172,20 @@ struct DnPair {
     __device__ __forceinline__ void store(int row, int n, const float (&v)[1]) const { if (k[n] < 8) pr[(size_t)(n * 8 + k[n]) * stride + (row - row0)] = v[0]; }
 };
 
-// First half of the down phase. The lanes compute the partial sums of the missing experts into global memory (G->moe_h: its hidden vectors were quantized by the GQ phase and are dead). Every
-// other workgroup computes the resident experts of all its tiles into LDS at once. dn_combine finishes after the grid barrier the lanes' sums need.
+// The down phase (moe_flow.h) computes partial sums, one per route and row, and adds them in router order at the end. A workgroup keeps those of the resident experts in LDS; the lanes write those
+// of the missing ones to global memory (G->moe_h: its hidden vectors were quantized by the GQ phase and are dead).
 constexpr int kDnRows = 8;   // rows per tile
 template <int NT> __host__ __device__ constexpr int dn_tile_floats() { return NT * 8 * kDnRows; }
 constexpr int kDnTiles = 15;   // tiles of a workgroup: enough for 18 or more of them beside the lanes (n_lanes, and the host refuses grids below kLaneMinWg)
-// The sums lie at the end of the staging buffer: the shared expert's down projection, which runs between the two halves, stages its activations at the start.
-static_assert(kDnTiles * dn_tile_floats<kWMax>() * 4 + kWMax * 2 * (512 + 16 * 8) <= kXStage, "partial sums and staged activations overlap");
-template <int NT> __device__ __forceinline__ float* dn_part() { return reinterpret_cast<float*>(s_x + kXStage) - kDnTiles * dn_tile_floats<NT>(); }
+static_assert(kDnTiles * dn_tile_floats<kWMax>() * 4 <= kXStage, "the partial sums of a workgroup do not fit");
+template <int NT> __device__ __forceinline__ float* dn_part() { return reinterpret_cast<float*>(s_x); }
 template <class TD, int NT, int RPW>
-__device__ __forceinline__ void moe_dn_part(const PGlobalW* G, const PLayer& Ly, const char* tab, int R, int M, int nl) {
+__device__ __forceinline__ void moe_dn_lanes(const PGlobalW* G, const PLayer& Ly, const char* tab, int R, int M, int nl) {
     constexpr int ROWS = 2048, COLS = 512, LL = lrow_cx<TD>(COLS), RPT = RPW * (32 >> LL);
     constexpr size_t RB = (size_t)(COLS / TD::BE) * TD::BB;
     static_assert(RPT == kDnRows && RPT * RB % 16 == 0, "one wave computes the 8 rows of a tile and copies them in 16-byte words");
-    const int w = (int)(M76_TM >> 5), wg = blockIdx.x, nr = (int)gridDim.x - nl;
-    const auto dn = [&](const uint8_t* wb0, int u, int row0, const DnPair<NT>& e) {
-        const uint8_t* wb[1] = {wb0};
-        WGEMV(TD, NT, RPW, 1, (wb, RB, G->xq_hq + (size_t)u * kWMax * 2 * 512, (const XMeta*)G->xm_hq + (size_t)u * kWMax * 2 * 16, COLS, NT, ROWS, LL, 2, row0, tab, e, IdentityRemap(), 0, umask_of<NT>(u)));
-    };
-    if (wg < nr) {
-        float* pr = dn_part<NT>();
-        const int cnt = (ROWS / RPT - wg + nr - 1) / nr;
-        for (int j = 0, u = w; j < cnt && u < R;) {   // (tile, expert) pairs dealt over the waves; fewer than 8 experts use as many waves
-            const int row0 = (wg + j * nr) * RPT;
-            dn((const uint8_t*)s_eptr[u].down, u, row0, DnPair<NT>(pr + j * dn_tile_floats<NT>(), row0, RPT, u));
-            u += min(R, 8);
-            if (u >= R) { u -= R; ++j; }
-        }
-        return;
-    }
-    for (int i = (wg - nr) + w * nl; i < M * (ROWS / RPT); i += 8 * nl) {
+    const int w = (int)(M76_TM >> 5), lane = (int)blockIdx.x - ((int)gridDim.x - nl);
+    for (int i = lane + w * nl; i < M * (ROWS / RPT); i += 8 * nl) {
         const int m = i / (ROWS / RPT), u = R + m, row0 = (i - m * (ROWS / RPT)) * RPT;
         const uint8_t PK_AS* from = (const uint8_t PK_AS*)s_eptr[u].down;
         if (uint8_t PK_AS* cell = land_cell(m)) {
@@ -208,16 +195,21 @@ __device__ __forceinline__ void moe_dn_part(const PGlobalW* G, const PLayer& Ly,
             wave_land<1, (int)(RPT * RB / 16)>(a, b);
             from = c;
         }
-        dn((const uint8_t*)from, u, row0, DnPair<NT>(G->moe_h, 0, ROWS, u));
+        const uint8_t* wb[1] = {(const uint8_t*)from};
+        const DnPair<NT> e(G->moe_h, 0, ROWS, u);
+        WGEMV(TD, NT, RPW, 1, (wb, RB, G->xq_hq + (size_t)u * kWMax * 2 * 512, (const XMeta*)G->xm_hq + (size_t)u * kWMax * 2 * 16, COLS, NT, ROWS, LL, 2, row0, tab, e, IdentityRemap(), 0, umask_of<NT>(u)));
     }
 }
-// Second half: one wave per tile adds the partial sums in router order
+// One wave per tile adds the partial sums
 template <int NT>
 __device__ __forceinline__ void moe_dn_combine(const PGlobalW* G, int R, int M, int nl) {
     constexpr int ROWS = 2048;
     const int w = (int)(M76_TM >> 5), n = (M76_TM >> 3) & 3, r = M76_TM & 7, wg = blockIdx.x, nr = (int)gridDim.x - nl;
     if (wg >= nr || n >= NT) return;
     const float* pr = dn_part<NT>();
+    float wt[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) wt[k] = s_rwt[n * 8 + k];
     for (int j = w; wg + j * nr < ROWS / kDnRows; j += 8) {
         const int row = (wg + j * nr) * kDnRows + r;
         float acc = 0.f;
@@ -225,7 +217,7 @@ __device__ __forceinline__ void moe_dn_combine(const PGlobalW* G, int R, int M, 
         for (int k = 0; k < 8; ++k) {
             const int q = n * 8 + k;
             const float p = M == 0 || s_umap[q] < R ? pr[j * dn_tile_floats<NT>() + q * kDnRows + r] : G->moe_h[(size_t)q * ROWS + row];
-            acc += G->wts[q] * p;
+            acc += wt[k] * p;
         }
         G->routed[(size_t)n * kE + row] = acc;
     }
