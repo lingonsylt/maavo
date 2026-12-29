@@ -71,6 +71,7 @@ struct Bar;
 struct RoundVerify {
     maavo_smp::Prm prm;
     int k, n_vocab;
+    int point, pt[3];             // point = 1: the drafts are the tokens pt[0..k), not draws from a draft distribution (dtok, drow, qst and inv_map are not read)
     const float* z;               // [k + 1][n_vocab]
     const float* cand_v;          // [k + 1][grid]: maxima of disjoint parts of every row (written by the window's head)
     const int* dtok; const int* drow;

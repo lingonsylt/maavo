@@ -655,3 +655,215 @@ MAAVO_TEST(spec_round_error_recovers) {
     std::printf("error inside a fused round, then reset and the same request: %d cases, %d mismatching\n", cases, bad);
     CHECK(bad == 0);
 }
+
+// Drafts copied from the text (SpecConfig::copy_min, Engine::copy_round, Engine::verify_copied), with the expert cache.
+// 1. The rule: rounds whose drafts are the tokens of plain sampling, some of them replaced by another token, must give the tokens of plain sampling, accept exactly the drafts before the first
+//    replaced one and leave the state of plain decoding, for every sampling setting, fused, repeated after an overflow, and on the ordinary path.
+// 2. decode(): on a prompt that asks for a copy, with a match length of 2 so that wrong proposals are common: greedy output equals plain greedy, sampled output is the same for every round_opts mask
+//    and when the request pauses and resumes, and the request ends where plain decoding ends.
+// 3. An error inside such a round costs the request only.
+MAAVO_TEST(spec_copied_drafts) {
+    const std::string path = find_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
+    engine::EngineOptions eo = gputest::iq2w_options(8192);
+    eo.experts = engine::ExpertMode::Cache;
+    eo.cache_slots = 64;
+    std::string err;
+    Fx f;
+    f.eng = gputest::pool_engine(path, eo, err);
+    if (!f.eng) std::printf("open failed: %s\n", err.c_str());
+    CHECK(f.eng != nullptr);
+    f.tk = gputest::pool_tokenizer(err);
+    engine::Engine& e = *f.eng;
+    struct Off { engine::Engine& e; ~Off() { e.debug_fail_round(0, 0); e.debug_set_round_opts(0); } } off{e};
+    auto eog = [&](std::int32_t t) { return f.tk->is_eog(t); };
+    auto never = [](std::int32_t) { return false; };
+    auto same_state = [&](const auto& a, bool mtp) {
+        const auto b = e.state_snapshot(mtp);
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i)
+            if (a[i].name != b[i].name || a[i].layer != b[i].layer || a[i].data.size() != b[i].data.size() || (!a[i].data.empty() && std::memcmp(a[i].data.data(), b[i].data.data(), a[i].data.size() * 4)))
+                return false;
+        return true;
+    };
+    constexpr unsigned kFused = engine::kRoundChain | engine::kRoundCutCatch;
+    const std::vector<sampling::Params> sps = round_settings();
+
+    // 1
+    const int n_new = 48;
+    int runs = 0, bad = 0;
+    long rounds = 0, accepted = 0, rejected = 0;
+    const std::uint64_t fused0 = e.stats().round_fused, fb0 = e.stats().round_fallbacks;
+    for (std::size_t pi : {std::size_t(0), std::size_t(3)}) {
+        const std::vector<std::int32_t> ids = prompt_ids(f, kPrompts[pi]);
+        const int n0 = static_cast<int>(ids.size());
+        for (std::size_t s = 1; s < sps.size(); ++s) {
+            engine::GenParams gp;
+            gp.max_new = n_new;
+            gp.sampling = sps[s];
+            gp.seed = 900 + pi;
+            std::vector<std::int32_t> ref;
+            e.debug_set_round_opts(0);
+            engine::generate(e, ids, gp, never, nullptr, nullptr, {}, &ref);
+            const auto state = e.state_snapshot();
+            std::vector<engine::Engine::StateTensor> with_mtp;   // of the ordinary path: plain decoding does not fill the cache of the MTP block
+            for (unsigned mask : {0u, kFused, kFused | engine::kRoundDbgOverflow}) {
+                if (mask && s >= 5) continue;   // settings without a fused round
+                e.debug_set_round_opts(mask);
+                e.reset();
+                std::vector<std::int32_t> hist = ids;
+                hist.push_back(engine::prefill_window(e, ids, true, &sps[s], gp.seed));
+                std::int32_t ctoks[4] = {hist.back()}, am[4];
+                int hsel[4] = {-1}, nc = 1, cpos = n0, P = n0, turn = 0;
+                bool ok = hist.back() == ref[0];
+                while (ok && P < n0 + n_new - 1) {
+                    const int left = n0 + n_new - 1 - P;   // positions to evaluate until plain decoding stops
+                    const int g = P - n0 + 1;              // index of the next token
+                    int k = std::min(1 + turn % 3, left - 1);
+                    if (k == 0) {   // one position left: no draft fits
+                        e.mtp_draft(cpos, ctoks, hsel, nc, 0, nullptr);
+                        e.eval_window_keep(&hist.back(), 1, P, am);
+                        ok = e.sample_row(0, sps[s], hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(g)) == ref[static_cast<std::size_t>(g)];
+                        break;
+                    }
+                    std::int32_t d[3];
+                    const int wrong = turn % 4 == 3 ? k : (turn / 4 + turn) % (k + 1);   // index of the replaced draft, k: none
+                    for (int j = 0; j < k; ++j) d[j] = ref[static_cast<std::size_t>(g + j)];
+                    if (wrong < k) d[wrong] = d[wrong] == 1000 ? 1001 : 1000;
+                    const int nh = static_cast<int>(hist.size());
+                    engine::Engine::VerifyResult v;
+                    if (mask) v = e.copy_round(cpos, ctoks, hsel, nc, k, sps[s], hist.data(), nh, gp.seed, static_cast<std::uint64_t>(g), hist.back(), P, d, am).v;
+                    else {
+                        std::int32_t win[4] = {hist.back()};
+                        std::copy(d, d + k, win + 1);
+                        e.mtp_draft(cpos, ctoks, hsel, nc, 0, nullptr);
+                        e.eval_window_keep(win, k + 1, P, am);
+                        v = e.verify_copied(k, sps[s], hist.data(), nh, d, gp.seed, static_cast<std::uint64_t>(g));
+                    }
+                    ok = v.accepted == wrong && v.token == ref[static_cast<std::size_t>(g + wrong)] && e.mtp_past() == P + 1;
+                    if (!ok) std::printf("round %d at token %d: %d drafts, %d accepted (expected %d), token %d (plain %d), mtp_past %d\n", turn, g, k, v.accepted, wrong, v.token, ref[static_cast<std::size_t>(g + wrong)], e.mtp_past());
+                    if (v.accepted < k) e.rollback(P + v.accepted + 1);
+                    accepted += v.accepted;
+                    rejected += v.accepted < k;
+                    ++rounds;
+                    ++turn;
+                    cpos = P + 1;
+                    nc = v.accepted + 1;
+                    for (int j = 0; j < nc; ++j) { ctoks[j] = j < v.accepted ? d[j] : v.token; hsel[j] = j; hist.push_back(ctoks[j]); }
+                    P += nc;
+                }
+                ++runs;
+                if (!mask) with_mtp = e.state_snapshot(true);
+                const bool state_ok = same_state(state, false) && same_state(with_mtp, true);
+                if (!ok || !state_ok) { ++bad; std::printf("MISMATCH prompt %zu sampling %zu mask %u: tokens %s, state %s\n", pi, s, mask, ok ? "equal" : "DIFFER", state_ok ? "equal" : "DIFFERS"); }
+            }
+        }
+    }
+    std::printf("copied drafts, plain sampling's own tokens: %d runs, %ld rounds, %ld drafts accepted, %ld rounds with a rejection, %llu fused, %llu repeated, %d mismatching\n", runs, rounds, accepted, rejected,
+                static_cast<unsigned long long>(e.stats().round_fused - fused0), static_cast<unsigned long long>(e.stats().round_fallbacks - fb0), bad);
+    CHECK(rounds > 300 && accepted > 200 && rejected > 100);
+    CHECK(e.stats().round_fused - fused0 > 150 && e.stats().round_fallbacks > fb0);
+    CHECK(bad == 0);
+
+    // 2
+    tok::ChatRequest req;
+    tok::ChatMessage m;
+    m.role = "user";
+    m.content = "Repeat this function exactly, but rename `total` to `sum`. Answer with the code only.\n\n```python\ndef mean(values):\n    total = 0.0\n    count = 0\n    for value in values:\n"
+                "        if value is None:\n            continue\n        total += float(value)\n        count += 1\n    if count == 0:\n        raise ValueError(\"mean of an empty list\")\n    return total / count\n```\n";
+    req.messages.push_back(m);
+    req.add_generation_prompt = true;
+    std::string text;
+    CHECK(tok::render_chat(req, text, err));
+    const std::vector<std::int32_t> ids = f.tk->encode(text, true, false);
+    engine::SpecConfig sc;
+    sc.adaptive = sc.static_cost = true;
+    sc.gate = {0.9, 0.7};
+    engine::SpecConfig off_sc = sc;
+    off_sc.copy_min = -1;
+    sc.copy_min = 2;
+    int runs2 = 0, bad2 = 0;
+    engine::SpecStats sum;
+    for (std::size_t s = 0; s < sps.size(); ++s)
+        for (const int extra : {static_cast<int>(s % 3), 3}) {   // different ends of the request; 3: at the context limit
+            engine::GenParams gp;
+            gp.max_new = 120 + extra;
+            gp.sampling = sps[s];
+            gp.seed = 41;
+            if (extra == 3) gp.ctx_limit = static_cast<int>(ids.size()) + 100;
+            std::vector<std::int32_t> ref;
+            int np = 0;
+            if (s == 0) {
+                e.debug_set_round_opts(0);
+                engine::generate(e, ids, gp, eog, nullptr, nullptr, {}, &ref);
+                np = e.n_past();
+            }
+            for (unsigned mask : {0u, kFused, kFused | engine::kRoundDbgOverflow}) {
+                e.debug_set_round_opts(mask);
+                std::vector<std::int32_t> out;
+                engine::SpecStats st;
+                engine::generate(e, ids, gp, eog, &sc, &st, {}, &out);
+                sum.copy_rounds += st.copy_rounds; sum.copy_drafted += st.copy_drafted; sum.copy_accepted += st.copy_accepted; sum.rounds += st.rounds;
+                if (ref.empty()) { ref = out; np = e.n_past(); }
+                // the same request in pieces
+                std::vector<std::int32_t> parts;
+                e.reset();
+                std::int32_t next = engine::prefill_window(e, ids, true, &gp.sampling, gp.seed);
+                engine::GenParams rp = gp;
+                engine::DraftController ctl(sc);
+                rp.ctl = &ctl;
+                for (int piece = 0; piece < 100; ++piece) {
+                    std::vector<std::int32_t> prompt = ids;
+                    prompt.insert(prompt.end(), parts.begin(), parts.end());
+                    rp.resume = piece > 0;
+                    rp.resume_done = static_cast<long>(parts.size());
+                    const std::size_t stop_at = parts.size() + 17;
+                    engine::GenHooks h;
+                    h.yield = [&] { return parts.size() >= stop_at; };
+                    const auto o = engine::decode(e, prompt, next, rp, eog, &sc, nullptr, h, &parts);
+                    if (o.stop != engine::GenStop::Yield) break;
+                    next = o.pending;
+                }
+                ++runs2;
+                if (out != ref || parts != ref || e.n_past() != np || e.mtp_past() != np) {
+                    ++bad2;
+                    std::printf("MISMATCH sampling %zu max_new %d mask %u: %s, in pieces %s, n_past %d (%d), mtp_past %d\n", s, gp.max_new, mask, out == ref ? "equal" : "DIFFERS", parts == ref ? "equal" : "DIFFERS",
+                                e.n_past(), np, e.mtp_past());
+                }
+            }
+            engine::SpecStats st;
+            std::vector<std::int32_t> out;
+            engine::generate(e, ids, gp, eog, &off_sc, &st, {}, &out);
+            CHECK(st.copy_rounds == 0);   // switched off
+        }
+    std::printf("copied drafts in decode: %d runs, %d mismatching; %ld of %ld rounds with copied drafts, %ld of %ld drafts accepted\n", runs2, bad2, sum.copy_rounds, sum.rounds, sum.copy_accepted, sum.copy_drafted);
+    CHECK(sum.copy_rounds > 200 && sum.copy_accepted > 200 && sum.copy_accepted < sum.copy_drafted);
+    CHECK(bad2 == 0);
+
+    // 3
+    engine::GenParams gp;
+    gp.max_new = 60;
+    gp.sampling = sps[1];
+    gp.seed = 41;
+    sc.copy_min = 1;
+    e.debug_set_round_opts(kFused);
+    std::vector<std::int32_t> ref, out;
+    engine::generate(e, ids, gp, eog, &sc, nullptr, {}, &ref);
+    const auto state = e.state_snapshot(true);
+    int cases = 0, bad3 = 0;
+    for (int where : {1, 3, 4})
+        for (int skip = 0; skip < 4; ++skip) {
+            e.debug_fail_round(where, skip);
+            bool threw = false;
+            out.clear();
+            try { engine::generate(e, ids, gp, eog, &sc, nullptr, {}, &out); } catch (const std::exception&) { threw = true; }
+            e.debug_fail_round(0, 0);
+            out.clear();
+            std::string after;
+            try { engine::generate(e, ids, gp, eog, &sc, nullptr, {}, &out); } catch (const std::exception& ex) { after = ex.what(); }
+            ++cases;
+            if (!threw || out != ref || !after.empty() || !same_state(state, true)) { ++bad3; std::printf("MISMATCH where %d skip %d: %s, next request '%s', tokens %s\n", where, skip, threw ? "threw" : "did not throw", after.c_str(), out == ref ? "equal" : "DIFFERENT"); }
+        }
+    std::printf("error inside a round, then the same request: %d cases, %d mismatching\n", cases, bad3);
+    CHECK(bad3 == 0);
+}

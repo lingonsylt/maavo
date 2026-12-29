@@ -1,7 +1,7 @@
 // Kernels around the window pass of a sampled speculative round (task V2).
 //   round_in      inputs of the window: embedding rows (one stream per token, replicated to the HC streams here) and engram rows, read from pinned host memory. A shader copy, so the
 //                 stream has no switch to the DMA engine and back in front of the window kernel.
-//   round_verify  exact speculative verification without penalties for 1 <= top_k <= grid: the decision and the draw of sampler.hip mode 1, from candidate lists (small_sampler.h). It also
+//   round_verify  exact speculative verification without penalties for 1 <= top_k <= grid: the decision and the draw of sampler.hip mode 1, from candidate lists (small_sampler.h); or of copied drafts (RoundVerify::point). It also
 //                 copies what the host needs from the window launch (control block, argmax, routing log) into the round's mail and publishes it with one flag store.
 #include <hip/hip_runtime.h>
 
@@ -64,9 +64,11 @@ extern "C" __global__ __launch_bounds__(256) void round_verify(RoundVerify A) {
         const int r = wg;
         const small_smp::Cut c = small_smp::cand_cut(A.cand + r, P, A.n_vocab, &s_l);
         int acc = 0, empty = 0, tok;
-        if (r == A.k) {
+        if (r == A.k || A.point) {
+            // A fixed draft is accepted when it is the token drawn from the row, with the draw of plain sampling: every token is then the one that plain sampling draws from these logits.
             const int h = small_smp::cand_draw(c.n, rng64(A.seed, A.index0 + (u64)r, 0), c.W, &s_l);
             tok = h >= 0 ? s_l.idx[h] : c.zarg;
+            acc = r < A.k && tok == A.pt[r];
         } else {
             const maavo_smp::State q = A.qst[r];
             if (t == 0) {

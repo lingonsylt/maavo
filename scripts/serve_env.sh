@@ -6,3 +6,4 @@ export MAAVO_CACHE_REFILL_WGS=${MAAVO_CACHE_REFILL_WGS-8}      # V3: workgroups 
 export MAAVO_CACHE_ADMIT_MARGIN=${MAAVO_CACHE_ADMIT_MARGIN-1}  # V3: margin an expert needs to replace another
 export MAAVO_SPEC_GATE=${MAAVO_SPEC_GATE-1}                    # V1: sampled rounds verify only drafts the model is sure of
 export MAAVO_ROUND_OPTS=${MAAVO_ROUND_OPTS-12}                 # V2: a sampled round as one chain on the GPU
+export MAAVO_SPEC_COPY=${MAAVO_SPEC_COPY-24}                   # drafts copied from the text after this many matching tokens (docs/reports/drafting_2026-12.md)

@@ -538,6 +538,12 @@ public:
     void note_round_ordinary(const char* why);                     // counts such a round; logs each reason once
     RoundResult sampled_round(int cpos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
                               std::uint64_t index0, std::int32_t pend, int start_pos, std::int32_t* drafts, std::int32_t* argmax, const sampling::DraftGate* gate = nullptr);
+    // A round whose k (1..3) drafts are given: tokens copied from the text (core/copy_draft.h) instead of drafts of the MTP block, which only catches up. A draft is accepted when it equals the
+    // token that plain sampling draws from its row (RNG role 0, index0 + row), so the tokens are those of plain sampling with the same seed. Needs round_ready(sp).
+    RoundResult copy_round(int cpos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
+                           std::uint64_t index0, std::int32_t pend, int start_pos, const std::int32_t* drafts, std::int32_t* argmax);
+    // The same decision for the last eval_window_keep pass (window [pending, drafts[0..k)]), for every sampling setting: one sampler launch per row until a draft is rejected.
+    VerifyResult verify_copied(int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0);
     unsigned long long sampler_residual_empty() const;   // rounds whose residual weights summed to 0 (expected 0)
 
     // Debug taps (host copies after a sync). Names follow the CPU reference hooks: "inp_hc" (il = -1, 8192),

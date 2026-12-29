@@ -501,6 +501,9 @@ struct Engine::Impl {
         ~Round() { if (mail) (void)hipHostFree(mail); }
     } rnd;
     void setup_round();
+    void round_gather(int slot, std::int32_t tok, std::int32_t& p1, std::int32_t& p2);
+    maavo_rnd::RoundVerify round_verify_args(int k, std::uint64_t seed, std::uint64_t index0);
+    void round_window(maavo_rnd::RoundVerify a, const std::int32_t* win, int start_pos, std::int32_t* argmax);
     bool round_wait(const unsigned long long* tag, int shift, const char* what, double sleep_ms);
     void round_abandon(ExpertCache::PassGuard& pg, const maavo_pk::PGlobalW& g) noexcept;
     // After a window pass that gave up at a grid barrier. The fused hyper-connection phases (hc_fused.h) recognise their records in xm_h by a tag of the layer and phase, not of the pass:
@@ -3111,6 +3114,53 @@ void Engine::Impl::round_abandon(ExpertCache::PassGuard& pg, const maavo_pk::PGl
     if (hipStreamSynchronize(stream) != hipSuccess || hipMemset(g.ctl, 0, sizeof(maavo_pk::Ctl)) != hipSuccess || hipMemset(pgw.xm_h, 0, kHcRecordBytes) != hipSuccess || hipMemset(rnd.buf.data(), 0, rnd.buf.size()) != hipSuccess) return;
     try { pg.end(nullptr, nullptr, 0); } catch (...) {}   // it throws only when the cache has already failed, and every later use reports that
 }
+// Host rows of one window position of a fused round. p1, p2: the tokens before it; moved on to the next position.
+void Engine::Impl::round_gather(int slot, std::int32_t tok, std::int32_t& p1, std::int32_t& p2) {
+    if (rnd.fail(1)) {
+        MAAVO_HIP(hipStreamSynchronize(stream));
+        throw std::runtime_error("injected failure in a fused round's gather");
+    }
+    const auto tg = std::chrono::steady_clock::now();
+    const platform::FaultCounts f0 = platform::thread_faults();
+    gather_token(tok, p1, p2, h_Hw + std::size_t(slot) * HD, h_engw + std::size_t(slot) * 16 * engram_row_bytes, opt.engram_prefetch);
+    const platform::FaultCounts f1 = platform::thread_faults();
+    if (f0.ok && f1.ok) { st.win_gather_major += f1.major - f0.major; st.win_gather_minor += f1.minor - f0.minor; }
+    st.win_gather_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg).count();
+    st.win_rows += 16;
+    p2 = p1;
+    p1 = tok;
+}
+// Everything of the verify kernel's arguments that does not depend on where the drafts come from.
+maavo_rnd::RoundVerify Engine::Impl::round_verify_args(int k, std::uint64_t seed, std::uint64_t index0) {
+    maavo_rnd::RoundVerify a{};
+    a.k = k;
+    a.n_vocab = static_cast<int>(cfg.n_vocab);
+    a.z = wlogits;
+    a.cand_v = pgw.cand_v;
+    a.cand = rnd.cv;
+    a.seed = seed;
+    a.index0 = index0;
+    a.ctl = pgw.ctl;
+    a.out_token = pgw.out_token;
+    a.route_log = pgw.route_log;
+    a.route_ints = cache ? (k + 1) * maavo_pk::kLogLayers * 8 : 0;
+    a.seq = rnd.seq;
+    a.bar = rnd.bar;
+    a.mail = rnd.mail;
+    return a;
+}
+// The window pass of a fused round with the verify kernel behind it. The host rows are in the staging buffers (round_gather).
+void Engine::Impl::round_window(maavo_rnd::RoundVerify a, const std::int32_t* win, int start_pos, std::int32_t* argmax) {
+    const std::function<void()> verify = [&] {
+        void* va[1] = {&a};
+        if (draft_coop()) MAAVO_HIP(hipModuleLaunchCooperativeKernel(rnd.fver, pwgs, 1, 1, 256, 1, 1, 0, stream, va));
+        else MAAVO_HIP(hipModuleLaunchKernel(rnd.fver, pwgs, 1, 1, 256, 1, 1, 0, stream, va, nullptr));
+    };
+    struct Reset { Impl& I; ~Reset() { I.keep_dev_logits = false; I.rnd.verify = nullptr; } } r{*this};
+    keep_dev_logits = true;
+    rnd.verify = &verify;
+    eval_window(win, a.k + 1, start_pos, argmax, nullptr);
+}
 bool Engine::round_ready(const sampling::Params& sp) const {
     return (impl_->round_opts & kRoundChain) && !round_blocker(sp);
 }
@@ -3197,21 +3247,7 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
         // the window's host rows: the pending token now, every draft as soon as it is published
         const auto prev = [&](int back) { return start_pos >= back ? I.history[static_cast<std::size_t>(start_pos - back)] : -1; };
         std::int32_t p2 = prev(2), p1 = prev(1);
-        const auto gather = [&](int slot, std::int32_t tok) {
-            if (I.rnd.fail(1)) {
-                MAAVO_HIP(hipStreamSynchronize(I.stream));
-                throw std::runtime_error("injected failure in a fused round's gather");
-            }
-            const auto tg = std::chrono::steady_clock::now();
-            const platform::FaultCounts f0 = platform::thread_faults();
-            I.gather_token(tok, p1, p2, I.h_Hw + std::size_t(slot) * HD, I.h_engw + std::size_t(slot) * 16 * I.engram_row_bytes, I.opt.engram_prefetch);
-            const platform::FaultCounts f1 = platform::thread_faults();
-            if (f0.ok && f1.ok) { I.st.win_gather_major += f1.major - f0.major; I.st.win_gather_minor += f1.minor - f0.minor; }
-            I.st.win_gather_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg).count();
-            I.st.win_rows += 16;
-            p2 = p1;
-            p1 = tok;
-        };
+        const auto gather = [&](int slot, std::int32_t tok) { I.round_gather(slot, tok, p1, p2); };
         gather(0, pend);
         for (int j = 0; j < k; ++j) {
             I.round_wait(&mail.draft[j].tag, 32, "MTP", 0);
@@ -3271,37 +3307,13 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
         out.v = spec_verify(k, sp, hist, n_hist, drafts, seed, index0);
         return out;
     }
-    const std::function<void()> verify = [&] {
-        maavo_rnd::RoundVerify a{};
-        a.prm = tk.ds.prm;
-        a.k = k;
-        a.n_vocab = static_cast<int>(I.cfg.n_vocab);
-        a.z = I.wlogits;
-        a.cand_v = I.pgw.cand_v;
-        a.dtok = M.d_tok;
-        a.drow = M.d_row;
-        a.qst = db.qst;
-        a.inv_map = db.inv;
-        a.cand = I.rnd.cv;
-        a.seed = seed;
-        a.index0 = index0;
-        a.ctl = I.pgw.ctl;
-        a.out_token = I.pgw.out_token;
-        a.route_log = I.pgw.route_log;
-        a.route_ints = I.cache ? (k + 1) * kLogLayers * 8 : 0;
-        a.seq = I.rnd.seq;
-        a.bar = I.rnd.bar;
-        a.mail = &mail;
-        void* va[1] = {&a};
-        if (I.draft_coop()) MAAVO_HIP(hipModuleLaunchCooperativeKernel(I.rnd.fver, I.pwgs, 1, 1, 256, 1, 1, 0, I.stream, va));
-        else MAAVO_HIP(hipModuleLaunchKernel(I.rnd.fver, I.pwgs, 1, 1, 256, 1, 1, 0, I.stream, va, nullptr));
-    };
-    {
-        struct Reset { Impl& I; ~Reset() { I.keep_dev_logits = false; I.rnd.verify = nullptr; } } r{I};
-        I.keep_dev_logits = true;
-        I.rnd.verify = &verify;
-        I.eval_window(win, k + 1, start_pos, argmax, nullptr);
-    }
+    maavo_rnd::RoundVerify a = I.round_verify_args(k, seed, index0);
+    a.prm = tk.ds.prm;
+    a.dtok = M.d_tok;
+    a.drow = M.d_row;
+    a.qst = db.qst;
+    a.inv_map = db.inv;
+    I.round_window(a, win, start_pos, argmax);
     if (mail.overflow || ((I.round_opts & kRoundDbgOverflow) && I.rnd.seq % 5 == 1)) {   // the window's logits are untouched: the general sampler repeats the verification
         out.fallback = true;
         ++I.st.round_fallbacks;
@@ -3311,6 +3323,85 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
         if (out.v.residual_empty) S.count_residual_empty();
     }
     return out;
+}
+Engine::RoundResult Engine::copy_round(int cpos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist,
+                                       std::uint64_t seed, std::uint64_t index0, std::int32_t pend, int start_pos, const std::int32_t* drafts, std::int32_t* argmax) {
+    using namespace maavo_pk;
+    Impl& I = *impl_;
+    Impl::Mtp& M = I.mtp;
+    if (!round_ready(sp)) throw std::logic_error("copy_round: not available for this engine or these sampling parameters");
+    if (ncatch < 1 || ncatch > 4 || k < 1 || k > 3) throw std::runtime_error("copy_round: 1..4 catch-up tokens and 1..3 drafts");
+    if (start_pos != I.n_past || cpos0 + ncatch != start_pos + 1) throw std::runtime_error("copy_round: the catch-up does not end at the window's first position");
+    if (cpos0 < 0 || cpos0 > M.n) throw std::runtime_error("copy_round: position " + std::to_string(cpos0) + " leaves a gap in the MTP cache (mtp_past = " + std::to_string(M.n) + ")");
+    std::int32_t win[4] = {pend};
+    for (int j = 0; j < k; ++j) win[1 + j] = drafts[j];
+    for (int i = 0; i <= k; ++i)
+        if (win[i] < 0 || static_cast<std::uint32_t>(win[i]) >= I.cfg.n_vocab) throw std::runtime_error("copy_round: token id outside the vocabulary");
+    I.kv_ensure(start_pos + k + 1);
+    I.kv_check(cpos0, ncatch, "copy_round");
+    for (int i = 0; i < ncatch; ++i) {
+        if (ctoks[i] < 0 || static_cast<std::uint32_t>(ctoks[i]) >= I.cfg.n_vocab) throw std::runtime_error("copy_round: token id outside the vocabulary");
+        if (hsel[i] < -1 || hsel[i] >= kWMax || (hsel[i] >= 0 && (!I.win_head_valid || hsel[i] >= I.win_n)))
+            throw std::runtime_error("copy_round: hidden state selector " + std::to_string(hsel[i]) + " is not available");
+    }
+    I.sampler();
+    I.setup_round();
+    RoundResult out;
+    out.k = k;
+    I.prestage_take(-1, -1, -1, -1);   // a job left by a failed ordinary round would write slot 0 of the staging buffers
+    const auto t0 = std::chrono::steady_clock::now();
+    ++I.rnd.seq;
+    ++I.st.round_fused;
+    // The MTP block takes the new tokens into its cache. Every step stops once its K / V / indexer rows are stored: no expert is read, so this is no pass of the expert cache, and nobody waits
+    // for it. A grid barrier that times out here leaves the abort flag set, and the next draft fails on it.
+    for (int i = 0; i < ncatch; ++i) I.embd_deq(I.tok_embd->data + std::size_t(ctoks[i]) * I.embd_row_bytes, M.h_emb + std::size_t(i) * E, E);
+    PTokenM tk{};
+    tk.pos0 = cpos0;
+    tk.ncatch = ncatch;
+    tk.cut_catch = 1;
+    tk.emb_cat = M.h_emb;
+    for (int i = 0; i < ncatch; ++i) tk.hsrc[i] = hsel[i] < 0 ? M.hprev : I.win_hidden(hsel[i]);
+    const PGlobalW* gp = reinterpret_cast<const PGlobalW*>(M.pg_dev.data());
+    const PMtp* mp = reinterpret_cast<const PMtp*>(M.pm_dev.data());
+    void* argv[3] = {&gp, &mp, &tk};
+    if (I.draft_coop()) MAAVO_HIP(hipModuleLaunchCooperativeKernel(I.rnd.fmtp, I.pwgs, 1, 1, 256, 1, 1, 0, I.stream, argv));
+    else MAAVO_HIP(hipModuleLaunchKernel(I.rnd.fmtp, I.pwgs, 1, 1, 256, 1, 1, 0, I.stream, argv, nullptr));
+    M.n = cpos0 + ncatch;
+    I.st.mtp_barriers_last = 0;
+    I.st.mtp_steps_last = ncatch;
+    std::int32_t p2 = start_pos >= 2 ? I.history[static_cast<std::size_t>(start_pos - 2)] : -1, p1 = start_pos >= 1 ? I.history[static_cast<std::size_t>(start_pos - 1)] : -1;
+    try {
+        for (int i = 0; i <= k; ++i) I.round_gather(i, win[i], p1, p2);
+    } catch (...) {
+        (void)hipStreamSynchronize(I.stream);   // the kernel reads the staged embedding rows
+        throw;
+    }
+    out.draft_ms = I.st.mtp_ms_last = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    maavo_rnd::RoundVerify a = I.round_verify_args(k, seed, index0);
+    GpuSampler::fill_params(sp, a.prm);
+    a.point = 1;
+    for (int j = 0; j < k; ++j) a.pt[j] = drafts[j];
+    I.round_window(a, win, start_pos, argmax);
+    const maavo_rnd::RoundMail& mail = *I.rnd.mail;
+    if (mail.overflow || ((I.round_opts & kRoundDbgOverflow) && I.rnd.seq % 5 == 1)) {
+        out.fallback = true;
+        ++I.st.round_fallbacks;
+        out.v = verify_copied(k, sp, hist, n_hist, drafts, seed, index0);
+    } else
+        out.v = {mail.accepted, mail.token, false};
+    return out;
+}
+Engine::VerifyResult Engine::verify_copied(int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0) {
+    if (k < 1 || k > 3 || impl_->win_n != k + 1) throw std::runtime_error("verify_copied: the last window pass must be an eval_window_keep of the pending token and 1..3 drafts");
+    std::vector<std::int32_t> h;   // the penalties' view; row j sees the drafts before it
+    prepare_penalty_history(h, sp, hist, n_hist, k);
+    VerifyResult v;
+    for (int j = 0;; ++j) {
+        v.token = sample_row(j, sp, h.data(), static_cast<int>(h.size()), seed, index0 + static_cast<std::uint64_t>(j));
+        if (j == k || v.token != drafts[j]) return v;
+        ++v.accepted;
+        if (sp.has_penalties()) h.push_back(drafts[j]);
+    }
 }
 unsigned long long Engine::sampler_residual_empty() const { return impl_->smp ? impl_->smp->residual_empty_total() : 0; }
 

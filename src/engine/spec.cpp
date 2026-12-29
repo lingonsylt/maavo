@@ -1,12 +1,16 @@
 #include "engine/spec.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 #include <string>
+
+#include "core/copy_draft.h"
 
 namespace maavo::engine {
 
@@ -96,6 +100,7 @@ static void m95b_row(Engine& e, int row, int pos, int n, int j, std::int32_t am)
 
 // V1: MAAVO_SPEC_GATE, see SpecConfig::gate
 const sampling::DraftGate& env_draft_gate() {
+    env_copy_min();
     static const sampling::DraftGate g = [] {
         sampling::DraftGate r;
         const char* v = std::getenv("MAAVO_SPEC_GATE");
@@ -107,6 +112,20 @@ const sampling::DraftGate& env_draft_gate() {
         return r;
     }();
     return g;
+}
+
+int env_copy_min() {
+    static const int m = [] {
+        const char* v = std::getenv("MAAVO_SPEC_COPY");
+        if (!v || !*v || std::string(v) == "0") return 0;
+        const char* end = v + std::string(v).size();
+        int r = 0;
+        const auto res = std::from_chars(v, end, r);
+        if (res.ec != std::errc() || res.ptr != end || r < 4 || r > 1024) throw std::runtime_error("MAAVO_SPEC_COPY: expected 0 or the least number of matching tokens (4..1024), got '" + std::string(v) + "'");
+        std::fprintf(stderr, "decode: drafts are copied from the text after %d matching tokens\n", r);
+        return r;
+    }();
+    return m;
 }
 
 GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32_t first, const GenParams& gp, const EogFn& is_eog, const SpecConfig* spec, SpecStats* stats,
@@ -125,8 +144,12 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     const double t_start = now_ms();
     auto finish = [&]() { o.decode_s = (now_ms() - t_start) * 1e-3; return o; };
     if (gp.max_new <= 0) { o.stop = GenStop::MaxTokens; return finish(); }
-    std::vector<std::int32_t> hist;   // prompt + delivered tokens (the penalties' view)
-    if (sampled) hist = prompt;
+    std::optional<CopyFinder> copies;
+    if (spec)
+        if (const int m = spec->copy_min ? spec->copy_min : env_copy_min(); m > 0) copies.emplace(m, static_cast<std::int32_t>(e.config().n_vocab));
+    std::vector<std::int32_t> hist;   // prompt + delivered tokens (the view of the penalties and of the copied drafts)
+    const bool keep_hist = sampled || copies;
+    if (keep_hist) hist = prompt;
     if (gp.resume) o.n_generated = gp.resume_done;   // M10.4: `first` and the tokens before it were delivered already (hist includes them: the caller passes prompt + delivered)
     bool skip_emit = gp.resume;
     // Delivers one token; returns true when the generation ends with the stop reason in o.stop.
@@ -134,7 +157,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         if (is_eog(x)) { o.stop = GenStop::Eog; return true; }
         ++o.n_generated;
         if (out) out->push_back(x);
-        if (sampled) hist.push_back(x);
+        if (keep_hist) hist.push_back(x);
         if (hooks.on_token) {
             const double tc = now_ms();
             const bool go = hooks.on_token(x);
@@ -210,8 +233,10 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
             settle(P);
             return finish();
         }
-        int k = gate.on() ? std::min(3, spec->kmax) : ctl.choose();   // with the gate: the most drafts this round may use
-        if (gp.ctx_limit > 0) k = std::min(k, gp.ctx_limit - P - 1);
+        const int room = gp.ctx_limit > 0 ? gp.ctx_limit - P - 1 : 3;
+        std::int32_t drafts[4] = {};
+        const int copied = copies && room > 0 ? copies->find(hist, std::min({3, spec->kmax, room}), drafts) : 0;
+        int k = copied ? copied : std::min(gate.on() ? std::min(3, spec->kmax) : ctl.choose(), room);   // with the gate: the most drafts this round may use
         if (k == 0) {
             // Only pend fits. Catch up before replacing the previous window's hidden rows.
             e.mtp_draft(cpos0, ctoks, hsel, nc, 0, nullptr);
@@ -232,17 +257,20 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
             return finish();
         }
         static const bool k_trace = [] { const char* tv = std::getenv("MAAVO_M95_HASH"); return tv && *tv == '1'; }();
-        if (k_trace && spec->adaptive && !gate.on())   // M9.5: draft length per round (off by default)
+        if (k_trace && spec->adaptive && !gate.on() && !copied)   // M9.5: draft length per round (off by default)
             std::fprintf(stderr, "M95 k n_gen=%ld k=%d\n", o.n_generated, k);
-        std::int32_t drafts[4] = {};
         const double t0 = now_ms();
         const bool fused = sampled && e.round_ready(sp);
         if (sampled && !fused)
             if (const char* why = e.round_blocker(sp)) e.note_round_ordinary(why);
         Engine::RoundResult rr;
         std::int32_t am[4] = {};
-        int steps = k;
-        if (fused) {
+        int steps = copied ? 0 : k;
+        if (copied && fused) {
+            rr = e.copy_round(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), pend, P, drafts, am);
+        } else if (copied) {
+            e.mtp_draft(cpos0, ctoks, hsel, nc, 0, nullptr);
+        } else if (fused) {
             rr = e.sampled_round(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), pend, P, drafts, am,
                                  gate.on() ? &gate : nullptr);
             k = rr.k;
@@ -269,7 +297,8 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         } else if (sampled) {
             e.eval_window_keep(win, k + 1, P, am);
             const double ts0 = now_ms();
-            const Engine::VerifyResult vr = e.spec_verify(k, sp, hist.data(), static_cast<int>(hist.size()), drafts, gp.seed, static_cast<std::uint64_t>(o.n_generated));
+            const Engine::VerifyResult vr = copied ? e.verify_copied(k, sp, hist.data(), static_cast<int>(hist.size()), drafts, gp.seed, static_cast<std::uint64_t>(o.n_generated))
+                                                   : e.spec_verify(k, sp, hist.data(), static_cast<int>(hist.size()), drafts, gp.seed, static_cast<std::uint64_t>(o.n_generated));
             t_s = now_ms() - ts0;
             m = vr.accepted;
             final_tok = vr.token;
@@ -289,6 +318,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         ++st.rounds;
         ++st.rounds_k[k];
         st.draft_steps += steps;
+        if (copied) { ++st.copy_rounds; st.copy_drafted += k; st.copy_accepted += m; }
         ++st.accepted_hist[k][m];
         for (int j = 1; j <= k && j <= m + 1; ++j) { ++st.reached[j]; if (j <= m) ++st.accepted[j]; }
         st.round_ms.push_back(static_cast<float>(t3 - t0));
@@ -305,7 +335,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
             static const bool r_trace = [] { const char* tv = std::getenv("MAAVO_M95B_ROUNDS"); return tv && *tv == '1'; }();
             if (r_trace) std::fprintf(stderr, "M95R P=%d k=%d m=%d nc=%d steps=%d draft_ms=%.4f verify_ms=%.4f\n", P, k, m, nc, steps, t1 - t0, t2 - t1);   // M9.5b: per-round cost data for the static cost table
         }
-        ctl.update(k, m, t1 - t0, t2 - t1);
+        if (!copied) ctl.update(k, m, t1 - t0, t2 - t1);   // the controller learns how good the drafts of the MTP block are
         // next MTP call: positions P + 1 .. P + m + 1 with the true hidden states of window slots 0..m (position P was done with h_{P-1} by the previous call)
         cpos0 = P + 1;
         nc = m + 1;

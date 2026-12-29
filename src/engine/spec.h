@@ -5,6 +5,7 @@
 // sequential N = 1 passes (M3.4/M3.5) and only matching drafts are accepted.
 // Sampled (temperature > 0, or any penalty): exact speculative rejection sampling (core/sampling.h): the draft token is drawn from the draft head's
 // distribution q, accepted with probability min(1, p/q), a rejected position is redrawn from norm(max(0, p - q)), a fully accepted window ends with a draw from p.
+// Drafts copied from the text (SpecConfig::copy_min) need no q: such a draft is accepted when it equals the token that plain decoding takes at that position (its argmax or its draw).
 // The distribution of the generated tokens equals plain sampling from p; a run is reproducible given the seed and the decode mode (speculative or not).
 #include <cstdint>
 #include <functional>
@@ -31,6 +32,8 @@ struct SpecConfig {
                                // observed only in rounds that draft that deep, their reach decays, so the bonus grows back and re-probes them when it could pay off
     sampling::DraftGate gate;  // V1, sampled rounds of an adaptive configuration: replaces the controller, the confidence of the draft distributions decides per round (up to kmax drafts).
                                // Off by default; MAAVO_SPEC_GATE=1 (first 0.9, second 0.7) or MAAVO_SPEC_GATE=<first>,<second> turns it on where the configuration leaves it off
+    int copy_min = 0;          // > 0: when the last copy_min tokens occurred before in the prompt or the output, the round verifies the (up to kmax) tokens that followed them there and the MTP
+                               // block drafts nothing. For output that repeats text, such as an edited file. 0: MAAVO_SPEC_COPY decides (off when unset); < 0: off
 };
 
 struct SpecStats {
@@ -45,6 +48,7 @@ struct SpecStats {
     std::map<int, std::pair<double, long>> verify_by_n;                      // window N -> (sum ms, count)
     long mtp_barriers = 0;
     std::vector<float> round_ms;               // M4.1: wall time of every round (draft + verify + rollback), in order
+    long copy_rounds = 0, copy_drafted = 0, copy_accepted = 0;   // rounds with drafts copied from the text (SpecConfig::copy_min); they are part of every count above, with 0 drafts computed
     double sample_ms = 0;                      // M5.3: time in the GPU sampler's verify step (sampled rounds; included in verify_ms)
 };
 
@@ -117,8 +121,10 @@ struct GenHooks {
 // `sp` that needs the sampler a draw (RNG index 0) from the last row. The engine must be reset by the caller when start == 0.
 std::int32_t prefill_window(Engine& e, const std::vector<std::int32_t>& prompt, bool mtp, const sampling::Params* sp = nullptr, std::uint64_t seed = 0, int start = 0);
 
-// The gate of MAAVO_SPEC_GATE (off when unset). Throws on a bad value; the server calls it at the start, so that a typing error does not fail every request later.
+// The gate of MAAVO_SPEC_GATE (off when unset). Throws on a bad value, also of MAAVO_SPEC_COPY; the server calls it at the start, so that a typing error does not fail every request later.
 const sampling::DraftGate& env_draft_gate();
+// MAAVO_SPEC_COPY, see SpecConfig::copy_min: 0 or unset off, otherwise 4..1024 tokens.
+int env_copy_min();
 
 // The decode loop after the prefill. `first` is the token that follows the prompt (from prefill_window). spec == nullptr: plain decoding (one pass per
 // token); otherwise speculative decoding with that configuration (the engine needs the MTP draft; sampled rounds need the reduced draft head). Tokens are
