@@ -3352,8 +3352,8 @@ Engine::RoundResult Engine::copy_round(int cpos0, const std::int32_t* ctoks, con
     const auto t0 = std::chrono::steady_clock::now();
     ++I.rnd.seq;
     ++I.st.round_fused;
-    // The MTP block takes the new tokens into its cache. Every step stops once its K / V / indexer rows are stored: no expert is read, so this is no pass of the expert cache, and nobody waits
-    // for it. A grid barrier that times out here leaves the abort flag set, and the next draft fails on it.
+    // The MTP block takes the new tokens into its cache. Every step stops once its K / V / indexer rows are stored: no expert is read, so this is no pass of the expert cache.
+    // A grid barrier that times out here leaves the abort flag set, and the next draft fails on it.
     for (int i = 0; i < ncatch; ++i) I.embd_deq(I.tok_embd->data + std::size_t(ctoks[i]) * I.embd_row_bytes, M.h_emb + std::size_t(i) * E, E);
     PTokenM tk{};
     tk.pos0 = cpos0;
@@ -3376,6 +3376,7 @@ Engine::RoundResult Engine::copy_round(int cpos0, const std::int32_t* ctoks, con
         (void)hipStreamSynchronize(I.stream);   // the kernel reads the staged embedding rows
         throw;
     }
+    MAAVO_HIP(hipStreamSynchronize(I.stream));   // nothing below needs the result, but a window queued behind the running kernel made the round 0.4 ms slower (docs/reports/drafting_2026-12.md)
     out.draft_ms = I.st.mtp_ms_last = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     maavo_rnd::RoundVerify a = I.round_verify_args(k, seed, index0);
     GpuSampler::fill_params(sp, a.prm);
