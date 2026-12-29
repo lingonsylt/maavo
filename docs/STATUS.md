@@ -22,8 +22,9 @@ Since then (the table was not measured again):
 - Drafts copied from the text (`MAAVO_SPEC_COPY=24`): 3.24% less time per token when a reply rewrites a file, no change elsewhere (`docs/reports/drafting_2026-12.md`).
 - Code, weights and missing experts of the decode window arrive ahead of time: 20.48% less time per round, 137 → 172 tokens/s on 8 prompts of 19K to 40K tokens, regular model, monitors settings (`docs/reports/task_hotpath_report.md`).
 - One set of decode kernels for every model file, window size and the draft chain: 7.07% less time per round, 172 → 185 tokens/s on the same prompts; the abliterated model 31.10% less, 96 → 140 (`docs/reports/task_decode_shell_report.md`).
+- Weights leave the caches first, faster sparse attention, the hardware's own instruction prefetch: 10.62% less time per round, 185 → 207 tokens/s on the same prompts (`docs/reports/task_cache_policy_report.md`).
 
-The original target was a median of 180 tokens/s on short prompts. No recorded result reaches it.
+The original target was a median of 180 tokens/s on short prompts. Short prompts were not measured again since December; the 8 long prompts above are past it.
 
 ## Parked
 
@@ -44,7 +45,7 @@ Not verified:
 - copied drafts headless and with the abliterated model;
 - stutter with a screen attached since the December round;
 - speed with images, or with `--concurrent`, with all December switches on;
-- headless speed since the decode window changed (`task_hotpath_report.md`, `task_decode_shell_report.md`);
+- headless speed since the decode window changed (`task_hotpath_report.md`, `task_decode_shell_report.md`, `task_cache_policy_report.md`), and the abliterated model's since the last of the three;
 - images with UD-IQ3_XXS (no longer refused).
 
 Known limits: images do not work with `--concurrent`. The release package has no expert profile.
@@ -63,6 +64,8 @@ Do not retry these without a new reason.
 | CPU computes missed experts (M9.6) | study: no gain | `task_m9.6_report.md` |
 | Splitting the decode kernel by phase (D6) | a kernel boundary costs about 19 µs | `task_m7.17_report.md` |
 | Micro-tuning single decode phases | three tasks in a row kept nothing. It pays once code and weights arrive before the phase starts (`task_hotpath_report.md`) | `task_m7.9`, `m7.10`, `m7.12` |
+| Code read several phases ahead, scouts in the code of the next phase, kernels at other addresses, non-temporal stores for landing experts | no effect or slower | `task_cache_policy_report.md` |
+| Expert cache: more of the prompt for its policy, other half-lives, filling free cells | no fewer misses in the simulator | `task_cache_policy_report.md` |
 | Clock and power settings (D15) | stock is fastest | log, 2026-12-16 |
 | Sparse-attention KV block cache (M10.7) | too much churn, too few slots | log, 2026-12-16 |
 | Cleaning spill images in the background (M10.6b) | no faster switch, slower decode | `task_m10.6b_report.md` |
