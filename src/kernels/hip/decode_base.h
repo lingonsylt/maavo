@@ -147,6 +147,9 @@ __device__ __forceinline__ float xs(float v, int m) {
 }
 __device__ __forceinline__ int xs(int v, int m) { return as_i(xs(as_f(v), m)); }
 
+// c ? a : b for elements of arrays. Written out, that is an address chosen by c, and the compiler turns an array in registers with such an address into a comparison per element.
+__device__ __forceinline__ float pick(bool c, float a, float b) { return c ? a : b; }
+
 // Sums over the lanes of the wave, largest distance first
 template <int M>
 __device__ __forceinline__ void wave_sum(float (&v)[M]) {
@@ -161,6 +164,24 @@ __device__ __forceinline__ void wave_max(float (&v)[M]) {
     for (int m = 16; m > 0; m >>= 1)
 #pragma unroll
         for (int i = 0; i < M; ++i) v[i] = fmaxf(v[i], xs(v[i], m));
+}
+// Sums over the lanes of the wave of M values, a power of two up to 32, in the order of wave_sum: v[0] of lane l becomes the sum of v[l % M]. Halves the values at every step instead of moving all of
+// them five times.
+template <int M>
+__device__ __forceinline__ void scatter_sum(float (&v)[M], int lane) {
+    int n = M;
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        if (m < M) {
+            n = m;
+            const bool upper = (lane & m) != 0;
+#pragma unroll
+            for (int i = 0; i < m; ++i) v[i] = pick(upper, v[i + m], v[i]) + xs(pick(upper, v[i], v[i + m]), m);
+        } else {
+#pragma unroll
+            for (int i = 0; i < n; ++i) v[i] += xs(v[i], m);
+        }
+    }
 }
 // Sums over the workgroup
 template <int M>

@@ -121,128 +121,218 @@ __device__ __forceinline__ void phase_qsa_prep(const PGlobalW* G, const PLayer* 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Block scores: sum over the four indexer queries of the positive part of query times pooled key. A wave takes every (8 nwg)-th block, four of them at once.
+// Block scores: sum over the four indexer queries of the positive part of query times pooled key. A wave takes every (8 nwg)-th block, eight of them at once, for all tokens of a sequence: with the
+// four queries that makes 32 products, and every lane ends up with one. The next eight blocks are on their way meanwhile.
+constexpr int kScoreBlocks = 8;
+template <int NT>
+struct Scorer {
+    const PKv& kv;
+    const Here& me;
+    const int nv, stride;            // blocks, and from one block of the wave to the next
+    float PK_AS* const out;          // [n][score_stride] of the first token
+    const int out_stride;
+    float4 q[NT][4];
+    u32x2 raw[2][kScoreBlocks];
+    template <int SL>
+    __device__ __forceinline__ void load(int b0) {   // past the end the last block again: see decode_flow.h
+#pragma unroll
+        for (int j = 0; j < kScoreBlocks; ++j) raw[SL][j] = at<u32x2>(kv.pooled, (unsigned)block_row(kv, min(b0 + j * stride, nv - 1)) * 256u + (unsigned)me.lane * 8u);
+        issued();
+    }
+    template <int SL>
+    __device__ __forceinline__ void compute(int b0, int tokens) {
+#pragma clang fp contract(off)
+        const float scale = 1.0f / sqrtf(128.0f);
+        float k[kScoreBlocks][4];
+#pragma unroll
+        for (int j = 0; j < kScoreBlocks; ++j) {
+            need(raw[SL][j]);
+            const unsigned w[2] = {raw[SL][j].x, raw[SL][j].y};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) k[j][i] = from_f16((uint16_t)(w[i >> 1] >> (16 * (i & 1))));
+        }
+        const int mine = b0 + me.lane / 4 * stride;   // block of this lane at the end
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            if (n >= tokens) break;
+            float d[4 * kScoreBlocks];
+#pragma unroll
+            for (int j = 0; j < kScoreBlocks; ++j)
+#pragma unroll
+                for (int h = 0; h < 4; ++h) d[4 * j + h] = __builtin_fmaf(q[n][h].w, k[j][3], __builtin_fmaf(q[n][h].z, k[j][2], __builtin_fmaf(q[n][h].x, k[j][0], q[n][h].y * k[j][1])));
+            scatter_sum<4 * kScoreBlocks>(d, me.lane);
+            const float p = fmaxf(d[0], 0.f), p1 = xs(p, 1), p2 = xs(p, 2), p3 = xs(p1, 2);
+            const float sum = __builtin_fmaf(p3, scale, __builtin_fmaf(p2, scale, __builtin_fmaf(p1, scale, p * scale)));
+            if ((me.lane & 3) == 0 && mine < nv) out[(size_t)n * out_stride + mine] = sum;
+        }
+    }
+    __device__ __forceinline__ void run(int b0, int tokens) {
+        const int step = kScoreBlocks * stride;
+        load<0>(b0);
+        for (;; b0 += 2 * step) {
+            load<1>(b0 + step);
+            compute<0>(b0, tokens);
+            if (b0 + step >= nv) break;
+            load<0>(b0 + 2 * step);
+            compute<1>(b0 + step, tokens);
+            if (b0 + 2 * step >= nv) break;
+        }
+    }
+};
 template <int NT>
 __device__ __forceinline__ void phase_qsa_score(const PGlobalW* G, const PLayer* Ly, int pos0, const Here& me) {
-    float* const q = reinterpret_cast<float*>(s_x);
-    for (int i = me.t; i < NT * 512; i += 256) q[i] = G->IQn[i];
+    float4* const q = reinterpret_cast<float4*>(s_x);   // [n][query][32]
+    float4 part[(NT + 1) / 2];
+#pragma unroll
+    for (int i = 0; i < (NT + 1) / 2; ++i) part[i] = *reinterpret_cast<const float4 PK_AS*>(G->IQn + 4 * min(me.t + 256 * i, NT * 128 - 1));
+#pragma unroll
+    for (int i = 0; i < (NT + 1) / 2; ++i) if (me.t + 256 * i < NT * 128) q[me.t + 256 * i] = part[i];
     lds_sync();
-    const int lane = me.lane, first = me.wg * 8 + me.wave, waves = me.nwg * 8;
-    const float scale = 1.0f / sqrtf(128.0f);
+    const int first = me.wg * 8 + me.wave, waves = me.nwg * 8;
 #pragma unroll 1
-    for (int n = 0; n < NT; ++n) {
-        const Seq sq = seq_of(G, Ly, pos0, n);
+    for (int r = 0; r < runs(); ++r) {
+        const Run run = run_of<NT>(r);
+        const Seq sq = seq_of(G, Ly, pos0, run.first + run.count - 1);   // of its last token, which has the most blocks
         const int nv = full_blocks(sq.pos);
-        if (nv <= G->idx_top_blocks) continue;
+        if (nv <= G->idx_top_blocks || first >= nv) continue;
         if (me.t == 0) KVG(5, nv * 4 - 1);
-        const PKv& kv = sq.st->kv;
-        float PK_AS* const out = G->scores + (size_t)n * G->score_stride;
-        float4 qv[4];
+        Scorer<NT> s{sq.st->kv, me, nv, waves, G->scores + (size_t)run.first * G->score_stride, G->score_stride};
 #pragma unroll
-        for (int h = 0; h < 4; ++h) qv[h] = *reinterpret_cast<const float4*>(q + n * 512 + h * 128 + lane * 4);
-#pragma unroll 1
-        for (int b0 = first; b0 < nv; b0 += 4 * waves) {
-            float k[4][4], d[4], sum[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int n = 0; n < NT; ++n)
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int b = b0 + j * waves;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) k[j][i] = b < nv ? from_f16(kv.pooled[(size_t)block_row(kv, b) * 128 + lane * 4 + i]) : 0.f;
-            }
-#pragma unroll
-            for (int h = 0; h < 4; ++h) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) d[j] = qv[h].x * k[j][0] + qv[h].y * k[j][1] + qv[h].z * k[j][2] + qv[h].w * k[j][3];
-                wave_sum(d);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) sum[j] += fmaxf(d[j], 0.f) * scale;
-            }
-#pragma unroll
-            for (int j = 0; j < 4; ++j) if (lane == 0 && b0 + j * waves < nv) out[b0 + j * waves] = sum[j];
-        }
+            for (int h = 0; h < 4; ++h) s.q[n][h] = q[min(run.first + n, NT - 1) * 128 + h * 32 + me.lane];
+        s.run(first, run.count);
     }
 }
 
 // The `top` best of nv scores, the lower block on ties, in ascending order. Three histogram passes (11, 11 and 10 bits of the key) find the top-th largest key, then the blocks are gathered.
-__device__ __forceinline__ unsigned order_key(float f) {
-    const unsigned u = __float_as_uint(f);
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+// One workgroup does it in rounds of kRound scores, which stay in registers when there is only one round: up to a context of 32K tokens.
+constexpr int kKeyWords = 8, kRound = 1024 * kKeyWords;
+__device__ __forceinline__ unsigned order_key(unsigned u) { return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
+struct Selector {
+    const float PK_AS* const scores;
+    const int nv;
+    const Here& me;
+    unsigned key[kKeyWords][4];      // thread t has the scores 4 t .. 4 t + 3 of every 1024; 0: past the end
+    __device__ __forceinline__ int block(int round, int j) const { return round * kRound + j * 1024 + me.t * 4; }
+    __device__ __forceinline__ void load(int round) {
+        u32x4 w[kKeyWords];
+#pragma unroll
+        for (int j = 0; j < kKeyWords; ++j) w[j] = at<u32x4>(scores, (unsigned)min(block(round, j), (nv - 1) & ~3) * 4u);
+        issued();
+#pragma unroll
+        for (int j = 0; j < kKeyWords; ++j) {
+            const unsigned u[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
+            const int b = block(round, j);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) key[j][c] = b + c < nv ? order_key(u[c]) : 0u;
+        }
+    }
+};
+// v: the sum over the lanes before this one; returns the sum of the wave
+__device__ __forceinline__ int wave_scan(int& v, int lane) {
+    int before = 0, all = v;
+#pragma unroll
+    for (int m = 1; m <= 16; m <<= 1) {
+        const int o = xs(all, m);
+        if (lane & m) before += o;
+        all += o;
+    }
+    v = before;
+    return all;
 }
 __device__ __forceinline__ void select_top(const float PK_AS* scores, int nv, int top, int PK_AS* sel, int PK_AS* nsel, const Here& me) {
-    const int t = me.t, w = me.wave;
+    const int t = me.t, w = me.wave, rounds = (nv + kRound - 1) / kRound;
     int* const hist = reinterpret_cast<int*>(s_x);   // [2048]
-    int* const scan = hist + 2048;                   // [256]
-    int* const wc = scan + 256;                      // [2][2][8] counts of the waves, of two chunks in turn
+    int* const wc = hist + 2048;                     // [2][kKeyWords][8] counts of the waves, of two rounds in turn
     int* const hit = reinterpret_cast<int*>(s_sum);  // bin with the top-th key, keys above it
+    Selector s{scores, nv, me};
+    s.load(0);
     unsigned prefix = 0;
-    int need = top;
+    int left = top;                                  // to find at or below the bins that match the prefix
 #pragma unroll 1
     for (int pass = 0; pass < 3; ++pass) {
         const int shift = pass == 0 ? 21 : pass == 1 ? 10 : 0, width = pass == 2 ? 10 : 11;
-        for (int i = t; i < 2048; i += 256) hist[i] = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) hist[t + 256 * i] = 0;
         lds_sync();
-        for (int b = t; b < nv; b += 256) {
-            const unsigned k = order_key(scores[b]);
-            if (pass == 0 || (k >> (shift + width)) == prefix) atomicAdd(&hist[(k >> shift) & ((1u << width) - 1u)], 1);
+#pragma unroll 1
+        for (int r = 0; r < rounds; ++r) {
+            if (rounds > 1) s.load(r);
+#pragma unroll
+            for (int j = 0; j < kKeyWords; ++j)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const unsigned k = s.key[j][c];
+                    if (k && (pass == 0 || (k >> (shift + width)) == prefix)) atomicAdd(&hist[(k >> shift) & ((1u << width) - 1u)], 1);
+                }
         }
         lds_sync();
-        // thread t has the bins 8 r .. 8 r + 7, r = 255 - t: a running sum over the threads counts the keys from there up
-        const int r = 255 - t;
+        // thread t has the bins 8 b .. 8 b + 7, b = 255 - t: the threads before it have the keys above
+        const int b = 255 - t;
         int c[8], sum = 0;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { c[i] = hist[8 * r + i]; sum += c[i]; }
+        for (int i = 0; i < 8; ++i) { c[i] = hist[8 * b + i]; sum += c[i]; }
+        int above = sum;
+        const int all = wave_scan(above, me.lane);
         lds_sync();
-        scan[t] = sum;
+        if (me.lane == 0) wc[w] = all;
         lds_sync();
-        for (int off = 1; off < 256; off <<= 1) {
-            const int add = t >= off ? scan[t - off] : 0;
-            lds_sync();
-            scan[t] += add;
-            lds_sync();
-        }
-        const int upto = scan[t];
-        int above = upto - sum;
-        if (upto >= need && above < need) {
-            int bin = 8 * r;
+#pragma unroll
+        for (int i = 0; i < 7; ++i) { const int o = wc[i]; if (i < w) above += o; }
+        if (above < left && above + sum >= left) {
+            int bin = 8 * b;
 #pragma unroll
             for (int i = 7; i >= 0; --i) {
-                if (above + c[i] >= need) { bin = 8 * r + i; break; }
+                if (above + c[i] >= left) { bin = 8 * b + i; break; }
                 above += c[i];
             }
             hit[0] = bin;
             hit[1] = above;
         }
         lds_sync();
-        need -= hit[1];
+        left -= hit[1];
         prefix = (prefix << width) | (unsigned)hit[0];
         lds_sync();
     }
-    int base = 0, ties = 0, turn = 0;   // selected, and blocks with the threshold key, of the chunks before
-    for (int start = 0; start < nv; start += 256) {
-        const int b = start + t;
-        const unsigned k = b < nv ? order_key(scores[b]) : 0u, below = (1u << me.lane) - 1u;
-        const bool gt = b < nv && k > prefix, eq = b < nv && k == prefix;
-        const unsigned mgt = (unsigned)__ballot(gt), meq = (unsigned)__ballot(eq);
-        int* const wcur = wc + turn * 16;
-        if (me.lane == 0) { wcur[w] = __popc(mgt); wcur[8 + w] = __popc(meq); }
-        lds_sync();
-        int eq_before = 0, before = 0, all = 0, eq_all = 0;
+    // `left` keys equal to the threshold are taken, the first ones
+    int over = 0, ties = 0;   // keys above and at the threshold in front
+#pragma unroll 1
+    for (int r = 0; r < rounds; ++r) {
+        if (rounds > 1) s.load(r);
+        int n[kKeyWords], all[kKeyWords];   // above | at << 16
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int e = wcur[8 + i], f = wcur[i] + max(0, min(e, need - (ties + eq_all)));   // selected by wave i
-            if (i < w) { eq_before += e; before += f; }
-            eq_all += e;
-            all += f;
+        for (int j = 0; j < kKeyWords; ++j) {
+            n[j] = 0;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) n[j] += s.key[j][c] > prefix ? 1 : s.key[j][c] == prefix ? 1 << 16 : 0;
+            all[j] = wave_scan(n[j], me.lane);
         }
-        const bool f = gt || (eq && ties + eq_before + __popc(meq & below) < need);
-        const unsigned mf = (unsigned)__ballot(f);
-        if (f) sel[base + before + __popc(mf & below)] = b;
-        base += all;
-        ties += eq_all;
-        turn ^= 1;   // the next chunk writes the other counts: no second barrier
+        int* const now = wc + (r & 1) * 8 * kKeyWords;   // the next round writes the other counts: no second barrier
+        if (me.lane == 0) {
+#pragma unroll
+            for (int j = 0; j < kKeyWords; ++j) now[8 * j + w] = all[j];
+        }
+        lds_sync();
+#pragma unroll
+        for (int j = 0; j < kKeyWords; ++j) {
+            int before = n[j], word = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { const int o = now[8 * j + i]; if (i < w) before += o; word += o; }
+            int gt = over + (before & 0xFFFF), eq = ties + (before >> 16);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const unsigned k = s.key[j][c];
+                if (k > prefix || (k == prefix && eq < left)) sel[gt + min(eq, left)] = s.block(r, j) + c;
+                if (k > prefix) ++gt;
+                else if (k == prefix) ++eq;
+            }
+            over += word & 0xFFFF;
+            ties += word >> 16;
+        }
     }
     lds_sync();
-    if (t == 0) *nsel = base;
+    if (t == 0) *nsel = over + min(ties, left);
 }
 template <int NT>
 __device__ __forceinline__ void phase_qsa_topk(const PGlobalW* G, int pos0, const Here& me) {
@@ -256,8 +346,8 @@ __device__ __forceinline__ void phase_qsa_topk(const PGlobalW* G, int pos0, cons
 // Attention. A unit is a chunk of a token's cells for the 8 heads of a group: it leaves maximum and sum of the weights of every head, and their weighted sums of the values. Behind a grid barrier
 // one wave per 32 channels of a head merges the chunks.
 constexpr int kMinChunk = 32, kMaxChunks = 32;     // cells of a chunk at least; chunks per group (the merge holds one per lane)
-constexpr int kTile = 144;                         // cells of a unit in LDS at once
-constexpr int kScoreCells = 9, kValueCells = 36;   // cells per wave and round of the scores, per thread and round of the sums: 72 per unit, all of 2051 cells in 30 chunks
+constexpr int kTile = 160;                         // cells of a unit in LDS at once
+constexpr int kScoreCells = 10, kValueCells = 40;   // cells per wave and round of the scores, per thread and round of the sums: 80 per unit, all of 2051 cells in 26 chunks (52 workgroups)
 static_assert(kTile % (8 * kScoreCells) == 0 && kTile % (2 * kValueCells) == 0 && kValueCells % 4 == 0);
 
 // The cells of a token: the positions of its selected blocks in ascending order, then those behind the last full block
@@ -381,10 +471,7 @@ __device__ __forceinline__ void attn_unit(const PGlobalW* G, const PKv& kv, cons
                 for (int b = 4, m = 16; b > 0; b >>= 1, m >>= 1) {
                     const bool up = (lane & m) != 0;
 #pragma unroll
-                    for (int k = 0; k < b; ++k) {
-                        const float give = up ? v[k] : v[k + b], keep = up ? v[k + b] : v[k];
-                        v[k] = keep + xs(give, m);
-                    }
+                    for (int k = 0; k < b; ++k) v[k] = pick(up, v[k + b], v[k]) + xs(pick(up, v[k], v[k + b]), m);
                 }
                 v[0] += xs(v[0], 2);
                 v[0] += xs(v[0], 1);
