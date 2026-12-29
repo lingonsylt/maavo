@@ -26,12 +26,16 @@ option(MAAVO_GPU "Build the GPU runtime, HIP kernels and GPU tests/benchmarks" $
 # where MAAVO_HIP_SOURCE_<name> and MAAVO_HIP_FLAGS_<name> say so.
 set(MAAVO_HIP_KERNELS decode_mtp quantize_x gemv_q8_0 gemv_q5_k gemv_q6_k gemv_iq4_xs gemv_q4_k gemv_iq3_xxs gemv_iq2_xxs gemv_iq2_xs gemv_iq2_s gemv_iq3_s
     moe_gemv cache_ops ops engram_var prefill_gemm prefill_ops sampler round_ops draft_rows vision_ops prefill_image)
+# The compiler puts instructions around loops that shorten the wave's instruction prefetch, and the longer default never comes back. A decode pass is mostly code that runs once, and all of it behind
+# the first such loop got slower (docs/reports/task_cache_policy_report.md). The other kernels keep them: prefill shows no difference.
+set(_decode_flags -mllvm -amdgpu-disable-loop-alignment)
+set(MAAVO_HIP_FLAGS_decode_mtp ${_decode_flags})
 foreach(n 1 2 3 4)   # the window kernels: one object per number of tokens in a pass, for one sequence and for several
     list(APPEND MAAVO_HIP_KERNELS decode_window_n${n} decode_window_ms${n})
     set(MAAVO_HIP_SOURCE_decode_window_n${n} decode_window)
-    set(MAAVO_HIP_FLAGS_decode_window_n${n} -DTOKENS=${n})
+    set(MAAVO_HIP_FLAGS_decode_window_n${n} -DTOKENS=${n} ${_decode_flags})
     set(MAAVO_HIP_SOURCE_decode_window_ms${n} decode_window)
-    set(MAAVO_HIP_FLAGS_decode_window_ms${n} -DTOKENS=${n} -DMULTI=1)
+    set(MAAVO_HIP_FLAGS_decode_window_ms${n} -DTOKENS=${n} -DMULTI=1 ${_decode_flags})
 endforeach()
 
 if(MAAVO_GPU)
