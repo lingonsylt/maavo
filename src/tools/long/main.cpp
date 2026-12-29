@@ -1129,7 +1129,8 @@ int run_spillcheck(Ctx& c) {
 // ---- ab: kernel builds against each other in one process ---------------------------------------------------------------------------------------------------------------
 // The replay of --mode passes, but every pass runs 1 + 2 K times from the same state (rollback in between): first cold by the builds in turn, then by all K builds in rotated order with every
 // expert of the pass resident, twice each, and the second one counts: it finds in the caches of the card what a pass of the same build left there, as in production. The runs are paired, so a
-// few hundred passes resolve differences of some tens of microseconds. Then the same for the draft chain (one catch-up token, three drafts). --ab: directories with decode_window_n1..n4.co and decode_mtp.co (Engine::debug_add_kernels); build 0 is the engine's own.
+// few hundred passes resolve differences of some tens of microseconds. Then the same for the draft chain (one catch-up token, three drafts), behind a chain and a window pass of the same build.
+// --ab: directories with decode_window_n1..n4.co and decode_mtp.co (Engine::debug_add_kernels); build 0 is the engine's own.
 int run_ab(Ctx& c) {
     const Args& a = c.a;
     std::vector<std::string> dirs;
@@ -1167,8 +1168,8 @@ int run_ab(Ctx& c) {
     std::vector<float> ref, got;   // logits of the cold and of the last run of a group
 
     struct Run { double ms = 0; std::int32_t tokens[4] = {-1, -1, -1, -1}; };
-    // `runs` groups of launches: next(g) prepares group g, launch() does it once and can be repeated. `skip`: groups that only warm up
-    const auto compare = [&](const std::string& what, int groups, int skip, const auto& next, const auto& launch, const auto& profile_of) {
+    // Groups of launches: next(g) prepares group g, launch() does it once and can be repeated, before() runs in front of a launch that counts. `skip`: groups that only warm up
+    const auto compare = [&](const std::string& what, int groups, int skip, const auto& next, const auto& before, const auto& launch, const auto& profile_of) {
         struct Arm { std::vector<double> warm, cold; tools::PhaseProfile profile; long token_diff = 0, logit_diff = 0; double logit_max = 0; };
         std::vector<Arm> arms(static_cast<std::size_t>(K));
         for (int g = 0; g < groups; ++g) {
@@ -1178,7 +1179,7 @@ int run_ab(Ctx& c) {
                 const int k = q == 0 ? g % K : (g + q) % K;
                 Arm& arm = arms[static_cast<std::size_t>(k)];
                 e.debug_select_kernels(k);
-                if (q > 0) launch();
+                if (q > 0) before();
                 const Run r = launch();
                 if (g < skip) continue;
                 (q == 0 ? arm.cold : arm.warm).push_back(r.ms);
@@ -1220,15 +1221,15 @@ int run_ab(Ctx& c) {
         ref.assign(a.hash_logits ? std::size_t(N) * V : 0, 0.f);
         got = ref;
         int fed = -N, pos = 0;
-        compare("N=" + std::to_string(N), total / N, a.warm / N, [&](int) { fed += N; pos = e.n_past(); },
-                [&] {
-                    if (e.n_past() != pos) e.rollback(pos);
-                    Run r;
-                    const double t0 = now_s();
-                    e.eval_window(seq.data() + fed, N, pos, r.tokens, a.hash_logits ? got.data() : nullptr);
-                    r.ms = (now_s() - t0) * 1000.0;
-                    return r;
-                },
+        const auto pass = [&] {
+            if (e.n_past() != pos) e.rollback(pos);
+            Run r;
+            const double t0 = now_s();
+            e.eval_window(seq.data() + fed, N, pos, r.tokens, a.hash_logits ? got.data() : nullptr);
+            r.ms = (now_s() - t0) * 1000.0;
+            return r;
+        };
+        compare("N=" + std::to_string(N), total / N, a.warm / N, [&](int) { fed += N; pos = e.n_past(); }, pass, pass,
                 [&](tools::PhaseProfile& p) { a.wg_prof ? p.add(e.stats()) : p.add(e.stats().phase_us_last_eval); });
     }
     ref.clear();
@@ -1238,17 +1239,18 @@ int run_ab(Ctx& c) {
         const int kept = -1, row = 0;
         e.mtp_draft(L, &seq[0], &kept, 1, 0, nullptr);
         int at = 0;
-        compare("draft", total, a.warm, [&](int g) {
-                    std::int32_t am = -1;
-                    e.eval_window(&seq[static_cast<std::size_t>(g)], 1, L + g, &am, nullptr);   // the hidden state of position L + g, which the draft at L + g + 1 takes
-                    at = g + 1;
-                },
-                [&] {
-                    Run r;
-                    e.mtp_draft(L + at, &seq[static_cast<std::size_t>(at)], &row, 1, 3, r.tokens);
-                    r.ms = e.stats().mtp_ms_last;
-                    return r;
-                },
+        const auto pass = [&] {   // the hidden state of position L + at - 1, which the draft at L + at takes
+            std::int32_t am = -1;
+            if (e.n_past() != L + at - 1) e.rollback(L + at - 1);
+            e.eval_window(&seq[static_cast<std::size_t>(at) - 1], 1, L + at - 1, &am, nullptr);
+        };
+        const auto chain = [&] {
+            Run r;
+            e.mtp_draft(L + at, &seq[static_cast<std::size_t>(at)], &row, 1, 3, r.tokens);
+            r.ms = e.stats().mtp_ms_last;
+            return r;
+        };
+        compare("draft", total, a.warm, [&](int g) { at = g + 1; pass(); }, [&] { chain(); pass(); }, chain,
                 [&](tools::PhaseProfile& p) { p.add(e.stats().mtp_phase_us_last); });
     }
     return 0;

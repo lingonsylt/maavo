@@ -4,9 +4,10 @@
 #                headers and libamdhip64.so.7. Nothing is installed system-wide.
 #   MAAVO_GPU    ON by default when hipcc exists on a non-Windows host.
 #
-# Device code: src/kernels/hip/*.hip, one code object per entry of MAAVO_HIP_KERNELS below, compiled with
-# hipcc --offload-arch=gfx1101 --genco -O3 and embedded as a byte array. Kernel files include only HIP device headers,
-# their own headers and src/core/quant/blocks.h (plain-C block layouts).
+# Device code: src/kernels/hip/*.hip, one code object per entry of MAAVO_HIP_KERNELS below, compiled for gfx1101 with hipcc -O3 and
+# embedded as a byte array. It goes through assembly text, because the compiler cannot set the cache policy of a load
+# (cmake/cache_policy.cmake). Kernel files include only HIP device headers, their own headers and src/core/quant/blocks.h
+# (plain-C block layouts).
 
 if(DEFINED ENV{MAAVO_ROCM} AND NOT "$ENV{MAAVO_ROCM}" STREQUAL "")
     set(_maavo_rocm_default "$ENV{MAAVO_ROCM}")
@@ -35,6 +36,7 @@ endforeach()
 
 if(MAAVO_GPU)
     set(MAAVO_HIPCC "${MAAVO_ROCM}/bin/hipcc")
+    set(MAAVO_LLVM "${MAAVO_ROCM}/lib/llvm/bin")
     set(MAAVO_HIP_DEFS "" CACHE STRING "extra hipcc flags for every kernel (e.g. -DMAAVO_KV_GUARD=1)")
     set(_hip_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/hip")
     set(_embed_srcs "")
@@ -42,6 +44,7 @@ if(MAAVO_GPU)
     set(_table "")
     foreach(k ${MAAVO_HIP_KERNELS})
         set(_co  "${CMAKE_CURRENT_BINARY_DIR}/hip/${k}.co")
+        set(_tmp "${CMAKE_CURRENT_BINARY_DIR}/hip/${k}")
         set(_cpp "${CMAKE_CURRENT_BINARY_DIR}/hip/${k}_embed.cpp")
         set(_src ${k})
         if(DEFINED MAAVO_HIP_SOURCE_${k})
@@ -50,15 +53,20 @@ if(MAAVO_GPU)
         add_custom_command(
             OUTPUT "${_co}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/hip"
-            COMMAND ${MAAVO_HIPCC} --offload-arch=gfx1101 --genco -O3 -std=c++20
+            COMMAND ${MAAVO_HIPCC} --offload-arch=gfx1101 --offload-device-only -S -O3 -std=c++20 -Wno-unused-command-line-argument
                     --rocm-path=${MAAVO_ROCM}
                     --rocm-device-lib-path=${MAAVO_ROCM}/lib/llvm/amdgcn/bitcode
                     -I${CMAKE_CURRENT_SOURCE_DIR}/src ${MAAVO_HIP_FLAGS_${k}} ${MAAVO_HIP_DEFS}
                     -Xclang -dependency-file -Xclang "${_co}.d" -Xclang -MT -Xclang "${_co}"
-                    -o "${_co}" "${_hip_dir}/${_src}.hip"
-            DEPENDS "${_hip_dir}/${_src}.hip"
+                    -o "${_tmp}.compiled.s" "${_hip_dir}/${_src}.hip"
+            COMMAND ${CMAKE_COMMAND} -DIN=${_tmp}.compiled.s -DOUT=${_tmp}.s -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/cache_policy.cmake"
+            COMMAND ${MAAVO_LLVM}/clang -target amdgcn-amd-amdhsa -mcpu=gfx1101 "${_tmp}.s" -o "${_tmp}.elf"
+            COMMAND ${MAAVO_LLVM}/clang-offload-bundler -type=o -bundle-align=4096
+                    -targets=host-x86_64-unknown-linux-gnu-,hipv4-amdgcn-amd-amdhsa--gfx1101 -input=/dev/null "-input=${_tmp}.elf" "-output=${_co}"
+            COMMAND ${CMAKE_COMMAND} -E rm "${_tmp}.compiled.s" "${_tmp}.s" "${_tmp}.elf"
+            DEPENDS "${_hip_dir}/${_src}.hip" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/cache_policy.cmake"
             DEPFILE "${_co}.d"
-            COMMENT "hipcc --genco ${k} (gfx1101)"
+            COMMENT "hipcc ${k} (gfx1101)"
             VERBATIM)
         add_custom_command(
             OUTPUT "${_cpp}"

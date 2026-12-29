@@ -14,6 +14,7 @@
 #include "decode_head.h"
 #include "decode_moe.h"
 #include "decode_qsa.h"
+#include "cache_policy.h"
 
 // The phase functions of a code object: class and variant, the type of the phase's matrix or the kind of the experts. The engine reads the list from the symbol table, tells the kernel which variant
 // the model needs (PGlobalW::variant, expert_kind), and refuses a model for which one is missing.
@@ -46,6 +47,20 @@ struct Job {
 };
 constexpr int kEnded = 1 << 16;   // result of a phase function: the chain ends here
 
+// What a phase leaves in the caches, by measurement (docs/reports/task_cache_policy_report.md). Weights and the recurrent state leave L2 first, except where the waves of a phase share lines, and
+// stay out of the Infinity Cache. That one belongs to the draft head: the drafts of a round read it once each, and it fits.
+template <int CL>
+__device__ __forceinline__ void cache_policy() {
+    if constexpr (CL == P_EH || CL == P_PLE_KV || CL == P_GDN_IN || CL == P_GDN_OUT || CL == P_QSA_IN || CL == P_GATE_UP) {
+        CACHE_POLICY("load slc dlc");
+    } else if constexpr (CL == P_GDN_STEP) {
+        CACHE_POLICY("load slc dlc");
+        CACHE_POLICY("store slc dlc");
+    } else if constexpr (CL == P_DOWN_A || CL == P_UP_A || CL == P_QSA_SCORE || CL == P_QSA_ATTN || CL == P_ROUTE || CL == P_EXPERT_DOWN || (CL == P_HEAD && !DRAFT)) {
+        CACHE_POLICY("load dlc");
+    }
+}
+
 // One phase, called with the grid barrier in front of it still standing. Returns the number of grid barriers inside the phase, or -1 when one gave up.
 //
 // The arguments are uniform. They arrive in VGPRs (calling convention) and go back to SGPRs, and the parameter tables are read as constant memory, so control flow and table loads stay scalar.
@@ -54,6 +69,7 @@ constexpr int kEnded = 1 << 16;   // result of a phase function: the chain ends 
 constexpr int NT = TOKENS;        // tokens of a pass
 template <int CL, int V>
 static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(unsigned glo, unsigned ghi, int word, int pos0, unsigned tag, unsigned target) {
+    cache_policy<CL>();
     const PGlobalW* G = CONST_MEM(PGlobalW, ((unsigned long long)(unsigned)uniform((int)ghi) << 32) | (unsigned)uniform((int)glo));
     word = uniform(word);
     pos0 = uniform(pos0);
