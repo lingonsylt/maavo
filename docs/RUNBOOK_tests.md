@@ -12,6 +12,8 @@
 
 Test engines that size themselves by the free VRAM leave room for the desktop, as `maavo start monitors` does (`tests/gpu_room.h`): what other programs hold plus 3072 MiB, at least 5120 MiB. `MAAVO_TEST_RESERVE_MIB=512` gives the old behaviour, only for a card without a desktop: on 2026-12-29 a test without this room took the VRAM of the compositor, and the desktop session ended.
 
+When other programs need much RAM, run `ctest` in a unit without swap: `scripts/gpu_run.sh systemd-run --user --pipe --wait -q -p MemorySwapMax=0 --working-directory=$PWD ctest ...`. Otherwise the driver stops the queues while pages of the engine are swapped out, and tests that take a minute time out after 15.
+
 Do not run GPU tests while a model server (maavo or Strata) runs. Go through `scripts/gpu_run.sh`, for example
 `scripts/gpu_run.sh ctest -L quick` (from the build directory: `../scripts/gpu_run.sh ctest -L quick`). Keep one lock hold under about 15 minutes: run `full` in three chunks,
 `ctest -R 'gpu_(gemv|moe|ops|forward|persistent|window|prefill|sampling|backend)$'`, `ctest -R 'gpu_(spec|cache|spec_sampling)$'` and `ctest -R 'gpu_(vision|variant|images|gemma4)$'`.
