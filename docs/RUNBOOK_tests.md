@@ -52,6 +52,10 @@ Sharing the pinned store between engines (`MAAVO_STORE_SHARE=1`) is off: it hung
 It takes the GPU lock itself (`MAAVO_GPU_LOCKED=1` if the caller holds it). Environment: `RUNS`, `N`, `QPREFILL`, `QDEPTH`, `MODEL`, `MTP_FILE`, `EXTRA`.
 The spec output must equal the plain output (the `exact` column).
 
+## Comparing two builds of a window kernel
+
+`maavo-long --mode ab --ab a.co,b.co` loads other builds of the N = 2 to 4 window object beside the built-in one and alternates between them pass by pass on the same state. It prints the difference per window size with a 95% interval; `--prof` adds the time per phase, `--hash-logits` counts windows with other logits. The options are listed at the top of `src/tools/long/main.cpp`.
+
 ## maavo-long state files
 
 `maavo-long --mode depth ... --save-state <file>` writes the engine state (KV, recurrent state, positions) after the prefill; `--load-state <file>` restores it, so a long-context

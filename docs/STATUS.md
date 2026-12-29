@@ -17,7 +17,10 @@ Decode speed at the server's default sampling, tokens/s (`docs/reports/round_202
 | Regular, headless | 162.35 | 171.06 |
 | Abliterated, monitors settings | 111.27 | 120.63 |
 
-Since then: drafts copied from the text (`MAAVO_SPEC_COPY=24`), 3.24% less time per token when a reply rewrites a file, no change elsewhere (`docs/reports/drafting_2026-12.md`).
+Since then (the table was not measured again):
+
+- Drafts copied from the text (`MAAVO_SPEC_COPY=24`): 3.24% less time per token when a reply rewrites a file, no change elsewhere (`docs/reports/drafting_2026-12.md`).
+- Code, weights and missing experts of the decode window arrive ahead of time: 20.48% less time per round, 137 → 172 tokens/s on 8 prompts of 19K to 40K tokens, regular model, monitors settings (`docs/reports/task_hotpath_report.md`).
 
 The original target was a median of 180 tokens/s on short prompts. No recorded result reaches it.
 
@@ -30,7 +33,6 @@ The original target was a median of 180 tokens/s on short prompts. No recorded r
 
 These items are unscheduled.
 
-- **Refills by the DMA engine (SDMA):** might save about 0.3 ms per round with the monitors settings (estimate, `task_v3_report.md`). SDMA hung the GPU once. The test in `bench/sdma_litmus` was never run; ask the maintainer first.
 - **56 or 60 workgroups with monitors:** untested, needs somebody at the screen.
 - **Snapshots of the recurrent state (V5):** stopped early, no result.
 - **Abliterated model:** has no shell or fused kernels, and uses the regular model's expert profile.
@@ -39,10 +41,9 @@ These items are unscheduled.
 Not verified:
 
 - copied drafts headless and with the abliterated model;
-- a stall of about 200 ms, seen three times in the first round after a prefill: cause unknown (`drafting_2026-12.md`);
 - stutter with a screen attached since the December round;
 - speed with images, or with `--concurrent`, with all December switches on;
-- why the argmax hash at 32K differs between 52 and 60 workgroups.
+- headless speed since the decode window changed (`task_hotpath_report.md`).
 
 Known limits: images do not work with `--concurrent` or UD-IQ3_XXS. The release package has no expert profile.
 
@@ -59,7 +60,7 @@ Do not retry these without a new reason.
 | UD-IQ3_XXS in the menu | little speed for a clear loss of quality | log, 2026-12-22 |
 | CPU computes missed experts (M9.6) | study: no gain | `task_m9.6_report.md` |
 | Splitting the decode kernel by phase (D6) | a kernel boundary costs about 19 µs | `task_m7.17_report.md` |
-| Micro-tuning single decode phases | three tasks in a row kept nothing | `task_m7.9`, `m7.10`, `m7.12` |
+| Micro-tuning single decode phases | three tasks in a row kept nothing. It pays once code and weights arrive before the phase starts (`task_hotpath_report.md`) | `task_m7.9`, `m7.10`, `m7.12` |
 | Clock and power settings (D15) | stock is fastest | log, 2026-12-16 |
 | Sparse-attention KV block cache (M10.7) | too much churn, too few slots | log, 2026-12-16 |
 | Cleaning spill images in the background (M10.6b) | no faster switch, slower decode | `task_m10.6b_report.md` |
@@ -77,6 +78,7 @@ Reports are in `docs/reports/`.
 - Only shaders write expert-cache slots.
 - End prefill chunks and place checkpoints at multiples of 64 positions; anywhere else the recurrent scan rounds differently and prefix reuse stops being exact.
 - A persistent kernel does not share the GPU with other work.
+- Logits depend on the number of workgroups at long context: attention adds up in chunks, and their number follows the grid. Compare only runs with equal grids.
 - `scripts/serve_env.sh` switches the production options on; the engine's own defaults stay off.
 - Background disk work during decode needs a rate limit and its own decode A/B.
 
