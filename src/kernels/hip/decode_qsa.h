@@ -8,7 +8,7 @@
 template <int NT, class T>
 __device__ __forceinline__ void phase_qsa_in(const PGlobalW* G, const PLayer* Ly, const Here& me, Gate& gate) {
     const PlainJob<NT, 3> qkv{{plain_mat(Ly->q, G->Qf, 8192), plain_mat(Ly->k, G->Kp, 512), plain_mat(Ly->v, G->Vp, 512)}};
-    const int before = dense_flow<T, kE, NT, 4, 2>(qkv, G->xq_a, G->xm_a, me, me.wg, me.nwg, gate);
+    const int before = dense_flow<T, kE, NT, 2, NT == 1 ? 4 : 3>(qkv, G->xq_a, G->xm_a, me, me.wg, me.nwg, gate);
     constexpr int RPW = 2, DEP = NT > 2 ? 3 : 4;   // the activations of a step are 8 registers per token
     const PlainJob<NT, 2> idx{{plain_mat(Ly->idx_k, G->Ik, 128), plain_mat(Ly->idx_q, G->Iq, 512)}};
     const int busy = before % me.nwg, idle = me.nwg - busy, tiles = (idx.rows() + 8 * RPW - 1) / (8 * RPW);

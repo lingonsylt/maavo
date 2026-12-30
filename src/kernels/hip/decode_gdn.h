@@ -66,7 +66,7 @@ struct ConvJob {
 template <int NT, class T>
 __device__ __forceinline__ void phase_gdn_in(const PGlobalW* G, const PLayer* Ly, int pos0, const Here& me, Gate& gate) {
     const ConvJob<NT> job(G, Ly, pos0, me.lane);
-    const int before = dense_flow<T, kE, NT, 2, 2>(job, G->xq_a, G->xm_a, me, me.wg, me.nwg, gate);
+    const int before = dense_flow<T, kE, NT, NT == 2 || NT == 3 ? 4 : 2, NT == 1 ? 3 : 2>(job, G->xq_a, G->xm_a, me, me.wg, me.nwg, gate);
     const PlainJob<NT, 1> ba{{plain_mat(Ly->beta_alpha, G->ba, 2 * kNV)}};
     dense_more<PolQ8_0, kE, NT, 1, 2>(ba, me, next_tile(me.wg, me.nwg, before), me.nwg);
 }
