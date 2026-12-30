@@ -44,6 +44,7 @@ Settings tried for the streamers, against 2 workgroups, 4 pages on their way per
 - The logits of 96 positions behind 3000 tokens are the same bits for 1, 2, 3 and 4 tokens per pass, on 52 workgroups and on grids of 45 to 51.
 - The kernels ran in the CPU emulator (`tests/emu`) over 48 positions before they ran on the card: no read of memory that nobody has written, no address outside an allocation, the same logits for 1 to 4 tokens per pass.
 - All 24 tests of `ctest` passed on the card (2034 s of test time in four lock holds), with the streamers on, as they are by default.
+- After the last two changes, times of the phase profile and refusing streamers that the grid cannot carry, only the quick tier ran again: 8 of 8 passed, and `window_failed_pass`, which now checks the refusal.
 - Needles: 6 of 6 found. Prefix reuse: 5 of 5 turns give the same logits as a full prefill, bit for bit.
 
 ## Not measured
