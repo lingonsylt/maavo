@@ -751,10 +751,26 @@ struct Engine::Impl {
         lin(Lw.o, O, y);
     }
 
+    // Tests: `chooser` replaces the router's choice. The weights are the router's probabilities of the experts it takes, scaled to a sum of 1.
+    RouteHook chooser;
+    void choose_experts() {
+        float l[256], w[8];
+        int id[8];
+        MAAVO_HIP(hipMemcpyAsync(l, rlog, sizeof l, hipMemcpyDeviceToHost, stream));
+        MAAVO_HIP(hipStreamSynchronize(stream));
+        chooser(cur_il, l, id);
+        double sum = 0;
+        for (const int e : id) sum += std::exp(double(l[e]) - l[id[0]]);
+        for (int r = 0; r < 8; ++r) w[r] = static_cast<float>(std::exp(double(l[id[r]]) - l[id[0]]) / sum);
+        MAAVO_HIP(hipMemcpyAsync(ids, id, sizeof id, hipMemcpyHostToDevice, stream));
+        MAAVO_HIP(hipMemcpyAsync(wts, w, sizeof w, hipMemcpyHostToDevice, stream));
+        MAAVO_HIP(hipStreamSynchronize(stream));
+    }
     void moe_layer(const LayerW& Lw) {
         lin(Lw.router, a, rlog);
         tap("router_logits", cur_il, rlog, 256);
         L("moe_route_k", 1, 256, static_cast<const float*>(rlog), ids, wts);
+        if (chooser) choose_experts();
         moe->run(Lw.moe_kind, Lw.experts, ids, wts, xq, xm, moe_h, moe_part, moe_out, 1, stream);
         nl += 3;
         lin(Lw.sh_gate, a, shg);
@@ -2423,6 +2439,15 @@ int Engine::debug_window_logits(int row, float* z) {
     return I.win_logits;
 }
 void Engine::debug_full_head(bool on) { impl_->full_head = on; }
+void Engine::debug_routes(int row, int* experts) const {
+    const Impl& I = *impl_;
+    if (!I.trunk.g.route_log || row < 0 || row >= I.win_n) throw std::runtime_error("debug_routes: window position " + std::to_string(row) + " has no list of experts");
+    for (int il = 0; il < static_cast<int>(I.cfg.n_layer); ++il) std::copy_n(I.trunk.reply->routes + (std::size_t(row) * maavo_pk::kLogLayers + il) * 8, 8, experts + std::size_t(il) * 8);
+}
+void Engine::debug_set_routes(RouteHook choose) {
+    if (impl_->opt.exec != ExecMode::Ops) throw std::runtime_error("debug_set_routes needs the ops exec mode");
+    impl_->chooser = std::move(choose);
+}
 
 std::int32_t Engine::sample_row(int row, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index) {
     Impl& I = *impl_;

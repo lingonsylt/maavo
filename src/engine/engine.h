@@ -537,6 +537,11 @@ public:
     // after each layer, so it is slow.
     using DebugHook = std::function<void(const char* name, int il, const float* data, int n)>;
     void set_debug_hook(DebugHook hook);
+    // Tests, to compare the two exec modes on equal choices. debug_routes (window mode with the expert cache): the experts of position `row` of the last pass, experts[n_layer][8].
+    // debug_set_routes (ops mode): `choose` gets the router's 256 logits of a block and names its 8 experts.
+    using RouteHook = std::function<void(int il, const float* logits, int* experts)>;
+    void debug_routes(int row, int* experts) const;
+    void debug_set_routes(RouteHook choose);
 
 private:
     Engine();
