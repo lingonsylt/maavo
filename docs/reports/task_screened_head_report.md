@@ -4,12 +4,14 @@ The output matrix is the largest thing a pass reads: 248,320 rows, 417 MB in the
 
 ## Result
 
-Sampled rounds as in production (server defaults, monitors settings), regular model, 8 prompts of 19K to 40K tokens, order A B B A in one lock hold, 2104 paired rounds, all replies token for token the same (`D/stD.*`):
+Sampled rounds as in production (server defaults, monitors settings), regular model, 8 prompts of 19K to 40K tokens, order A B B A in one lock hold, 1052 paired rounds, all replies token for token the same (`D/stD.*`):
 
 | | before | this change | difference (95% interval) |
 |---|---|---|---|
-| ms per round | 10.728 | 10.277 | **-0.451 [-0.513, -0.389], -4.21%** |
+| ms per round | 10.577 | 10.159 | **-0.418 [-0.522, -0.315], -3.95%** |
 | tokens/s (two runs each) | 207.34, 206.96 | 216.82, 214.42 | |
+
+The script that paired the rounds first counted the warm-up run of every prompt too. The differences here were computed again without it on 2026-12-30; the tokens/s never included it.
 
 The sketch takes the place of two expert slots per layer, which costs two more misses per round (43.5 instead of 41.5). That is included.
 

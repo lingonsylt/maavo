@@ -19,7 +19,7 @@ The new arithmetic changes the last bits of the logits, so the two builds write 
 
 | change | measured on | effect (95% interval) |
 |---|---|---|
-| state as base and factors | the same 8 replies (`D/stE.d*`, `stE.f*`) | -0.517 ms per round [-0.648, -0.386] |
+| state as base and factors | the same 8 replies (`D/stE.d*`, `stE.f*`) | -0.433 ms per round [-0.465, -0.401] |
 | two streamers | the same 8 replies (`D/mm3`) | -0.552 ms per round [-0.590, -0.514] |
 | new arithmetic, without streamers | the same passes, all experts resident (`D/ab3_ar1.log`) | -0.103, -0.177, -0.643, -1.018 ms for 1, 2, 3, 4 tokens per pass; draft chain -0.052 ms |
 | pipeline shapes, with streamers | the same passes (`D/ab3_f1s.log`) | -0.053, -0.059, -0.068, -0.066 ms |
