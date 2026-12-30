@@ -305,6 +305,7 @@ void ExpertCache::end(const Routes& r) {
         p.layer0 = r.layer0;
         p.nlayer = r.nlayer;
         p.landing = landing_;
+        p.missed = r.missed;
         p.ids.resize(static_cast<std::size_t>(r.ntok) * static_cast<std::size_t>(r.nlayer) * 8);
         for (int t = 0; t < r.ntok; ++t)
             std::copy_n(r.ids + static_cast<std::ptrdiff_t>(t) * r.stride * 8, r.nlayer * 8, p.ids.data() + static_cast<std::ptrdiff_t>(t) * r.nlayer * 8);
@@ -364,6 +365,7 @@ void ExpertCache::digest(const Pass& p) {
         st_.vram_expert_bytes += uhits * L_[il].geom.used(); st_.zero_copy_bytes += umiss * L_[il].geom.used();
     }
     if (p.landing >= 0) {
+        if (p.missed >= 0 && p.missed != m) throw std::runtime_error("expert cache: a pass took " + std::to_string(p.missed) + " experts for missing, its routing record names " + std::to_string(m));
         for (std::size_t i = static_cast<std::size_t>(m); i < land_.size(); ++i) pools_[0].free.push_back(land_[i]);
         land_.clear();
     }
@@ -530,6 +532,26 @@ void ExpertCache::audit() {
         st_.audit_bad += bad;
         if (bad) throw std::runtime_error("expert cache: table audit: " + std::to_string(bad) + " table pointer(s) differ from the policy's view (first: " + first + ")");
     });
+}
+
+int ExpertCache::verify() {
+    sync();
+    int bad = 0;
+    std::vector<std::uint8_t> have, want;
+    for (int key = 0; key < layers() * kE; ++key) {
+        const int cell = where_[static_cast<std::size_t>(key)];
+        if (cell < 0) continue;
+        const ExpertGeom& g = L_[static_cast<std::size_t>(key / kE)].geom;
+        have.resize(g.stride);
+        want.resize(g.stride);
+        MAAVO_HIP(hipMemcpy(have.data(), cell_ptr(cell), g.stride, hipMemcpyDefault));
+        MAAVO_HIP(hipMemcpy(want.data(), store_ptr(key), g.stride, hipMemcpyDefault));
+        std::size_t n = 0;
+        for (int k = 0; k < 3; ++k)
+            for (std::size_t i = g.off[k]; i < g.off[k] + g.len[k]; ++i) n += have[i] != want[i];
+        if (n && bad++ < 8) std::fprintf(stderr, "expert cache: layer %d expert %d in cell %d: %zu of %zu bytes are wrong\n", key / kE, key % kE, cell, n, g.used());
+    }
+    return bad;
 }
 
 void ExpertCache::reset_stats() {

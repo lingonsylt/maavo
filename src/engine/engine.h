@@ -482,6 +482,7 @@ public:
     std::vector<std::int32_t> mtp_row_tokens() const;   // token id of every row of the draft head
     // Debug: compares every row of the draft head on the device (head, embedding, both token maps) with the model file. Returns the number of wrong rows or map entries.
     long mtp_rows_audit();
+    int cache_verify();   // debug: ExpertCache::verify(); 0 without a cache
 
     // ---- sampling (M5.3, window mode; semantics: core/sampling.h, kernels/hip/sampler.hip) ------------------------------------------------------------
     // The window logits of the last eval_window_keep pass stay on the device (row i = the distribution of the token after position start_pos + i), as far as a sampler with the

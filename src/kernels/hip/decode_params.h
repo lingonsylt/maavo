@@ -201,7 +201,8 @@ struct Ctl {
     unsigned bad_blk, bad_id, bad_k;         // the last one: block, expert, 0..2 = gate, up, down
     unsigned streamed;                       // pages the streamers have read (running sum)
     unsigned long long bad_val;              // and its value
-    unsigned _p4[54];
+    unsigned missed;                         // of the experts in usum, those that PSched does not call resident (running sum)
+    unsigned _p4[53];
     unsigned ticket[8][2][32];               // [phase of the launch % 8]: two lines of counters, zero when the phase begins (decode_flow.h: Tickets, decode_gdn.h: GdnReady)
 };
 static_assert(sizeof(Ctl) == 1280 + 2048);

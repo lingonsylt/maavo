@@ -376,6 +376,7 @@ __device__ __forceinline__ void phase_gate_up(const PGlobalW* G, const PLayer* L
     const int R = uniform(s_resident), M = uniform(s_union) - R, nl = lanes_of(G, M), nr = me.nwg - nl;
     if (me.wg == 0 && me.t == 0) {
         __hip_atomic_fetch_add((unsigned*)&G->ctl->usum, (unsigned)(R + M), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_fetch_add((unsigned*)&G->ctl->missed, (unsigned)M, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_fetch_add((unsigned*)&G->ctl->ucnt, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
     const bool lane = kLanes && me.wg >= nr;

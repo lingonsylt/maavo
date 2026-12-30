@@ -138,6 +138,7 @@ MAAVO_TEST(cache_miss_lane_bit_exact) {
         CHECK(v.lanes > 0 ? cs.landed > 100 : cs.refills > 10);   // cells churned while the kernels ran
         CHECK(cs.evictions > 10);
         CHECK(cs.union_misses >= cs.landed);
+        CHECK(e->cache_verify() == 0);
         CHECK(diff == 0);
         CHECK(ids_diff == 0);
     }

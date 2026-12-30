@@ -318,6 +318,7 @@ struct Engine::Impl {
         tk.seq = ++launches;
         k.launch(stream, p, tk, more...);
     }
+    unsigned missed_before = 0;                    // Ctl::missed of the trunk after the last window pass
     // Receives the state of the cache for a pass whose missing experts go to lanes of their own (decode_moe.h); null: they are computed by whoever comes across them
     maavo_pk::PSched* pass_sched() const { return h_sched && h_sched->lanes > 0 ? h_sched : nullptr; }
     void window_inputs(int n, const ExpertCache::Updates& table);
@@ -2332,6 +2333,7 @@ int Engine::n_vocab() const { return impl_->cfg.n_vocab; }
 int Engine::mtp_head_rows() const { return impl_->mtp.rows; }
 void Engine::mtp_request_rows(const std::int32_t* prompt, int n) { impl_->mtp_request_rows(prompt, n); }
 std::vector<std::int32_t> Engine::mtp_row_tokens() const { return impl_->mtp.idmap_h; }
+int Engine::cache_verify() { return impl_->cache ? impl_->cache->verify() : 0; }
 long Engine::mtp_rows_audit() {
     Impl& I = *impl_;
     auto& M = I.mtp;
@@ -2588,6 +2590,7 @@ bool Engine::Impl::round_wait(const unsigned long long* tag, int shift, const ch
 // as the ordinary path does before it throws. The next request can then run after reset(). When the stream itself fails the pass stays open, and its guard poisons the cache as for any HIP error.
 void Engine::Impl::round_abandon(ExpertCache::PassGuard& pg, const DecodeProgram& p) noexcept {
     if (hipStreamSynchronize(stream) != hipSuccess || hipMemset(p.g.ctl, 0, sizeof(maavo_pk::Ctl)) != hipSuccess || hipMemset(rnd.buf.data(), 0, rnd.buf.size()) != hipSuccess) return;
+    if (&p == &trunk) missed_before = 0;
     try { pg.end(); } catch (...) {}   // it throws only when the cache has already failed, and every later use reports that
 }
 // Host inputs of one window position of a fused round: the token behind the last position that was gathered, `at`
@@ -2875,10 +2878,12 @@ void Engine::Impl::end_window(int n, ExpertCache::PassGuard& pg, const char* who
     if (r.ctl.abort) {
         pg.end();   // nothing it landed counts
         trunk.clear_control();
+        missed_before = 0;
         throw std::runtime_error(std::string(who) + ": a grid barrier of the window kernel timed out");
     }
     if (cache) {
-        pg.end({r.routes, n, 0, static_cast<int>(cfg.n_layer), maavo_pk::kLogLayers});
+        pg.end({r.routes, n, 0, static_cast<int>(cfg.n_layer), maavo_pk::kLogLayers, pass_sched() ? static_cast<int>(r.ctl.missed - missed_before) : -1});
+        missed_before = r.ctl.missed;
         if (opt.cache_audit) cache->audit();
         check_bad_ptr(r.ctl);
     }

@@ -103,7 +103,8 @@ public:
     // Table changes for a kernel of the caller (round_ops.hip, window_in): n x {entry address, gate, up, down}, 64-bit words in pinned memory that stay valid until the pass has ended
     struct Updates { const unsigned long long* list = nullptr; int n = 0; };
     // Routing log of a pass: the 8 experts of token t in layer layer0 + l are ids[(t * stride + l) * 8 ...]
-    struct Routes { const int* ids = nullptr; int ntok = 0, layer0 = 0, nlayer = 0, stride = 0; };
+    // missed: how many experts the kernel took for missing, -1 for a pass without lanes. The record must name as many, or an expert would be looked for in the cell of another
+    struct Routes { const int* ids = nullptr; int ntok = 0, layer0 = 0, nlayer = 0, stride = 0, missed = -1; };
 
     // Brackets a pass, from before its launch until its stream has synchronised. end() without routes: the pass failed, nothing it landed is kept. Leaving the scope without end(), by an
     // exception, poisons the cache: whether the kernel still runs is unknown. A null cache makes it a no-op.
@@ -149,6 +150,8 @@ public:
     [[noreturn]] void device_errors(std::uint64_t n, const std::string& what);
     // Debug, between two passes: compares the device tables with the policy's view; a difference poisons the cache and throws
     void audit();
+    // Debug, between two passes: compares every expert in VRAM with the store. Returns the number of wrong ones and prints the first few (some seconds)
+    int verify();
 
     const ExpertCacheStats& stats() const { return st_; }
     void reset_stats();
@@ -167,6 +170,7 @@ private:
         std::vector<int> ids;       // [ntok][nlayer][8]
         int ntok = 0, layer0 = 0, nlayer = 0;
         int landing = -1;           // cells it could land experts in; -1: a pass without lanes
+        int missed = -1;            // Routes::missed
     };
 
     void begin(void* stream, Updates* changes, maavo_pk::PSched* sched);
