@@ -166,7 +166,7 @@ __device__ __forceinline__ void phase_draft_emb(const PGlobalW* G, int step, int
         for (int m = 0; m < kInBlocks; ++m) x[m] = x[m] * scale * g[m];
         quantize(x, q);
 #pragma unroll
-        for (int m = 0; m < kInBlocks; ++m) put_quant(M->xq + (size_t)vec * 2 * kE, (XMeta*)M->xm + (size_t)vec * 2 * (kE / 32), kE, (part * kInBlocks + m) * 8 + me.wave, q[m]);
+        for (int m = 0; m < kInBlocks; ++m) put_quant(M->xq, M->xm, kE, vec, (part * kInBlocks + m) * 8 + me.wave, q[m]);
         lds_sync();
     }
 }
@@ -176,12 +176,15 @@ template <class T>
 struct StreamsX {
     using Sh = RowShape<T, 2 * kE>;
     static constexpr int SHARED = Sh::NIT / 2;
-    static_assert(Sh::NIT % 2 == 0);
-    Stage<kE, 2 * kInVecs> x;
+    static_assert(Sh::NIT % 2 == 0 && RowShape<T, kE>::BPI == Sh::BPI);
+    Stage<kE, kInVecs> x;
+    const LdsX<T, kE, kInVecs> act;
+    __device__ __forceinline__ explicit StreamsX(int lane) : act(lane) {}
     __device__ __forceinline__ void load(const Here& me, const int8_t PK_AS* xq, const void PK_AS* xm) { x.load(me, xq, xm); }
     template <int S> __device__ __forceinline__ void stage(const Here& me) { if constexpr (S == 0) x.store(me); }
-    template <int S> __device__ __forceinline__ typename T::X get(int v, int lane) const {
-        return T::load_x(staged_q(), staged_m<kE, 2 * kInVecs>(), kE, S < SHARED ? v : v + 2, Sh::block(lane) + S % SHARED * Sh::BPI, Sh::part(lane));
+    template <int S> __device__ __forceinline__ typename LaneAt<T>::X get(int n) const {
+        typename LdsX<T, kE, kInVecs>::Slot none;
+        return act.template get<S % SHARED>(none, S < SHARED ? 0 : 1 + n);
     }
 };
 // Streams of the residual: eh_proj applied to [embedding, stream of the hidden state]. false: the gate has ended the chain

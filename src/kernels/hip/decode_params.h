@@ -185,7 +185,7 @@ struct PMtp {                        // what the draft chain has beside its bloc
     int emb_type, emb_row;           // ggml type id (13 Q5_K, 8 Q8_0, 20 IQ4_NL), bytes per row
     const int PK_AS * idmap;         // [n_rows] token of every row, ascending
     int PK_AS *d_tok, *d_row;        // [kMaxDraft] the drafts: token, row
-    int8_t PK_AS * xq; void PK_AS * xm;      // [5][2][kE], [5][2][64]: quantized embedding and the four streams of the hidden state
+    int8_t PK_AS * xq; void PK_AS * xm;      // activations: the embedding and the four streams of the hidden state
     int n_rows, pad;
 };
 
@@ -225,7 +225,7 @@ struct PImagePos {
 };
 constexpr PImagePos kNoImages = {0, -1, {0, 0, 0}};
 
-// Activations are two-term int8: values [2][columns], metadata [2][columns / 32] of 8 bytes each. W = kWMax.
+// Activations (xq_*, xm_*) are vectors in fixed point: two bytes per column, and 16 bytes of scales and sums per 32 columns (decode_types.h). W = kWMax.
 struct PGlobalW {
     const PLayer PK_AS * layers;     // [n_layer]
     const PMtp PK_AS * mtp;          // draft chain only
@@ -254,8 +254,8 @@ struct PGlobalW {
     unsigned long long PK_AS * hc_sq;        // [W][kHC][kHcParts] partial sums of squares, tagged
     float PK_AS *hc_scl, *hc_inj;    // [W][kHC] scales of the streams; [2][W][kHC] weight of the mixer's (0) and the experts' (1) output in every stream
     float PK_AS * a_f32;             // [W][kE] input of the mixer or the experts,
-    int8_t PK_AS * xq_a; void PK_AS * xm_a;  // quantized
-    int8_t PK_AS * xq_b; void PK_AS * xm_b;  // [W][2][kMix]: input of the mixer's output projection
+    int8_t PK_AS * xq_a; void PK_AS * xm_a;  // as activations
+    int8_t PK_AS * xq_b; void PK_AS * xm_b;  // [W], of kMix columns: input of the mixer's output projection
     float PK_AS * ybuf;              // [W][kE] output of the mixer
     float PK_AS *z, *ba, *u;         // GDN: [W][kMix] gate, [W][64] beta and alpha, [W][kCD] q, k and v
     float PK_AS *Qf, *Kp, *Vp, *Ik, *Iq, *Qn, *IQn;   // QSA: [W][8192] queries and gate, [W][512] keys, [W][512] values, [W][128] and [W][512] indexer key and queries; normalized queries [W][kMix], [W][512]
@@ -263,8 +263,8 @@ struct PGlobalW {
     float PK_AS *scores, *apart;     // [W][score_stride] scores of the blocks; [kAttnUnits][kAttnPart]
     float PK_AS *rlog, *shg, *shu, *sgv;     // [W][256] router logits; shared expert: [W][kFF] gate and up, [W] its weight
     float PK_AS * moe_h;             // [kMaxU][W][kFF] hidden vectors of the routed experts,
-    int8_t PK_AS * xq_h; void PK_AS * xm_h;  // quantized
-    int8_t PK_AS * xq_s; void PK_AS * xm_s;  // [W][2][kFF] of the shared expert
+    int8_t PK_AS * xq_h; void PK_AS * xm_h;  // as activations
+    int8_t PK_AS * xq_s; void PK_AS * xm_s;  // [W], of kFF columns: those of the shared expert
     float PK_AS *routed, *shout;     // [W][kE] outputs of the routed experts and of the shared one
     const uint8_t PK_AS * eng_dev;   // PLE: [W][16] engram rows,
     float PK_AS *ple_eg, *ple_k, *ple_v;     // [W][kE] their values, [W][kHD] and [W][kE] projections

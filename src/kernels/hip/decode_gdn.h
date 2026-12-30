@@ -4,63 +4,68 @@
 #include "decode_seq.h"
 
 // Rows of the input projection: the first kCD (q, k and v) pass a causal convolution over the last three positions and silu, the rest is the gate of the output.
-// The convolution state in front of the pass comes from memory, the later ones are the values themselves.
+// The convolution state in front of the first token of a sequence comes from memory, the values of the later ones are in the lanes next to each other.
 template <int N>
 struct ConvJob {
-    static constexpr int NS = MULTI ? N : 1;   // several sequences: every token may be the first of its own
-    struct Aux { float4 w; float3 s[NS]; };
+    struct Aux { float4 w; float3 s; };
     const uint8_t PK_AS* m;
     int nrow;
     float PK_AS *z, *u;
     const float PK_AS* cw;
-    const float PK_AS* in[NS];     // state in front of token n
-    float PK_AS* out[N];           // state after token n
-    bool first[NS];                // token n is the first of its sequence
-    __device__ __forceinline__ ConvJob(const PGlobalW* G, const PLayer* Ly, int pos0)
+    int j = 0;                     // of the lane's token: its place in its sequence,
+    const float PK_AS* in = nullptr;   // the state in front of the sequence,
+    float PK_AS* out = nullptr;        // and the one after the token
+    __device__ __forceinline__ ConvJob(const PGlobalW* G, const PLayer* Ly, int pos0, int lane)
         : m(pin((const uint8_t PK_AS*)Ly->qkvz.w)), nrow(Ly->qkvz.rows), z(pin(G->z)), u(pin(G->u)), cw(pin(Ly->conv1d)) {
 #pragma unroll
         for (int n = 0; n < N; ++n) {
-            const Seq q = seq_of(G, Ly, pos0, n);
-            out[n] = pin(q.st->gdn_conv + (size_t)q.slot(0) * kCSlot);
-            if (n < NS) { in[n] = pin(q.st->gdn_conv + (size_t)q.slot(1) * kCSlot); first[n] = q.first == n; }
+            const Seq q = seq_of(G, Ly, pos0, n), f = seq_of(G, Ly, pos0, q.first);
+            const float PK_AS* const front = pin(f.st->gdn_conv + (size_t)f.slot(1) * kCSlot);
+            float PK_AS* const behind = pin(q.st->gdn_conv + (size_t)q.slot(0) * kCSlot);
+            const bool mine = min(Grid<N, 1>::token(lane), N - 1) == n;   // lanes without a token load too
+            j = mine ? n - q.first : j;
+            in = mine ? front : in;
+            out = mine ? behind : out;
         }
     }
     __device__ __forceinline__ int rows() const { return nrow; }
     __device__ __forceinline__ const uint8_t PK_AS* addr(int row, int rb) const { return m + (size_t)row * rb; }
-    __device__ __forceinline__ void load(int row, Aux& x) const {
-        const unsigned r = byte_off(row < kCD ? row : 0);
-        x.w = at<float4>(cw, r * 16);
-#pragma unroll
-        for (int n = 0; n < NS; ++n) x.s[n] = at<float3>(in[n], r * 12);
+    __device__ __forceinline__ void load(int row0, int i, int, Aux& x) const {
+        const int r = (row0 < kCD ? row0 : 0) + i;
+        x.w = at<float4>(cw, byte_off((unsigned)r * 16));
+        x.s = *reinterpret_cast<const float3 PK_AS*>(in + r * 3);
     }
-    __device__ __forceinline__ void store(int row, const float (&v)[N][1], const Aux& a) const {
-        if (row >= kCD) {
-            const unsigned r = byte_off(row - kCD);
-#pragma unroll
-            for (int n = 0; n < N; ++n) put(z + (size_t)n * kMix, r * 4, v[n][0]);
-            return;
+    // The value of the token K before the lane's
+    template <int K>
+    __device__ __forceinline__ static float before(float x) {
+        constexpr int QUAD = K == 1 ? 0x90 : K == 2 ? 0x40 : 0x00;   // lane n of four takes lane max(n - K, 0)
+        return as_f(__builtin_amdgcn_update_dpp(0, as_i(x), QUAD, 0xF, 0xF, false));
+    }
+    __device__ __forceinline__ void store(int row0, int i, int n, float x, const Aux& a) const {
+        if (row0 >= kCD) { put(z, byte_off((unsigned)(n * kMix + row0 - kCD + i) * 4), x); return; }
+        const int r = row0 + i;
+        float s0 = a.s.x, s1 = a.s.y, s2 = a.s.z;
+        if constexpr (N > 1) {
+            const float in1 = s1, in2 = s2;
+            s0 = pick(j == 1, in1, pick(j == 2, in2, s0));
+            s1 = pick(j == 1, in2, s1);
+            s2 = pick(j > 0, before<1>(x), in2);
+            if constexpr (N > 2) s1 = pick(j > 1, before<2>(x), s1);
+            if constexpr (N > 3) s0 = pick(j > 2, before<3>(x), s0);
         }
-        const unsigned r = byte_off(row);
-        float s0 = a.s[0].x, s1 = a.s[0].y, s2 = a.s[0].z;
-#pragma unroll
-        for (int n = 0; n < N; ++n) {
-            if constexpr (MULTI) if (n > 0 && first[n]) { s0 = a.s[n].x; s1 = a.s[n].y; s2 = a.s[n].z; }
-            const float x = v[n][0];
-            float sum = 0.f;
-            sum += a.w.x * s0;
-            sum += a.w.y * s1;
-            sum += a.w.z * s2;
-            sum += a.w.w * x;
-            put(u + (size_t)n * kCD, r * 4, silu(sum));
-            put(out[n], r * 12, make_float3(s1, s2, x));
-            s0 = s1; s1 = s2; s2 = x;
-        }
+        float sum = 0.f;
+        sum += a.w.x * s0;
+        sum += a.w.y * s1;
+        sum += a.w.z * s2;
+        sum += a.w.w * x;
+        put(u, byte_off((unsigned)(n * kCD + r) * 4), silu(sum));
+        *reinterpret_cast<float3 PK_AS*>(out + r * 3) = make_float3(s1, s2, x);
     }
 };
 // q, k, v and gate, then beta and alpha
 template <int NT, class T>
 __device__ __forceinline__ void phase_gdn_in(const PGlobalW* G, const PLayer* Ly, int pos0, const Here& me, Gate& gate) {
-    const ConvJob<NT> job(G, Ly, pos0);
+    const ConvJob<NT> job(G, Ly, pos0, me.lane);
     const int before = dense_flow<T, kE, NT, 2, 2>(job, G->xq_a, G->xm_a, me, me.wg, me.nwg, gate);
     const PlainJob<NT, 1> ba{{plain_mat(Ly->beta_alpha, G->ba, 2 * kNV)}};
     dense_more<PolQ8_0, kE, NT, 1, 2>(ba, me, next_tile(me.wg, me.nwg, before), me.nwg);
@@ -313,8 +318,7 @@ __device__ __forceinline__ void gdn_rows(const PGlobalW* G, const PLayer* Ly, in
     quantize(v, p);
 #pragma unroll
     for (int n = 0; n < NT; ++n) {
-        const size_t t = run.first + n;
-        if (n < run.count) put_quant(G->xq_b + t * 2 * kMix, (XMeta*)G->xm_b + t * 2 * (kMix / 32), kMix, j * 4 + me.wave, p[n]);
+        if (n < run.count) put_quant(G->xq_b, G->xm_b, kMix, run.first + n, j * 4 + me.wave, p[n]);
     }
 }
 template <int NT>

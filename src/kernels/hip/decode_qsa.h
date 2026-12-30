@@ -155,13 +155,12 @@ struct Scorer {
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
             if (n >= tokens) break;
-            float d[4 * kScoreBlocks];
+            Floats<4 * kScoreBlocks> d;
 #pragma unroll
             for (int j = 0; j < kScoreBlocks; ++j)
 #pragma unroll
-                for (int h = 0; h < 4; ++h) d[4 * j + h] = __builtin_fmaf(q[n][h].w, k[j][3], __builtin_fmaf(q[n][h].z, k[j][2], __builtin_fmaf(q[n][h].x, k[j][0], q[n][h].y * k[j][1])));
-            scatter_sum<4 * kScoreBlocks>(d, me.lane);
-            const float p = fmaxf(d[0], 0.f), p1 = xs(p, 1), p2 = xs(p, 2), p3 = xs(p1, 2);
+                for (int h = 0; h < 4; ++h) d.v[4 * j + h] = __builtin_fmaf(q[n][h].w, k[j][3], __builtin_fmaf(q[n][h].z, k[j][2], __builtin_fmaf(q[n][h].x, k[j][0], q[n][h].y * k[j][1])));
+            const float p = fmaxf(lane_sums<5, 1, 0xFFFFFFFFull>(d).v[0], 0.f), p1 = xs(p, 1), p2 = xs(p, 2), p3 = xs(p1, 2);
             const float sum = __builtin_fmaf(p3, scale, __builtin_fmaf(p2, scale, __builtin_fmaf(p1, scale, p * scale)));
             if ((me.lane & 3) == 0 && mine < nv) out[(size_t)n * out_stride + mine] = sum;
         }
@@ -556,7 +555,7 @@ __device__ __forceinline__ void attn_merge(const PGlobalW* G, int n, int h, int 
         const float fk = as_f(lane_of(as_i(f), k));
         A += fk != 0.f ? fk * a[k] : 0.f;
     }
-    put_quant(G->xq_b + (size_t)n * 2 * kMix, (XMeta*)G->xm_b + (size_t)n * 2 * (kMix / 32), kMix, h * 8 + blk, quantize((A / L) * sigm(gate)));
+    put_quant(G->xq_b, G->xm_b, kMix, n, h * 8 + blk, quantize((A / L) * sigm(gate)));
 }
 template <int NT, bool I8>
 __device__ __forceinline__ void phase_qsa_attn(const PGlobalW* G, const PLayer* Ly, int pos0, const Here& me, Gate& gate) {

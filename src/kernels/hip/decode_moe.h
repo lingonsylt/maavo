@@ -34,7 +34,7 @@ __device__ __forceinline__ int lanes_of(const PGlobalW* G, int missing) { return
 template <int NT, class T>
 __device__ __forceinline__ void phase_route(const PGlobalW* G, const PLayer* Ly, const Here& me, Gate& gate) {
     const int wg = me.wg, nwg = me.nwg - 1;   // the last one has the dot products
-    Stage<kE, 2 * NT> x;
+    Stage<kE, NT> x;
     if (wg == nwg) {
         gate.pass();
         x.load(me, G->xq_a, G->xm_a);
@@ -206,7 +206,7 @@ constexpr int kUnits = kFF / 32;
 static_assert(kMinWg - kMinWg / 4 >= kUnits, "too few workgroups beside the lanes (lanes_of)");
 template <class T, int N>
 struct HiddenLds {
-    static constexpr int STAGED = 2 * N * (kE + kE / 32 * 8), BLOCK = 32 * 4;   // bytes of s_x that hold the activations; of a block
+    static constexpr int STAGED = N * act_bytes(kE), BLOCK = 32 * 4;   // bytes of s_x that hold the activations; of a block
     static constexpr bool IN_X = STAGED + 8 * N * BLOCK <= kXBytes;
 #if DRAFT
     static_assert(IN_X);
@@ -243,7 +243,7 @@ __device__ __forceinline__ void quantize_hidden(const PGlobalW* G, int first, in
             if ((mine & 7) != me.wave) continue;
             const size_t v = e * kWMax + n;
             const float x = memory || mine >= Lds::BLOCKS ? G->moe_h[v * kFF + k * 32 + me.lane] : Lds::at(mine)[me.lane];
-            put_quant(G->xq_h + v * 2 * kFF, (XMeta*)G->xm_h + v * 2 * kUnits, kFF, k, quantize(x));
+            put_quant(G->xq_h, G->xm_h, kFF, (int)v, k, quantize(x));
         }
     }
 }
@@ -252,8 +252,8 @@ __device__ __forceinline__ void quantize_hidden(const PGlobalW* G, int first, in
 template <class T, int N, int RPW>
 struct GateSrc {
     using Sh = RowShape<T, kE>;
-    static constexpr int ROWS = RPW * Sh::RS, TPU = 32 / (8 * ROWS);   // rows of a wave per step; steps per unit
-    static_assert(8 * ROWS * TPU == 32);
+    static constexpr int TPU = 32 / (8 * RPW);   // steps per unit
+    static_assert(8 * RPW * TPU == 32);
     static constexpr bool MASKED = N > 1;
     using Lds = HiddenLds<T, N>;
     struct Aux {};
@@ -275,28 +275,24 @@ struct GateSrc {
     __device__ __forceinline__ int unit_of(int i) const { return min(first + i / TPU * step, last); }
     __device__ __forceinline__ bool more(int i) const { return first + i / TPU * step < units; }
     __device__ __forceinline__ unsigned mask(int i) const { return N == 1 ? 1u : (unsigned)lane_of((int)use, unit_of(i) / kUnits); }
-    __device__ __forceinline__ int row_of(int i) const { return unit_of(i) % kUnits * 32 + (i % TPU * 8 + wave) * ROWS; }
+    __device__ __forceinline__ int row_of(int i) const { return unit_of(i) % kUnits * 32 + (i % TPU * 8 + wave) * RPW; }
     __device__ __forceinline__ const uint8_t PK_AS* mat(const unsigned (&m)[2], int e) const { return (const uint8_t PK_AS*)(((unsigned long long)(unsigned)lane_of((int)m[1], e) << 32) | (unsigned)lane_of((int)m[0], e)); }
     __device__ __forceinline__ void bases(int i, const uint8_t PK_AS* (&b)[2 * RPW]) const {
         const int e = unit_of(i) / kUnits;
         const size_t at = (size_t)row_of(i) * Sh::RB;
         const uint8_t PK_AS *const mg = mat(g, e) + at, *const mu = mat(u, e) + at;
 #pragma unroll
-        for (int r = 0; r < RPW; ++r) { b[2 * r] = mg + r * Sh::RS * Sh::RB; b[2 * r + 1] = mu + r * Sh::RS * Sh::RB; }
+        for (int r = 0; r < RPW; ++r) { b[2 * r] = mg + r * Sh::RB; b[2 * r + 1] = mu + r * Sh::RB; }
     }
-    __device__ __forceinline__ void load_aux(int, Aux&) const {}
-    __device__ __forceinline__ void store(int i, int r, int rs, const float (&v)[N][2], const Aux&) const {
-        const int row = row_of(i) + r * Sh::RS + rs;
+    __device__ __forceinline__ void load_aux(int, int, int, Aux&) const {}
+    __device__ __forceinline__ void store(int i, int r, int n, const float (&v)[2], const Aux&) const {
+        const int row = row_of(i) + r;
         const unsigned m = mask(i);
-        int j = (unsigned)lane_of((int)use, i / TPU) >> 8;
-#pragma unroll
-        for (int n = 0; n < N; ++n) {
-            if (!((m >> n) & 1u)) continue;
-            const float x = swiglu(v[n][0], v[n][1]);
-            if (!Lds::SPILLS || j < Lds::BLOCKS) Lds::at(j)[row % 32] = x;
-            else h[(size_t)(unit_of(i) / kUnits * kWMax + n) * kFF + row] = x;
-            ++j;
-        }
+        if (!((m >> n) & 1u)) return;
+        const int j = (int)((unsigned)lane_of((int)use, i / TPU) >> 8) + (N > 1 ? __popc(m & ((1u << n) - 1u)) : 0);
+        const float x = swiglu(v[0], v[1]);
+        if (!Lds::SPILLS || j < Lds::BLOCKS) Lds::at(j)[row % 32] = x;
+        else h[(size_t)(unit_of(i) / kUnits * kWMax + n) * kFF + row] = x;
     }
 };
 
@@ -323,37 +319,34 @@ __device__ __forceinline__ void land(const uint8_t PK_AS* const (&from)[NM], uin
         *(u32x4a PK_AS*)(to[m] + (size_t)(i - m * W) * 16) = q[j];
     }
 }
-// Rows of a wave of a lane: RS rows of the gate and of the up projection of one expert, one group
+// The row of a wave of a lane: one of the gate and one of the up projection of one expert
 template <class T, int N>
 struct LandSrc {
     static constexpr bool MASKED = N > 1;
     struct Aux {};
-    float PK_AS* const h;       // hidden vectors of the expert, at the first row
+    float PK_AS* const h;       // hidden vectors of the expert, at the row
     const uint8_t PK_AS *const g, *const u;
     const unsigned use;
     __device__ __forceinline__ bool more(int i) const { return i < 1; }
     __device__ __forceinline__ unsigned mask(int) const { return use; }
     __device__ __forceinline__ void bases(int, const uint8_t PK_AS* (&b)[2]) const { b[0] = g; b[1] = u; }
-    __device__ __forceinline__ void load_aux(int, Aux&) const {}
-    __device__ __forceinline__ void store(int, int, int rs, const float (&v)[N][2], const Aux&) const {
-#pragma unroll
-        for (int n = 0; n < N; ++n) if ((use >> n) & 1u) h[(size_t)n * kFF + rs] = swiglu(v[n][0], v[n][1]);
-    }
+    __device__ __forceinline__ void load_aux(int, int, int, Aux&) const {}
+    __device__ __forceinline__ void store(int, int, int n, const float (&v)[2], const Aux&) const { if ((use >> n) & 1u) h[n * kFF] = swiglu(v[0], v[1]); }
 };
 // The missing experts R .. R + M - 1 of the union on lane `at` of nl, in units of 32 rows too. The values stay in memory until all are there: they may be more than LDS holds
 template <int NT, class T>
 __device__ __forceinline__ void gate_lane(const PGlobalW* G, const PLayer* Ly, const char* tab, int R, int M, int at, int nl, const Here& me) {
     using Sh = RowShape<T, kE>;
-    constexpr int TPU = 32 / (8 * Sh::RS), BYTES = Sh::RS * Sh::RB;   // tiles of a unit; bytes of a wave's rows
-    static_assert(BYTES % 16 == 0 && 8 * Sh::RS * TPU == 32);
+    constexpr int TPU = 32 / 8;   // tiles of a unit
+    static_assert(Sh::RB % 16 == 0);
     const LdsX<T, kE, NT> act(me.lane);
     for (int i = 0; at + i / TPU * nl < M * kUnits; ++i) {
-        const int unit = at + i / TPU * nl, m = unit / kUnits, e = R + m, row = unit % kUnits * 32 + (i % TPU * 8 + me.wave) * Sh::RS;
+        const int unit = at + i / TPU * nl, m = unit / kUnits, e = R + m, row = unit % kUnits * 32 + i % TPU * 8 + me.wave;
         const uint8_t PK_AS* w[2] = {pin((const uint8_t PK_AS*)s_expert[e].gate) + (size_t)row * Sh::RB, pin((const uint8_t PK_AS*)s_expert[e].up) + (size_t)row * Sh::RB};
         if (uint8_t PK_AS* cell = land_cell(G, m)) {
             const unsigned* off = CONST_MEM(PCacheRng, Ly->xrng)->off;
             uint8_t PK_AS* const to[2] = {cell + off[0] + (size_t)row * Sh::RB, cell + off[1] + (size_t)row * Sh::RB};
-            land<2, BYTES / 16>(w, to, me.lane);
+            land<2, Sh::RB / 16>(w, to, me.lane);
             __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "agent");   // the loads below see the copy, not a line that a neighbour cached before
             w[0] = to[0];
             w[1] = to[1];
@@ -375,7 +368,7 @@ __device__ __forceinline__ void phase_gate_up(const PGlobalW* G, const PLayer* L
         for (int i = me.wg * 4 + me.wave - 4; i < NT * kUnits; i += me.nwg * 4) {   // the shared expert's, by waves that would wait
             const int b = i % kUnits, ch = b * 32 + me.lane;
             const size_t n = i / kUnits;
-            put_quant(G->xq_s + n * 2 * kFF, (XMeta*)G->xm_s + n * 2 * kUnits, kFF, b, quantize(silu(G->shg[n * kFF + ch]) * G->shu[n * kFF + ch]));
+            put_quant(G->xq_s, G->xm_s, kFF, (int)n, b, quantize(silu(G->shg[n * kFF + ch]) * G->shu[n * kFF + ch]));
         }
     }
     lds_sync();
@@ -432,7 +425,7 @@ struct Routes {
 // The resident experts. A work item is one tile of one route: one step of weights for one wave. Two routes with the same expert read the same weights, the second time from L2.
 template <class T, int NT, int DEP>
 struct DownFlow {
-    using V = V2<T>;
+    using L = LaneAt<T>;
     using Sh = RowShape<T, kFF>;
     static constexpr int RPW = kDownTile / Sh::RS;
     static_assert(Sh::NIT == 1 && RPW * Sh::RS == kDownTile, "a wave reads the rows of an item at once");
@@ -440,14 +433,14 @@ struct DownFlow {
     const Routes& routes;
     const uint8_t PK_AS *xq, *xm;
     const int tile, step, wave, lane, items, rcp;
-    const LaneAt<T> la;
-    const LaneX<T, kFF> lx;
-    typename V::Raw raw[DEP][RPW];
-    typename LaneX<T, kFF>::Raw x[DEP][2];
+    const L la;
+    const XAt<T> xa;
+    typename L::Raw raw[DEP][RPW];
+    typename L::X x[DEP];
 
     __device__ __forceinline__ DownFlow(const PGlobalW* G, const Routes& r, int tile_, int step_, const Here& me)
         : routes(r), xq(pin((const uint8_t PK_AS*)G->xq_h)), xm(pin((const uint8_t PK_AS*)G->xm_h)), tile(tile_), step(step_), wave(me.wave), lane(me.lane),
-          items((kE / kDownTile - tile_ + step_ - 1) / step_ * r.n), rcp(uniform((int)(65536.f * __builtin_amdgcn_rcpf((float)r.n))) + 1), la(Sh::lane_at(me.lane)), lx(Sh::block(me.lane), Sh::part(me.lane)) {}
+          items((kE / kDownTile - tile_ + step_ - 1) / step_ * r.n), rcp(uniform((int)(65536.f * __builtin_amdgcn_rcpf((float)r.n))) + 1), la(Sh::lane_at(me.lane)), xa(Sh::block(me.lane), Sh::part(me.lane), false) {}
     __device__ __forceinline__ bool more(int g) const { return wave + 8 * g < items; }
     // Item g of this wave (past the end: the last one of the workgroup)
     __device__ __forceinline__ Item item(int g) const {
@@ -465,32 +458,29 @@ struct DownFlow {
     }
     template <int SL>
     __device__ __forceinline__ void activations(const Item& i) {
-        const size_t v = (size_t)(i.u * kWMax + (i.q >> 3)) * 2;
-        x[SL][0] = lx.template load<0>(xq + v * kFF, xm + v * (kFF / 32) * sizeof(XMeta));
-        x[SL][1] = lx.template load<1>(xq + v * kFF, xm + v * (kFF / 32) * sizeof(XMeta));
+        const size_t v = i.u * kWMax + (i.q >> 3);
+        x[SL] = xa.template load<0, kFF>(xq + v * 2 * kFF, xm + v * rec_bytes(kFF));
         issued();
     }
     template <int SL>
     __device__ __forceinline__ void compute(int g, const char* tab, float* part) {
-        const int sub = Sh::part(lane);
-        typename V::WU wu[RPW];
-        float acc[RPW];
+        typename L::WU wu[RPW];
 #pragma unroll
-        for (int r = 0; r < RPW; ++r) LaneAt<T>::arrive(raw[SL][r]);
+        for (int r = 0; r < RPW; ++r) L::arrive(raw[SL][r]);
 #pragma unroll
-        for (int r = 0; r < RPW; ++r) { wu[r] = V::unpack(raw[SL][r], sub, tab); acc[r] = 0.f; }
+        for (int r = 0; r < RPW; ++r) wu[r] = la.unpack(raw[SL][r], tab);
+        x[SL].arrive();
+        using Res = Grid<1, RPW>;
+        static_assert(Res::K == RPW && RPW <= 1 << Sh::LL);
+        Floats<RPW> a;
 #pragma unroll
-        for (int t = 0; t < 2; ++t) {
-            const typename T::X a = lx.arrive(x[SL][t]);
-#pragma unroll
-            for (int r = 0; r < RPW; ++r) V::dotu(wu[r], a, acc[r]);
+        for (int r = 0; r < RPW; ++r) {
+            a.v[r] = 0.f;
+            L::add(wu[r], x[SL], a.v[r]);
         }
-        reduce_slot<RPW>(acc, Sh::LL);
+        const float v = lane_sums<Sh::LL, 1, Res::have()>(a).v[0];
         float* const out = part + item(g).at;
-        if (Sh::place(lane) == 0) {
-#pragma unroll
-            for (int r = 0; r < RPW; ++r) out[r * Sh::RS + Sh::slot(lane)] = acc[r];
-        }
+        if (Sh::place(lane) < RPW) out[Sh::place(lane) * Sh::RS + Sh::slot(lane)] = v;
     }
     // The weights of the first item: may stand in front of the barrier behind which the activations are valid
     __device__ __forceinline__ void begin() { weights<0>(item(0)); }
@@ -541,7 +531,7 @@ __device__ __forceinline__ void down_lane(const PGlobalW* G, const PLayer* Ly, c
         const uint8_t PK_AS* const w = (cell ? cell + off : pin((const uint8_t PK_AS*)s_expert[e].down)) + (size_t)row * Sh::RB;
         Shot<T, kFF, NT, kDownTile> shot(me.lane);
         shot.weights(w);
-        shot.activations(G->xq_h + (size_t)e * kWMax * 2 * kFF, (const XMeta PK_AS*)G->xm_h + (size_t)e * kWMax * 2 * (kFF / 32));
+        shot.activations(G->xq_h + (size_t)e * kWMax * 2 * kFF, (const char PK_AS*)G->xm_h + (size_t)e * kWMax * rec_bytes(kFF));
         const unsigned rank = (unsigned)uniform((int)s_rank[e]);
         shot.compute(tab, [&](int n, int r, float v) {
             const unsigned k = (rank >> (8 * n)) & 255u;

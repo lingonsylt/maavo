@@ -456,9 +456,9 @@ void bpermute(Wave& w, const Inst& i) {
 }
 void dpp(Wave& w, const Inst& i) {
     const u32* const v = w.v[i.d2.reg].l;   // the source register; the operand itself is the temporary
-    u32 m = w.exec();
+    u32 m = w.exec() & i.write;
     for (int l = 0; l < 32; ++l) {
-        const bool on = w.exec() >> i.lane[l] & 1;
+        const bool on = i.any || (w.exec() >> i.lane[l] & 1);
         w.v[DPP_TEMP].l[l] = on ? v[i.lane[l]] : 0u;
         if (!on && !i.bound) m &= ~(1u << l);
     }
@@ -1160,6 +1160,10 @@ bool decode(Code& code, const std::string& line, u32 address, u32 bytes) {
         if (is_dpp) {
             if (!e.calc) throw std::runtime_error("no such DPP instruction");
             lanes_of(t, i.lane);
+            // a bit of the row mask is 16 lanes, one of the bank mask 4 lanes of every row
+            const auto mask = [&](std::string_view key) { const auto v = t.mod(key); return v.empty() ? 15u : static_cast<u32>(integer(v)); };
+            for (u32 l = 0; l < 32; ++l) if (!(mask("row_mask") >> (l / 16) & 1) || !(mask("bank_mask") >> (l / 4 % 4) & 1)) i.write &= ~(1u << l);
+            i.any = t.mod("fi") == "1";
             i.d2 = i.s[0];
             i.s[0].reg = DPP_TEMP;
             i.fn = dpp;

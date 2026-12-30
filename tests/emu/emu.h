@@ -81,6 +81,8 @@ struct Inst {
     u16 unit = 0;                   // ds_*2addr: bytes per step of an offset
     bool glc = false, bound = false;
     u8 lane[32] = {};               // DPP, swizzle: source lane
+    u32 write = ~0u;                // DPP: lanes that the row and bank masks let write
+    bool any = false;               // DPP: sources that are off count (fi)
     u32 at = 0;                     // address in the code object
     const char* text = nullptr;
 };

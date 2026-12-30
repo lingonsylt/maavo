@@ -13,124 +13,7 @@
 #pragma once
 #include <type_traits>
 
-#include "decode_base.h"
-
-#pragma clang diagnostic ignored "-Walign-mismatch"   // need(): the words of a block are unaligned in memory, in registers it does not matter
-
-// ---------------------------------------------------------------------------------------------
-// Matrices
-
-template <int TYPE> struct PolicyOf;
-template <> struct PolicyOf<kQ8_0> { using T = PolQ8_0; };
-template <> struct PolicyOf<kQ5_K> { using T = PolQ5_K; };
-template <> struct PolicyOf<kQ6_K> { using T = PolQ6_K; };
-template <> struct PolicyOf<kIQ4_XS> { using T = PolIQ4_XS; };
-template <> struct PolicyOf<kQ4_K> { using T = PolQ4_K; };
-template <> struct PolicyOf<kIQ3_XXS> { using T = PolIQ3_XXS; };
-template <> struct PolicyOf<kIQ3_S> { using T = PolIQ3_S; };
-template <> struct PolicyOf<kIQ2_XXS> { using T = PolIQ2_XXS; };
-template <> struct PolicyOf<kIQ2_XS> { using T = PolIQ2_XS; };
-template <> struct PolicyOf<kIQ2_S> { using T = PolIQ2_S; };
-template <int TYPE> using Policy = typename PolicyOf<TYPE>::T;
-
-// Byte offsets of a lane's loads in a row group: o = start of the lane's first block, sub = the lane's part of the block. load<ADD>: the block ADD bytes further on
-template <class T>
-struct LaneAt {
-    unsigned o;
-    int sub;
-    __device__ __forceinline__ LaneAt(unsigned o_, int s) : o(o_), sub(s) {}
-    template <int ADD> __device__ __forceinline__ typename V2<T>::Raw load(const uint8_t PK_AS* base) const { return V2<T>::load_raw((const uint8_t*)(base + (size_t)o + ADD), sub); }
-    __device__ __forceinline__ static void arrive(typename V2<T>::Raw&) {}
-};
-template <>
-struct LaneAt<PolQ8_0> {
-    unsigned q, d;
-    __device__ __forceinline__ LaneAt(unsigned o, int s) : q(byte_off(o + 2 + 16 * s)), d(byte_off(o)) {}
-    template <int ADD> __device__ __forceinline__ V2<PolQ8_0>::Raw load(const uint8_t PK_AS* base) const {
-        V2<PolQ8_0>::Raw r;
-        r.q = at<u32x4, ADD>(base, q);
-        r.dh = at<u16u, ADD>(base, d);
-        return r;
-    }
-    __device__ __forceinline__ static void arrive(V2<PolQ8_0>::Raw& r) { need(r.q, r.dh); }
-};
-template <bool Q5>
-struct LaneAt<PolK45<Q5>> {
-    unsigned hd, q, h;
-    __device__ __forceinline__ LaneAt(unsigned o, int s) : hd(byte_off(o)), q(byte_off(o + (Q5 ? 48 : 16) + 16 * s)), h(byte_off(o + 16 + 16 * (s & 1))) {}
-    template <int ADD> __device__ __forceinline__ typename V2<PolK45<Q5>>::Raw load(const uint8_t PK_AS* base) const {
-        typename V2<PolK45<Q5>>::Raw r;
-        r.hd = at<u32x4, ADD>(base, hd);
-        r.q = at<u32x4, ADD>(base, q);
-        if constexpr (Q5) r.h = at<u32x4, ADD>(base, h);
-        else r.h = r.q;
-        return r;
-    }
-    __device__ __forceinline__ static void arrive(typename V2<PolK45<Q5>>::Raw& r) {
-        need(r.hd, r.q);
-        if constexpr (Q5) need(r.h);
-    }
-};
-template <>
-struct LaneAt<PolQ6_K> {
-    unsigned a, h, s, d;
-    __device__ __forceinline__ LaneAt(unsigned o, int sb)
-        : a(byte_off(o + 64 * (sb >> 1) + 16 * (sb & 1))), h(byte_off(o + 128 + 32 * (sb >> 1) + 16 * (sb & 1))), s(byte_off(o + 192 + 8 * (sb >> 1))), d(byte_off(o + 208)) {}
-    template <int ADD> __device__ __forceinline__ V2<PolQ6_K>::Raw load(const uint8_t PK_AS* base) const {
-        V2<PolQ6_K>::Raw r;
-        r.qa = at<u32x4, ADD>(base, a);
-        r.qb = at<u32x4, ADD + 32>(base, a);
-        r.qh = at<u32x4, ADD>(base, h);
-        r.s8 = at<u32x2, ADD>(base, s);
-        r.dh = at<u16u, ADD>(base, d);
-        return r;
-    }
-    __device__ __forceinline__ static void arrive(V2<PolQ6_K>::Raw& r) { need(r.qa, r.qb, r.qh, r.s8, r.dh); }
-};
-template <>
-struct LaneAt<PolIQ4_XS> {
-    unsigned hd, q;
-    __device__ __forceinline__ LaneAt(unsigned o, int s) : hd(byte_off(o)), q(byte_off(o + 8 + 16 * s)) {}
-    template <int ADD> __device__ __forceinline__ V2<PolIQ4_XS>::Raw load(const uint8_t PK_AS* base) const {
-        V2<PolIQ4_XS>::Raw r;
-        r.hd = at<u32x2, ADD>(base, hd);
-        r.q = at<u32x4, ADD>(base, q);
-        return r;
-    }
-    __device__ __forceinline__ static void arrive(V2<PolIQ4_XS>::Raw& r) { need(r.hd, r.q); }
-};
-
-// BF16 (BF) and F32 matrices: a lane takes 16 bytes of a row per step, eight or four elements. The activations are floats, one term per token.
-template <bool BF>
-struct PolFloat {
-    static constexpr int BE = BF ? 8 : 4, BB = 16, LPB = 1, TERMS = 1;
-    struct X { float v[BE]; };
-};
-template <bool BF>
-struct V2<PolFloat<BF>> {
-    using Raw = u32x4;
-    using WU = u32x4;
-    __device__ __forceinline__ static WU unpack(const Raw& r, int, const char*) { return r; }
-    __device__ __forceinline__ static void dotu(const WU& w, const typename PolFloat<BF>::X& x, float& acc) {
-        const unsigned rw[4] = {w.x, w.y, w.z, w.w};
-        if constexpr (BF) {
-            float p = 0.f;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) p += __uint_as_float(rw[k] << 16) * x.v[2 * k] + __uint_as_float(rw[k] & 0xFFFF0000u) * x.v[2 * k + 1];
-            acc += p;
-        } else {
-            acc += as_f((int)rw[0]) * x.v[0] + as_f((int)rw[1]) * x.v[1] + as_f((int)rw[2]) * x.v[2] + as_f((int)rw[3]) * x.v[3];
-        }
-    }
-};
-template <bool BF>
-struct LaneAt<PolFloat<BF>> {
-    unsigned o;
-    __device__ __forceinline__ LaneAt(unsigned o_, int) : o(byte_off(o_)) {}
-    template <int ADD> __device__ __forceinline__ u32x4 load(const uint8_t PK_AS* base) const { return at<u32x4, ADD>(base, o); }
-    __device__ __forceinline__ static void arrive(u32x4& r) { need(r); }
-};
-template <class T> __host__ __device__ constexpr int terms() { if constexpr (requires { T::TERMS; }) return T::TERMS; else return 2; }
+#include "decode_types.h"
 
 __host__ __device__ constexpr int lcm_cx(int a, int b) {
     int m = a;
@@ -154,16 +37,16 @@ struct RowShape {
 };
 
 // ---------------------------------------------------------------------------------------------
-// Activations in LDS: NVT virtual tokens (two terms per token) of COLS values, then their block metadata; or one of PARTS equal ranges of their columns
-template <int COLS, int NVT, int PARTS = 1>
+// Activations in LDS: the planes of N vectors of COLS columns, then their records; or one of PARTS equal ranges of the columns
+template <int COLS, int N, int PARTS = 1>
 struct Stage {
-    static constexpr int PC = COLS / PARTS, QT = PC / 16, MT = PC / 64, QW = NVT * QT, MW = NVT * MT, QN = (QW + 255) / 256, MN = (MW + 255) / 256;   // columns; 16-byte words per token, in all, per thread
-    static_assert((QW + MW) * 16 <= kXBytes && (PARTS == 1 || QN * 256 == QW));
+    static constexpr int PC = COLS / PARTS, QT = PC / 16, MT = rec_bytes(PC) / 16, QW = 2 * N * QT, MW = N * MT, QN = (QW + 255) / 256, MN = (MW + 255) / 256;   // words of 16 bytes: of a plane, of the records of a vector, in all, per thread
+    static_assert(N * act_bytes(PC) <= kXBytes && PC % kStagePeriod == 0 && (PARTS == 1 || QN * 256 == QW));
     u32x4 q[QN], m[MN];
     __device__ __forceinline__ void load(const Here& me, const int8_t PK_AS* xq, const void PK_AS* xm, int part = 0) {
         const int8_t PK_AS* const q0 = pin(xq + part * PC);
         const int8_t PK_AS* const m0 = pin((const int8_t PK_AS*)xm + part * MT * 16);
-        // word i of the part belongs to token i / QT and lies (PARTS - 1) parts of every token before it further on
+        // word i of the part belongs to plane i / QT and lies (PARTS - 1) parts of every plane before it further on
 #pragma unroll
         for (int k = 0; k < QN; ++k) { const int i = min(me.t + 256 * k, QW - 1); q[k] = at<u32x4>(q0, (unsigned)(i + i / QT * (PARTS - 1) * QT) * 16); }
 #pragma unroll
@@ -173,33 +56,39 @@ struct Stage {
     // Nobody in the workgroup reads s_x any more when this is called
     __device__ __forceinline__ void store(const Here& me) {
 #pragma unroll
-        for (int k = 0; k < QN; ++k) if (me.t + 256 * k < QW) *reinterpret_cast<u32x4a*>(s_x + (me.t + 256 * k) * 16) = q[k];
+        for (int k = 0; k < QN; ++k) if (me.t + 256 * k < QW) *reinterpret_cast<u32x4a*>(s_x + staged_word(me.t + 256 * k) * 16) = q[k];
 #pragma unroll
-        for (int k = 0; k < MN; ++k) if (me.t + 256 * k < MW) *reinterpret_cast<u32x4a*>(s_x + (QW + me.t + 256 * k) * 16) = m[k];
+        for (int k = 0; k < MN; ++k) if (me.t + 256 * k < MW) *reinterpret_cast<u32x4a*>(s_x + (QW + staged_record(me.t + 256 * k)) * 16) = m[k];
         lds_sync();
     }
 };
-__device__ __forceinline__ const int8_t* staged_q() { return reinterpret_cast<const int8_t*>(s_x); }
-template <int COLS, int NVT>
-__device__ __forceinline__ const XMeta* staged_m() { return reinterpret_cast<const XMeta*>(s_x + NVT * COLS); }
 
-// Where Flow has its activations from. Slot: registers of a step on its way; load<IT>(slot): requests step IT; get<IT>(slot, v): virtual token v of it.
+// The loops below request the activations of the next token before they compute one, if these take no more than 20 registers
+template <class X> __host__ __device__ constexpr bool one_ahead() { return sizeof(X) <= 80; }
+
+// Where Flow has its activations from. Slot: registers of a step on its way; load<IT>(slot): requests step IT; get<IT>(slot, n): those of token n.
 // The staged ones:
 template <class T, int COLS, int N>
 struct LdsX {
     using Sh = RowShape<T, COLS>;
+    static constexpr int STEP = Sh::BPI * T::BE, TURNS = STEP % kStagePeriod ? 2 : 1;   // columns of a step; steps after which the order of the words repeats
+    static_assert(TURNS * STEP % kStagePeriod == 0);
     struct Slot {};
-    const int b, sub;
-    __device__ __forceinline__ explicit LdsX(int lane) : b(Sh::block(lane)), sub(Sh::part(lane)) {}
+    const XAt<T> first, second;      // offsets for even and odd steps
+    __device__ __forceinline__ explicit LdsX(int lane) : first(Sh::block(lane), Sh::part(lane), true), second(Sh::block(lane) + (TURNS - 1) * Sh::BPI, Sh::part(lane), true) {}
     template <int IT> __device__ __forceinline__ void load(Slot&) const {}
-    template <int IT> __device__ __forceinline__ typename T::X get(Slot&, int v) const { return T::load_x(staged_q(), staged_m<COLS, 2 * N>(), COLS, v, b + IT * Sh::BPI, sub); }
+    template <int IT> __device__ __forceinline__ typename XAt<T>::X get(Slot&, int n) const {
+        constexpr int COL = IT / TURNS * TURNS * STEP;
+        return (IT % TURNS ? second : first).staged(n * 2 * COLS + COL, COLS, N * 2 * COLS + n * rec_bytes(COLS) + rec_bytes(COL));
+    }
 };
 // Floats in memory, token n at x + n * stride:
 template <class T, int COLS, int N>
 struct MemX {
     using Sh = RowShape<T, COLS>;
+    using X = typename LaneAt<T>::X;
     static constexpr int W = T::BE / 4, BIAS = COLS * 4 > 4096 ? 4096 : 0;   // 16-byte words per lane and token
-    struct Slot { u32x4 v[N][W]; };
+    struct Slot { X x[N]; };
     const uint8_t PK_AS* x[N];
     unsigned o;
     __device__ __forceinline__ MemX(const float PK_AS* p, int stride, int lane) : o(byte_off(Sh::block(lane) * T::BE * 4)) {
@@ -210,74 +99,34 @@ struct MemX {
         constexpr int AT = IT * Sh::BPI * T::BE * 4 - BIAS;
 #pragma unroll
         for (int n = 0; n < N; ++n) {
-            s.v[n][0] = at<u32x4, AT>(x[n], o);
-            if constexpr (W == 2) s.v[n][1] = at<u32x4, AT + 16>(x[n], o);
+            s.x[n].v[0] = at<u32x4, AT>(x[n], o);
+            if constexpr (W == 2) s.x[n].v[1] = at<u32x4, AT + 16>(x[n], o);
         }
     }
-    template <int IT> __device__ __forceinline__ typename T::X get(Slot& s, int n) const {
-        typename T::X r;
-#pragma unroll
-        for (int w = 0; w < W; ++w) {
-            need(s.v[n][w]);
-            r.v[4 * w] = as_f((int)s.v[n][w].x); r.v[4 * w + 1] = as_f((int)s.v[n][w].y); r.v[4 * w + 2] = as_f((int)s.v[n][w].z); r.v[4 * w + 3] = as_f((int)s.v[n][w].w);
-        }
-        return r;
-    }
+    template <int IT> __device__ __forceinline__ X get(Slot& s, int n) const { return s.x[n]; }
 };
-// One activation block of a lane straight from memory, for loops whose activations are too many for LDS. load<VT>: virtual token VT of a vector of COLS values
-template <class T, int COLS>
-struct LaneX {
-    using Raw = typename T::X;
-    int blk, sub;
-    __device__ __forceinline__ LaneX(int b, int s) : blk(b), sub(s) {}
-    template <int VT> __device__ __forceinline__ Raw load(const uint8_t PK_AS* q, const uint8_t PK_AS* m) const { return T::load_x((const int8_t*)q, (const XMeta*)m, COLS, VT, blk, sub); }
-    __device__ __forceinline__ typename T::X arrive(Raw& r) const { need(r.lo, r.hi, r.d); return r; }
-};
-template <bool Q5, int COLS>
-struct LaneX<PolK45<Q5>, COLS> {
-    struct Raw { u32x4 lo, hi, m; };   // m: the metadata of the two 32-element blocks
-    unsigned qo, mo;
-    int half;
-    __device__ __forceinline__ LaneX(int b, int s) : qo(byte_off(b * 256 + 64 * (s >> 1) + 16 * (s & 1))), mo(byte_off((b * 8 + 2 * (s >> 1)) * (int)sizeof(XMeta))), half(s & 1) {}
-    template <int VT> __device__ __forceinline__ Raw load(const uint8_t PK_AS* q, const uint8_t PK_AS* m) const {
-        return {at<u32x4, VT * COLS>(q, qo), at<u32x4, VT * COLS + 32>(q, qo), at<u32x4, VT * (COLS / 32) * (int)sizeof(XMeta)>(m, mo)};
-    }
-    __device__ __forceinline__ typename PolK45<Q5>::X arrive(Raw& r) const {
-        need(r.lo, r.hi, r.m);
-        const auto sum = [&](unsigned v) { return half ? (int)(int16_t)(v >> 16) : (int)(int16_t)(v & 0xFFFFu); };
-        return {r.lo, r.hi, as_f((int)r.m.x), as_f((int)r.m.z), sum(r.m.y), sum(r.m.w)};
-    }
-};
-template <int COLS>
-struct LaneX<PolQ8_0, COLS> {
-    struct Raw { u32x4 q; float d; };
-    unsigned qo, mo;
-    __device__ __forceinline__ LaneX(int b, int s) : qo(byte_off(b * 32 + 16 * s)), mo(byte_off(b * (int)sizeof(XMeta))) {}
-    template <int VT> __device__ __forceinline__ Raw load(const uint8_t PK_AS* q, const uint8_t PK_AS* m) const {
-        return {at<u32x4, VT * COLS>(q, qo), at<float, VT * (COLS / 32) * (int)sizeof(XMeta)>(m, mo)};
-    }
-    __device__ __forceinline__ PolQ8_0::X arrive(Raw& r) const { need(r.q, r.d); return {r.q, r.d}; }
-};
-
 // ---------------------------------------------------------------------------------------------
-// Src: the wave's list of row groups; MASKED: some of them concern only some of the tokens. more(g): group g exists; bases(g, b): addresses of its RPW x NMAT rows (uniform; valid for any g); mask(g): tokens that need it (uniform);
-//      Aux, load_aux(g, aux): memory operands of store; store(g, i, rs, v, aux): row i of row slot rs is done, v[token][matrix]
+// Src: the wave's list of row groups; MASKED: some of them concern only some of the tokens. more(g): group g exists; bases(g, b): addresses of its RPW x NMAT rows (uniform; valid for any g); mask(g): tokens that need it (uniform).
+//      A lane finishes one row and token: store(g, i, n, v, aux) has the results of row i for token n, v[matrix]. Aux, load_aux(g, i, n, aux): what it needs from memory for that.
 template <class T, int COLS, int N, int RPW, int NMAT, int DEP, class Src, class Act = LdsX<T, COLS, N>>
 struct Flow {
-    using V = V2<T>;
+    using L = LaneAt<T>;
+    using X = typename L::X;
     using Sh = RowShape<T, COLS>;
+    using Res = Grid<N, RPW>;
     static constexpr int NIT = Sh::NIT, UF = lcm_cx(DEP, NIT), NR = RPW * NMAT;
+    static_assert(Sh::RS == 1 && Res::K <= 32);
     const Src& src;
-    const int lane;
-    const LaneAt<T> la;
+    const int lane, tok, row;    // tok, row: what the lane finishes, of a group
+    const L la;
     const Act& act;
     const uint8_t PK_AS* b[NR];
-    typename V::Raw raw[DEP][NR];
+    typename L::Raw raw[DEP][NR];
     typename Act::Slot x[DEP];
     typename Src::Aux aux[DEP];
     float acc[NR * N];
 
-    __device__ __forceinline__ Flow(const Src& s, const Act& a, int lane_) : src(s), lane(lane_), la(Sh::lane_at(lane_)), act(a) {}
+    __device__ __forceinline__ Flow(const Src& s, const Act& a, int lane_) : src(s), lane(lane_), tok(Res::token(lane_ % Res::K)), row(Res::row(lane_ % Res::K)), la(Sh::lane_at(lane_)), act(a) {}
 
     // J counts the steps of the unrolled loop
     template <int J, bool X = true>
@@ -287,60 +136,73 @@ struct Flow {
 #pragma unroll
         for (int r = 0; r < NR; ++r) raw[SL][r] = la.template load<IT * Sh::BPI * T::BB - Sh::BIAS>(b[r] + Sh::BIAS);
         if constexpr (X) act.template load<IT>(x[SL]);
-        if constexpr (IT == NIT - 1) src.load_aux(g, aux[SL]);
+        if constexpr (IT == NIT - 1) src.load_aux(g, row, min(tok, N - 1), aux[SL]);
         issued();
+    }
+    // The products with token n, into the sums of place `to`
+    __device__ __forceinline__ void add(const typename L::WU (&wu)[NR], X& a, int to) {
+        a.arrive();
+#pragma unroll
+        for (int r = 0; r < NR; ++r) L::add(wu[r], a, acc[r * N + to]);
+#pragma unroll
+        for (int r = 0; r < NR; ++r) need(acc[r * N + to]);   // the sums are formed here: left alone, the compiler keeps the integer products of many steps for later
+    }
+    // The end of a group of which M tokens have been computed: token `only`, or all if that is negative
+    template <int M>
+    __device__ __forceinline__ void finish(int g, int only, const typename Src::Aux& x) {
+        using Out = Grid<M, RPW>;
+        float v[NMAT];
+#pragma unroll
+        for (int m = 0; m < NMAT; ++m) {
+            Floats<Out::K> a = {};
+#pragma unroll
+            for (int i = 0; i < RPW; ++i)
+#pragma unroll
+                for (int n = 0; n < M; ++n) a.v[Out::index(n, i)] = acc[(i * NMAT + m) * N + n];
+            v[m] = lane_sums<Sh::LL, 1, Out::have()>(a).v[0];
+        }
+        const int i = lane % Out::K, n = only < 0 ? Out::token(i) : only;
+        if (lane < Out::K && Out::token(i) < M) src.store(g, Out::row(i), n, v, x);
     }
     template <int J>
     __device__ __forceinline__ void compute(int g, const char* tab) {
-        constexpr int IT = J % NIT, SL = J % DEP, TM = terms<T>();
-        const int sub = Sh::part(lane);
-        typename V::WU wu[NR];
-        typename T::X a[N][TM];
-        if constexpr (Src::MASKED) {   // the tokens are branches below: their activations are requested here, or every branch waits for its own
-#pragma unroll
-            for (int v = 0; v < N * TM; ++v) a[v / TM][v % TM] = act.template get<IT>(x[SL], v);
-            issued();
-        }
-#pragma unroll
-        for (int r = 0; r < NR; ++r) LaneAt<T>::arrive(raw[SL][r]);
-#pragma unroll
-        for (int r = 0; r < NR; ++r) wu[r] = V::unpack(raw[SL][r], sub, tab);
+        constexpr int IT = J % NIT, SL = J % DEP;
         if constexpr (IT == 0) {
 #pragma unroll
             for (int i = 0; i < NR * N; ++i) acc[i] = 0.f;
         }
         const unsigned mask = src.mask(g);
+        const bool many = !Src::MASKED || (mask & (mask - 1u));   // most experts have one token
+        const int only = many ? -1 : __ffs(mask) - 1;
+        X a[N];
+        if constexpr (Src::MASKED) {
+            if (many) {
 #pragma unroll
-        for (int n = 0; n < N; ++n) {
-            if (!((mask >> n) & 1u)) continue;
+                for (int n = 0; n < N; ++n) if ((mask >> n) & 1u) a[n] = act.template get<IT>(x[SL], n);
+            } else a[0] = act.template get<IT>(x[SL], only);
+        } else a[0] = act.template get<IT>(x[SL], 0);
+        issued();
+        typename L::WU wu[NR];
 #pragma unroll
-            for (int t = 0; t < TM; ++t) {
-                if constexpr (Src::MASKED) {
+        for (int r = 0; r < NR; ++r) L::arrive(raw[SL][r]);
 #pragma unroll
-                    for (int r = 0; r < NR; ++r) V::dotu(wu[r], a[n][t], acc[r * N + n]);
-                } else {
-                    const typename T::X b = act.template get<IT>(x[SL], TM * n + t);
+        for (int r = 0; r < NR; ++r) wu[r] = la.unpack(raw[SL][r], tab);
+        if constexpr (Src::MASKED) {
+            if (many) {
 #pragma unroll
-                    for (int r = 0; r < NR; ++r) V::dotu(wu[r], b, acc[r * N + n]);
-                }
+                for (int n = 0; n < N; ++n) if ((mask >> n) & 1u) add(wu, a[n], n);
+            } else add(wu, a[0], 0);
+        } else {
+#pragma unroll
+            for (int n = 0; n < N; ++n) {
+                if (one_ahead<X>() ? n + 1 < N : n > 0) a[n + one_ahead<X>()] = act.template get<IT>(x[SL], n + one_ahead<X>());
+                issued();
+                add(wu, a[n], n);
             }
-#pragma unroll
-            for (int r = 0; r < NR; ++r) need(acc[r * N + n]);   // the sums are formed here: left alone, the compiler keeps the integer products of many steps for later
         }
         if constexpr (IT == NIT - 1) {
-            if constexpr (TM == 1) wave_sum(acc);
-            else reduce_slot<NR * N>(acc, Sh::LL);
-            if (Sh::place(lane) == 0) {
-#pragma unroll
-                for (int i = 0; i < RPW; ++i) {
-                    float v[N][NMAT];
-#pragma unroll
-                    for (int n = 0; n < N; ++n)
-#pragma unroll
-                        for (int m = 0; m < NMAT; ++m) v[n][m] = acc[(i * NMAT + m) * N + n];
-                    src.store(g, i, Sh::slot(lane), v, aux[SL]);
-                }
-            }
+            if (many) finish<N>(g, -1, aux[SL]);
+            else finish<1>(g, only, aux[SL]);
         }
     }
     template <int... J>
@@ -369,15 +231,17 @@ struct Flow {
 
 // ---------------------------------------------------------------------------------------------
 // Rows of a matrix so long that a wave takes all it has to compute at the same time, step by step over the columns: RPW rows with DEP - 1 steps of them on their way.
-// Act: the activations. load(): requests them; stage<S>(): puts into LDS what the steps from S on need; get<S>(v): virtual token v at step S; SHARED: the first steps are the same for all N tokens.
+// Act: the activations. load(): requests them; stage<S>(): puts into LDS what the steps from S on need; get<S>(n): those of token n at step S; SHARED: the first steps are the same for all N tokens.
 
 // Vectors of COLS columns, in LDS at once or, when they do not fit, one half of the columns after the other
 template <class T, int COLS, int N>
 struct HalvesX {
     using Sh = RowShape<T, COLS>;
-    static constexpr int PARTS = 2 * N * (COLS + COLS / 32 * 8) <= kXBytes ? 1 : 2, PC = COLS / PARTS, PIT = Sh::NIT / PARTS, SHARED = 0;
-    static_assert(Sh::NIT % PARTS == 0);
-    Stage<COLS, 2 * N, PARTS> x[PARTS];
+    static constexpr int PARTS = N * act_bytes(COLS) <= kXBytes ? 1 : 2, PC = COLS / PARTS, PIT = Sh::NIT / PARTS, SHARED = 0;
+    static_assert(Sh::NIT % PARTS == 0 && RowShape<T, PC>::BPI == Sh::BPI);
+    Stage<COLS, N, PARTS> x[PARTS];
+    const LdsX<T, PC, N> act;
+    __device__ __forceinline__ explicit HalvesX(int lane) : act(lane) {}
     __device__ __forceinline__ void load(const Here& me, const int8_t PK_AS* xq, const void PK_AS* xm) {
 #pragma unroll
         for (int p = 0; p < PARTS; ++p) x[p].load(me, xq, xm, p);
@@ -388,27 +252,29 @@ struct HalvesX {
             x[S / PIT].store(me);
         }
     }
-    template <int S> __device__ __forceinline__ typename T::X get(int v, int lane) const {
-        return T::load_x(staged_q(), staged_m<PC, 2 * N>(), PC, v, Sh::block(lane) + S % PIT * Sh::BPI, Sh::part(lane));
+    template <int S> __device__ __forceinline__ typename LaneAt<T>::X get(int n) const {
+        typename LdsX<T, PC, N>::Slot none;
+        return act.template get<S % PIT>(none, n);
     }
 };
 template <class T, int COLS, int N, int RPW, int DEP, class Act = HalvesX<T, COLS, N>>
 struct Sweep {
-    using V = V2<T>;
+    using L = LaneAt<T>;
+    using X = typename L::X;
     using Sh = RowShape<T, COLS>;
     static constexpr int NIT = Sh::NIT;
     static_assert(Sh::RS == 1);
     const Here& me;
     const int row;
-    const LaneAt<T> la;
+    const L la;
     const uint8_t PK_AS* b[RPW];
-    typename V::Raw raw[DEP][RPW];
+    typename L::Raw raw[DEP][RPW];
     float acc[RPW * N];
     Act x;
 
     // rows i * RPW and up, the last ones for an i past the end
-    __device__ __forceinline__ Sweep(const PLin& L, const Here& h, int i) : me(h), row(min(i * RPW, L.rows - RPW)), la(Sh::lane_at(h.lane)) {
-        const uint8_t PK_AS* const w = pin((const uint8_t PK_AS*)L.w);
+    __device__ __forceinline__ Sweep(const PLin& mat, const Here& h, int i) : me(h), row(min(i * RPW, mat.rows - RPW)), la(Sh::lane_at(h.lane)), x(h.lane) {
+        const uint8_t PK_AS* const w = pin((const uint8_t PK_AS*)mat.w);
 #pragma unroll
         for (int r = 0; r < RPW; ++r) b[r] = w + (size_t)(row + r) * Sh::RB;
     }
@@ -433,20 +299,23 @@ struct Sweep {
         constexpr int TOK = S < Act::SHARED ? 1 : N;
         issue<S + DEP - 1>();
         if constexpr (S > 0) x.template stage<S>(me);
-        typename V::WU wu[RPW];
+        X a[TOK];
+        a[0] = x.template get<S>(0);
+        issued();
+        typename L::WU wu[RPW];
 #pragma unroll
-        for (int r = 0; r < RPW; ++r) LaneAt<T>::arrive(raw[S % DEP][r]);
+        for (int r = 0; r < RPW; ++r) L::arrive(raw[S % DEP][r]);
 #pragma unroll
-        for (int r = 0; r < RPW; ++r) wu[r] = V::unpack(raw[S % DEP][r], Sh::part(me.lane), nullptr);
+        for (int r = 0; r < RPW; ++r) wu[r] = la.unpack(raw[S % DEP][r], nullptr);
 #pragma unroll
-        for (int v = 0; v < 2 * TOK; ++v) {
-            const typename T::X a = x.template get<S>(v, me.lane);
+        for (int n = 0; n < TOK; ++n) {      // as in Flow::compute
+            if (one_ahead<X>() ? n + 1 < TOK : n > 0) a[n + one_ahead<X>()] = x.template get<S>(n + one_ahead<X>());
+            issued();
+            a[n].arrive();
 #pragma unroll
-            for (int r = 0; r < RPW; ++r) V::dotu(wu[r], a, acc[r * N + v / 2]);
-            if (v & 1) {   // see Flow::compute
+            for (int r = 0; r < RPW; ++r) L::add(wu[r], a[n], acc[r * N + n]);
 #pragma unroll
-                for (int r = 0; r < RPW; ++r) need(acc[r * N + v / 2]);
-            }
+            for (int r = 0; r < RPW; ++r) need(acc[r * N + n]);
         }
         if constexpr (S + 1 == Act::SHARED) {
 #pragma unroll
@@ -461,13 +330,15 @@ struct Sweep {
 #pragma unroll
         for (int i = 0; i < RPW * N; ++i) acc[i] = 0.f;
         steps(std::make_integer_sequence<int, NIT>{});
-        reduce_slot<RPW * N>(acc, Sh::LL);
-        if (me.lane == 0) {
+        using Res = Grid<N, RPW>;
+        Floats<Res::K> a = {};
 #pragma unroll
-            for (int r = 0; r < RPW; ++r)
+        for (int r = 0; r < RPW; ++r)
 #pragma unroll
-                for (int n = 0; n < N; ++n) y[(size_t)n * ys + row + r] = acc[r * N + n];
-        }
+            for (int n = 0; n < N; ++n) a.v[Res::index(n, r)] = acc[r * N + n];
+        const float v = lane_sums<Sh::LL, 1, Res::have()>(a).v[0];
+        const int n = Res::token(me.lane), r = Res::row(me.lane);
+        if (n < N && r < RPW) put(y, byte_off((unsigned)(n * ys + row + r) * 4), v);
     }
 };
 // A matrix of long rows from its first weights in front of the barrier to its last row. Every wave of the grid takes RPW rows, more than once in a small grid.
@@ -496,16 +367,16 @@ __device__ __forceinline__ bool sweep(const PLin& L, const int8_t PK_AS* xq, con
 // ROWS rows of a matrix whose rows are one step long, by one wave: requested at once and computed at once
 template <class T, int COLS, int N, int ROWS>
 struct Shot {
-    using V = V2<T>;
+    using L = LaneAt<T>;
     using Sh = RowShape<T, COLS>;
     static constexpr int RPW = ROWS / Sh::RS;
     static_assert(Sh::NIT == 1 && RPW * Sh::RS == ROWS);
     const int lane;
-    const LaneAt<T> la;
-    const LaneX<T, COLS> lx;
-    typename V::Raw raw[RPW];
-    typename LaneX<T, COLS>::Raw x[N * 2];
-    __device__ __forceinline__ explicit Shot(int lane_) : lane(lane_), la(Sh::lane_at(lane_)), lx(Sh::block(lane_), Sh::part(lane_)) {}
+    const L la;
+    const XAt<T> xa;
+    typename L::Raw raw[RPW];
+    typename L::X x[N];
+    __device__ __forceinline__ explicit Shot(int lane_) : lane(lane_), la(Sh::lane_at(lane_)), xa(Sh::block(lane_), Sh::part(lane_), false) {}
     template <int... R>
     __device__ __forceinline__ void weights(const uint8_t PK_AS* w, std::integer_sequence<int, R...>) { ((raw[R] = la.template load<R * Sh::RS * Sh::RB>(w)), ...); }
     // w: address of the first row
@@ -513,36 +384,39 @@ struct Shot {
         weights(w, std::make_integer_sequence<int, RPW>{});
         issued();
     }
-    template <int... VT>
-    __device__ __forceinline__ void activations(const uint8_t PK_AS* q, const uint8_t PK_AS* m, std::integer_sequence<int, VT...>) { ((x[VT] = lx.template load<VT>(q, m)), ...); }
+    template <int... V>
+    __device__ __forceinline__ void activations(const uint8_t PK_AS* q, const uint8_t PK_AS* m, std::integer_sequence<int, V...>) { ((x[V] = xa.template load<V, COLS>(q, m)), ...); }
     __device__ __forceinline__ void activations(const void PK_AS* q, const void PK_AS* m) {
-        activations(pin((const uint8_t PK_AS*)q), pin((const uint8_t PK_AS*)m), std::make_integer_sequence<int, N * 2>{});
+        activations(pin((const uint8_t PK_AS*)q), pin((const uint8_t PK_AS*)m), std::make_integer_sequence<int, N>{});
         issued();
     }
-    // store(n, r, v): value of token n in row r of the ROWS, called by one lane per row
+    // store(n, r, v): value of token n in row r of the ROWS, called by the lane that has it
     template <class Store>
     __device__ __forceinline__ void compute(const char* tab, const Store& store) {
-        typename V::WU wu[RPW];
+        typename L::WU wu[RPW];
         float acc[RPW * N];
 #pragma unroll
-        for (int r = 0; r < RPW; ++r) LaneAt<T>::arrive(raw[r]);
+        for (int r = 0; r < RPW; ++r) L::arrive(raw[r]);
 #pragma unroll
-        for (int r = 0; r < RPW; ++r) wu[r] = V::unpack(raw[r], Sh::part(lane), tab);
+        for (int r = 0; r < RPW; ++r) wu[r] = la.unpack(raw[r], tab);
 #pragma unroll
         for (int i = 0; i < RPW * N; ++i) acc[i] = 0.f;
 #pragma unroll
-        for (int v = 0; v < 2 * N; ++v) {
-            const typename T::X a = lx.arrive(x[v]);
+        for (int n = 0; n < N; ++n) {
+            x[n].arrive();
 #pragma unroll
-            for (int r = 0; r < RPW; ++r) V::dotu(wu[r], a, acc[r * N + v / 2]);
+            for (int r = 0; r < RPW; ++r) L::add(wu[r], x[n], acc[r * N + n]);
         }
-        reduce_slot<RPW * N>(acc, Sh::LL);
-        if (Sh::place(lane) == 0) {
+        using Res = Grid<N, RPW>;
+        static_assert(Res::K <= 1 << Sh::LL);
+        Floats<Res::K> a = {};
 #pragma unroll
-            for (int r = 0; r < RPW; ++r)
+        for (int r = 0; r < RPW; ++r)
 #pragma unroll
-                for (int n = 0; n < N; ++n) store(n, r * Sh::RS + Sh::slot(lane), acc[r * N + n]);
-        }
+            for (int n = 0; n < N; ++n) a.v[Res::index(n, r)] = acc[r * N + n];
+        const float v = lane_sums<Sh::LL, 1, Res::have()>(a).v[0];
+        const int n = Res::token(Sh::place(lane)), r = Res::row(Sh::place(lane));
+        if (n < N && r < RPW) store(n, r * Sh::RS + Sh::slot(lane), v);
     }
 };
 
@@ -556,32 +430,30 @@ __device__ __forceinline__ int next_tile(int tile, int step, int before) {
     if (tile >= before) return tile - before;
     return tile + (before - tile + step - 1) / step * step - before;
 }
-// Job: rows() and addr(row, bytes per row) of the matrix, what becomes of a finished row (store), and what that needs from memory (Aux, load)
+// Job: rows() and addr(row, bytes per row) of the matrix, what becomes of a result (store), and what that needs from memory (Aux, load). The last two get the first row of a group, uniform, and
+// the lane's row in it. A group has rows of one matrix only: the numbers of rows are multiples of RPW.
 template <class T, int COLS, int N, int RPW, class Job>
 struct DenseSrc {
     using Sh = RowShape<T, COLS>;
-    static constexpr int RPT = 8 * RPW * Sh::RS;
+    static constexpr int RPT = 8 * RPW;
     static constexpr bool MASKED = false;
-    struct Aux { typename Job::Aux a[RPW]; };
+    using Aux = typename Job::Aux;
     const Job& job;
     const int tile, step, wave, last;   // the workgroup takes the tiles tile, tile + step, .., last
     __device__ __forceinline__ DenseSrc(const Job& j, int wave_, int tile_, int step_) : job(j), tile(tile_), step(step_), wave(wave_), last(last_tile(tile_, step_, tiles())) {}
     __device__ __forceinline__ int tiles() const { return (job.rows() + RPT - 1) / RPT; }
-    __device__ __forceinline__ int row0(int g) const { return (min(tile + g * step, last) * 8 + wave) * (RPW * Sh::RS); }
+    __device__ __forceinline__ int row0(int g) const { return (min(tile + g * step, last) * 8 + wave) * RPW; }
     __device__ __forceinline__ bool more(int g) const { return tile + g * step < tiles(); }
     __device__ __forceinline__ unsigned mask(int) const { return ~0u; }
     __device__ __forceinline__ void bases(int g, const uint8_t PK_AS* (&b)[RPW]) const {
         const int r0 = row0(g);
 #pragma unroll
-        for (int i = 0; i < RPW; ++i) b[i] = job.addr(min(r0 + i * Sh::RS, job.rows() - Sh::RS), Sh::RB);
+        for (int i = 0; i < RPW; ++i) b[i] = job.addr(min(r0 + i, job.rows() - 1), Sh::RB);
     }
-    __device__ __forceinline__ void load_aux(int g, Aux& x) const {
-#pragma unroll
-        for (int i = 0; i < RPW; ++i) job.load(min(row0(g) + i * Sh::RS, job.rows() - 1), x.a[i]);
-    }
-    __device__ __forceinline__ void store(int g, int i, int rs, const float (&v)[N][1], const Aux& x) const {
-        const int row = row0(g) + i * Sh::RS + rs;
-        if (row < job.rows()) job.store(row, v, x.a[i]);
+    __device__ __forceinline__ void load_aux(int g, int i, int n, Aux& x) const { job.load(min(row0(g), job.rows() - RPW), i, n, x); }
+    __device__ __forceinline__ void store(int g, int i, int n, const float (&v)[1], const Aux& x) const {
+        const int r0 = row0(g);
+        if (r0 < job.rows()) job.store(r0, i, n, v[0], x);
     }
 };
 // K matrices of the same type one after another, each with its own output y[n * ys + row]
@@ -609,12 +481,9 @@ struct PlainJob {
         pick(row, [&](const PlainMat& x, int r) { a = x.w + (size_t)r * rb; });
         return a;
     }
-    __device__ __forceinline__ void load(int, Aux&) const {}
-    __device__ __forceinline__ void store(int row, const float (&v)[N][1], const Aux&) const {
-        pick(row, [&](const PlainMat& x, int r) {
-#pragma unroll
-            for (int n = 0; n < N; ++n) x.y[(size_t)n * x.ys + r] = v[n][0];
-        });
+    __device__ __forceinline__ void load(int, int, int, Aux&) const {}
+    __device__ __forceinline__ void store(int row0, int i, int n, float v, const Aux&) const {
+        pick(row0, [&](const PlainMat& x, int r) { put(x.y, byte_off((unsigned)(n * x.ys + r + i) * 4), v); });
     }
 };
 
@@ -629,7 +498,7 @@ __device__ __forceinline__ int dense_flow(const Job& job, const int8_t PK_AS* xq
     const bool any = src.more(0);
     if (any) f.begin();
     gate.pass();
-    Stage<COLS, 2 * N> x;
+    Stage<COLS, N> x;
     x.load(me, xq, xm);
     x.store(me);
     if (any) f.run(nullptr);

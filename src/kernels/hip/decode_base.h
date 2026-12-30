@@ -1,9 +1,9 @@
-// Common ground of the decode kernels: where a thread is, memory, the grid barrier, LDS, the quantizer of the activations.
+// Common ground of the decode kernels: where a thread is, memory, LDS, the grid barrier, sums over lanes.
 #pragma once
 #include <utility>
 
 #include "decode_params.h"
-#include "gemv_v2.h"
+#include "gemv_common.h"
 #include "kv_guard.h"
 
 #ifndef DRAFT
@@ -55,9 +55,9 @@ __device__ __forceinline__ void need(V& v, Rest&... rest) { need(v); need(rest..
 // ---------------------------------------------------------------------------------------------
 // LDS. Two workgroups share a WGP, and HIP refuses a cooperative launch of more than 32 KB per workgroup.
 #if DRAFT
-constexpr int kXBytes = 5 * 2 * (kE + kE / 32 * 8);      // the input projection of a step: embedding and four streams, two terms each, with their metadata
+constexpr int kXBytes = 5 * (2 * kE + kE / 2);      // the activations of a step's input projection: embedding and four streams
 #else
-constexpr int kXBytes = 4 * 2 * (kE + kE / 32 * 8);      // the activations of four tokens
+constexpr int kXBytes = 4 * (2 * kE + kE / 2);      // the activations of four tokens (act_bytes)
 __shared__ __attribute__((aligned(16))) char s_tab[8192];     // lookup table of the experts' types
 #endif
 __shared__ __attribute__((aligned(16))) char s_x[kXBytes];    // the activations of a phase, or its own scratch
@@ -165,24 +165,66 @@ __device__ __forceinline__ void wave_max(float (&v)[M]) {
 #pragma unroll
         for (int i = 0; i < M; ++i) v[i] = fmaxf(v[i], xs(v[i], m));
 }
-// Sums over the lanes of the wave of M values, a power of two up to 32, in the order of wave_sum: v[0] of lane l becomes the sum of v[l % M]. Halves the values at every step instead of moving all of
-// them five times.
+// ---- Sums that end in different lanes
+// K sums, each over a group of 2^STEPS lanes. Forming all of them on every lane takes K additions per step. Here a lane keeps, at the step of distance M, only the values with its own bit M in their index,
+// so the number halves, and the sums are where they are stored from: lane l ends up with the values of index l % 2^STEPS (+ 2^STEPS j). The order of the additions is that of reduce_slot.
+template <int K> struct Floats { float v[K]; };
+
+// r = x + xs(x, M) in the lanes with bit M. The masks of a DPP instruction select groups of four lanes, for smaller ones the others are switched off; the operand comes from them all the same (fi).
 template <int M>
-__device__ __forceinline__ void scatter_sum(float (&v)[M], int lane) {
-    int n = M;
+__device__ __forceinline__ void upper_sum(float& r, float x) {
+    static_assert(M == 1 || M == 2 || M == 4 || M == 8);
+    if constexpr (M < 4) {
+        unsigned exec;
+        asm("s_and_saveexec_b32 %1, %3\n\tv_add_f32_dpp %0, %2, %2 row_xmask:%4 row_mask:0xf bank_mask:0xf fi:1\n\ts_mov_b32 exec_lo, %1"
+            : "+v"(r), "=&s"(exec) : "v"(x), "n"(M == 1 ? 0xAAAAAAAAu : 0xCCCCCCCCu), "n"(M) : "scc");
+    } else asm("v_add_f32_dpp %0, %1, %1 row_xmask:%2 row_mask:0xf bank_mask:%3" : "+v"(r) : "v"(x), "n"(M), "n"(M == 4 ? 0xa : 0xc));
+}
+// Which values there are after the step: bit i of `have` stands for value i
+__host__ __device__ constexpr unsigned long long halved(unsigned long long have) {
+    unsigned long long r = 0;
+    for (int i = 0; i < 32; ++i) if ((have >> (2 * i)) & 3) r |= 1ull << i;
+    return r;
+}
+// The step at distance M and the STEPS - 1 after it. K: a power of two; HAVE: the values that exist, the lower one of a pair always does. The others are not looked at
+template <int STEPS, int M, unsigned long long HAVE, int K>
+__device__ __forceinline__ auto lane_sums(const Floats<K>& a) {
+#pragma clang fp contract(off)   // a product among the values would be fused into the additions of some lanes
+    if constexpr (STEPS == 0) return a;
+    else if constexpr (K == 1) return lane_sums<STEPS - 1, 2 * M, HAVE>(Floats<1>{{a.v[0] + xs(a.v[0], M)}});
+    else {
+        static_assert(((HAVE >> 1) & ~HAVE & 0x5555555555555555ull) == 0);
+        Floats<K / 2> r;
+        const bool upper = (__lane_id() & M) != 0;
 #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        if (m < M) {
-            n = m;
-            const bool upper = (lane & m) != 0;
-#pragma unroll
-            for (int i = 0; i < m; ++i) v[i] = pick(upper, v[i + m], v[i]) + xs(pick(upper, v[i], v[i + m]), m);
-        } else {
-#pragma unroll
-            for (int i = 0; i < n; ++i) v[i] += xs(v[i], m);
+        for (int i = 0; i < K / 2; ++i) {
+            const float lo = a.v[2 * i], hi = a.v[2 * i + 1];
+            const bool both = (HAVE >> (2 * i + 1)) & 1, one = (HAVE >> (2 * i)) & 1;
+            if (!one) { r.v[i] = 0.f; continue; }
+            if constexpr (M == 16) r.v[i] = both ? pick(upper, hi, lo) + xs(pick(upper, lo, hi), 16) : lo + xs(lo, 16);
+            else {
+                r.v[i] = lo + xs(lo, M);
+                if (both) upper_sum<M>(r.v[i], hi);
+            }
         }
+        return lane_sums<STEPS - 1, 2 * M, halved(HAVE)>(r);
     }
 }
+__host__ __device__ constexpr int pow2(int n) { int p = 1; while (p < n) p *= 2; return p; }
+// Values of N tokens and R rows, or whatever has two indices, as lane_sums takes them: the token in the lowest bits of the index, so that the tokens of a row are neighbours
+template <int N, int R>
+struct Grid {
+    static constexpr int T = pow2(N), K = T * pow2(R);
+    __host__ __device__ static constexpr int index(int n, int r) { return r * T + n; }
+    __host__ __device__ static constexpr int token(int i) { return i % T; }
+    __host__ __device__ static constexpr int row(int i) { return i / T; }
+    __host__ __device__ static constexpr unsigned long long have() {
+        unsigned long long h = 0;
+        for (int r = 0; r < R; ++r) for (int n = 0; n < N; ++n) h |= 1ull << index(n, r);
+        return h;
+    }
+};
+
 // Sums over the workgroup
 template <int M>
 __device__ __forceinline__ void group_sum(const Here& me, float (&v)[M]) {
@@ -209,63 +251,3 @@ __device__ __forceinline__ float group_sum(const Here& me, float v) {
 }
 
 __constant__ int8_t kIQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};   // values of the IQ4_NL blocks
-
-// ---------------------------------------------------------------------------------------------
-// Two-term int8 activations: v = q0 * d0 + q1 * d1 with |q| <= 127 and scales per block of 32, one element per lane. The metadata also holds the sums of the first and the last 16 values.
-struct Quant {
-    int8_t q0, q1;
-    XMeta m0, m1;     // lane 0
-};
-// N blocks at once: every stage runs over all of them before the next, so that their latencies overlap
-template <int N>
-__device__ __forceinline__ void quantize(const float (&v)[N], Quant (&o)[N]) {
-#pragma clang fp contract(off)
-    const bool lo = __lane_id() < 16;
-    float r[N];
-#pragma unroll
-    for (int j = 0; j < N; ++j) r[j] = v[j];
-#pragma unroll
-    for (int term = 0; term < 2; ++term) {
-        float a[N], s[N], so[N];
-#pragma unroll
-        for (int j = 0; j < N; ++j) a[j] = fabsf(r[j]);
-        wave_max(a);
-#pragma unroll
-        for (int j = 0; j < N; ++j) {
-            const float d = a[j] / 127.f, id = a[j] > 0.f ? 127.f / a[j] : 0.f;
-            const int q = (int)rintf(r[j] * id);
-            s[j] = (float)q;
-            (term ? o[j].q1 : o[j].q0) = (int8_t)q;
-            (term ? o[j].m1 : o[j].m0).d = d;
-            if (term == 0) r[j] = r[j] - (float)q * d;
-        }
-#pragma unroll
-        for (int m = 1; m <= 8; m <<= 1)
-#pragma unroll
-            for (int j = 0; j < N; ++j) s[j] += xs(s[j], m);
-#pragma unroll
-        for (int j = 0; j < N; ++j) {
-            so[j] = xs(s[j], 16);
-            XMeta& m = term ? o[j].m1 : o[j].m0;
-            m.s0 = (int16_t)(int)(lo ? s[j] : so[j]);
-            m.s1 = (int16_t)(int)(lo ? so[j] : s[j]);
-        }
-    }
-}
-__device__ __forceinline__ Quant quantize(float v) {
-    const float a[1] = {v};
-    Quant o[1];
-    quantize(a, o);
-    return o[0];
-}
-// Stores element `block * 32 + lane` of a vector of `cols` values
-template <class Q, class M>
-__device__ __forceinline__ void put_quant(Q* xq, M* xm, int cols, int block, const Quant& q) {
-    const int lane = __lane_id(), i = block * 32 + lane;
-    xq[i] = q.q0;
-    xq[cols + i] = q.q1;
-    if (lane == 0) {
-        xm[block] = q.m0;
-        xm[(cols >> 5) + block] = q.m1;
-    }
-}

@@ -26,7 +26,7 @@ __device__ __forceinline__ void phase_ple_rows(const PGlobalW* G, const PLayer* 
     Quant q[8];
     quantize(v, q);
 #pragma unroll
-    for (int m = 0; m < 8; ++m) put_quant(G->xq_a + (size_t)n * 2 * kE, (XMeta*)G->xm_a + (size_t)n * 2 * (kE / 32), kE, m * 8 + me.wave, q[m]);
+    for (int m = 0; m < 8; ++m) put_quant(G->xq_a, G->xm_a, kE, n, m * 8 + me.wave, q[m]);
 }
 template <int NT, int TYPE>
 __device__ __forceinline__ void phase_ple_kv(const PGlobalW* G, const PLayer* Ly, const Here& me, Gate& gate) {
