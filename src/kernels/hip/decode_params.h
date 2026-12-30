@@ -34,7 +34,8 @@ constexpr int kMaxBlocks = 33792;    // pooled blocks the top-k can hold (135168
 constexpr int kLogLayers = 41;       // blocks in the routing log: trunk 0..39, MTP 40
 constexpr int kHcRows = 260;         // rows of a hyper-connection down projection: 256 of the low-rank vector, one weight per stream
 constexpr int kHcParts = 16;         // partial sums per row
-constexpr int kAttnUnits = 256;      // attention units per pass
+constexpr int kAttnChunks = 24;      // the cells of a token go to the attention in so many pieces at most, for each of the two groups of heads:
+constexpr int kAttnUnits = 2 * kAttnChunks * kWMax;   // units of a pass
 constexpr int kAttnPart = 16 + 2048; // floats a unit leaves: maximum and sum of the weights of 8 heads, their 8 x 256 outputs
 
 // Types of a matrix (PLin::type): the values of gpu::WType, then the float types

@@ -347,11 +347,12 @@ __device__ __forceinline__ void phase_qsa_topk(const PGlobalW* G, int pos0, cons
 // one wave per 32 channels of a head merges the chunks.
 //
 // A unit goes in rounds of kCells cells, and a wave requests everything it needs for a round at once.
-constexpr int kMinChunk = 32, kMaxChunks = 32;     // cells of a chunk at least; chunks per group (the merge holds one per lane)
-constexpr int kCells = 80;                         // cells of a round: a whole unit on a grid of 52 or more workgroups (2051 cells in 26 chunks)
+constexpr int kMinChunk = 32;                      // cells of a chunk at least
+constexpr int kCells = 88;                         // cells of a round: a whole unit of this model (at most 2051 cells in 24 chunks)
 constexpr int kKeyCells = kCells / 8;              // a wave scores every eighth cell, 8 channels per lane,
 constexpr int kValueCells = kCells / 2;            // and a thread sums over every other cell, 2 channels
 static_assert(kKeyCells <= 32 && kValueCells <= 64 && kValueCells % 4 == 0 && kCells <= 96);
+static_assert(kAttnChunks <= 32, "the merge holds a chunk per lane");
 
 // The cells of a token: the positions of its selected blocks in ascending order, then those behind the last full block
 struct Cells {
@@ -362,18 +363,18 @@ struct Cells {
         return c < chosen ? block * 4 + (c & 3) : tail + (c - chosen);
     }
 };
-// Chunks per group of the tokens, and the first unit of every token. A function of the token's position and of the grid only: all workgroups make the same plan, and a token gets the same bits in
-// every window. The cells it counts are the most the token can have: the selection may hold fewer blocks.
+// Chunks per group of the tokens, and the first unit of every token. A function of the token's position only: all workgroups make the same plan, and a token gets the same bits in every window and
+// on every grid. The cells it counts are the most the token can have: the selection may hold fewer blocks.
 template <int NT>
 struct AttnPlan {
     int cells[NT], chunks[NT], first[NT + 1];
-    __device__ __forceinline__ AttnPlan(const PGlobalW* G, int pos0, int nwg) {
+    __device__ __forceinline__ AttnPlan(const PGlobalW* G, int pos0) {
         first[0] = 0;
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
             const int pos = token_pos(pos0, n), nv = full_blocks(pos);
             cells[n] = min(nv, G->idx_top_blocks) * 4 + (pos + 1 - nv * 4);
-            chunks[n] = max(1, min((cells[n] + kMinChunk - 1) / kMinChunk, min(min(nwg / 2, kMaxChunks), kAttnUnits / (2 * kWMax))));
+            chunks[n] = max(1, min((cells[n] + kMinChunk - 1) / kMinChunk, kAttnChunks));
             first[n + 1] = first[n] + 2 * chunks[n];
         }
     }
@@ -535,9 +536,9 @@ __device__ __forceinline__ void attn_unit(const PGlobalW* G, const PKv& kv, cons
 // Channels blk * 32 .. of head h of token n from the S units u0, u0 + 1, ..; gate: the channel's gate in front of the sigmoid
 __device__ __forceinline__ void attn_merge(const PGlobalW* G, int n, int h, int blk, int u0, int S, float gate, int lane) {
     const int hh = h & 7, d = blk * 32 + lane;
-    float a[kMaxChunks];
+    float a[kAttnChunks];
 #pragma unroll
-    for (int k = 0; k < kMaxChunks; ++k) a[k] = G->apart[(size_t)(u0 + min(k, S - 1)) * kAttnPart + 16 + hh * 256 + d];
+    for (int k = 0; k < kAttnChunks; ++k) a[k] = G->apart[(size_t)(u0 + min(k, S - 1)) * kAttnPart + 16 + hh * 256 + d];
     const float PK_AS* const mine = G->apart + (size_t)(u0 + min(lane, S - 1)) * kAttnPart + hh;   // lane j: maximum and sum of chunk j
     float m = mine[0];
     const float l = mine[8];
@@ -551,7 +552,7 @@ __device__ __forceinline__ void attn_merge(const PGlobalW* G, int n, int h, int 
     for (int i = 16; i > 0; i >>= 1) L += xs(L, i);
     float A = 0.f;
 #pragma unroll
-    for (int k = 0; k < kMaxChunks; ++k) {
+    for (int k = 0; k < kAttnChunks; ++k) {
         const float fk = as_f(lane_of(as_i(f), k));
         A += fk != 0.f ? fk * a[k] : 0.f;
     }
@@ -559,7 +560,7 @@ __device__ __forceinline__ void attn_merge(const PGlobalW* G, int n, int h, int 
 }
 template <int NT, bool I8>
 __device__ __forceinline__ void phase_qsa_attn(const PGlobalW* G, const PLayer* Ly, int pos0, const Here& me, Gate& gate) {
-    const AttnPlan<NT> plan(G, pos0, me.nwg);
+    const AttnPlan<NT> plan(G, pos0);
     int chosen[NT];   // written by the phases before: past the scalar cache
 #pragma unroll
     for (int n = 0; n < NT; ++n) chosen[n] = (int)load_now(G->nsel + n) * 4;
