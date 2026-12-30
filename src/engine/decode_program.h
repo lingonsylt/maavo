@@ -33,7 +33,7 @@ public:
     DecodeProgram& operator=(const DecodeProgram&) = delete;
 
     // Divides a grid of `wgs` workgroups between workers and streamers (kernels/hip/decode_stream.h): `streamers` of them, fewer when too few have a WGP to themselves. depth: pages a wave of
-    // theirs has on their way (4, 8, 16 or 32), mib: how far they read ahead. Before open(), or later while no launch runs. The results do not depend on it.
+    // theirs has on their way (4 or 8), mib: how far they read ahead. Before open(), or later while no launch runs. The results do not depend on it.
     void split_grid(int wgs, int streamers, int depth, int mib);
     // The caller has put the model and the dimensions into g (the fields up to engram_type). layers and mtp are the host's copies of what g.layers and g.mtp point to; mtp null: the trunk.
     // Chooses the function of every phase, allocates the memory and uploads the table. Throws `unsupported: ..` when blocks differ in the type of a matrix that must be the same in all of them.

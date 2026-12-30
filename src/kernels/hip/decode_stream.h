@@ -94,13 +94,7 @@ __device__ __forceinline__ bool read_ahead(const PGlobalW* G, const PTokenW& tk,
     absent |= 1u << P_GDN_STEP;          // the list has the state of the primary sequence
 #endif
     const int i = blockIdx.x, from = G->stream_from, me = (i < kWgps ? i - from : i - 2 * from) * 7 + wave - 1, waves = G->streamers * 7;   // the ones on the second places follow the others
-    int pages;
-    switch (G->stream_depth) {
-        case 4: pages = stream_weights<4>(lo, hi, me, waves, absent); break;
-        case 8: pages = stream_weights<8>(lo, hi, me, waves, absent); break;
-        case 16: pages = stream_weights<16>(lo, hi, me, waves, absent); break;
-        default: pages = stream_weights<32>(lo, hi, me, waves, absent); break;
-    }
+    const int pages = G->stream_depth == 4 ? stream_weights<4>(lo, hi, me, waves, absent) : stream_weights<8>(lo, hi, me, waves, absent);
     if (__lane_id() == 0) __hip_atomic_fetch_add((unsigned*)&G->ctl->streamed, (unsigned)pages, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     return true;
 }

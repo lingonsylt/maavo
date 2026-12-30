@@ -28,7 +28,7 @@ enum class ExecMode { Ops, Window };
 // Workgroups of the grid that compute nothing: they read the weights of a window pass into the Infinity Cache ahead of it (decode_stream.h). The results do not depend on them.
 struct Streamers {
     int workgroups = -1;                // 0 to 8, none on a grid below 40 workgroups. -1: 2, but none on a grid of more than 56, where nobody has measured them
-    int depth = 4;                      // pages of 4 KB a wave of theirs has on their way: 4, 8, 16 or 32
+    int depth = 4;                      // pages of 4 KB a wave of theirs has on their way: 4 or 8
     int mib = 24;                       // how far they read ahead
 };
 

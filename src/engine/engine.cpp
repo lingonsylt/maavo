@@ -307,8 +307,8 @@ struct Engine::Impl {
         static_assert(kGrid - kMost >= maavo_pk::kMinWg);
         if (s.workgroups < -1 || s.workgroups > kMost || (s.workgroups > 0 && wgs < kGrid))
             throw std::invalid_argument("unsupported: " + std::to_string(s.workgroups) + " streamers on a grid of " + std::to_string(wgs) + " workgroups (at most " + std::to_string(kMost) + ", and none below " + std::to_string(kGrid) + ")");
-        if ((s.depth != 4 && s.depth != 8 && s.depth != 16 && s.depth != 32) || s.mib < 1 || s.mib > 64)
-            throw std::invalid_argument("unsupported: streamers with a depth of " + std::to_string(s.depth) + " pages, " + std::to_string(s.mib) + " MiB ahead (4, 8, 16 or 32 pages, 1 to 64 MiB)");
+        if ((s.depth != 4 && s.depth != 8) || s.mib < 1 || s.mib > 64)
+            throw std::invalid_argument("unsupported: streamers with a depth of " + std::to_string(s.depth) + " pages, " + std::to_string(s.mib) + " MiB ahead (4 or 8 pages, 1 to 64 MiB)");
         trunk.split_grid(wgs, s.workgroups >= 0 ? s.workgroups : wgs >= kGrid && wgs <= 56 ? 2 : 0, s.depth, s.mib);
         st.workers = trunk.g.n_wg;
     }
