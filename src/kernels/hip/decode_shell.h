@@ -22,7 +22,7 @@
 #if DRAFT
 #define PHASES_OF_TYPE(X, T) X(P_EH, T) X(P_DOWN_A, T) X(P_UP_A, T) X(P_QSA_IN, T) X(P_GDN_OUT, T) X(P_ROUTE, T)
 #define PHASES(X)                                                                                                                                                                     \
-    PHASES_OF_TYPE(X, kQ5_K) PHASES_OF_TYPE(X, kQ4_K) PHASES_OF_TYPE(X, kQ8_0) X(P_EMB, 0) X(P_QSA_PREP, 0) X(P_QSA_SCORE, 0) X(P_QSA_TOPK, 0) X(P_QSA_ATTN, 0) X(P_QSA_ATTN, 1)      \
+    PHASES_OF_TYPE(X, kQ5_K) PHASES_OF_TYPE(X, kQ4_K) PHASES_OF_TYPE(X, kQ8_0) X(P_EMB, 0) X(P_QSA_PREP, 0) X(P_QSA_ATTN, 0) X(P_QSA_ATTN, 1)                                          \
     X(P_GATE_UP, kQ5K_Q5K) X(P_GATE_UP, kQ4K_Q4K) X(P_GATE_UP, kQ8_Q8) X(P_EXPERT_DOWN, kQ5K_Q5K) X(P_EXPERT_DOWN, kQ4K_Q4K) X(P_EXPERT_DOWN, kQ8_Q8)                  \
     X(P_HEAD, kQ6_K) X(P_HEAD, kQ5_K) X(P_HEAD, kQ8_0) X(P_SCREEN, 0) X(P_EXACT, kQ6_K) X(P_EXACT, kQ5_K) X(P_EXACT, kQ8_0) X(P_CAND, 0) X(P_DRAW, 0)
 #else
@@ -30,7 +30,7 @@
 #define PHASES(X)                                                                                                                                                                     \
     X(P_PLE_ROWS, 0) X(P_PLE_KV, kBF16) X(P_PLE_KV, kQ8_0) X(P_PLE_ADD, 0) X(P_DOWN_A, kQ8_0) X(P_UP_A, kQ6_K) X(P_UP_A, kQ4_K) X(P_UP_A, kQ8_0)                                      \
     X(P_GDN_IN, kQ5_K) X(P_GDN_IN, kQ4_K) X(P_GDN_IN, kQ6_K) X(P_GDN_IN, kQ8_0) X(P_GDN_STEP, 0) X(P_GDN_OUT, kQ8_0) X(P_GDN_OUT, kQ6_K)                                              \
-    X(P_QSA_IN, kQ8_0) X(P_QSA_IN, kQ6_K) X(P_QSA_PREP, 0) X(P_QSA_SCORE, 0) X(P_QSA_TOPK, 0) X(P_QSA_ATTN, 0) X(P_QSA_ATTN, 1) X(P_ROUTE, kQ8_0)                      \
+    X(P_QSA_IN, kQ8_0) X(P_QSA_IN, kQ6_K) X(P_QSA_PREP, 0) X(P_QSA_ATTN, 0) X(P_QSA_ATTN, 1) X(P_ROUTE, kQ8_0)                      \
     PHASES_OF_KIND(X, kIQ4XS_Q4K) PHASES_OF_KIND(X, kQ5K_Q5K) PHASES_OF_KIND(X, kIQ2XXS_IQ2XS) PHASES_OF_KIND(X, kIQ2XS_IQ2S) PHASES_OF_KIND(X, kIQ2S_IQ3XXS)                         \
     PHASES_OF_KIND(X, kIQ3XXS_IQ3S) PHASES_OF_KIND(X, kIQ3S_IQ4XS) X(P_HEAD, kQ6_K) X(P_HEAD, kQ5_K) X(P_HEAD, kQ8_0)                                                              \
     X(P_SCREEN, 0) X(P_EXACT, kQ6_K) X(P_EXACT, kQ5_K) X(P_EXACT, kQ8_0)
@@ -67,7 +67,7 @@ __device__ __forceinline__ void cache_policy() {
     } else if constexpr (CL == P_GDN_STEP) {
         CACHE_POLICY("load slc dlc");
         CACHE_POLICY("store slc dlc");
-    } else if constexpr (CL == P_DOWN_A || CL == P_UP_A || CL == P_QSA_SCORE || CL == P_QSA_ATTN || CL == P_ROUTE || CL == P_EXPERT_DOWN || CL == P_HEAD || CL == P_EXACT) {
+    } else if constexpr (CL == P_DOWN_A || CL == P_UP_A || CL == P_QSA_ATTN || CL == P_ROUTE || CL == P_EXPERT_DOWN || CL == P_HEAD || CL == P_EXACT) {
         CACHE_POLICY("load dlc");
     }
 }
@@ -99,7 +99,12 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
     } else if constexpr (CL == P_GDN_OUT) {
         phase_mixer_out<NT, Policy<V>>(G, phase == P_GDN_OUT ? Ly->ssm_out : Ly->o, me, gate);
     } else if constexpr (CL == P_QSA_IN) {
-        phase_qsa_in<NT, Policy<V>>(G, Ly, me, gate);
+#if DRAFT
+        const bool choose = il >= full_steps();
+#else
+        constexpr bool choose = true;
+#endif
+        phase_qsa_in<NT, Policy<V>>(G, Ly, pos0, tag, choose, me, gate);
     } else if constexpr (CL == P_ROUTE) {
         phase_route<NT, Policy<V>>(G, Ly, me, gate);
     } else if constexpr (CL == P_GATE_UP) {
@@ -140,8 +145,6 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
     } else {
         gate.pass();
         if constexpr (CL == P_QSA_PREP) phase_qsa_prep<NT>(G, Ly, pos0, me);
-        else if constexpr (CL == P_QSA_SCORE) phase_qsa_score<NT>(G, Ly, pos0, me);
-        else if constexpr (CL == P_QSA_TOPK) phase_qsa_topk<NT>(G, pos0, me);
         else if constexpr (CL == P_QSA_ATTN) phase_qsa_attn<NT, V != 0>(G, Ly, pos0, me, gate);
 #if DRAFT
         else if constexpr (CL == P_EMB) phase_draft_emb(G, il, job.cur, me);
@@ -174,11 +177,11 @@ struct Step { int il, phase; };   // P_END: none
 typedef PTokenM Token;
 // The phases of a draft chain. il: the step
 struct Order {
-    int pos0, blocks;             // position of step 0; pooled blocks a token attends to at most
-    int full, heads, steps;       // steps before `full` end when their rows are stored, those from `heads` on have a head
+    int pos0;                     // position of step 0
+    int full, heads, steps;       // full_steps(); steps from `heads` on have a head
     bool screen, cand, last;      // the screened head; the drafts are sampled; the last one is drawn in a phase of its own
     __device__ __forceinline__ Order(const PGlobalW* G, const Token& tk)
-        : pos0(tk.pos0), blocks(G->idx_top_blocks), full(tk.cut_catch ? tk.ncatch - (tk.nd > 0) : 0), heads(tk.nd > 0 ? tk.ncatch - 1 : tk.ncatch), steps(tk.ncatch + max(tk.nd - 1, 0)),
+        : pos0(tk.pos0), full(full_steps(tk)), heads(tk.nd > 0 ? tk.ncatch - 1 : tk.ncatch), steps(tk.ncatch + max(tk.nd - 1, 0)),
           screen(tk.top > 0), cand(tk.ds.mail != nullptr), last(tk.nd > 0 && !tk.skip_out) {}
     __device__ __forceinline__ Step start(int i) const { return {i, i < steps ? (int)P_EMB : (int)P_END}; }
     __device__ __forceinline__ int pos(Step p) const { return pos0 + p.il; }
@@ -188,7 +191,7 @@ struct Order {
         switch (k) {
             case P_PLE_ROWS: return {i, P_DOWN_A};
             case P_GDN_IN: return {i, P_QSA_IN};
-            case P_QSA_SCORE: return i < full ? start(i + 1) : Step{i, full_blocks(pos0 + i) > blocks ? P_QSA_SCORE : P_QSA_ATTN};
+            case P_QSA_ATTN: return i < full ? start(i + 1) : Step{i, P_QSA_ATTN};
             case P_DOWN_H: return i >= heads ? Step{i, P_DOWN_H} : start(i + 1);
             case P_HEAD: return {i, screen ? P_SCREEN : P_HEAD};
             case P_SCREEN: case P_CAND: return cand ? Step{i, P_CAND} : next;   // behind the head
@@ -203,9 +206,9 @@ typedef PTokenW Token;
 struct Order {
     unsigned long long gdn, ple;  // bit il: block il is a GDN block, has the PLE phases
     int nl, pos0;
-    bool head, screen, topk;      // screen: the screened head; topk: a token has more pooled blocks than it attends to
+    bool head, screen;            // screen: the screened head
     __device__ __forceinline__ Order(const PGlobalW* G, const Token& tk)
-        : gdn(G->gdn_layers), ple(G->ple_layers), nl(G->n_layer), pos0(tk.pos0), head(tk.want_head != 0), screen(tk.top > 0), topk(full_blocks(tk.pos0 + NT - 1) > G->idx_top_blocks) {}
+        : gdn(G->gdn_layers), ple(G->ple_layers), nl(G->n_layer), pos0(tk.pos0), head(tk.want_head != 0), screen(tk.top > 0) {}
     __device__ __forceinline__ Step start(int il) const {
         if (il == nl) return {il, head ? (int)P_DOWN_H : (int)P_END};
         return {il, (ple >> il) & 1 ? P_PLE_ROWS : P_DOWN_A};
@@ -216,7 +219,6 @@ struct Order {
         switch (k) {
             case P_GDN_IN: return {il, (gdn >> il) & 1 ? P_GDN_IN : P_QSA_IN};
             case P_QSA_IN: return {il, P_DOWN_F};       // P_GDN_OUT was the last phase of the mixer
-            case P_QSA_SCORE: return {il, topk ? P_QSA_SCORE : P_QSA_ATTN};
             case P_DOWN_H: return start(il + 1);
             case P_HEAD: return {il, screen ? P_SCREEN : P_HEAD};
             case P_SCREEN: case P_CAND: return {il, P_END};

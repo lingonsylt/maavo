@@ -67,7 +67,7 @@ enum Phase : int {
     P_PLE_ROWS, P_PLE_KV, P_PLE_ADD,                  // engram rows, their key and value projections, their share of the residual
     P_DOWN_A, P_UP_A,                                 // hyper-connection in front of the token mixer: low-rank vector, mixed input
     P_GDN_IN, P_GDN_STEP, P_GDN_OUT,                  // gated delta net
-    P_QSA_IN, P_QSA_PREP, P_QSA_SCORE, P_QSA_TOPK, P_QSA_ATTN, P_QSA_OUT,   // sparse attention
+    P_QSA_IN, P_QSA_PREP, P_QSA_ATTN, P_QSA_OUT,      // sparse attention
     P_DOWN_F, P_UP_F,                                 // hyper-connection in front of the experts
     P_ROUTE, P_GATE_UP, P_EXPERT_DOWN,                // mixture of experts
     P_DOWN_H, P_UP_H, P_HEAD,                         // hyper-connection in front of the head, output head,
@@ -78,7 +78,7 @@ enum Phase : int {
 constexpr int kPhases = P_END;
 inline const char* phase_name(int p) {
     static const char* n[] = {"draft: embedding + norms", "draft: input projection", "ple: engram rows", "ple: key + value", "ple: add", "hc mixer: down", "hc mixer: up", "gdn: q/k/v/gate",
-                              "gdn: step", "gdn: out", "qsa: q/k/v/idx", "qsa: norm + rope", "qsa: block scores", "qsa: top-k", "qsa: attention", "qsa: out", "hc experts: down", "hc experts: up",
+                              "gdn: step", "gdn: out", "qsa: q/k/v + indexer", "qsa: norm + rope", "qsa: attention", "qsa: out", "hc experts: down", "hc experts: up",
                               "moe: router + shared gate/up", "moe: gate/up", "moe: down", "hc head: down", "hc head: up", "head", "head: bounds", "head: best rows", "draft: candidates", "draft: draw"};
     static_assert(sizeof n / sizeof *n == kPhases);
     return p >= 0 && p < kPhases ? n[p] : "?";

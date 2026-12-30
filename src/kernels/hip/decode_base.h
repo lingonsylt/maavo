@@ -102,15 +102,20 @@ __device__ __forceinline__ bool wait_until(Ctl PK_AS* c, int lane, F&& come) {
     }
     return true;
 }
-__device__ __forceinline__ bool wait_open(Ctl PK_AS* c, const Here& me, unsigned target, bool prof) {
+// The calling workgroup waits until come() is true. What the others have stored before that is valid then
+template <class F>
+__device__ __forceinline__ bool group_wait(Ctl PK_AS* c, const Here& me, bool prof, F&& come) {
     if (me.wave == 0) {
-        const int ok = wait_until(c, me.lane, [&] { return load_now(&c->count) >= target; });
+        const int ok = wait_until(c, me.lane, come);
         if (me.lane == 0) s_open = ok;
         if (prof) { const unsigned long long now = wall_clock64(); if (me.lane == 0) s_opened = now; }
     }
     group_barrier();
     asm volatile("buffer_gl0_inv\n\tbuffer_gl1_inv" ::: "memory");
     return uniform(s_open) != 0;
+}
+__device__ __forceinline__ bool wait_open(Ctl PK_AS* c, const Here& me, unsigned target, bool prof) {
+    return group_wait(c, me, prof, [&] { return load_now(&c->count) >= target; });
 }
 
 // Counters of a phase in the control block, a line of 32 words for each of two purposes. They are zero when the phase begins: worker 0 clears them four phases before. That leaves room for phases that
@@ -143,6 +148,20 @@ struct Gate {
         target += (unsigned)me.nwg;
         ++inner;
         return ok = wait_open(c, me, target, false);
+    }
+};
+
+// Barriers among some of the workgroups of a phase, `us`: a word of the phase's counters for each
+struct Meet {
+    unsigned PK_AS* count;
+    const Here& us;
+    Gate& gate;
+    __device__ __forceinline__ bool next() {
+        group_barrier();
+        if (us.t == 0) __hip_atomic_fetch_add((unsigned*)count, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        gate.ok = group_wait(gate.c, us, false, [&] { return load_now(count) >= (unsigned)us.nwg; });
+        ++count;
+        return gate.ok;
     }
 };
 

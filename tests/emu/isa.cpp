@@ -805,6 +805,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             {"v_clz_i32_u32", V1(u32, a ? std::countl_zero(a) : -1)}, {"v_ctz_i32_b32", V1(u32, a ? std::countr_zero(a) : -1)},
             {"v_min_i32", V2(i32, i32, a < b ? a : b)}, {"v_max_i32", V2(i32, i32, a > b ? a : b)}, {"v_min_u32", V2(u32, u32, a < b ? a : b)}, {"v_max_u32", V2(u32, u32, a > b ? a : b)},
             {"v_med3_i32", V3(i32, i32, i32, std::max(std::min(a, b), std::min(std::max(a, b), c)))}, {"v_maxmin_i32", V3(i32, i32, i32, std::min(std::max(a, b), c))},
+            {"v_max3_i32", V3(i32, i32, i32, std::max(std::max(a, b), c))}, {"v_min3_i32", V3(i32, i32, i32, std::min(std::min(a, b), c))},
             {"v_dot4_i32_iu8", FN(dot4)},
             {"v_add_co_u32", FN(carry<[](u64 a, u64 b, u64) { return a + b; }>, TwoOut)}, {"v_sub_co_u32", FN(carry<[](u64 a, u64 b, u64) { return a - b; }>, TwoOut)},
             {"v_add_co_ci_u32", FN(carry<[](u64 a, u64 b, u64 c) { return a + b + c; }>, TwoOut)}, {"v_sub_co_ci_u32", FN(carry<[](u64 a, u64 b, u64 c) { return a - b - c; }>, TwoOut)},

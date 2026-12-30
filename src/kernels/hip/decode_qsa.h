@@ -4,19 +4,6 @@
 #include "decode_flow.h"
 #include "decode_seq.h"
 
-// q, k and v, then the BF16 projections of the indexer. The latter go to the workgroups that have one tile less of the former.
-template <int NT, class T>
-__device__ __forceinline__ void phase_qsa_in(const PGlobalW* G, const PLayer* Ly, const Here& me, Gate& gate) {
-    const PlainJob<NT, 3> qkv{{plain_mat(Ly->q, G->Qf, 8192), plain_mat(Ly->k, G->Kp, 512), plain_mat(Ly->v, G->Vp, 512)}};
-    const int before = dense_flow<T, kE, NT, 2, NT == 1 ? 4 : 3>(qkv, G->xq_a, G->xm_a, me, me.wg, me.nwg, gate);
-    constexpr int RPW = 2, DEP = NT > 2 ? 3 : 4;   // the activations of a step are 8 registers per token
-    const PlainJob<NT, 2> idx{{plain_mat(Ly->idx_k, G->Ik, 128), plain_mat(Ly->idx_q, G->Iq, 512)}};
-    const int busy = before % me.nwg, idle = me.nwg - busy, tiles = (idx.rows() + 8 * RPW - 1) / (8 * RPW);
-    if (tiles <= 2 * idle) {
-        if (me.wg >= busy) float_flow<true, kE, NT, RPW, DEP>(idx, G->a_f32, kE, me, me.wg - busy, idle, gate);
-    } else float_flow<true, kE, NT, RPW, DEP>(idx, G->a_f32, kE, me, next_tile(me.wg, me.nwg, before), me.nwg, gate);
-}
-
 // ---------------------------------------------------------------------------------------------
 // Norms, rotary positions, and the rows that stay: K, V and the indexer keys. One channel of a vector per thread.
 
@@ -42,7 +29,7 @@ __device__ __forceinline__ uint16_t to_f16(float v) { return __builtin_bit_cast(
 __device__ __forceinline__ float from_f16(uint16_t v) { return (float)__builtin_bit_cast(f16, v); }
 
 // Task b of token n: 0..15 query heads, 16..17 K and V of a group, 18..21 indexer queries, 22 raw indexer key, 23 pooled key of the block that the token completes
-constexpr int kPrepTasks = 24;
+constexpr int kKvTasks = 18, kPrepTasks = 24;
 __device__ __forceinline__ void prep_task(const PGlobalW* G, const PLayer* Ly, int b, int n, int pos0, const Here& me) {
     const int t = me.t;
     const Seq q = seq_of(G, Ly, pos0, n);
@@ -102,23 +89,18 @@ __device__ __forceinline__ void prep_task(const PGlobalW* G, const PLayer* Ly, i
 }
 // Full blocks in front of the end of a token at position pos: what the indexer chooses from
 __device__ __forceinline__ int full_blocks(int pos) { return (pos + 1) >> 2; }
+// Tasks `from` .. `to` - 1 of all tokens, by the grid `me`
 template <int NT>
-__device__ __forceinline__ void phase_qsa_prep(const PGlobalW* G, const PLayer* Ly, int pos0, const Here& me) {
-    for (int i = me.wg; i < kPrepTasks * NT; i += me.nwg) {
-        const int n = i / kPrepTasks, b = i % kPrepTasks;
+__device__ __forceinline__ void prep_tasks(const PGlobalW* G, const PLayer* Ly, int from, int to, int pos0, const Here& me) {
+#pragma unroll 1
+    for (int i = me.wg; i < (to - from) * NT; i += me.nwg) {
+        const int n = i / (to - from), b = from + i % (to - from);
         if (b == kPrepTasks - 1 && ((token_pos(pos0, n) + 1) & 3) != 0) continue;
         prep_task(G, Ly, b, n, pos0, me);
     }
-    if (me.wg == me.nwg - 1) {   // tokens with no more blocks than they may select take all; for the others the next two phases choose
-#pragma unroll
-        for (int n = 0; n < NT; ++n) {
-            const int nv = full_blocks(token_pos(pos0, n));
-            if (nv > G->idx_top_blocks) continue;
-            for (int i = me.t; i < nv; i += 256) G->sel[(size_t)n * kSelStride + i] = i;
-            if (me.t == 0) G->nsel[n] = nv;
-        }
-    }
 }
+template <int NT>
+__device__ __forceinline__ void phase_qsa_prep(const PGlobalW* G, const PLayer* Ly, int pos0, const Here& me) { prep_tasks<NT>(G, Ly, 0, kKvTasks, pos0, me); }
 
 // ---------------------------------------------------------------------------------------------
 // Block scores: sum over the four indexer queries of the positive part of query times pooled key. A wave takes every (8 nwg)-th block, eight of them at once, for all tokens of a sequence: with the
@@ -179,7 +161,7 @@ struct Scorer {
     }
 };
 template <int NT>
-__device__ __forceinline__ void phase_qsa_score(const PGlobalW* G, const PLayer* Ly, int pos0, const Here& me) {
+__device__ __forceinline__ void score_blocks(const PGlobalW* G, const PLayer* Ly, int pos0, const Here& me) {
     float4* const q = reinterpret_cast<float4*>(s_x);   // [n][query][32]
     float4 part[(NT + 1) / 2];
 #pragma unroll
@@ -333,12 +315,48 @@ __device__ __forceinline__ void select_top(const float PK_AS* scores, int nv, in
     lds_sync();
     if (t == 0) *nsel = over + min(ties, left);
 }
+
+// ---------------------------------------------------------------------------------------------
+// The input phase. q, k and v read 20 MB; the indexer reads little, but takes four steps that wait for each other: its projections, their norms and the rows that stay, the scores, the choice of the blocks.
+// So a part of the grid does it from beginning to end while the others compute q, k and v.
+// Workgroups of the indexer when a token chooses from `blocks` blocks: about as many as let it finish with the others. Between 14 and 22 of 50 workgroups the time of the phase is the same.
+__device__ __forceinline__ int choosers(int blocks, int nwg) { return min(max(14, blocks >> 9), nwg / 2); }
+// us: their grid. choose: a later phase wants the blocks
 template <int NT>
-__device__ __forceinline__ void phase_qsa_topk(const PGlobalW* G, int pos0, const Here& me) {
-    const int n = me.wg;
-    if (n >= NT) return;
-    const int nv = full_blocks(token_pos(pos0, n));
-    if (nv > G->idx_top_blocks) select_top(G->scores + (size_t)n * G->score_stride, nv, G->idx_top_blocks, G->sel + (size_t)n * kSelStride, G->nsel + n, me);
+__device__ __forceinline__ void choose_blocks(const PGlobalW* G, const PLayer* Ly, int pos0, unsigned tag, int most, bool choose, const Here& us, Gate& gate) {
+    const PlainJob<NT, 2> idx{{plain_mat(Ly->idx_k, G->Ik, 128), plain_mat(Ly->idx_q, G->Iq, 512)}};
+    constexpr int DEP = NT > 2 ? 3 : 4;   // the activations of a step are 8 registers per token
+    float_flow<true, kE, NT, 2, DEP>(idx, G->a_f32, kE, us, us.wg, us.nwg, gate);
+    Meet meet{counters(G, tag, 0), us, gate};
+    if (!meet.next()) return;
+    prep_tasks<NT>(G, Ly, kKvTasks, kPrepTasks, pos0, us);
+    if (!choose) return;
+    const int top = G->idx_top_blocks;
+    if (most > top) {
+        if (!meet.next()) return;
+        score_blocks<NT>(G, Ly, pos0, us);
+        if (!meet.next()) return;
+    }
+    if (us.wg >= NT) return;
+    const int n = us.wg, nv = full_blocks(token_pos(pos0, n));
+    int PK_AS* const sel = G->sel + (size_t)n * kSelStride;
+    if (nv > top) select_top(G->scores + (size_t)n * G->score_stride, nv, top, sel, G->nsel + n, us);
+    else {                       // no more blocks than it may select: it takes all
+        for (int i = us.t; i < nv; i += 256) sel[i] = i;
+        if (us.t == 0) G->nsel[n] = nv;
+    }
+}
+template <int NT, class T>
+__device__ __forceinline__ void phase_qsa_in(const PGlobalW* G, const PLayer* Ly, int pos0, unsigned tag, bool choose, const Here& me, Gate& gate) {
+    int most = 0;
+#pragma unroll
+    for (int n = 0; n < NT; ++n) most = max(most, full_blocks(token_pos(pos0, n)));
+    const int c = choosers(choose ? most : 0, me.nwg), m = me.nwg - c, p = me.wg - max(first_lone(G), c);   // workers that have a WGP for themselves get what is left over
+    if (me.wg < c) choose_blocks<NT>(G, Ly, pos0, tag, most, choose, {me.wg, c, me.wave, me.lane, me.t}, gate);
+    else {
+        const PlainJob<NT, 3> qkv{{plain_mat(Ly->q, G->Qf, 8192), plain_mat(Ly->k, G->Kp, 512), plain_mat(Ly->v, G->Vp, 512)}};
+        dense_flow<T, kE, NT, 2, NT == 1 ? 4 : 3>(qkv, G->xq_a, G->xm_a, me, p < 0 ? p + m : p, m, gate);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
