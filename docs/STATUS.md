@@ -26,6 +26,7 @@ Since then (the table was not measured again):
 - Weights leave the caches first, faster sparse attention, the hardware's own instruction prefetch: 10.72% less time per round, 185 → 207 tokens/s on the same prompts (`docs/reports/task_cache_policy_report.md`).
 - The output head finds the best rows in a two-bit sketch of its matrix and computes only those: 3.95% less time per round, 207 → 216 tokens/s on the same prompts (`docs/reports/task_screened_head_report.md`).
 - Two workgroups read weights ahead into the Infinity Cache, activations in 16 bits, a recurrent state that takes 229 MiB less: 16.4% less time per token, 220 → 263 tokens/s on the same prompts with two seeds (`docs/reports/task_read_ahead_report.md`).
+- Routers in 16 bits, the sketch also for the draft head, two attention phases that overlap with their neighbours, and a draft gate with four thresholds: 2 to 5% less time per pass, 20% less per chain of three drafts, 264 → 272 tokens/s on the same prompts with one seed (`docs/reports/task_shorter_rounds_report.md`).
 
 The original target was a median of 180 tokens/s on short prompts. Short prompts were not measured again since December; the 8 long prompts above are past it.
 
@@ -76,7 +77,8 @@ Do not retry these without a new reason.
 | Concurrent decode as the default (M10.4) | time-slicing stays the production default | `task_m10.4_report.md` |
 | Sharing the pinned store (`MAAVO_STORE_SHARE`) | hung in the driver | `task_m7.5_report.md` |
 | Holding refills after a prefill, permanent scratch rows | help only very short replies | `pi_refill_after_loan.md` |
-| Block verification, engram prestaging, plain launches, other gate thresholds | below the bar or slower | `round_2026-12.md` |
+| Block verification, engram prestaging, plain launches | below the bar or slower | `round_2026-12.md` |
+| Overlapping the experts' two phases; a longer read-ahead in quiet phases; weights read ahead between the launches of a round | slower, or less than 0.3% | `task_shorter_rounds_report.md` |
 
 Reports are in `docs/reports/`.
 
