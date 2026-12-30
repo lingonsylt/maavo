@@ -30,6 +30,8 @@ public:
                 last = w ? std::max(last, t[0]) : t[0];
                 open += t[1] / wgs;
             }
+            p.by.resize(own.size());
+            for (std::size_t w = 0; w < own.size(); ++w) p.by[w] += own[w];
             std::sort(own.begin(), own.end());
             p.first += own.front();
             p.median += own[own.size() / 2];
@@ -73,12 +75,17 @@ public:
                 std::printf("   %7.2f %7.2f %7.2f  %7.2f  %6.2f", p.first / n, p.median / n, p.slowest / n, p.lag / n, p.barrier / n);
             }
             std::printf("\n");
+            if (p.timed) {   // the own work of every workgroup
+                std::printf("  BY %-32s", maavo_pk::phase_name(phase));
+                for (const double us : p.by) std::printf(" %.2f", us / static_cast<double>(p.timed));
+                std::printf("\n");
+            }
         }
         std::printf("  %-32s %9.1f\n", "sum", total_us());
     }
 
 private:
-    struct Phase { double us = 0, first = 0, median = 0, slowest = 0, lag = 0, barrier = 0; long n = 0, timed = 0; };
+    struct Phase { double us = 0, first = 0, median = 0, slowest = 0, lag = 0, barrier = 0; long n = 0, timed = 0; std::vector<double> by; };
     std::map<int, Phase> phases_;
     long launches_ = 0;
 };
