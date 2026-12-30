@@ -1,5 +1,5 @@
 // Task V2: paired A/B of sampled speculative decode rounds at agent-like depths (T = 1, top-k 20, top-p 0.95, adaptive draft length from the static cost table).
-// One engine; the arms are settings that can change between runs (--arms: a list of <round_opts>[:<miss lanes>[:<streamers>[:<depth>[:<MiB ahead>]]]]), so all arms see the same cache policy, clocks and page cache. A run restores the prefix
+// One engine; the arms are settings that can change between runs (--arms: a list of <round_opts>[:<miss lanes>[:<streamers>[:<depth>[:<MiB ahead>[:<1: all logits, no screened head>]]]]]), so all arms see the same cache policy, clocks and page cache. A run restores the prefix
 // checkpoint of its prompt's group, prefills the tail (as an agent turn does) and decodes N tokens with a fixed seed. Every arm must return the same tokens.
 // Prompts: bench/mtp_study/round_prompts.py. Run from the project root (the draft vocabulary and the cache profile are relative paths).
 // Output on stdout: one "R" line per round and one "S" line per run; scripts: bench/mtp_study/round_ab.py.
@@ -44,15 +44,15 @@ int main(int argc, char** argv) try {
     if (!file) throw std::runtime_error(err);
     auto tk = tok::Tokenizer::from_gguf(*file, err);
     if (!tk) throw std::runtime_error(err);
-    struct Arm { int opts = 0, lanes = -1, streamers = 0, depth = 8, mib = 16; };
+    struct Arm { int opts = 0, lanes = -1, streamers = 0, depth = 8, mib = 16, full = 0; };
     std::vector<Arm> arm_defs;
     std::vector<unsigned> arms;                 // their numbers
     for (const std::string& s : split(a["arms"])) {
         Arm d;
-        if (std::sscanf(s.c_str(), "%i:%d:%d:%d:%d", &d.opts, &d.lanes, &d.streamers, &d.depth, &d.mib) < 1) throw std::runtime_error("--arms: " + s);
+        if (std::sscanf(s.c_str(), "%i:%d:%d:%d:%d:%d", &d.opts, &d.lanes, &d.streamers, &d.depth, &d.mib, &d.full) < 1) throw std::runtime_error("--arms: " + s);
         arm_defs.push_back(d);
         arms.push_back(static_cast<unsigned>(arms.size()));
-        std::printf("A %u round_opts:lanes:streamers:depth:MiB %s\n", arms.back(), s.c_str());
+        std::printf("A %u round_opts:lanes:streamers:depth:MiB:full_head %s\n", arms.back(), s.c_str());
     }
     const std::vector<std::string> files = split(a["prompts"]);
     std::vector<std::vector<std::int32_t>> prompts;
@@ -100,6 +100,7 @@ int main(int argc, char** argv) try {
         e->debug_set_round_opts(static_cast<unsigned>(arm_defs[arm].opts));
         if (arm_defs[arm].lanes >= 0) e->debug_set_miss_lanes(arm_defs[arm].lanes);
         e->debug_set_streamers(arm_defs[arm].streamers, arm_defs[arm].depth, arm_defs[arm].mib);
+        e->debug_full_head(arm_defs[arm].full != 0);
         const int kept = e->prefix_restore(pr.data(), n);
         const std::uint64_t seed = std::strtoull(a["seed"].c_str(), nullptr, 0) + p;
         std::vector<float> row;
