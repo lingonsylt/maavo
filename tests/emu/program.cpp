@@ -112,7 +112,9 @@ void start(Group& g, const Launch& a, u32 index) {
         w.g = &g;
         w.id = static_cast<int>(i);
         w.scratch = g.scratch.data() + std::size_t{i} * 32 * g.scratch_bytes;
-        w.seen[0] = w.seen[1] = nullptr;
+        w.seen[0] = w.seen[1] = {};
+        w.mate = {};
+        w.mate_same = 0;
         w.polled = 0;
         w.vague = false;
         w.executed = 0;
@@ -141,7 +143,7 @@ void start(Group& g, const Launch& a, u32 index) {
 bool changed(const Wave& w) {
     if (w.vague) return true;
     for (int k = 0; k < 2; ++k)
-        if (w.seen[k] && __atomic_load_n(w.seen[k], __ATOMIC_ACQUIRE) != w.seen_value[k]) return true;
+        if (w.seen[k].at && w.seen[k].sum() != w.seen_sum[k]) return true;
     return false;
 }
 // Runs the waves of a workgroup as far as they get. force: also those that wait for a word that still holds what they saw. true: something was done besides looking.
@@ -182,7 +184,10 @@ void describe(const Launch& a, const std::vector<std::unique_ptr<Group>>& groups
     for (u32 k = 0; k < n; ++k)
         for (const auto& w : groups[k]->waves) {
             if (w->state == Wave::Done) continue;
-            std::fprintf(stderr, "    workgroup %u wave %d: %s at %s\n", k, w->id, w->state == Wave::Barrier ? "barrier" : w->state == Wave::Poll ? "poll" : "run", where(*w, *a.code).c_str());
+            std::fprintf(stderr, "    workgroup %u wave %d: %s at %s", k, w->id, w->state == Wave::Barrier ? "barrier" : w->state == Wave::Poll ? "poll" : "run", where(*w, *a.code).c_str());
+            if (w->state == Wave::Poll)
+                for (const Wave::Look& l : w->seen) if (l.at) std::fprintf(stderr, ", %p holds %d", static_cast<const void*>(l.at), static_cast<int>(*l.at));
+            std::fprintf(stderr, "\n");
         }
 }
 
@@ -449,6 +454,22 @@ void launch(const Kernel& k, const u32 (&grid)[3], const u32 (&block)[3], void**
         while (groups.size() < n) groups.push_back(std::make_unique<Group>());
         std::atomic<u32> left{n};
         std::atomic<u64> steps{0};
+        // MAAVO_EMU_SLOW: after that many seconds, what the waves of the launch are doing. They run on meanwhile, so this is for the eye only.
+        static const int slow = setting("MAAVO_EMU_SLOW", 0);
+        std::mutex over_m;
+        std::condition_variable over_cv;
+        bool over = false;
+        std::thread watch;
+        if (slow > 0) watch = std::thread([&] {
+            std::unique_lock lock(over_m);
+            if (over_cv.wait_for(lock, std::chrono::seconds(slow), [&] { return over; })) return;
+            std::fprintf(stderr, "emulated kernel %s: still running after %d s\n", k.name.c_str(), slow);
+            describe(*a, groups, n);
+        });
+        struct Join {
+            std::thread& t; std::mutex& m; std::condition_variable& cv; bool& over;
+            ~Join() { if (!t.joinable()) return; { std::lock_guard lock(m); over = true; } cv.notify_all(); t.join(); }
+        } join{watch, over_m, over_cv, over};
         const auto work = [&](int me) {
             guarded([&] {
                 const u32 size = static_cast<u32>(team().size());
@@ -477,7 +498,10 @@ void launch(const Kernel& k, const u32 (&grid)[3], const u32 (&block)[3], void**
                     if (now - since < 2000000) { std::this_thread::yield(); continue; }
                     // Everybody waits, and nothing will change that: let the clock of the kernels run, so that they give up by themselves
                     if (me == 0 && ++jumps > 100) { describe(*a, groups, n); throw std::runtime_error("all workgroups wait"); }
-                    if (me == 0 && jumps == 1) std::fprintf(stderr, "emulated kernel %s: all workgroups wait, the clock jumps\n", k.name.c_str());
+                    if (me == 0 && jumps == 1) {
+                        std::fprintf(stderr, "emulated kernel %s: all workgroups wait, the clock jumps\n", k.name.c_str());
+                        describe(*a, groups, n);
+                    }
                     if (me == 0) g_jump += 100000000;
                 }
             });

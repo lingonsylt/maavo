@@ -53,10 +53,17 @@ struct Wave {
     int id = 0;
     u8* scratch = nullptr;          // [32][Group::scratch_bytes]
     // A short loop around a load that goes past the caches waits for another workgroup. The words it looked at last and what they held; vague: a vector load, which can wait for any of its lanes.
-    const u32* seen[2] = {};
-    u32 seen_value[2] = {};
+    struct Look {
+        const u32* at = nullptr;
+        int words = 0;
+        u32 sum() const { u32 h = 0; for (int k = 0; k < words; ++k) h = h * 0x01000193u + __atomic_load_n(at + k, __ATOMIC_ACQUIRE); return h; }
+    } seen[2];
+    u32 seen_sum[2] = {};
     bool vague = false;
     u32 polled = 0;                 // pc behind the last such load
+    // The last load of a word or two from the memory of the workgroup: how often in a row the same instruction has found the same there. A loop around it waits for another wave of the workgroup
+    Look mate;
+    u32 mate_sum = 0, mate_pc = 0, mate_same = 0;
     u64 executed = 0;
     u32& exec() { return s[EXEC]; }
     u32 exec() const { return s[EXEC]; }
