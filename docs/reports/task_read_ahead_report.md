@@ -19,7 +19,7 @@ The new arithmetic changes the last bits of the logits, so the two builds write 
 
 | change | measured on | effect (95% interval) |
 |---|---|---|
-| state as base and factors | the same 8 replies (`D/stE.d*`, `stE.f*`) | -0.517 ms per round [-0.648, -0.386] |
+| state as base and factors | the same 8 replies (`D/stE.d*`, `stE.f*`) | -0.433 ms per round [-0.465, -0.401] |
 | two streamers | the same 8 replies (`D/mm3`) | -0.552 ms per round [-0.590, -0.514] |
 | new arithmetic, without streamers | the same passes, all experts resident (`D/ab3_ar1.log`) | -0.103, -0.177, -0.643, -1.018 ms for 1, 2, 3, 4 tokens per pass; draft chain -0.052 ms |
 | pipeline shapes, with streamers | the same passes (`D/ab3_f1s.log`) | -0.053, -0.059, -0.068, -0.066 ms |
@@ -43,7 +43,9 @@ Settings tried for the streamers, against 2 workgroups, 4 pages on their way per
 - KL gate of the decode kernels: mean KLD 0.006250, top-1 98.3879% (limits 0.021615 and 96.590%; before: 0.005586). The difference per chunk is +0.000664 ± 0.001206.
 - The logits of 96 positions behind 3000 tokens are the same bits for 1, 2, 3 and 4 tokens per pass, on 52 workgroups and on grids of 45 to 51.
 - The kernels ran in the CPU emulator (`tests/emu`) over 48 positions before they ran on the card: no read of memory that nobody has written, no address outside an allocation, the same logits for 1 to 4 tokens per pass.
-- CHECKS_PLACEHOLDER
+- All 24 tests of `ctest` passed on the card (2034 s of test time in four lock holds), with the streamers on, as they are by default.
+- After the last two changes, times of the phase profile and refusing streamers that the grid cannot carry, only the quick tier ran again: 8 of 8 passed, and `window_failed_pass`, which now checks the refusal.
+- Needles: 6 of 6 found. Prefix reuse: 5 of 5 turns give the same logits as a full prefill, bit for bit.
 
 ## Not measured
 

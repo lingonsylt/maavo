@@ -301,8 +301,15 @@ struct Engine::Impl {
     void setup_decode();
     maavo_pk::PLayer decode_layer(int il) const;
     void decode_dimensions(maavo_pk::PGlobalW& g) const;
+    // Throws instead of taking fewer than asked for: the workgroups that compute must stay at least kMinWg
     void set_streamers(const Streamers& s) {
-        trunk.split_grid(wgs, wgs < 40 ? 0 : s.workgroups >= 0 ? s.workgroups : wgs <= 56 ? 2 : 0, s.depth, s.mib);
+        constexpr int kMost = 8, kGrid = 40;
+        static_assert(kGrid - kMost >= maavo_pk::kMinWg);
+        if (s.workgroups < -1 || s.workgroups > kMost || (s.workgroups > 0 && wgs < kGrid))
+            throw std::invalid_argument("unsupported: " + std::to_string(s.workgroups) + " streamers on a grid of " + std::to_string(wgs) + " workgroups (at most " + std::to_string(kMost) + ", and none below " + std::to_string(kGrid) + ")");
+        if ((s.depth != 4 && s.depth != 8 && s.depth != 16 && s.depth != 32) || s.mib < 1 || s.mib > 64)
+            throw std::invalid_argument("unsupported: streamers with a depth of " + std::to_string(s.depth) + " pages, " + std::to_string(s.mib) + " MiB ahead (4, 8, 16 or 32 pages, 1 to 64 MiB)");
+        trunk.split_grid(wgs, s.workgroups >= 0 ? s.workgroups : wgs >= kGrid && wgs <= 56 ? 2 : 0, s.depth, s.mib);
         st.workers = trunk.g.n_wg;
     }
     // One launch. Its number tells the records it leaves in the scratch memory from those of the launch before
@@ -3109,7 +3116,6 @@ void Engine::debug_set_miss_lanes(int lanes) {
 void Engine::debug_set_streamers(const Streamers& s) {
     Impl& I = *impl_;
     if (I.opt.exec != ExecMode::Window) throw std::runtime_error("debug_set_streamers needs the window exec mode");
-    if (s.workgroups > 8 || (s.workgroups > 0 && I.wgs < 40)) throw std::invalid_argument("debug_set_streamers: expected 0 to 8 workgroups, and none on a grid below 40");
     MAAVO_HIP(hipStreamSynchronize(I.stream));
     I.set_streamers(s);
 }
