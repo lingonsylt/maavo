@@ -505,6 +505,6 @@ MAAVO_TEST(window_matches_ops) {
     std::printf("       %zu positions with the same experts: logits rel-rms at most %.3e, %zu of %d greedy tokens differ; %zu of %zu choices are not the reference's own, by at most %.3e\n", all, worst, other_ids, kGen + 1,
                 others, all * blocks, others ? gap : 0.0);
     CHECK(worst < 1e-3);
-    CHECK(gap < 1e-2);
+    CHECK(gap < 2e-3);
     CHECK(other_ids == 0);
 }
