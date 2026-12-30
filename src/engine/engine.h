@@ -41,6 +41,7 @@ struct EngineOptions {
     bool prof = false;                  // window mode: record the time of every phase and workgroup of a pass (EngineStats::phase_us_last_eval, wg_timeline_us)
     int miss_lanes = 8;                 // workgroups that serve the missing experts of a window pass (decode_moe.h); 0: off. At most a quarter of the grid, none below 24 workgroups
     Streamers streamers;
+    bool screened_head = true;          // window mode: find the best logits in a sketch of the output matrix (decode_head.h). false: compute all, without the 131 MiB of the sketch
     // M5.2: native MTP draft (window mode only). Loads block 40 (own experts, own KV / indexer cache), the eh_proj / enorm / hnorm / hc_head tensors and a
     // reduced-vocabulary draft head (the mtp_vocab most frequent tokens, gathered rows of the output head, built at load time).
     bool mtp = false;

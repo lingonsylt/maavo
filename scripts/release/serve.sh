@@ -20,4 +20,4 @@ source "$root/scripts/serve_env.sh"
 exec "$root/scripts/gpu_run.sh" "$root/maavo-server" --model "$model" --model-id qwen4-35b-a3b \
     --exec window --experts cache --ctx 131344 --spec 3 --spec-adaptive \
     --mtp-vocab 32768 --mtp-list "$root/config/draft_vocab_agent.i32" --mtp-request-rows 2048 \
-    --miss-lanes "${MAAVO_MISS_LANES:-8}" --prefix-reuse --sessions 4 --port 8081 "$@"
+    --miss-lanes "${MAAVO_MISS_LANES:-8}" --head "${MAAVO_HEAD:-screened}" --prefix-reuse --sessions 4 --port 8081 "$@"

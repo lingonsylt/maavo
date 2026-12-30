@@ -1347,9 +1347,9 @@ void Engine::Impl::allocate(std::string&) {
     // dense arena
     std::size_t dense = 0;
     for (const Slot& s : plan) dense += align_up(s.bytes, 256);
-    const char* const no_sketch = sketch_blocker();
+    const char* const no_sketch = opt.screened_head ? sketch_blocker() : "switched off";
     const std::size_t sketch_b = no_sketch ? 0 : sketch_bytes(cfg.n_vocab);   // behind the weights
-    if (no_sketch && opt.exec == ExecMode::Window) std::fprintf(stderr, "engine: screened output head unavailable: %s; every pass computes all logits\n", no_sketch);
+    if (no_sketch && opt.exec == ExecMode::Window) std::fprintf(stderr, "engine: screened output head %s%s; every pass computes all logits\n", opt.screened_head ? "unavailable: " : "", no_sketch);
     dense += sketch_b;
     // experts
     std::size_t exp_bytes = 0;

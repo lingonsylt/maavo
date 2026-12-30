@@ -70,6 +70,7 @@ struct Args {
     std::string spill_dir;
     bool spill_explicit = false;
     int wgs = 0, miss_lanes = 8;
+    bool screened_head = true;
     int kv_int8 = -1;   // M7.2: 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
     int cache_slots = 0, cache_reserve = 512;
     std::string cache_profile;
@@ -102,6 +103,7 @@ void usage() {
         "  --ctx N (4096)  --experts auto|vram|host|cache  --exec ops|window (window)\n"
         "  --wgs N           workgroups of the window kernel, 24 to 128 (0: 60, one per compute unit)\n"
         "  --miss-lanes N    with the expert cache: this many of them compute the missing experts and keep them (8); 0: all read them, and copies refill the cache\n"
+        "  --head screened|full  screened: compute the logits only of the rows that a sketch of the output matrix (131 MiB) cannot rule out; full: all of them (screened)\n"
         "  --spec K          speculative decoding with the MTP draft, K = 1..3 fixed (0: off); sampled requests use exact\n"
         "                    DEFAULT (M5.5, --exec window): adaptive k <= 3 with --mtp-list config/draft_vocab_corpus.i32 (relative to the working directory); --no-spec turns it off\n"
         "                    speculative rejection sampling (--mtp-vocab 32768)\n"
@@ -197,6 +199,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--evict-policy") { std::string v; if (!next(v) || (v != "lru" && v != "predict")) return false; a.evict_lru = v == "lru"; }
         else if (s == "--wgs") { if (!next_int(a.wgs)) return false; }
         else if (s == "--miss-lanes") { if (!next_int(a.miss_lanes)) return false; }
+        else if (s == "--head") { std::string v; if (!next(v) || (v != "screened" && v != "full")) return false; a.screened_head = v == "screened"; }
         else if (s == "--kv-int8") { if (!next_int(a.kv_int8)) return false; }
         else if (s == "--cache-slots") { if (!next_int(a.cache_slots)) return false; }
         else if (s == "--cache-reserve") { if (!next_int(a.cache_reserve)) return false; }
@@ -312,6 +315,7 @@ int main(int argc, char** argv) {
         eo.mmproj = a.mmproj;
         eo.wgs = a.wgs;
         eo.miss_lanes = a.miss_lanes;
+        eo.screened_head = a.screened_head;
         eo.kv_int8 = a.kv_int8;
         eo.cache_slots = a.cache_slots;
         eo.cache_reserve_mib = a.cache_reserve;
