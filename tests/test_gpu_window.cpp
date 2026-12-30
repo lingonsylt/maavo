@@ -274,6 +274,9 @@ MAAVO_TEST(window_failed_pass) {
         }
         return false;
     };
+    // settings that the grid cannot carry are refused, not cut down
+    CHECK(throws("streamers", [&] { e.debug_set_streamers({9}); }));
+    CHECK(throws("streamers", [&] { e.debug_set_streamers({2, 5}); }));
     // tokens from..to - 1 one by one, then a pass of four; the logits of the last token
     const auto go = [&](int from, int to) {
         std::vector<float> l(4 * f.V);
