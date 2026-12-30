@@ -515,7 +515,7 @@ struct Prefiller::Impl {
     // attach() it again; anything else would put the scratch on live expert slots or on KV rows.
     std::uint8_t* short_base(int rows) const {
         const std::size_t pitch = b.cache->pitch();
-        const std::uint8_t* top = b.cache->arena() + std::size_t(b.cache->active_slots()) * pitch;
+        const std::uint8_t* top = b.cache->row(b.cache->active_slots());
         if (ext_mem + ext_bytes != top || ext_bytes != std::size_t(b.cache->lend_slots()) * pitch)
             throw std::logic_error("prefill: the attached memory is not the lendable block of the expert cache");
         return ext_mem + (ext_bytes - std::size_t(rows) * pitch);

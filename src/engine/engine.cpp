@@ -197,6 +197,7 @@ struct Engine::Impl {
     std::vector<CacheGeom> cgeom;        // per bound block: layout of the pinned expert-major store (one record per expert: gate | up | down)
     gpu::VmmRegion slot_vmm;            // M7.2: the slot-major arena (2 MiB chunks, all mapped at open); its top chunks are also mapped into KV ranges (M7.4c)
     std::size_t cache_pitch = 0;        // bytes of one slot row
+    std::size_t cache_head = 0;         // bytes of the MTP block's cells, in front of the rows
     int cache_lend = 0;                 // slots lent to the batched prefill
     // M7.4c static KV mapping: per QSA layer six regions (K, V, Ks, Vs, idxraw, pooled), all mapped at open (see EngineOptions::kv_initial_positions). The arena is declared above kvr: the KV
     // ranges alias its handles and are released first.
@@ -1186,7 +1187,7 @@ void Engine::Impl::kv_static_map() {
     // the rest: arena chunks from the top
     const std::size_t A = slot_vmm.chunks();
     const std::size_t keep_rows = std::size_t(cache_lend) + 4;   // ExpertCache::retire keeps at least lend + 4 slot rows
-    const std::size_t first_ok = (keep_rows * cache_pitch + g - 1) / g;   // lowest arena chunk that lies entirely above the kept rows
+    const std::size_t first_ok = (cache_head + keep_rows * cache_pitch + g - 1) / g;   // lowest arena chunk that lies entirely above the kept rows
     const std::size_t k_cap = A > first_ok ? A - first_ok : 0;
     const std::size_t n_alias = sched.size() - extra, k_map = std::min(n_alias, k_cap);
     kv_alias_first.clear();
@@ -1214,7 +1215,7 @@ int Engine::Impl::kv_rows_for(int alias_chunks) const {
     if (alias_chunks <= 0) return 0;
     const std::size_t g = slot_vmm.chunk();
     const std::size_t j = slot_vmm.chunks() - std::size_t(alias_chunks);   // lowest arena chunk in use
-    const int keep = int(j * g / cache_pitch);                              // rows that lie entirely below it stay active
+    const int keep = j * g > cache_head ? int((j * g - cache_head) / cache_pitch) : 0;   // rows that lie entirely below it stay active
     return std::max(0, st.cache_slots_initial - keep);
 }
 // Zeroes (shader fill) the addressable bytes of every region that were not zeroed yet (chunk-rounded) and waits for it.
@@ -1282,7 +1283,7 @@ void Engine::Impl::kv_grow_to(int target) {
         st.cache_slots = act;
         st.cache_slots_retired = st.cache_slots_initial - act;
         if (pf && cache_lend > 0)   // the lendable block moved down below the retired rows
-            pf->attach(slot_vmm.base() + std::size_t(cache->lend_first()) * cache_pitch, std::size_t(cache_lend) * cache_pitch);
+            pf->attach(cache->row(cache->lend_first()), std::size_t(cache_lend) * cache_pitch);
     }
     kv_pos = target;
     kv_zero_active();   // hand-over: the chunks that come into use hold expert slots (or stale KV) and are zeroed before any kernel reads them
@@ -1309,13 +1310,13 @@ void Engine::Impl::kv_shrink() {
     }
     if (retired > 0) {
         const int s0 = cache->active_slots();
-        dev_zero(slot_vmm.base() + std::size_t(s0) * cache_pitch, std::size_t(retired) * cache_pitch);   // the rows held KV: zeroed before the cache refills them
+        dev_zero(cache->row(s0), std::size_t(retired) * cache_pitch);   // the rows held KV: zeroed before the cache refills them
         MAAVO_HIP(hipStreamSynchronize(stream));
         const int act = cache->unretire(retired);
         st.cache_slots = act;
         st.cache_slots_retired = st.cache_slots_initial - act;
         st.cache_slots_returned += retired;
-        if (pf && cache_lend > 0) pf->attach(slot_vmm.base() + std::size_t(cache->lend_first()) * cache_pitch, std::size_t(cache_lend) * cache_pitch);
+        if (pf && cache_lend > 0) pf->attach(cache->row(cache->lend_first()), std::size_t(cache_lend) * cache_pitch);
         if (opt.verbose) std::fprintf(stderr, "engine: reset gave back %d slot rows, expert cache slots per layer %d\n", retired, act);
     }
 }
@@ -2176,31 +2177,32 @@ void Engine::Impl::check_bad_ptr(const maavo_pk::Ctl& c) {
     cache->device_errors(c.bad_ptr, b);
 }
 
-// Arena of S slots per layer from the free VRAM that is left after everything else is allocated; seeds it from the usage profile.
+// The expert cache takes the VRAM that is left after everything else is allocated; seeds it from the usage profile.
 void Engine::Impl::setup_cache() {
-    // a row: one cell per layer. The trunk layers share their cells, so each of these holds the largest trunk expert.
-    std::size_t cell = 0, sum_stride = 0;
-    std::vector<std::size_t> cell_off;
+    // a row: one cell per trunk layer. They share their cells, so each of these holds the largest trunk expert.
+    std::size_t cell = 0;
     for (std::size_t il = 0; il < cfg.n_layer; ++il) cell = std::max(cell, cgeom[il].g.stride);
-    for (std::size_t il = 0; il < cgeom.size(); ++il) {
-        cell_off.push_back(sum_stride);
-        sum_stride += il < cfg.n_layer ? cell : cgeom[il].g.stride;
-    }
+    const std::size_t pitch = cfg.n_layer * cell, mtp_cell = cgeom.size() > cfg.n_layer ? cgeom[cfg.n_layer].g.stride : 0;
     std::size_t free_b = 0, total_b = 0;
     gpu::vram_info(free_b, total_b);
     const std::size_t reserve = std::size_t(opt.cache_reserve_mib) << 20;
     if (free_b <= reserve) throw std::runtime_error("unavailable: no VRAM left for the expert cache (" + std::to_string(free_b >> 20) + " MiB free, reserve " + std::to_string(reserve >> 20) + " MiB)");
-    int slots = opt.cache_slots > 0 ? opt.cache_slots : static_cast<int>(std::min<std::size_t>(256, (free_b - reserve) / sum_stride));
-    if (slots > 256) slots = 256;
+    const auto rows_in = [&](std::size_t bytes, std::size_t row) { return static_cast<int>(std::min<std::size_t>(256, bytes / row)); };
+    int slots = opt.cache_slots > 0 ? std::min(opt.cache_slots, 256) : rows_in(free_b - reserve, pitch + mtp_cell);
+    // The MTP block gets more cells than a trunk layer: its experts are missed three times as dearly (0.12 ms each: every step of the draft chain waits for the whole of them), and the gain per cell
+    // falls to that of the trunk's at about 160 (docs/reports/task_mtp_cells_report.md)
+    const int mtp_slots = mtp_cell == 0 ? 0 : opt.mtp_slots > 0 ? std::min(opt.mtp_slots, 256) : opt.cache_slots > 0 ? slots : std::max(slots, std::min(160, 2 * slots));
+    if (opt.cache_slots <= 0) slots = rows_in(free_b - reserve - std::min(free_b - reserve, std::size_t(mtp_slots) * mtp_cell), pitch);
     if (slots < 4) throw std::runtime_error("unavailable: the expert cache would get fewer than 4 slots per layer (" + std::to_string(free_b >> 20) + " MiB free)");
-    const std::size_t arena_b = std::size_t(slots) * sum_stride;
-    cache_pitch = sum_stride;
+    cache_head = std::size_t(mtp_slots) * mtp_cell;
+    cache_pitch = pitch;
+    const std::size_t arena_b = cache_head + std::size_t(slots) * pitch;
     if (arena_b + reserve > free_b && opt.cache_slots > 0) throw std::runtime_error("unavailable: " + std::to_string(slots) + " slots per layer need " + std::to_string(arena_b >> 20) + " MiB, only " + std::to_string(free_b >> 20) + " MiB free");
     // M6.2: the top `lend` slots of every layer form one contiguous block (slot-major: slot row k holds slot (slots - lend + k) of layer 0, 1, ...) that the batched prefill uses as
     // scratch and staging memory while the slots are lent (ExpertCache::lend)
     int lend = 0;
     if (pf && opt.prefill_lend) {
-        lend = static_cast<int>((pf->required_bytes() + sum_stride - 1) / sum_stride);
+        lend = static_cast<int>((pf->required_bytes() + pitch - 1) / pitch);
         if (lend > slots - 4) throw std::runtime_error("unavailable: the batched prefill scratch (" + std::to_string(pf->required_bytes() >> 20) + " MiB) needs " + std::to_string(lend) + " of the " + std::to_string(slots) + " slots per layer; lower --prefill-chunk or the staging size");
     }
     cache_lend = lend;
@@ -2215,13 +2217,13 @@ void Engine::Impl::setup_cache() {
         L.table = const_cast<ExpertPtrsHost*>(layers[il].experts);
         L.rng_dev = cache_rng.as<std::uint8_t>() + il * sizeof(maavo_pk::PCacheRng);
         L.geom = cgeom[il].g;
-        L.cell_off = cell_off[il];
         L.pool = il < cfg.n_layer ? 0 : 1;
         cl.push_back(L);
     }
     ExpertCacheCfg cc;
     cc.arena = slot_vmm.base();
-    cc.pitch = sum_stride;
+    cc.mtp_slots = mtp_slots;
+    cc.pitch = pitch;
     cc.slots = slots;
     cc.lend_slots = lend;
     cc.halflife = opt.cache_halflife;
@@ -2235,17 +2237,18 @@ void Engine::Impl::setup_cache() {
     cache->seed();
     ph("cache: seed (shader copy of resident experts)");
     if (lend > 0) {
-        pf->attach(slot_vmm.base() + std::size_t(cache->lend_first()) * sum_stride, std::size_t(lend) * sum_stride);
+        pf->attach(cache->row(cache->lend_first()), std::size_t(lend) * pitch);
         pf->bind_cache(cache.get());
     }
     st.vram_cache_bytes = arena_b;
     st.cache_slots = slots;
     st.cache_slots_initial = slots;
+    st.mtp_slots = mtp_slots;
     st.vram_free_before_cache = free_b;
     if (opt.verbose)
-        std::fprintf(stderr, "engine: expert cache arena %.0f MiB = %d slots x %zu layers (free VRAM was %.0f MiB, reserve %d MiB, %.1f%% of the experts resident)%s\n", arena_b / 1048576.0, slots,
-                     cgeom.size(), free_b / 1048576.0, opt.cache_reserve_mib, 100.0 * slots / 256.0,
-                     lend > 0 ? (", top " + std::to_string(lend) + " slots per layer lent to the batched prefill scratch (" + std::to_string(std::size_t(lend) * sum_stride >> 20) + " MiB)").c_str() : "");
+        std::fprintf(stderr, "engine: expert cache arena %.0f MiB = %d slots x %d layers + %d for the MTP block (free VRAM was %.0f MiB, reserve %d MiB, %.1f%% of the trunk's experts resident)%s\n", arena_b / 1048576.0,
+                     slots, static_cast<int>(cfg.n_layer), mtp_slots, free_b / 1048576.0, opt.cache_reserve_mib, 100.0 * slots / 256.0,
+                     lend > 0 ? (", top " + std::to_string(lend) + " slots per layer lent to the batched prefill scratch (" + std::to_string(std::size_t(lend) * pitch >> 20) + " MiB)").c_str() : "");
 }
 
 bool Engine::has_expert_cache() const { return impl_->cache != nullptr; }

@@ -32,7 +32,7 @@ static std::vector<std::string> split(const std::string& s) {
 }
 
 int main(int argc, char** argv) try {
-    std::map<std::string, std::string> a = {{"model", ""}, {"mtp", ""}, {"prompts", ""}, {"arms", "0"}, {"reps", "4"}, {"n", "300"}, {"wgs", "60"}, {"reserve", "758"}, {"slots", "0"},
+    std::map<std::string, std::string> a = {{"model", ""}, {"mtp", ""}, {"prompts", ""}, {"arms", "0"}, {"reps", "4"}, {"n", "300"}, {"wgs", "60"}, {"reserve", "758"}, {"slots", "0"}, {"mtp-slots", "0"},
                                             {"profile", "config/expert_profile_iq4xs.bin"}, {"k", "0"}, {"seed", "9300"}, {"warm", "1"}, {"greedy", "0"}, {"prof", "0"}, {"ctx", "131344"}};
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string key = argv[i] + 2;
@@ -84,6 +84,7 @@ int main(int argc, char** argv) try {
     o.cache_profile = a["profile"];
     o.cache_reserve_mib = num("reserve");
     o.cache_slots = num("slots");
+    o.mtp_slots = num("mtp-slots");
     o.max_ctx = num("ctx");
     o.prefix_cache_mib = 2048;
     auto e = engine::Engine::open(*file, o, err);

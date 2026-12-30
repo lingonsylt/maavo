@@ -46,7 +46,8 @@ struct EngineOptions {
     int mtp_request_rows = 0;           // V7: of the mtp_vocab rows, this many follow the request: decode() gives them to tokens of its prompt that are not among the first
                                         // mtp_vocab - mtp_request_rows entries of the list (see Engine::mtp_request_rows). 0: the whole head is the list. Multiple of 4 not required
     // M4.1 expert cache (ExpertMode::Cache)
-    int cache_slots = 0;                // slots per layer; 0: as many as the free VRAM allows after everything else (minus cache_reserve_mib)
+    int cache_slots = 0;                // slots per trunk layer; 0: as many as the free VRAM allows after everything else (minus cache_reserve_mib)
+    int mtp_slots = 0;                  // slots of the MTP block; 0: 160, fewer when VRAM is short (setup_cache), and as many as cache_slots when that is given
     int cache_reserve_mib = 512;        // VRAM left free for the driver, the desktop and the engram / logits staging
     double cache_halflife = 125.0;      // LFU decay half-life in tokens (M2.3)
     std::string cache_profile;          // expert usage profile (config/expert_profile_iq4xs.bin); empty: slots fill on demand
@@ -127,6 +128,7 @@ struct EngineStats {
     std::size_t vram_free_before_cache = 0;   // M4.1: free VRAM when the arena was sized
     // M7.2
     int cache_slots_initial = 0;        // slots per layer at open
+    int mtp_slots = 0;                  // of the MTP block
     int cache_slots_retired = 0;        // slot rows handed to the KV cache so far (cache_slots = initial - retired)
     std::size_t kv_mapped_bytes = 0;    // addressable (handed over) KV / indexer memory, chunk-rounded (all QSA layers incl. the MTP block)
     int kv_positions = 0;               // positions currently addressable
