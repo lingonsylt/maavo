@@ -248,6 +248,13 @@ if(MAAVO_GPU)
         tests/test_gpu_variant.cpp)
     target_link_libraries(maavo_gpu_tests PRIVATE maavo_engine maavo_gpu maavo_formats maavo_ref maavo_tokenizer)
     target_compile_options(maavo_gpu_tests PRIVATE -Wall -Wextra -Wpedantic -O2)
+    # The kernels on the processor (tests/emu, docs/RUNBOOK_tests.md): a libamdhip64.so.7 that stands in for the real one, so that a program runs without the graphics card. Built on request (target maavo_emu).
+    add_library(maavo_emu SHARED EXCLUDE_FROM_ALL tests/emu/isa.cpp tests/emu/program.cpp tests/emu/hip.cpp)
+    target_include_directories(maavo_emu SYSTEM PRIVATE "${MAAVO_ROCM}/include")
+    target_compile_definitions(maavo_emu PRIVATE MAAVO_EMU_OBJDUMP="${MAAVO_LLVM}/llvm-objdump")
+    target_compile_options(maavo_emu PRIVATE -O2 -march=x86-64-v4 -mprefer-vector-width=512 -ffp-contract=off -fno-math-errno -fno-trapping-math -fno-strict-aliasing -Wall -Wextra)
+    target_link_options(maavo_emu PRIVATE "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/tests/emu/hip.map" "-Wl,-soname,libamdhip64.so.7")
+    set_target_properties(maavo_emu PROPERTIES OUTPUT_NAME amdhip64 SUFFIX ".so.7" NO_SONAME TRUE LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/emu")
     # Registered as separate ctest entries (M7.5: a leading ^ in the filter means a prefix match, so that an area does not also run the tests whose names merely contain its prefix); each skips with a reason when no free gfx1101 is present.
     add_test(NAME gpu_gemv COMMAND maavo_gpu_tests ^gemv_
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

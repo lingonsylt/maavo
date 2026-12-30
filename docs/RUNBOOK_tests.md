@@ -31,6 +31,24 @@ A change that makes a kernel faster is kept when all of these hold:
 - the needles pass, and prefix reuse gives the same output as a full prefill;
 - a paired, interleaved A/B in one hold of the lock shows a gain whose 95% confidence interval excludes zero. Use `scripts/timing_run.sh`, and run the batch in a unit with `MemorySwapMax=0` (`systemd-run --user --pipe --wait -p MemorySwapMax=0 ...`), because swapping ruins the times. One valid A B B A batch per mode is enough for effects of 0.5 ms per round or more.
 
+## The kernels without the graphics card
+
+`tests/emu` runs the compiled kernels on the processor: a `libamdhip64.so.7` that stands in for the real one and executes the gfx1101 instructions of the code objects. It works for every program of a build, with the whole model:
+
+```
+cmake --build <build dir> --target maavo_emu
+scripts/build_run.sh scripts/emu_run.sh <build dir>/maavo_gpu_tests ^ops_
+scripts/gpu_run.sh scripts/emu_run.sh <build dir>/maavo-long --model <file> --mode passes ...      # with the model: more than 4 GB of RAM
+```
+
+It never opens the graphics card, so it is the way to check a kernel while the card is in use, and the first run of a kernel that might hang. It needs Linux and a processor with AVX-512, as this PC has.
+
+- What it finds: wrong results, addresses outside an allocation (it prints the instruction, the workgroup, the wave and the registers), reads of registers, LDS or memory that nobody has written (they are filled with garbage), workgroups that wait for each other for good.
+- What it does not find: anything about time, caches and hazards, missing `s_waitcnt` instructions, the size of the pipelines. `rcp`, `sqrt`, `exp` and `log` are rounded correctly, the card is off by a bit now and then. So two builds can be compared bit for bit inside the emulator, but not the emulator with the card.
+- Time: about 1.2 s for a pass of one token through the UD-IQ2_XXS model, 3.3 s for four tokens, 1 to 2 minutes for a prefill of 576 tokens. Tests that prefill thousands of tokens take too long. RAM: about 19 GB with that model and the default size of the card, 9000 MiB (`MAAVO_EMU_VRAM_MIB`).
+
+A change still has to pass its tests on the card.
+
 ## When the GPU hangs
 
 A GPU reset may interrupt the desktop. Obtain permission before attempting recovery.
