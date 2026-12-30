@@ -347,7 +347,8 @@ __device__ __forceinline__ void phase_hidden(const PGlobalW* G, const Here& me) 
 // who computed them. Those of the resident experts lie in LDS, part[(tile * 8 NT + route) * kDownTile + row], those of the missing ones, from the lanes, in PGlobalW::moe_h ([route][kE]; the hidden
 // vectors are quantized by now).
 constexpr int kDownTile = 8;
-constexpr int kDownTiles = 15;    // of a workgroup: enough for 18 or more of them beside the lanes (lanes_of, and the host refuses smaller grids)
+constexpr int kDownTiles = 15;    // of a workgroup, at most
+static_assert(kDownTiles * (kMinWg - kMinWg / 4) >= kE / kDownTile, "too few workgroups beside the lanes (lanes_of)");
 static_assert(kDownTiles * kWMax * 8 * kDownTile * 4 <= kXBytes, "the partial sums of a workgroup do not fit");
 
 // The resident routes, one per lane in ascending order (every wave computes the same list)

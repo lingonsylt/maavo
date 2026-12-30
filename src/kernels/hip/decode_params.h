@@ -57,8 +57,7 @@ constexpr int down_type(int kind) {
 struct PSketchRow { float unit, err; };          // err: root mean square error of a weight
 constexpr int kSketchRows = 8, kSketchCodes = kE / 4;    // rows of a block, bytes of the codes of a row
 constexpr int kSketchSteps = kSketchRows * kSketchCodes, kSketchUnits = kSketchSteps + 32 * kSketchRows, kSketchBlock = kSketchUnits + kSketchRows * 8;   // offsets in a block, its size
-constexpr int kScreenTop = 48;       // largest number of best rows the screened head is asked for,
-constexpr int kScreenMinWg = 16;     // smallest grid it runs on: every wave names one of the best rows
+constexpr int kScreenTop = 48;       // largest number of best rows the screened head is asked for
 
 // ---------------------------------------------------------------------------------------------
 // Phases of the two programs, in the order of a pass. Between two phases stands a grid barrier.
@@ -110,6 +109,7 @@ struct PStream {
 };
 constexpr int phase_code(int il, int phase) { return il * 64 + phase; }   // grows along a pass
 constexpr int kWgps = 30;            // of the card: workgroups i and i + kWgps of a launch share one
+constexpr int kMinWg = 24;           // fewest workgroups that compute: with a quarter of them as miss lanes, the partial sums of the experts still fit into the LDS of the others
 
 // Stamps of a profiled launch, in ticks of the wall clock
 constexpr int kProfPairs = 8192;     // workgroup 0: (time, phase that ended then); phase kProfStart in front of the first, kProfEnd behind the last

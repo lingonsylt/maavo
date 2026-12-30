@@ -100,7 +100,7 @@ void usage() {
         "  --max-tokens-cap N        upper limit for max_tokens (0: only the context limits)\n"
         "engine options (real backend):\n"
         "  --ctx N (4096)  --experts auto|vram|host|cache  --exec ops|window (window)\n"
-        "  --wgs N           workgroups of the window kernel (0: 60, one per compute unit)\n"
+        "  --wgs N           workgroups of the window kernel, 24 to 128 (0: 60, one per compute unit)\n"
         "  --miss-lanes N    with the expert cache: this many of them compute the missing experts and keep them (8); 0: all read them, and copies refill the cache\n"
         "  --spec K          speculative decoding with the MTP draft, K = 1..3 fixed (0: off); sampled requests use exact\n"
         "                    DEFAULT (M5.5, --exec window): adaptive k <= 3 with --mtp-list config/draft_vocab_corpus.i32 (relative to the working directory); --no-spec turns it off\n"

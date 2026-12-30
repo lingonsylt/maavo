@@ -1901,7 +1901,8 @@ void Engine::Impl::setup_decode() {
     MAAVO_HIP(hipDeviceGetAttribute(&coop, hipDeviceAttributeCooperativeLaunch, dev));
     MAAVO_HIP(hipDeviceGetAttribute(&wall_khz, hipDeviceAttributeWallClockRate, dev));
     if (!coop) throw std::runtime_error("unavailable: the device has no cooperative launch, which the decode kernels need");
-    if (wgs > kProfWg) throw std::runtime_error("unsupported: decode kernels on more than " + std::to_string(kProfWg) + " workgroups");
+    if (wgs < kMinWg || wgs > kProfWg)
+        throw std::runtime_error("unsupported: decode kernels on " + std::to_string(wgs) + " workgroups (" + std::to_string(kMinWg) + " to " + std::to_string(kProfWg) + ")");
 
     std::vector<PLayer> table;
     int flips = 1;   // of the residual's two buffers: one per hyper-connection, one per PLE block
@@ -2389,7 +2390,6 @@ const char* Engine::Impl::sketch_blocker() const {
     using namespace maavo_pk;
     if (opt.exec != ExecMode::Window) return "it is a part of the window kernel";
     if (cfg.n_vocab % kSketchRows) return "the size of the vocabulary is not a multiple of 8";
-    if (wgs < kScreenMinWg) return "the grid has fewer than 16 workgroups";
     if (static_cast<int>(cfg.n_vocab) / kSketchRows < 8 * wgs) return "the vocabulary has fewer than 64 tokens per workgroup";
     return nullptr;
 }
