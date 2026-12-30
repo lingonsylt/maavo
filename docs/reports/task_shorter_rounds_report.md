@@ -57,7 +57,12 @@ New options: `MAAVO_HEAD=full` (or `--head full`) computes all logits and does w
 
 ## Checks
 
-@CHECKS@
+- All 24 tests of `ctest` passed on the card (2014 s of test time in four lock holds, build of commit `aa80bb3`, the last one that changes code).
+- Needles: 6 of 6 found. Prefix reuse: 5 of 5 turns identical, difference of the logits 0.
+- Logits against the F32 reference at 20470 positions, passes of four tokens: mean KLD 0.006118, top-1 98.3683% (gate: at most 0.021615, at least 96.590%).
+- Sparse attention on the CPU emulator, old flow against new, block selection forced to run: with 2 and 4 tokens per pass and in the draft chain no other token and no other logit. `window_screened_drafts` passed there with the final code.
+- Rule of the draft gate: the law of the replies is that of plain sampling to 5.55e-17 in 60 random models (exact enumeration, `sampling_cpu`). A rule that looks at a draft before it decides on it fails the same test by at least 0.00201.
+- Twelve tests on the card before the full run, among them both ways of drawing with and without the gate, and the window kernel against the reference model.
 
 ## Not measured
 
