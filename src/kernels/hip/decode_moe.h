@@ -57,7 +57,7 @@ __device__ __forceinline__ void phase_route(const PGlobalW* G, const PLayer* Ly,
     const PlainJob<NT, 2> shared{{plain_mat(Ly->sh_gate, G->shg, kFF), plain_mat(Ly->sh_up, G->shu, kFF)}};
     const PlainJob<NT, 1> router{{plain_mat(Ly->router, G->rlog, 256)}};
     if (wg < TILES) dense_flow<T, kE, NT, RPW, (T::BE == 32 ? 4 : 2)>(shared, G->xq_a, G->xm_a, me, wg, nwg, gate);
-    float_flow<false, kE, NT, NT < 4 ? 2 : 4, NT < 4 ? 4 : 2>(router, G->a_f32, kE, me, next_tile(wg, nwg, TILES), nwg, gate);
+    float_flow<true, kE, NT, NT < 4 ? 2 : 4, NT < 4 ? 4 : 2>(router, G->a_f32, kE, me, next_tile(wg, nwg, TILES), nwg, gate);
     if (wg >= TILES) {
         x.load(me, G->xq_a, G->xm_a);
         x.store(me);

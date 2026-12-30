@@ -824,15 +824,15 @@ struct Prefiller::Impl {
 
     void moe_layer(const PfLayer& L, int il, int T, int pos0, bool last_chunk) {
         const int NP = T * 8;
-        const bool rt = router && L.router.kind == PfLin::F32 && L.router.rows == 256 && L.router.cols == E;
+        const bool rt = router && L.router.kind == PfLin::BF16 && L.router.rows == 256 && L.router.cols == E;
         if (rt) {   // M6.8 (bit-identical): long chunks: router GEMM and tail in one kernel; short chunks: 4 expert slices per token tile, then the tail per wave
             const int tm = router_tm ? router_tm : (T >= 1536 ? 32 : T >= 900 ? 16 : 1);
             if (tm == 1) {
-                lo("pf_router_lg16", dim3((T + 15) / 16, 4), 256, static_cast<const float*>(a32), static_cast<const float*>(L.router.w), T, rlog);
+                lo("pf_router_lg16", dim3((T + 15) / 16, 4), 256, static_cast<const float*>(a32), static_cast<const std::uint16_t*>(L.router.w), T, rlog);
                 tick("moe router gemm");
                 lo("pf_route_w", dim3((T + 7) / 8), 256, static_cast<const float*>(rlog), L.shexp_gate, static_cast<const float*>(a32), T, ids, wts, sgate);
             } else {
-                lo(tm == 32 ? "pf_router_topk32" : "pf_router_topk16", dim3((T + tm - 1) / tm), 256, static_cast<const float*>(a32), static_cast<const float*>(L.router.w), L.shexp_gate, T, ids, wts,
+                lo(tm == 32 ? "pf_router_topk32" : "pf_router_topk16", dim3((T + tm - 1) / tm), 256, static_cast<const float*>(a32), static_cast<const std::uint16_t*>(L.router.w), L.shexp_gate, T, ids, wts,
                    sgate, static_cast<float*>(nullptr));
                 tick("moe router gemm");
             }

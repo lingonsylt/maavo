@@ -237,6 +237,7 @@ struct Engine::Impl {
     DeviceBuffer cache_rng;             // M4.1c: [n_bind] PCacheRng records (table pointer ranges), filled by the cache controller
     std::unique_ptr<ExpertCache> cache;
     std::vector<std::vector<float>> converted;
+    std::vector<std::vector<std::uint16_t>> routers;
     Recurrent rec;                      // of the live sequence, in `state`
     float* h_image = nullptr;           // pinned [image_bytes()]: a state image on its way to a checkpoint (image_buffer())
     // M6.1 batched prefill
@@ -537,6 +538,30 @@ struct Engine::Impl {
         }
     }
 
+    // The router of a block, in BF16. The files store it as F32, but the model was published in BF16, so that half of the bytes are zero: every pass would read them for nothing.
+    void bind_router(Lin& L, const std::string& name) {
+        const gguf::TensorInfo* t = find(name);
+        if (t->type_id == 0) {
+            shape(t, cfg.n_embd, cfg.n_expert, 1);
+            const std::size_t n = t->n_elements();
+            const auto* const from = static_cast<const std::uint32_t*>(static_cast<const void*>(t->data));
+            std::vector<std::uint16_t>& to = routers.emplace_back(n);
+            std::uint32_t lost = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                to[i] = static_cast<std::uint16_t>(from[i] >> 16);
+                lost |= from[i] & 0xFFFF;
+            }
+            if (lost) throw std::runtime_error("unsupported: tensor " + name + " has values that BF16 cannot hold");
+            L.rows = static_cast<int>(cfg.n_expert);
+            L.cols = static_cast<int>(cfg.n_embd);
+            L.kind = Lin::BF16;
+            plan.push_back({to.data(), n * 2, &L.w});
+            return;
+        }
+        bind_lin(L, name, cfg.n_embd, cfg.n_expert);
+        if (L.kind != Lin::BF16) throw std::runtime_error("unsupported: tensor " + name + " has type " + quant::type_name(t->type_id) + ", not F32 or BF16");
+    }
+
     struct ExpertSrc {
         const gguf::TensorInfo *g, *u, *d;
     };
@@ -570,8 +595,7 @@ struct Engine::Impl {
             };
             hcb(L.hc_attn, "hc_attn_norm.weight", "hc_attn_down_inject.weight", "hc_attn_up.weight");
             hcb(L.hc_ffn, "hc_ffn_norm.weight", "hc_ffn_down_inject.weight", "hc_ffn_up.weight");
-            bind_lin(L.router, blk(il, "ffn_gate_inp.weight"), E, cfg.n_expert);
-            if (L.router.kind != Lin::F32) throw std::runtime_error("router weight of block " + std::to_string(il) + " is not F32");
+            bind_router(L.router, blk(il, "ffn_gate_inp.weight"));
             bind_f32(L.shexp_gate, blk(il, "ffn_gate_inp_shexp.weight"), E);
             bind_lin(L.sh_gate, blk(il, "ffn_gate_shexp.weight"), E, FF);
             bind_lin(L.sh_up, blk(il, "ffn_up_shexp.weight"), E, FF);
@@ -1763,6 +1787,8 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
         for (const Slot& sl : I.plan) I.evict_range_any(sl.src, sl.bytes);   // M7.11: the dense tensors are on the GPU (and the rows of the draft head were copied by setup_mtp)
         I.converted.clear();
         I.converted.shrink_to_fit();
+        I.routers.clear();
+        I.routers.shrink_to_fit();
         phase("release dense source pages");
         if (opt.verbose)
             std::fprintf(stderr, "engine: experts %s, VRAM dense %.0f MiB + experts %.0f MiB + state %.0f MiB + scratch %.0f MiB, pinned host %.0f MiB, max_ctx %d\n",
