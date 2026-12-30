@@ -48,7 +48,7 @@ std::vector<T> down(const DeviceBuffer& d, std::size_t n, std::size_t off = 0) {
     d.download(v.data(), n * sizeof(T), off * sizeof(T));
     return v;
 }
-void sync() { MAAVO_HIP(hipDeviceSynchronize()); }
+void gpu_sync() { MAAVO_HIP(hipDeviceSynchronize()); }
 
 // max |a-b| / (rms(b) + tiny)
 double rel_err(const float* a, const float* b, std::size_t n) {
@@ -84,7 +84,7 @@ MAAVO_TEST(ops_rmsnorm) {
     auto dx = up(x), dw = up(w);
     DeviceBuffer dy(x.size() * 4);
     ops.launch("rmsnorm_rows", rows, 256, nullptr, dx.as<float>(), dw.as<float>(), dy.as<float>(), n, n, 1e-6f);
-    sync();
+    gpu_sync();
     auto y = down<float>(dy, x.size());
     std::vector<float> r(x.size());
     for (int s = 0; s < rows; ++s) ref::rmsnorm(&x[s * n], &w[s * n], &r[s * n], n, 1e-6f);
@@ -93,7 +93,7 @@ MAAVO_TEST(ops_rmsnorm) {
     auto x2 = rnd(16 * 256, 3), g2 = rnd(256, 4, 0.3f, 1.f);
     auto dx2 = up(x2), dg2 = up(g2);
     ops.launch("rmsnorm_rows", 16, 256, nullptr, dx2.as<float>(), dg2.as<float>(), dx2.as<float>(), 256, 0, 1e-6f);
-    sync();
+    gpu_sync();
     auto y2 = down<float>(dx2, x2.size());
     std::vector<float> r2(x2.size());
     for (int h = 0; h < 16; ++h) ref::rmsnorm(&x2[h * 256], g2.data(), &r2[h * 256], 256, 1e-6f);
@@ -110,7 +110,7 @@ MAAVO_TEST(ops_hc_algebra) {
     ops.launch("hc_lo", 1, 256, nullptr, dz.as<float>(), dlo.as<float>(), dinj.as<float>(), lr, 260, 0.25f);
     ops.launch("hc_mix_out", E / 256, 256, nullptr, dxn.as<float>(), dgate.as<float>(), da.as<float>(), E, hc, 0.25f);
     ops.launch("hc_combine", E / 256, 256, nullptr, dH.as<float>(), dy.as<float>(), dinj.as<float>(), E, hc);
-    sync();
+    gpu_sync();
     auto lo = down<float>(dlo, lr), inj = down<float>(dinj, 4), a = down<float>(da, E), H = down<float>(dH, 8192);
     std::vector<float> rlo(lr), rinj(4), ra(E), rH = Hh;
     for (int i = 0; i < 260; ++i) {
@@ -152,7 +152,7 @@ MAAVO_TEST(ops_gemv_f32_bf16) {
     DeviceBuffer y1(rows * 4), y2(rows * 4);
     ops.launch("gemv_f32x", rows / 8, 256, nullptr, dw.as<float>(), dx.as<float>(), y1.as<float>(), rows, cols);
     ops.launch("gemv_bf16x", rows / 8, 256, nullptr, dwb.as<std::uint16_t>(), dx.as<float>(), y2.as<float>(), rows, cols);
-    sync();
+    gpu_sync();
     auto a = down<float>(y1, rows), b = down<float>(y2, rows);
     double e1 = 0, e2 = 0, s = 0;
     for (int r = 0; r < rows; ++r) { e1 = std::max(e1, std::fabs(a[r] - rf[r])); e2 = std::max(e2, std::fabs(b[r] - rb[r])); s += rf[r] * rf[r]; }
@@ -174,7 +174,7 @@ MAAVO_TEST(ops_engram_dequant) {
     auto draw = up(raw);
     DeviceBuffer dE(2048 * 4);
     ops.launch("engram_dequant", 8, 256, nullptr, draw.as<std::uint8_t>(), dE.as<float>(), 72);
-    sync();
+    gpu_sync();
     auto E = down<float>(dE, 2048);
     quant::DequantFn fn = quant::dequant_fn(20);   // IQ4_NL
     CHECK(fn != nullptr);
@@ -215,7 +215,7 @@ MAAVO_TEST(ops_ple_inject) {
         ops.launch("gemv_f32x", E / 8, 256, nullptr, dvw.as<float>(), dE.as<float>(), dval.as<float>(), E, E);
         ops.launch("ple_inject", 4, 256, nullptr, dkey.as<float>(), dval.as<float>(), dH.as<float>(), dhist.as<float>(), dnk.as<float>(),
                    dnq.as<float>(), dnc.as<float>(), dcv.as<float>(), 1e-6f);
-        sync();
+        gpu_sync();
         auto H = down<float>(dH, HD);
         worst = std::max(worst, rel_err(H.data(), &Href[std::size_t(t) * HD], HD));
     }
@@ -264,7 +264,7 @@ MAAVO_TEST(ops_gdn_step) {
                    ddt.as<float>(), dA.as<float>(), dbeta.as<float>(), dg.as<float>(), CD, 32);
         ops.launch("gdn_step", 32, 128, nullptr, du.as<float>(), dqkvz.as<float>(), dbeta.as<float>(), dg.as<float>(), dnorm.as<float>(),
                    dS.as<float>(), dog.as<float>(), 1e-6f);
-        sync();
+        gpu_sync();
         auto o = down<float>(dog, 4096);
         worst = std::max(worst, rel_err(o.data(), &ref_o[std::size_t(t) * 4096], 4096));
     }
@@ -286,7 +286,7 @@ MAAVO_TEST(ops_qsa_topk) {
             auto dsc = up(sc);
             DeviceBuffer dsel(600 * 4), dn(4);
             ops.launch("qsa_topk", 1, 1024, nullptr, dsc.as<float>(), nv, 512, dsel.as<int>(), dn.as<int>());
-            sync();
+            gpu_sync();
             const int n = down<int>(dn, 1)[0];
             auto sel = down<int>(dsel, n);
             std::vector<int> cells, picked;
@@ -306,7 +306,7 @@ MAAVO_TEST(ops_moe_route_argmax) {
         auto dl = up(l);
         DeviceBuffer di(8 * 4), dw(8 * 4);
         ops.launch("moe_route_k", 1, 256, nullptr, dl.as<float>(), di.as<int>(), dw.as<float>());
-        sync();
+        gpu_sync();
         auto ids = down<int>(di, 8);
         auto wt = down<float>(dw, 8);
         std::int32_t rid[8];
@@ -325,7 +325,7 @@ MAAVO_TEST(ops_moe_route_argmax) {
     auto dlg = up(lg);
     DeviceBuffer dout(4);
     ops.launch("argmax_k", 1, 1024, nullptr, dlg.as<float>(), 248320, dout.as<int>());
-    sync();
+    gpu_sync();
     CHECK(down<int>(dout, 1)[0] == 1000);
 }
 

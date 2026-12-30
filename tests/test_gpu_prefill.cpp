@@ -70,7 +70,7 @@ std::vector<T> down(const DeviceBuffer& d, std::size_t n, std::size_t off = 0) {
     d.download(v.data(), n * sizeof(T), off * sizeof(T));
     return v;
 }
-void sync() { MAAVO_HIP(hipDeviceSynchronize()); }
+void gpu_sync() { MAAVO_HIP(hipDeviceSynchronize()); }
 
 double rms_rel(const float* a, const double* b, std::size_t n) {
     double d2 = 0, r2 = 0;
@@ -133,7 +133,7 @@ MAAVO_TEST(prefill_gemm_dense_types) {
         auto dW = up(w);
         DeviceBuffer dC(std::size_t(M) * N * 4);
         L.launch(kname(t), dim3((M + 127) / 128, (N + 127) / 128), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dC.as<float>(), N);
-        sync();
+        gpu_sync();
         auto C = down<float>(dC, std::size_t(M) * N);
         const std::size_t rb = std::size_t(K / ti.block_elems) * ti.block_bytes;
         std::vector<float> wrow(K);
@@ -152,7 +152,7 @@ MAAVO_TEST(prefill_gemm_dense_types) {
         // M6.2: the 64-row tile variant must agree bit for bit (same k order per element)
         DeviceBuffer dC2(std::size_t(M) * N * 4);
         L.launch((std::string(kname(t)) + "_s").c_str(), dim3((M + 63) / 64, (N + 127) / 128), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dC2.as<float>(), N);
-        sync();
+        gpu_sync();
         auto C2 = down<float>(dC2, std::size_t(M) * N);
         CHECK(std::memcmp(C.data(), C2.data(), C.size() * 4) == 0);
         {   // M6.7: the mainloop2 kernels (pf_gemm_<type>2, 2_s) must agree bit for bit
@@ -160,7 +160,7 @@ MAAVO_TEST(prefill_gemm_dense_types) {
             const std::string k2 = std::string(kname(t)) + "2";
             L.launch(k2.c_str(), dim3((M + 127) / 128, (N + 127) / 128), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dC5.as<float>(), N);
             L.launch((k2 + "_s").c_str(), dim3((M + 63) / 64, (N + 127) / 128), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dC6.as<float>(), N);
-            sync();
+            gpu_sync();
             auto C5 = down<float>(dC5, std::size_t(M) * N), C6 = down<float>(dC6, std::size_t(M) * N);
             const bool same2 = std::memcmp(C.data(), C5.data(), C.size() * 4) == 0 && std::memcmp(C.data(), C6.data(), C.size() * 4) == 0;
             std::printf("  %-8s M6.7 mainloop2 variants (2, 2_s) bit-identical: %s\n", ti.name, same2 ? "yes" : "NO");
@@ -172,7 +172,7 @@ MAAVO_TEST(prefill_gemm_dense_types) {
             DeviceBuffer dC3(std::size_t(M) * N * 4), dC4(std::size_t(M) * N * 4);
             L.launch(kd.c_str(), dim3((M + 127) / 128, (N + 127) / 128), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dC3.as<float>(), N);
             L.launch((kd + "_s").c_str(), dim3((M + 63) / 64, (N + 127) / 128), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dC4.as<float>(), N);
-            sync();
+            gpu_sync();
             auto C3 = down<float>(dC3, std::size_t(M) * N), C4 = down<float>(dC4, std::size_t(M) * N);
             const bool same = std::memcmp(C.data(), C3.data(), C.size() * 4) == 0 && std::memcmp(C.data(), C4.data(), C.size() * 4) == 0;
             std::printf("  %-8s deferred dequantisation variants bit-identical: %s\n", ti.name, same ? "yes" : "NO");
@@ -182,11 +182,11 @@ MAAVO_TEST(prefill_gemm_dense_types) {
                 DeviceBuffer dP1(ps * 4 * 4), dP2(ps * 4 * 4), dP3(ps * 4 * 4), dP4(ps * 4 * 4), dP5(ps * 4 * 4);
                 L.launch((std::string(kname(t)) + "_sk").c_str(), dim3((M + 63) / 64, (N + 127) / 128, 4), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dP1.as<float>(), N, K / 4, ps);
                 L.launch((kd + "_sk").c_str(), dim3((M + 63) / 64, (N + 127) / 128, 4), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dP2.as<float>(), N, K / 4, ps);
-                sync();
+                gpu_sync();
                 L.launch((std::string(kname(t)) + "n_sk").c_str(), dim3((M + 63) / 64, (N + 127) / 128, 4), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dP3.as<float>(), N, K / 4, ps);
                 L.launch((std::string(kname(t)) + "n_skx").c_str(), dim3((N + 127) / 128, (M + 63) / 64, 4), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dP4.as<float>(), N, K / 4, ps);
                 L.launch((std::string(kname(t)) + "n_skx2").c_str(), dim3((N + 127) / 128, (M + 63) / 64, 4), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dP5.as<float>(), N, K / 4, ps);
-                sync();
+                gpu_sync();
                 auto P1 = down<float>(dP1, ps * 4), P2 = down<float>(dP2, ps * 4), P3 = down<float>(dP3, ps * 4), P4 = down<float>(dP4, ps * 4), P5 = down<float>(dP5, ps * 4);
                 bool same = true;   // only the N valid columns of each slice are written
                 for (std::size_t i = 0; i < P1.size(); ++i) same = same && std::memcmp(&P1[i], &P2[i], 4) == 0 && std::memcmp(&P1[i], &P3[i], 4) == 0 && std::memcmp(&P1[i], &P4[i], 4) == 0 && std::memcmp(&P1[i], &P5[i], 4) == 0;
@@ -224,7 +224,7 @@ MAAVO_TEST(prefill_sgemm_f32) {
     auto dA = up(A), dW = up(W);
     DeviceBuffer dC(std::size_t(M) * N * 4);
     L.launch("pf_sgemm_f32", dim3((M + 63) / 64, (N + 63) / 64), 256, nullptr, dA.as<float>(), dW.as<float>(), M, N, K, dC.as<float>(), N);
-    sync();
+    gpu_sync();
     auto C = down<float>(dC, std::size_t(M) * N);
     std::vector<double> ref(C.size());
     for (int m = 0; m < M; ++m)
@@ -239,7 +239,7 @@ MAAVO_TEST(prefill_sgemm_f32) {
     {   // M6.4: pf_sgemm_f32v must be bit-identical (same fmaf chain per output)
         DeviceBuffer dC2(std::size_t(M) * N * 4);
         L.launch("pf_sgemm_f32v", dim3((M + 63) / 64, (N + 63) / 64), 256, nullptr, dA.as<float>(), dW.as<float>(), M, N, K, dC2.as<float>(), N);
-        sync();
+        gpu_sync();
         auto C2 = down<float>(dC2, std::size_t(M) * N);
         std::size_t ndiff = 0;
         for (std::size_t i = 0; i < C.size(); ++i) ndiff += std::memcmp(&C[i], &C2[i], 4) != 0;
@@ -286,7 +286,7 @@ MAAVO_TEST(prefill_gemm_bf16) {
     auto dA = up(A), dW = up(W);
     DeviceBuffer dC(std::size_t(M) * N * 4);
     L.launch("pf_gemm_bf16", dim3((M + 127) / 128, (N + 127) / 128), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dC.as<float>(), N);
-    sync();
+    gpu_sync();
     auto C = down<float>(dC, std::size_t(M) * N);
     std::vector<double> ref(C.size());
     for (int m = 0; m < M; ++m)
@@ -302,7 +302,7 @@ MAAVO_TEST(prefill_gemm_bf16) {
         const bool s64 = k2[13] == '_';
         DeviceBuffer dC2(std::size_t(M) * N * 4);
         L.launch(k2, dim3((M + (s64 ? 63 : 127)) / (s64 ? 64 : 128), (N + 127) / 128), 256, nullptr, dA.as<std::uint16_t>(), K, dW.as<std::uint8_t>(), M, N, K, dC2.as<float>(), N);
-        sync();
+        gpu_sync();
         auto C2 = down<float>(dC2, std::size_t(M) * N);
         const bool same = std::memcmp(C.data(), C2.data(), C.size() * 4) == 0;
         std::printf("  %s bit-identical to pf_gemm_bf16: %s\n", k2, same ? "yes" : "NO");
@@ -337,7 +337,7 @@ MAAVO_TEST(prefill_moe_grouped) {
     O.launch("pf_sort_count", dim3((NP + 255) / 256), 256, nullptr, dIds.as<int>(), NP, dCnt.as<int>());
     O.launch("pf_sort_prefix", dim3(1), 256, nullptr, dCnt.as<int>(), dOff.as<int>(), dTE.as<int>(), dTR.as<int>(), dTC.as<int>(), dNT.as<int>());
     O.launch("pf_sort_scatter", dim3(256), 256, nullptr, dIds.as<int>(), NP, dOff.as<int>(), dPT.as<int>(), dSP.as<int>());
-    sync();
+    gpu_sync();
     auto off = down<int>(dOff, 257);
     auto pt = down<int>(dPT, NP);
     auto sp = down<int>(dSP, NP);
@@ -382,7 +382,7 @@ MAAVO_TEST(prefill_moe_grouped) {
                  dEp.as<unsigned long long>(), dH.as<std::uint16_t>());
         G.launch(kdn.c_str(), dim3(maxTiles, 16), 256, nullptr, dH.as<std::uint16_t>(), dTE.as<int>(), dTR.as<int>(), dTC.as<int>(), dNT.as<int>(),
                  dEp.as<unsigned long long>(), dY.as<std::uint16_t>(), 0, 2048);
-        sync();
+        gpu_sync();
         auto H = down<std::uint16_t>(dH, std::size_t(NP) * 512);
         std::vector<float> Y(std::size_t(NP) * 2048);
         {
@@ -425,7 +425,7 @@ MAAVO_TEST(prefill_moe_grouped) {
                      dEp.as<unsigned long long>(), dH2.as<std::uint16_t>());
             G.launch(kdn2.c_str(), dim3(maxTiles, 16), 256, nullptr, dH.as<std::uint16_t>(), dTE.as<int>(), dTR.as<int>(), dTC.as<int>(), dNT.as<int>(),
                      dEp.as<unsigned long long>(), dY2.as<std::uint16_t>(), 0, 2048);
-            sync();
+            gpu_sync();
             auto H2 = down<std::uint16_t>(dH2, std::size_t(NP) * 512), Y1 = down<std::uint16_t>(dY, std::size_t(NP) * 2048), Y2 = down<std::uint16_t>(dY2, std::size_t(NP) * 2048);
             std::size_t dh = 0, dy = 0;
             for (std::size_t i = 0; i < H2.size(); ++i) dh += H2[i] != H[i];
@@ -473,7 +473,7 @@ MAAVO_TEST(prefill_qsa_attn_wmma_vs_fma) {
         for (int w = 0; w < 2; ++w)
             O.launch(w ? "pf_qsa_attn_w" : "pf_qsa_attn", dim3(T, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), dK.as<std::uint16_t>(), dV.as<std::uint16_t>(), dSel.as<int>(), stride,
                      dN.as<int>(), (w ? o2 : o1).as<std::uint16_t>(), pos0, 1.0f / 16.0f, static_cast<const void*>(nullptr), static_cast<const void*>(nullptr), 0);
-        sync();
+        gpu_sync();
         auto a = down<std::uint16_t>(o1, std::size_t(T) * 4096), b = down<std::uint16_t>(o2, std::size_t(T) * 4096);
         std::vector<float> af(a.size());
         std::vector<double> bd(b.size());
@@ -488,7 +488,7 @@ MAAVO_TEST(prefill_qsa_attn_wmma_vs_fma) {
             O.launch(qt == 2 ? "pf_qsa_union_q2" : "pf_qsa_union_q4", dim3(ntile), 256, nullptr, dSel.as<int>(), stride, dN.as<int>(), T, pos0, dub.as<unsigned>(), ubs, dnub.as<int>());
             O.launch(qt == 2 ? "pf_qsa_attn_q2" : "pf_qsa_attn_q4", dim3(ntile, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), dK.as<std::uint16_t>(), dV.as<std::uint16_t>(), dub.as<unsigned>(), ubs,
                      dnub.as<int>(), o3.as<std::uint16_t>(), T, pos0, 1.0f / 16.0f, static_cast<const void*>(nullptr), static_cast<const void*>(nullptr), 0);
-            sync();
+            gpu_sync();
             auto c = down<std::uint16_t>(o3, std::size_t(T) * 4096);
             std::vector<double> cd(c.size());
             for (std::size_t i = 0; i < c.size(); ++i) cd[i] = h2f(c[i]);
@@ -500,7 +500,7 @@ MAAVO_TEST(prefill_qsa_attn_wmma_vs_fma) {
                 for (int rep = 0; rep < 2; ++rep)
                     O.launch("pf_qsa_attn_q2s", dim3(ntile, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), dK.as<std::uint16_t>(), dV.as<std::uint16_t>(), dub.as<unsigned>(), ubs,
                              dnub.as<int>(), (rep ? o5 : o4).as<std::uint16_t>(), T, pos0, 1.0f / 16.0f, static_cast<const void*>(nullptr), static_cast<const void*>(nullptr), 0);
-                sync();
+                gpu_sync();
                 auto d4 = down<std::uint16_t>(o4, std::size_t(T) * 4096), d5 = down<std::uint16_t>(o5, std::size_t(T) * 4096);
                 std::vector<double> dd(d4.size());
                 for (std::size_t i = 0; i < d4.size(); ++i) dd[i] = h2f(d4[i]);
@@ -512,7 +512,7 @@ MAAVO_TEST(prefill_qsa_attn_wmma_vs_fma) {
                     DeviceBuffer o8(std::size_t(T) * 4096 * 2);
                     O.launch(kn, dim3(ntile, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), dK.as<std::uint16_t>(), dV.as<std::uint16_t>(), dub.as<unsigned>(), ubs,
                              dnub.as<int>(), o8.as<std::uint16_t>(), T, pos0, 1.0f / 16.0f, static_cast<const void*>(nullptr), static_cast<const void*>(nullptr), 0);
-                    sync();
+                    gpu_sync();
                     const bool same = down<std::uint16_t>(o8, std::size_t(T) * 4096) == d4;
                     std::printf("  pos0 %d T %d: %s identical to q2s %d\n", pos0, T, kn, int(same));
                     CHECK(same);
@@ -538,7 +538,7 @@ MAAVO_TEST(prefill_qsa_attn_wmma_vs_fma) {
                     O.launch(kq ? "pf_qsa_attn_q2s" : "pf_qsa_attn_q2", dim3(ntile, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), static_cast<const void*>(dK8.as<std::int8_t>()),
                              static_cast<const void*>(dV8.as<std::int8_t>()), dub.as<unsigned>(), ubs, dnub.as<int>(), (kq ? o7 : o6).as<std::uint16_t>(), T, pos0, 1.0f / 16.0f,
                              static_cast<const void*>(dKs.as<std::uint16_t>()), static_cast<const void*>(dVs.as<std::uint16_t>()), 1);
-                sync();
+                gpu_sync();
                 auto d6 = down<std::uint16_t>(o6, std::size_t(T) * 4096), d7 = down<std::uint16_t>(o7, std::size_t(T) * 4096);
                 std::vector<float> f6(d6.size());
                 std::vector<double> f7(d7.size());
@@ -551,7 +551,7 @@ MAAVO_TEST(prefill_qsa_attn_wmma_vs_fma) {
                     O.launch(kn, dim3(ntile, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), static_cast<const void*>(dK8.as<std::int8_t>()),
                              static_cast<const void*>(dV8.as<std::int8_t>()), dub.as<unsigned>(), ubs, dnub.as<int>(), o9.as<std::uint16_t>(), T, pos0, 1.0f / 16.0f,
                              static_cast<const void*>(dKs.as<std::uint16_t>()), static_cast<const void*>(dVs.as<std::uint16_t>()), 1);
-                    sync();
+                    gpu_sync();
                     const bool same = down<std::uint16_t>(o9, std::size_t(T) * 4096) == d7;
                     std::printf("  pos0 %d T %d: int8 %s identical to q2s %d\n", pos0, T, kn, int(same));
                     CHECK(same);
@@ -584,7 +584,7 @@ MAAVO_TEST(prefill_gdn_scan) {
     auto dU = up(u), dB = up(beta), dG = up(gdec), dS = up(S);
     DeviceBuffer dSo(S.size() * 4), dO(std::size_t(T) * 4096 * 4);
     O.launch("pf_gdn_scan", dim3(64), 128, nullptr, dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo.as<float>(), dO.as<float>(), T);
-    sync();
+    gpu_sync();
     auto So = down<float>(dSo, S.size());
     auto Oo = down<float>(dO, std::size_t(T) * 4096);
     {   // M6.4: pf_gdn_scan2 (pipelined loads) must be bit-identical, for every T up to 37 (partial batches)
@@ -593,7 +593,7 @@ MAAVO_TEST(prefill_gdn_scan) {
         for (int Tn : {1, 15, 16, 17, 33, 37}) {
             O.launch("pf_gdn_scan", dim3(64), 128, nullptr, dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo1.as<float>(), dO1.as<float>(), Tn);
             O.launch("pf_gdn_scan2", dim3(64), 128, nullptr, dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo2.as<float>(), dO2.as<float>(), Tn);
-            sync();
+            gpu_sync();
             auto a1 = down<float>(dSo1, S.size()), a2 = down<float>(dSo2, S.size());
             auto b1 = down<float>(dO1, std::size_t(Tn) * 4096), b2 = down<float>(dO2, std::size_t(Tn) * 4096);
             diff += std::memcmp(a1.data(), a2.data(), a1.size() * 4) != 0;
@@ -609,7 +609,7 @@ MAAVO_TEST(prefill_gdn_scan) {
             for (int Tn : {1, 15, 16, 17, 33, 37}) {
                 O.launch("pf_gdn_scan", dim3(64), 128, nullptr, dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo1.as<float>(), dO1.as<float>(), Tn);
                 O.launch(kn.c_str(), dim3(64), 64 * ks, nullptr, dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo2.as<float>(), dO2.as<float>(), Tn);
-                sync();
+                gpu_sync();
                 auto a1 = down<float>(dSo1, S.size()), a2 = down<float>(dSo2, S.size());
                 auto b1 = down<float>(dO1, std::size_t(Tn) * 4096), b2 = down<float>(dO2, std::size_t(Tn) * 4096);
                 d3 += std::memcmp(a1.data(), a2.data(), a1.size() * 4) != 0;
@@ -700,7 +700,7 @@ MAAVO_TEST(prefill_gdn_chunked) {
         for (auto [T, pos0] : std::vector<std::pair<int, int>>{{1, 0}, {1, 77}, {37, 0}, {64, 64}, {100, 13}, {200, 63}, {300, 5}}) {
             C.run(dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo.as<float>(), dO.as<float>(), T, pos0);
             O.launch("pf_gdn_scan3_k4", dim3(64), 256, nullptr, dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo2.as<float>(), dO2.as<float>(), T);
-            sync();
+            gpu_sync();
             auto So = down<float>(dSo, S.size()), Oo = down<float>(dO, std::size_t(T) * 4096);
             auto Sk = down<float>(dSo2, S.size()), Ok = down<float>(dO2, std::size_t(T) * 4096);
             worst_k4 = std::max({worst_k4, rms_rel_f(So.data(), Sk.data(), S.size()), rms_rel_f(Oo.data(), Ok.data(), Oo.size())});
@@ -737,21 +737,21 @@ MAAVO_TEST(prefill_gdn_chunked) {
         // determinism, in place, aligned and unaligned cuts (T = 300 from pos0 = 0)
         const int T = 300;
         C.run(dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo.as<float>(), dO.as<float>(), T, 0);
-        sync();
+        gpu_sync();
         const auto S1 = down<float>(dSo, S.size()), O1 = down<float>(dO, std::size_t(T) * 4096);
         C.run(dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo.as<float>(), dO.as<float>(), T, 0);
-        sync();
+        gpu_sync();
         const bool det = down<float>(dSo, S.size()) == S1 && down<float>(dO, std::size_t(T) * 4096) == O1;
         DeviceBuffer dSi(S.size() * 4);
         dSi.upload(S.data(), S.size() * 4);
         C.run(dU.as<float>(), dB.as<float>(), dG.as<float>(), dSi.as<float>(), dSi.as<float>(), dO.as<float>(), T, 0);
-        sync();
+        gpu_sync();
         const bool inpl = down<float>(dSi, S.size()) == S1 && down<float>(dO, std::size_t(T) * 4096) == O1;
         auto cut = [&](int c1) {   // [0, c1) then [c1, T): state, outputs
             DeviceBuffer dm(S.size() * 4);
             C.run(dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dm.as<float>(), dO.as<float>(), c1, 0);
             C.run(dU.as<float>() + std::size_t(c1) * 8192, dB.as<float>() + c1 * 32, dG.as<float>() + c1 * 32, dm.as<float>(), dSo.as<float>(), dO.as<float>() + std::size_t(c1) * 4096, T - c1, c1);
-            sync();
+            gpu_sync();
             const auto s2 = down<float>(dSo, S.size()), o2 = down<float>(dO, std::size_t(T) * 4096);
             std::size_t ds = 0, dout = 0;
             for (std::size_t i = 0; i < s2.size(); ++i) ds += std::memcmp(&s2[i], &S1[i], 4) != 0;
@@ -766,7 +766,7 @@ MAAVO_TEST(prefill_gdn_chunked) {
             DeviceBuffer dmid_buf(S.size() * 4), dend(S.size() * 4);
             C.run(dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dSo.as<float>(), dO.as<float>(), T, 0, dmid_buf.as<float>(), mr);
             C.run(dU.as<float>(), dB.as<float>(), dG.as<float>(), dS.as<float>(), dend.as<float>(), dO.as<float>(), mr, 0);
-            sync();
+            gpu_sync();
             const auto sm = down<float>(dmid_buf, S.size()), se = down<float>(dend, S.size());
             for (std::size_t i = 0; i < sm.size(); ++i) dmid += std::memcmp(&sm[i], &se[i], 4) != 0;
         }
@@ -867,7 +867,7 @@ MAAVO_TEST(prefill_hc_ops) {
     DeviceBuffer dHc(std::size_t(T) * HD * 4);
     dHc.upload(H.data(), H.size() * 4);
     O.launch("pf_combine", dim3(T), 256, nullptr, dHc.as<float>(), dy.as<float>(), dinj.as<float>());
-    sync();
+    gpu_sync();
     auto xn = from_h(down<std::uint16_t>(dxn, std::size_t(T) * HD)), lo = from_h(down<std::uint16_t>(dlo, std::size_t(T) * 256));
     auto inj = down<float>(dinj, std::size_t(T) * 4), a32 = down<float>(da32, std::size_t(T) * E);
     auto a16 = from_h(down<std::uint16_t>(da16, std::size_t(T) * E)), abf = from_bf(down<std::uint16_t>(dabf, std::size_t(T) * E)), Hc = down<float>(dHc, std::size_t(T) * HD);
@@ -936,7 +936,7 @@ MAAVO_TEST(prefill_ple_vs_ref) {
         O.launch("pf_ple_gate", dim3(n * 4), 256, nullptr, dkey.as<float>(), dval.as<float>(), dH.as<float>(), dnk.as<float>(), dnq.as<float>(), dnc.as<float>(), cfg.rms_eps, dG.as<float>(), dNn.as<float>());
         O.launch("pf_ple_conv", dim3(HD / 256, n), 256, nullptr, dH.as<float>(), dG.as<float>(), dNn.as<float>(), hist[cur].as<float>(), dcv.as<float>());
         O.launch("pf_ple_hist", dim3(HD / 256, 9), 256, nullptr, dNn.as<float>(), hist[cur].as<float>(), hist[1 - cur].as<float>(), n);
-        sync();
+        gpu_sync();
         dH.download(&Hgpu[std::size_t(t0) * HD], std::size_t(n) * HD * 4);
         cur = 1 - cur;
     }
@@ -959,7 +959,7 @@ MAAVO_TEST(prefill_router_tail) {
     auto dl = up(logits), da = up(a), dgw = up(gw);
     DeviceBuffer dids(std::size_t(T) * 8 * 4), dw(std::size_t(T) * 8 * 4), dsg(T * 4);
     O.launch("pf_route", dim3(T), 256, nullptr, dl.as<float>(), dgw.as<float>(), da.as<float>(), dids.as<int>(), dw.as<float>(), dsg.as<float>());
-    sync();
+    gpu_sync();
     auto ids = down<int>(dids, std::size_t(T) * 8);
     auto wts = down<float>(dw, std::size_t(T) * 8), sg = down<float>(dsg, T);
     int bad_id = 0;
@@ -991,7 +991,7 @@ MAAVO_TEST(prefill_router_tail) {
     auto dyp = up(yp16), dsh = up(sh), dperm = up(perm);
     DeviceBuffer dy(std::size_t(T) * E * 4);
     O.launch("pf_moe_combine", dim3(T), 256, nullptr, dyp.as<std::uint16_t>(), dperm.as<int>(), dw.as<float>(), dsh.as<float>(), dsg.as<float>(), dy.as<float>(), 0, 2048);
-    sync();
+    gpu_sync();
     auto y = down<float>(dy, std::size_t(T) * E);
     std::vector<float> ry(y.size());
     for (int t = 0; t < T; ++t)
@@ -1063,7 +1063,7 @@ MAAVO_TEST(prefill_qsa_vs_ref) {
         O.launch("pf_qsa_topk2", dim3(n), 1024, nullptr, dscA.as<float>(), stride, t0, top, dselB.as<int>(), SS, dnB.as<int>());
         O.launch("pf_qsa_attn_w", dim3(n, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), static_cast<const std::uint16_t*>(dKc.as<std::uint16_t>()), static_cast<const std::uint16_t*>(dVc.as<std::uint16_t>()),
                  static_cast<const int*>(dselA.as<int>()), SS, static_cast<const int*>(dnA.as<int>()), dO.as<std::uint16_t>(), t0, 1.0f / 16.0f, static_cast<const void*>(nullptr), static_cast<const void*>(nullptr), 0);
-        sync();
+        gpu_sync();
         auto sA = down<float>(dscA, std::size_t(n) * stride), sB = down<float>(dscB, std::size_t(n) * stride);
         auto selA = down<int>(dselA, std::size_t(n) * SS), selB = down<int>(dselB, std::size_t(n) * SS), nA = down<int>(dnA, n), nB = down<int>(dnB, n);
         for (int t = 0; t < n; ++t) {
@@ -1130,7 +1130,7 @@ MAAVO_TEST(prefill_hc_fused) {
         };
         run_ref();
         run_new();
-        sync();
+        gpu_sync();
         auto Ha = down<float>(dHa, std::size_t(T) * HDm), Hb = down<float>(dHb, std::size_t(T) * HDm), ra = down<float>(rsa, T * 4), rb2 = down<float>(rsb, T * 4);
         auto xa_h = down<std::uint16_t>(xa, std::size_t(T) * HDm), xb_h = down<std::uint16_t>(xb, std::size_t(T) * HDm);
         std::vector<float> xaf(xa_h.size()), xbf(xb_h.size());
@@ -1166,7 +1166,7 @@ MAAVO_TEST(prefill_hc_fused) {
         skn();
         OP.launch("pf_hc_lo", dim3(T), 256, nullptr, dC.as<float>(), 272, 260, dLo1.as<std::uint16_t>(), dI1.as<float>(), 1, 0ull);
         OP.launch("pf_hc_lo", dim3(T), 256, nullptr, dP.as<float>(), 272, 260, dLo2.as<std::uint16_t>(), dI2.as<float>(), 4, ps);
-        sync();
+        gpu_sync();
         auto l1 = down<std::uint16_t>(dLo1, std::size_t(T) * 256), l2 = down<std::uint16_t>(dLo2, std::size_t(T) * 256);
         auto i1 = down<float>(dI1, T * 4), i2 = down<float>(dI2, T * 4);
         std::vector<float> l1f(l1.size()), l2f(l2.size());
@@ -1216,7 +1216,7 @@ MAAVO_TEST(prefill_hc_upmix) {
         k_upmix("pf_hc_upmix_q6_kd", a32D, nullptr, nullptr);
         DeviceBuffer a32E(std::size_t(T) * 2048 * 4);
         k_upmix("pf_hc_upmix_q6_k2", a32E, nullptr, nullptr);   // M6.7: mainloop2
-        sync();
+        gpu_sync();
         // same gate values as the up GEMM; only the stream scale differs (rs of pf_hc_norm vs the scale pf_hc_mix recomputes from H)
         auto aA = down<float>(a32A, std::size_t(T) * 2048), aC = down<float>(a32C, std::size_t(T) * 2048), aD = down<float>(a32D, std::size_t(T) * 2048);
         auto hA = down<std::uint16_t>(a16A, std::size_t(T) * 2048), hC = down<std::uint16_t>(a16C, std::size_t(T) * 2048);
@@ -1300,7 +1300,7 @@ MAAVO_TEST(prefill_perf_moe) {
     O.launch("pf_sort_count", dim3((NP + 255) / 256), 256, nullptr, dIds.as<int>(), NP, dCnt.as<int>());
     O.launch("pf_sort_prefix", dim3(1), 256, nullptr, dCnt.as<int>(), dOff.as<int>(), dTE.as<int>(), dTR.as<int>(), dTC.as<int>(), dNT.as<int>());
     O.launch("pf_sort_scatter", dim3(256), 256, nullptr, dIds.as<int>(), NP, dOff.as<int>(), dPT.as<int>(), dSP.as<int>());
-    sync();
+    gpu_sync();
     const int nt = down<int>(dNT, 1)[0];
     std::printf("  routing: %d tiles for %d pairs\n", nt, NP);
     std::vector<DeviceBuffer> dbufs;
@@ -1513,7 +1513,7 @@ MAAVO_TEST(prefill_perf_qsa) {
         for (int kq = 0; kq < 2; ++kq)
             O.launch(kq ? "pf_qsa_attn_q2p" : "pf_qsa_attn_q2s", dim3(ntile, 2), 256, nullptr, dQn.as<float>(), dQf.as<float>(), dK.as<std::uint16_t>(), dV.as<std::uint16_t>(), dub.as<unsigned>(), ubs,
                      dnub.as<int>(), (kq ? o2 : o).as<std::uint16_t>(), T, pos0, 1.0f / 16.0f, static_cast<const void*>(nullptr), static_cast<const void*>(nullptr), 0);
-        sync();
+        gpu_sync();
         const bool same = down<std::uint16_t>(o, std::size_t(T) * 4096) == down<std::uint16_t>(o2, std::size_t(T) * 4096);
         std::printf("  T %d pos0 %d: q2p identical to q2s %d\n", T, pos0, int(same));
         CHECK(same);
@@ -1571,7 +1571,7 @@ MAAVO_TEST(prefill_m68_identity) {
                 O.launch("pf_route", dim3(T), 256, nullptr, dl.as<float>(), dgw.as<float>(), dA.as<float>(), di0.as<int>(), dw0.as<float>(), ds0.as<float>());
             };
             old_path();
-            sync();
+            gpu_sync();
             auto i0 = down<int>(di0, std::size_t(T) * 8);
             auto w0 = down<std::uint32_t>(dw0, std::size_t(T) * 8), s0 = down<std::uint32_t>(ds0, T), l0 = down<std::uint32_t>(dl, std::size_t(T) * NE);
             int ties = 0;
@@ -1595,7 +1595,7 @@ MAAVO_TEST(prefill_m68_identity) {
                     }
                 };
                 new_path();
-                sync();
+                gpu_sync();
                 const bool same = down<int>(di, std::size_t(T) * 8) == i0 && down<std::uint32_t>(dw, std::size_t(T) * 8) == w0 && down<std::uint32_t>(ds, T) == s0 &&
                                   down<std::uint32_t>(dl2, std::size_t(T) * NE) == l0;
                 std::printf("  router T=%d %s: %s (tied picks in the reference: %d)", T, v == 1 ? "lg16 + route_w" : v == 32 ? "topk32" : "topk16", same ? "bit-identical" : "DIFFERENT", ties);
@@ -1653,7 +1653,7 @@ MAAVO_TEST(prefill_m68_identity) {
             };
             old_path();
             new_path();
-            sync();
+            gpu_sync();
             const int n0 = down<int>(nt0, 1)[0], n1 = down<int>(nt1, 1)[0];
             bool same = n0 == n1 && down<int>(c0, 256) == down<int>(c1, 256) && down<int>(o0, 257) == down<int>(o1, 257) && down<int>(te0, n0) == down<int>(te1, n0) &&
                         down<int>(tr0, n0) == down<int>(tr1, n0) && down<int>(tc0, n0) == down<int>(tc1, n0) && down<int>(pt0, NP) == down<int>(pt1, NP) && down<int>(sp0, NP) == down<int>(sp1, NP);
@@ -1679,7 +1679,7 @@ MAAVO_TEST(prefill_m68_identity) {
             };
             old_path();
             new_path();
-            sync();
+            gpu_sync();
             auto bytes_eq = [&](const DeviceBuffer& a, const DeviceBuffer& b, std::size_t n) { return down<std::uint32_t>(a, n) == down<std::uint32_t>(b, n); };
             const bool same = bytes_eq(u0, u1, std::size_t(T) * 8192) && bytes_eq(co0, co1, 8192 * 3) && bytes_eq(b0, b1, std::size_t(T) * 32) && bytes_eq(g0, g1, std::size_t(T) * 32);
             std::printf("  gdn conv+norm T=%d: %s", T, same ? "bit-identical" : "DIFFERENT");
@@ -1708,7 +1708,7 @@ MAAVO_TEST(prefill_topk_packed) {
     for (int n : {511, 513, 1023, 1025, 12288, 32766}) {
         for (auto kernel : {"pf_qsa_topk2", "pf_qsa_topk3"}) {
             ops.launch(kernel, dim3(rows), 1024, nullptr, input.as<float>(), stride, n * 4, top, ids.as<int>(), top, counts.as<int>());
-            sync();
+            gpu_sync();
             const auto selected = down<int>(ids, rows * top), sizes = down<int>(counts, rows);
             for (int r = 0; r < rows; ++r) {
                 const int nv = n + (r + 1) / 4;
@@ -1741,7 +1741,7 @@ MAAVO_TEST(prefill_score_tiles) {
             auto scores = up(std::vector<float>(rows * stride, -1.f));
             ops.launch(tile == 128 ? "pf_qsa_score_w" : "pf_qsa_score_w2", dim3((blocks + tile - 1) / tile, (rows + 15) / 16),
                        256, nullptr, q.as<float>(), k.as<std::uint16_t>(), scores.as<float>(), stride, pos, top, rows);
-            sync();
+            gpu_sync();
             auto actual = down<float>(scores, rows * stride);
             if (tile == 128) expected = std::move(actual);
             else CHECK(std::memcmp(actual.data(), expected.data(), expected.size() * sizeof(float)) == 0);
