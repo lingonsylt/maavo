@@ -82,7 +82,7 @@ void DecodeProgram::choose_functions(const PLayer* layers, const PMtp* mtp) {
         }
         typed(P_ROUTE, {L.sh_gate, L.sh_up});
         fixed(P_ROUTE, {L.router}, kF32);
-        plain({P_GATE_UP, P_HIDDEN, P_EXPERT_DOWN});
+        plain({P_GATE_UP, P_EXPERT_DOWN});
         fixed(P_EXPERT_DOWN, {L.sh_down}, mtp ? down_type(L.moe_kind) : static_cast<int>(kQ8_0));
         for (int b = 0; b < 4; ++b) if ((L.moe_kind >> b) & 1) g.expert_kind[b] |= bit;
     }

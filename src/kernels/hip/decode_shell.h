@@ -23,14 +23,14 @@
 #define PHASES_OF_TYPE(X, T) X(P_EH, T) X(P_DOWN_A, T) X(P_UP_A, T) X(P_QSA_IN, T) X(P_GDN_OUT, T) X(P_ROUTE, T)
 #define PHASES(X)                                                                                                                                                                     \
     PHASES_OF_TYPE(X, kQ5_K) PHASES_OF_TYPE(X, kQ4_K) PHASES_OF_TYPE(X, kQ8_0) X(P_EMB, 0) X(P_QSA_PREP, 0) X(P_QSA_SCORE, 0) X(P_QSA_TOPK, 0) X(P_QSA_ATTN, 0) X(P_QSA_ATTN, 1)      \
-    X(P_GATE_UP, kQ5K_Q5K) X(P_GATE_UP, kQ4K_Q4K) X(P_GATE_UP, kQ8_Q8) X(P_HIDDEN, 0) X(P_EXPERT_DOWN, kQ5K_Q5K) X(P_EXPERT_DOWN, kQ4K_Q4K) X(P_EXPERT_DOWN, kQ8_Q8)                  \
+    X(P_GATE_UP, kQ5K_Q5K) X(P_GATE_UP, kQ4K_Q4K) X(P_GATE_UP, kQ8_Q8) X(P_EXPERT_DOWN, kQ5K_Q5K) X(P_EXPERT_DOWN, kQ4K_Q4K) X(P_EXPERT_DOWN, kQ8_Q8)                  \
     X(P_HEAD, kQ6_K) X(P_HEAD, kQ5_K) X(P_HEAD, kQ8_0) X(P_CAND, 0) X(P_DRAW, 0)
 #else
 #define PHASES_OF_KIND(X, K) X(P_GATE_UP, K) X(P_EXPERT_DOWN, K)
 #define PHASES(X)                                                                                                                                                                     \
     X(P_PLE_ROWS, 0) X(P_PLE_KV, kBF16) X(P_PLE_KV, kQ8_0) X(P_PLE_ADD, 0) X(P_DOWN_A, kQ8_0) X(P_UP_A, kQ6_K) X(P_UP_A, kQ4_K) X(P_UP_A, kQ8_0)                                      \
     X(P_GDN_IN, kQ5_K) X(P_GDN_IN, kQ4_K) X(P_GDN_IN, kQ6_K) X(P_GDN_IN, kQ8_0) X(P_GDN_STEP, 0) X(P_GDN_OUT, kQ8_0) X(P_GDN_OUT, kQ6_K)                                              \
-    X(P_QSA_IN, kQ8_0) X(P_QSA_IN, kQ6_K) X(P_QSA_PREP, 0) X(P_QSA_SCORE, 0) X(P_QSA_TOPK, 0) X(P_QSA_ATTN, 0) X(P_QSA_ATTN, 1) X(P_ROUTE, kQ8_0) X(P_HIDDEN, 0)                      \
+    X(P_QSA_IN, kQ8_0) X(P_QSA_IN, kQ6_K) X(P_QSA_PREP, 0) X(P_QSA_SCORE, 0) X(P_QSA_TOPK, 0) X(P_QSA_ATTN, 0) X(P_QSA_ATTN, 1) X(P_ROUTE, kQ8_0)                      \
     PHASES_OF_KIND(X, kIQ4XS_Q4K) PHASES_OF_KIND(X, kQ5K_Q5K) PHASES_OF_KIND(X, kIQ2XXS_IQ2XS) PHASES_OF_KIND(X, kIQ2XS_IQ2S) PHASES_OF_KIND(X, kIQ2S_IQ3XXS)                         \
     PHASES_OF_KIND(X, kIQ3XXS_IQ3S) PHASES_OF_KIND(X, kIQ3S_IQ4XS) X(P_HEAD, kQ6_K) X(P_HEAD, kQ5_K) X(P_HEAD, kQ8_0)                                                              \
     X(P_SCREEN, 0) X(P_EXACT, kQ6_K) X(P_EXACT, kQ5_K) X(P_EXACT, kQ8_0)
@@ -137,7 +137,6 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
         else if constexpr (CL == P_QSA_SCORE) phase_qsa_score<NT>(G, Ly, pos0, me);
         else if constexpr (CL == P_QSA_TOPK) phase_qsa_topk<NT>(G, pos0, me);
         else if constexpr (CL == P_QSA_ATTN) phase_qsa_attn<NT, V != 0>(G, Ly, pos0, me, gate);
-        else if constexpr (CL == P_HIDDEN) phase_hidden<NT>(G, me);
 #if DRAFT
         else if constexpr (CL == P_EMB) phase_draft_emb(G, il, job.cur, me);
         else if constexpr (CL == P_CAND) phase_draft_cand(G, il, me);

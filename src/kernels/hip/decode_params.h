@@ -68,7 +68,7 @@ enum Phase : int {
     P_GDN_IN, P_GDN_STEP, P_GDN_OUT,                  // gated delta net
     P_QSA_IN, P_QSA_PREP, P_QSA_SCORE, P_QSA_TOPK, P_QSA_ATTN, P_QSA_OUT,   // sparse attention
     P_DOWN_F, P_UP_F,                                 // hyper-connection in front of the experts
-    P_ROUTE, P_GATE_UP, P_HIDDEN, P_EXPERT_DOWN,      // mixture of experts
+    P_ROUTE, P_GATE_UP, P_EXPERT_DOWN,                // mixture of experts
     P_DOWN_H, P_UP_H, P_HEAD,                         // hyper-connection in front of the head, output head,
     P_SCREEN, P_EXACT,                                // or its screened form: bounds of all logits, the logits that can be among the best
     P_CAND, P_DRAW,                                   // draft: candidates of the sampler, the last draw
@@ -78,7 +78,7 @@ constexpr int kPhases = P_END;
 inline const char* phase_name(int p) {
     static const char* n[] = {"draft: embedding + norms", "draft: input projection", "ple: engram rows", "ple: key + value", "ple: add", "hc mixer: down", "hc mixer: up", "gdn: q/k/v/gate",
                               "gdn: step", "gdn: out", "qsa: q/k/v/idx", "qsa: norm + rope", "qsa: block scores", "qsa: top-k", "qsa: attention", "qsa: out", "hc experts: down", "hc experts: up",
-                              "moe: router + shared gate/up", "moe: gate/up", "moe: hidden", "moe: down", "hc head: down", "hc head: up", "head", "head: bounds", "head: best rows", "draft: candidates", "draft: draw"};
+                              "moe: router + shared gate/up", "moe: gate/up", "moe: down", "hc head: down", "hc head: up", "head", "head: bounds", "head: best rows", "draft: candidates", "draft: draw"};
     static_assert(sizeof n / sizeof *n == kPhases);
     return p >= 0 && p < kPhases ? n[p] : "?";
 }
