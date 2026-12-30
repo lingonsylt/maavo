@@ -192,7 +192,8 @@ __device__ __forceinline__ void phase_hc_down(const PGlobalW* G, const PHc& hc, 
             if ((lane & 7) == 0) __hip_atomic_store((unsigned long long*)share + n * kHC * kHcParts + group, ((unsigned long long)tag << 32) | (unsigned)as_i(a), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
-    float sum[NT], scale[NT];
+    using Res = Grid<NT, kDownRows>;
+    float sum[NT], scale = 0.f;
 #pragma unroll
     for (int n = 0; n < NT; ++n) {
         float a = 0.f;
@@ -202,16 +203,16 @@ __device__ __forceinline__ void phase_hc_down(const PGlobalW* G, const PHc& hc, 
     }
     for (int from = r0; from < r1; from += kDownRows) {
         if (from != r0) weights(from);
-        float v[kDownRows][NT];
+        Floats<Res::K> v = {};
 #pragma unroll
-        for (int i = 0; i < kDownRows; ++i) slice.dot(raw[i], x, sum, v[i]);
+        for (int i = 0; i < kDownRows; ++i) {
+            float a[NT];
+            slice.dot(raw[i], x, sum, a);
 #pragma unroll
-        for (int m = 1; m <= 4; m <<= 1)
-#pragma unroll
-            for (int i = 0; i < kDownRows; ++i)
-#pragma unroll
-                for (int n = 0; n < NT; ++n) v[i][n] += xs(v[i][n], m);
-        if (from == r0) {   // the scale of the lane's stream
+            for (int n = 0; n < NT; ++n) v.v[Res::index(n, i)] = a[n];
+        }
+        auto part = lane_sums<3, 1, Res::have()>(v);   // over the lanes of a stream
+        if (from == r0) {   // the scale of the lane's stream and token
             unsigned long long rec[NT][2];
             unsigned spins = 0;
             unsigned long long t0 = 0;
@@ -230,30 +231,19 @@ __device__ __forceinline__ void phase_hc_down(const PGlobalW* G, const PHc& hc, 
                     break;
                 }
             }
+            Floats<Grid<NT, 1>::K> a = {};
 #pragma unroll
-            for (int n = 0; n < NT; ++n) {
-                float a = as_f((int)(unsigned)rec[n][0]) + as_f((int)(unsigned)rec[n][1]);
-                a += xs(a, 1); a += xs(a, 2); a += xs(a, 4);
-                scale[n] = 1.0f / sqrtf(a / (float)kE + G->rms_eps);
-                if (W == 0 && (lane & 7) == 0) G->hc_scl[n * kHC + s] = scale[n];
-            }
+            for (int n = 0; n < NT; ++n) a.v[n] = as_f((int)(unsigned)rec[n][0]) + as_f((int)(unsigned)rec[n][1]);
+            scale = 1.0f / sqrtf(lane_sums<3, 1, Grid<NT, 1>::have()>(a).v[0] / (float)kE + G->rms_eps);
+            if (W == 0 && (lane & 7) < NT) G->hc_scl[(lane & 7) * kHC + s] = scale;
         }
 #pragma unroll
-        for (int i = 0; i < kDownRows; ++i)
+        for (int k = 0; k < (int)(sizeof part / 4); ++k) part.v[k] *= scale;
+        const auto sums = lane_sums<2, 8, halved(halved(halved(Res::have())))>(part);
 #pragma unroll
-            for (int n = 0; n < NT; ++n) v[i][n] *= scale[n];
-#pragma unroll
-        for (int m = 8; m <= 16; m <<= 1)
-#pragma unroll
-            for (int i = 0; i < kDownRows; ++i)
-#pragma unroll
-                for (int n = 0; n < NT; ++n) v[i][n] += xs(v[i][n], m);
-        if (lane == 0) {
-#pragma unroll
-            for (int i = 0; i < kDownRows; ++i)
-#pragma unroll
-                for (int n = 0; n < NT; ++n)
-                    if (from + i < r1) G->hc_part[((size_t)n * kHcRows + from + i) * kHcParts + group] = v[i][n];
+        for (int k = 0; k < (int)(sizeof sums / 4); ++k) {
+            const int at = k * 32 + lane, n = Res::token(at), i = Res::row(at);
+            if (at < Res::K && n < NT && i < kDownRows && from + i < r1) G->hc_part[((size_t)n * kHcRows + from + i) * kHcParts + group] = sums.v[k];
         }
     }
 }
@@ -276,21 +266,22 @@ struct Parts {
 // one or two tiles of a workgroup are computed together.
 template <int NT, class T>
 __device__ __forceinline__ void phase_hc_up(const PGlobalW* G, const PHc& hc, int half, int cur, const Here& me, Gate& gate) {
-    using V = V2<T>;
+    using L = LaneAt<T>;
     using Sh = RowShape<T, 256>;
     constexpr int TILES = kE / 32, TL = 2, RW = kHC * 32 / (8 * Sh::RS);   // tiles together; rows of a wave per tile and row slot
     static_assert(Sh::NIT == 1 && RW * 8 * Sh::RS == kHC * 32);
-    const int t = me.t, w = me.wave, lane = me.lane, nwg = me.nwg, part = Sh::part(lane);
-    const LaneAt<T> la = Sh::lane_at(lane);
-    int8_t* lq = reinterpret_cast<int8_t*>(s_x);                         // [NT][2][256]
-    XMeta* lm = reinterpret_cast<XMeta*>(s_x + 2048);                    // [NT][2][8]
-    float* gl = reinterpret_cast<float*>(s_x + 2560);                    // [TL][NT][128]
+    const int t = me.t, w = me.wave, lane = me.lane, nwg = me.nwg;
+    const L la = Sh::lane_at(lane);
+    const XAt<T> xa(Sh::block(lane), Sh::part(lane), false);
+    // s_x: the low vectors of the tokens, planes and records, then what the rows give, [TL][NT][128]
+    constexpr int RECS = NT * 512, SUMS = RECS + NT * rec_bytes(256);
+    float* const gl = reinterpret_cast<float*>(s_x + SUMS);
     const uint8_t PK_AS* const up = pin((const uint8_t PK_AS*)hc.up.w);
     for (int base = me.wg; base < TILES; base += TL * nwg) {
         const int nt = base + nwg < TILES ? 2 : 1;
         const bool inj = base == nwg - 1 && w == 0 && hc.down.rows > 256;
         Parts p[NT], pi;
-        typename V::Raw raw[TL][RW];
+        typename L::Raw raw[TL][RW];
 #pragma unroll
         for (int q = 0; q < TL; ++q) {   // rows r = (w * RW + i) * RS + slot of the 128 of a tile: stream r / 32, channel r % 32
             if (q < nt) {
@@ -329,7 +320,7 @@ __device__ __forceinline__ void phase_hc_up(const PGlobalW* G, const PHc& hc, in
             for (int n = 0; n < NT; ++n) v[n] = silu(p[n].sum() * 0.25f);
             quantize(v, q);
 #pragma unroll
-            for (int n = 0; n < NT; ++n) put_quant(lq + n * 2 * 256, lm + n * 2 * 8, 256, w, q[n]);
+            for (int n = 0; n < NT; ++n) put_quant(reinterpret_cast<int8_t*>(s_x), s_x + RECS, 256, n, w, q[n]);
             if (inj && lane < kHC * NT) G->hc_inj[(half * kWMax + lane / kHC) * kHC + lane % kHC] = pi.sum();
         }
         lds_sync();
@@ -337,24 +328,30 @@ __device__ __forceinline__ void phase_hc_up(const PGlobalW* G, const PHc& hc, in
 #pragma unroll
         for (int q = 0; q < TL; ++q) {
             if (q < nt) {
-                typename V::WU wu[RW];
+                typename L::WU wu[RW];
 #pragma unroll
-                for (int i = 0; i < RW; ++i) wu[i] = V::unpack(raw[q][i], part, nullptr);
+                for (int i = 0; i < RW; ++i) wu[i] = la.unpack(raw[q][i], nullptr);
 #pragma unroll
                 for (int i = 0; i < RW * NT; ++i) acc[q][i] = 0.f;
 #pragma unroll
-                for (int v = 0; v < 2 * NT; ++v) {
-                    const typename T::X x = T::load_x(lq, lm, 256, v, Sh::block(lane), part);
+                for (int n = 0; n < NT; ++n) {
+                    const typename L::X x = xa.staged(n * 512, 256, RECS + n * rec_bytes(256));
 #pragma unroll
-                    for (int i = 0; i < RW; ++i) V::dotu(wu[i], x, acc[q][i * NT + v / 2]);
+                    for (int i = 0; i < RW; ++i) L::add(wu[i], x, acc[q][i * NT + n]);
                 }
-                reduce_slot<RW * NT>(acc[q], Sh::LL);
-                if (Sh::place(lane) == 0) {
+                using Res = Grid<NT, RW>;
+                Floats<Res::K> a = {};
 #pragma unroll
-                    for (int i = 0; i < RW; ++i)
+                for (int i = 0; i < RW; ++i)
 #pragma unroll
-                        for (int n = 0; n < NT; ++n) gl[(q * NT + n) * 128 + (w * RW + i) * Sh::RS + Sh::slot(lane)] = acc[q][i * NT + n];
+                    for (int n = 0; n < NT; ++n) a.v[Res::index(n, i)] = acc[q][i * NT + n];
+                const auto sums = lane_sums<Sh::LL, 1, Res::have()>(a);
+#pragma unroll
+                for (int k = 0; k < (int)(sizeof sums / 4); ++k) {
+                    const int at = (k << Sh::LL) + Sh::place(lane), n = Res::token(at), i = Res::row(at);
+                    if (at < Res::K && n < NT) gl[(q * NT + n) * 128 + (w * RW + i) * Sh::RS + Sh::slot(lane)] = sums.v[k];
                 }
+                issued();   // one tile after the other: the sums of both need more registers than there are
             }
         }
         lds_sync();
@@ -367,7 +364,7 @@ __device__ __forceinline__ void phase_hc_up(const PGlobalW* G, const PHc& hc, in
             }
             const float a = 0.25f * sum;
             G->a_f32[(size_t)mn * kE + ch] = a;
-            put_quant(G->xq_a + (size_t)mn * 2 * kE, (XMeta PK_AS*)G->xm_a + (size_t)mn * 2 * (kE / 32), kE, tile, quantize(a));
+            put_quant(G->xq_a, G->xm_a, kE, mn, tile, quantize(a));
         }
         if (base + TL * nwg < TILES) lds_sync();
     }

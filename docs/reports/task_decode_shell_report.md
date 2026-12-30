@@ -4,15 +4,17 @@ Follow-up to `task_hotpath_report.md`. That change made the decode window of the
 
 ## Result
 
-Sampled rounds as in production (server defaults, monitors settings: 52 workgroups, 5120 MiB reserve), 8 prompts of 19K to 40K tokens, order A B B A in one lock hold, 2104 paired rounds, all replies token for token the same. For the abliterated model 2460 paired rounds of 2500 and 2486, because its replies differ in places (see below):
+Sampled rounds as in production (server defaults, monitors settings: 52 workgroups, 5120 MiB reserve), 8 prompts of 19K to 40K tokens, order A B B A in one lock hold, 1052 paired rounds, all replies token for token the same. For the abliterated model 1230 paired rounds of 1250 and 1243, because its replies differ in places (see below):
 
 | | main (`c02fbea`) | this change | difference (95% interval) |
 |---|---|---|---|
-| Regular, ms per round (`D/stA.*`) | 12.869 | 11.959 | **-0.910 [-0.956, -0.864], -7.07%** |
+| Regular, ms per round (`D/stA.*`) | 12.723 | 11.820 | **-0.903 [-0.950, -0.856], -7.09%** |
 | Regular, tokens/s (two runs each) | 172.35, 172.12 | 185.07, 185.67 | |
 | of it the draft chain, ms per round | 1.137, 1.140 | 0.817, 0.816 | |
-| Abliterated, ms per round (`D/stAbl.*`) | 20.311 | 13.995 | **-6.316 [-6.899, -5.733], -31.10%** |
+| Abliterated, ms per round (`D/stAbl.*`) | 20.012 | 13.787 | **-6.225 [-6.798, -5.652], -31.11%** |
 | Abliterated, tokens/s (two runs each) | 95.82, 95.92 | 139.23, 140.18 | |
+
+The script that paired the rounds first counted the warm-up run of every prompt too. The differences here were computed again without it on 2026-12-30; the tokens/s never included it.
 
 With the regular model the logits are the same, bit for bit, as before: 204 positions each at a depth of 300 and 700 tokens (60 workgroups, windows of 1, 2 and 4) and of 3000 and 16384 tokens (52 workgroups, windows of 1 to 4). Two things are rounded in another order now:
 

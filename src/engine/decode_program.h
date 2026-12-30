@@ -32,12 +32,16 @@ public:
     DecodeProgram(const DecodeProgram&) = delete;
     DecodeProgram& operator=(const DecodeProgram&) = delete;
 
+    // Divides a grid of `wgs` workgroups between workers and streamers (kernels/hip/decode_stream.h): `streamers` of them, fewer when too few have a WGP to themselves. depth: pages a wave of
+    // theirs has on their way (4, 8, 16 or 32), mib: how far they read ahead. Before open(), or later while no launch runs. The results do not depend on it.
+    void split_grid(int wgs, int streamers, int depth, int mib);
     // The caller has put the model and the dimensions into g (the fields up to engram_type). layers and mtp are the host's copies of what g.layers and g.mtp point to; mtp null: the trunk.
     // Chooses the function of every phase, allocates the memory and uploads the table. Throws `unsupported: ..` when blocks differ in the type of a matrix that must be the same in all of them.
     // log_routes: keep the experts of every token; profile: memory for the stamps.
     void open(const maavo_pk::PLayer* layers, const maavo_pk::PMtp* mtp, bool log_routes, bool profile);
     const maavo_pk::PGlobalW* table() const { return table_.as<maavo_pk::PGlobalW>(); }
     std::size_t bytes() const { return memory_.size(); }
+    int static_pages() const { return static_pages_; }   // of 4 KB: the matrices that do not depend on the routing, with the screened head if there is one
 
     // Queues the copy of the results into `reply`: the control block, `tokens` tokens and `rows` rows of the routing log. And of the stamps, if there are any
     void read(hipStream_t stream, int tokens, int rows);
@@ -50,8 +54,10 @@ public:
 
 private:
     void choose_functions(const maavo_pk::PLayer* layers, const maavo_pk::PMtp* mtp);
+    std::vector<maavo_pk::PStream> matrices(const maavo_pk::PLayer* layers) const;
     gpu::DeviceBuffer table_, memory_;
     unsigned long long* prof_ = nullptr;   // pinned
+    int static_pages_ = 0;
 };
 
 class DecodeObject {
@@ -64,7 +70,7 @@ public:
     void launch(hipStream_t stream, const DecodeProgram& p, A... args) const {
         const maavo_pk::PGlobalW* table = p.table();
         void* argv[] = {static_cast<void*>(&table), static_cast<void*>(&args)...};
-        MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn_, static_cast<unsigned>(p.g.n_wg), 1, 1, 256, 1, 1, 0, stream, argv));
+        MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn_, static_cast<unsigned>(p.g.n_wg + p.g.streamers), 1, 1, 256, 1, 1, 0, stream, argv));
     }
 
 private:

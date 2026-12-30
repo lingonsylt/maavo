@@ -11,29 +11,19 @@ __device__ __forceinline__ void wave_best(float& v, int& i) {
     for (int m = 16; m >= STEP; m >>= 1) take_better(v, i, xs(v, m), xs(i, m));
 }
 constexpr int kNoRow = 0x7fffffff;
-// The best rows of a thread
+// The best row that a thread has seen for its token, Grid<N, ..>::token(lane)
 template <int N>
 struct Best {
-    float v[N];
-    int i[N];
-    __device__ __forceinline__ Best() {
-#pragma unroll
-        for (int n = 0; n < N; ++n) { v[n] = -INFINITY; i[n] = kNoRow; }
-    }
-    __device__ __forceinline__ void see(int row, const float (&z)[N][1]) {
-#pragma unroll
-        for (int n = 0; n < N; ++n) take_better(v[n], i[n], z[n][0], row);
-    }
+    float v = -INFINITY;
+    int i = kNoRow;
+    __device__ __forceinline__ void see(int row, float z) { take_better(v, i, z, row); }
     // Leaves the best row of the workgroup in PGlobalW::cand_v and cand_i, if its logit reaches floor[n]. Nobody reads s_x and s_sum any more
     __device__ __forceinline__ void leave(const PGlobalW* G, const float (&floor)[N], const Here& me) {
         lds_sync();
         float* const wv = reinterpret_cast<float*>(s_x);   // [N][8]
         int* const wi = reinterpret_cast<int*>(s_sum);
-#pragma unroll
-        for (int n = 0; n < N; ++n) {
-            wave_best(v[n], i[n]);
-            if (me.lane == 0) { wv[n * 8 + me.wave] = v[n]; wi[n * 8 + me.wave] = i[n]; }
-        }
+        wave_best<pow2(N)>(v, i);
+        if (me.lane < N) { wv[me.lane * 8 + me.wave] = v; wi[me.lane * 8 + me.wave] = i; }
         lds_sync();
         if (me.t >= N) return;
         const int n = me.t;
@@ -69,13 +59,10 @@ struct HeadJob {
     Best<N>& best;           // of the thread
     __device__ __forceinline__ int rows() const { return nrow; }
     __device__ __forceinline__ const uint8_t PK_AS* addr(int row, int rb) const { return m + (size_t)row * rb; }
-    __device__ __forceinline__ void load(int, Aux&) const {}
-    __device__ __forceinline__ void store(int row, const float (&v)[N][1], const Aux&) const {
-        if (logits) {
-#pragma unroll
-            for (int n = 0; n < N; ++n) logits[(size_t)n * stride + row] = v[n][0];
-        }
-        best.see(row, v);
+    __device__ __forceinline__ void load(int, int, int, Aux&) const {}
+    __device__ __forceinline__ void store(int row0, int i, int n, float v, const Aux&) const {
+        if (logits) logits[(size_t)n * stride + row0 + i] = v;
+        best.see(row0 + i, v);
     }
 };
 template <int NT, class T>
@@ -102,8 +89,8 @@ constexpr float kReach = 7.f;
 constexpr int kNoCode = 0xFFFF;
 #if DRAFT
 constexpr int kListMax = 2048;
-__device__ __forceinline__ uint16_t* row_list() { return reinterpret_cast<uint16_t*>(s_x + 2 * (kE + kE / 32 * 8)); }   // behind the activations of the only token
-static_assert(2 * (kE + kE / 32 * 8) + kListMax * 2 <= kXBytes);
+__device__ __forceinline__ uint16_t* row_list() { return reinterpret_cast<uint16_t*>(s_x + act_bytes(kE)); }   // behind the activations of the only token
+static_assert(act_bytes(kE) + kListMax * 2 <= kXBytes);
 #else
 constexpr int kListMax = sizeof s_tab / 2;
 __device__ __forceinline__ uint16_t* row_list() { return reinterpret_cast<uint16_t*>(s_tab); }
@@ -121,8 +108,8 @@ struct Screen {
     const int first, stride, last;       // blocks of this wave
     const unsigned at_code, at_step, at_row;
     Raw raw[2];
-    u32x4 q[NT][4], m[NT];               // activations, first term, and their metadata
-    float d[NT][2], reach;               // scales of the lane's two blocks of 32; allowance for the lane's token, per unit of err
+    u32x4 q[NT][4], m[NT];               // upper plane of the activations, and the records of the lane
+    float d[NT][2], reach;               // steps of the plane in the lane's two blocks of 32 columns; allowance for the lane's token, per unit of err
     int s[NT][2];                        // -3 times the sums of the two blocks
     float bv = -INFINITY;                // best estimate of the lane's token, and the code of its row
     int bi = kNoCode;
@@ -146,12 +133,12 @@ struct Screen {
     __device__ __forceinline__ void activations(const int8_t PK_AS* xq, const void PK_AS* xm) {
         const int8_t PK_AS* const q0 = pin(xq);
         const int8_t PK_AS* const m0 = pin((const int8_t PK_AS*)xm);
-        const unsigned oq = byte_off(me.lane * 64), om = byte_off(me.lane * 16);
+        const unsigned oq = byte_off(me.lane * 64), om = byte_off(me.lane * rec_bytes(64));
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) q[n][i] = at<u32x4>(q0 + n * 2 * kE + i * 16, oq);
-            m[n] = at<u32x4>(m0 + n * 2 * (kE / 32) * (int)sizeof(XMeta), om);
+            m[n] = at<u32x4>(m0 + n * rec_bytes(kE), om);
         }
         issued();
     }
@@ -159,11 +146,12 @@ struct Screen {
         float e[NT];
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
-            const auto sum = [](unsigned v) { return (int)(int16_t)(v & 0xFFFFu) + (int)(int16_t)(v >> 16); };
-            d[n][0] = as_f((int)m[n].x);
-            d[n][1] = as_f((int)m[n].z);
-            s[n][0] = -3 * sum(m[n].y);
-            s[n][1] = -3 * sum(m[n].w);
+            constexpr unsigned ONE = 0x01010101u;
+            const u32x4 one = {ONE, ONE, ONE, ONE};
+            d[n][0] = 256.f * as_f((int)m[n].x);
+            d[n][1] = 256.f * as_f((int)m[n].z);
+            s[n][0] = -3 * dot16s(q[n][0], one, dot16s(q[n][1], one, 0));
+            s[n][1] = -3 * dot16s(q[n][2], one, dot16s(q[n][3], one, 0));
             const float a = (float)dot16s(q[n][0], q[n][0], dot16s(q[n][1], q[n][1], 0)), b = (float)dot16s(q[n][2], q[n][2], dot16s(q[n][3], q[n][3], 0));
             e[n] = __builtin_fmaf(a, d[n][0] * d[n][0], b * (d[n][1] * d[n][1]));
         }
@@ -176,7 +164,7 @@ struct Screen {
     template <int SL>
     __device__ __forceinline__ void compute(int i, float PK_AS* bound, int ys) {
         Raw& w = raw[SL];
-        float v[M];
+        Floats<M> v;
 #pragma unroll
         for (int r = 0; r < kSketchRows; ++r) {
             need(w.code[r]);
@@ -194,12 +182,11 @@ struct Screen {
             }
             const float step = (float)(((r < 4 ? w.step.x : w.step.y) >> (8 * (r & 3))) & 255u);
 #pragma unroll
-            for (int n = 0; n < NS; ++n) v[r * NS + n] = n < NT ? __builtin_fmaf((float)a[n % NT][0], d[n % NT][0], (float)a[n % NT][1] * d[n % NT][1]) * step : 0.f;
+            for (int n = 0; n < NS; ++n) v.v[r * NS + n] = n < NT ? __builtin_fmaf((float)a[n % NT][0], d[n % NT][0], (float)a[n % NT][1] * d[n % NT][1]) * step : 0.f;
 #pragma unroll
-            for (int n = 0; n < NT; ++n) need(v[r * NS + n]);
+            for (int n = 0; n < NT; ++n) need(v.v[r * NS + n]);
         }
-        scatter_sum(v, me.lane);
-        const float z = v[0] * as_f((int)w.row.x);
+        const float z = lane_sums<5, 1, Grid<NT, kSketchRows>::have()>(v).v[0] * as_f((int)w.row.x);
         const int r = me.lane % M / NS, n = me.lane % NS;
         if (me.lane < M && n < NT) bound[(size_t)n * ys + (unsigned)(block(i) * kSketchRows + r)] = __builtin_fmaf(reach, as_f((int)w.row.y), z);
         take_better(bv, bi, z, (me.wave + 8 * i) * kSketchRows + r);
@@ -248,24 +235,17 @@ struct ListSrc {
 #pragma unroll
         for (int i = 0; i < RPW; ++i) b[i] = w + (size_t)min(row_of(uniform(code(min(entry(g, i), n - 1))), me), G->output.rows - 1) * RowShape<T, kE>::RB;
     }
-    __device__ __forceinline__ void load_aux(int, Aux&) const {}
-    __device__ __forceinline__ void store(int g, int i, int, const float (&v)[NT][1], const Aux&) const {
+    __device__ __forceinline__ void load_aux(int, int, int, Aux&) const {}
+    __device__ __forceinline__ void store(int g, int i, int k, const float (&v)[1], const Aux&) const {
         const int e = entry(g, i);
         if (e >= n) return;
         const int c = code(e), row = row_of(c, me);
         const bool ok = c != kNoCode;                            // a wave whose estimates are all NaN names no row
         if (ok) {
-#pragma unroll
-            for (int k = 0; k < NT; ++k) logits[(size_t)k * ys + row] = v[k][0];
-            best.see(row, v);
+            logits[(size_t)k * ys + row] = v[0];
+            best.see(row, v[0]);
         }
-        if (leaders) {
-            const int k = e % NT;
-            float z = v[0][0];
-#pragma unroll
-            for (int j = 1; j < NT; ++j) z = pick(k == j, v[j][0], z);
-            G->lead[(k * me.nwg + me.wg) * 8 + e / NT] = ok ? z : -INFINITY;
-        }
+        if (leaders && k == e % NT) G->lead[(k * me.nwg + me.wg) * 8 + e / NT] = ok ? v[0] : -INFINITY;
     }
 };
 // A value that at least k of the values p[0 .. n) reach, at most 1/256 below the k-th largest; by the calling wave, on all its lanes. Looks at no more than 512 of them.
@@ -301,7 +281,7 @@ __device__ __forceinline__ void phase_exact(const PGlobalW* G, float PK_AS* logi
     float* const s_floor = s_sum;          // [NT]
     unsigned* const s_n = reinterpret_cast<unsigned*>(s_sum) + 8;
     const int ys = G->n_vocab, blocks = (G->output.rows / kSketchRows - me.wg + me.nwg - 1) / me.nwg;   // of this workgroup
-    Stage<kE, 2 * NT> x;
+    Stage<kE, NT> x;
     x.load(me, G->xq_a, G->xm_a);
     x.store(me);
     const LdsX<T, kE, NT> act(me.lane);

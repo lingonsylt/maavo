@@ -656,14 +656,7 @@ MAAVO_TEST(spec_copied_drafts) {
     struct Off { engine::Engine& e; ~Off() { e.debug_fail_round(0, 0); e.debug_set_round_opts(0); } } off{e};
     auto eog = [&](std::int32_t t) { return f.tk->is_eog(t); };
     auto never = [](std::int32_t) { return false; };
-    auto same_state = [&](const auto& a, bool mtp) {
-        const auto b = e.state_snapshot(mtp);
-        if (a.size() != b.size()) return false;
-        for (std::size_t i = 0; i < a.size(); ++i)
-            if (a[i].name != b[i].name || a[i].layer != b[i].layer || a[i].data.size() != b[i].data.size() || (!a[i].data.empty() && std::memcmp(a[i].data.data(), b[i].data.data(), a[i].data.size() * 4)))
-                return false;
-        return true;
-    };
+    auto same_state = [&](const auto& a, bool mtp) { return gputest::state_diff(a, e.state_snapshot(mtp)) == 0; };
     constexpr unsigned kFused = engine::kRoundChain | engine::kRoundCutCatch;
     const std::vector<sampling::Params> sps = round_settings();
 

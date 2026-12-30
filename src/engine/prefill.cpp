@@ -163,8 +163,8 @@ struct Prefiller::Impl {
     bool lending = false;
     bool fail_gather = false;
     // common
-    float *H, *gate32, *z, *inj, *a32, *y, *hist_tmp, *conv_tmp, *emb_dev, *hprev_mid;
-    int mid_rows = 0, mid_slot = 0;   // M6.6c: rows of the running chunk before the aligned checkpoint position that lies inside it (0: none) and the ring slot that receives the recurrent state there
+    float *H, *gate32, *z, *inj, *a32, *y, *hist_tmp, *conv_tmp, *emb_dev;
+    int mid_rows = 0;   // M6.6c: rows of the running chunk before the aligned checkpoint position that lies inside it (0: none); the recurrent state there goes to PrefillBinding::image
     std::uint16_t *xn16, *lo16, *a16, *abf;
     std::uint8_t* eng_dev;
     int* route_log;                // [n_layer][kRouteKeep][8]
@@ -218,7 +218,7 @@ struct Prefiller::Impl {
     std::function<void(int, int, int, const float*)> tap;
     std::function<bool()> cancel;
     std::function<void(int)> progress;   // M13.1
-    std::function<void(int, const float*, int)> chunk_hook;   // M7.1; M6.6c: (position, hidden state of its last row, ring slot of its recurrent state) for a checkpoint taken inside the last chunk, (pos, nullptr, -1) at a chunk end
+    std::function<void(int, bool)> chunk_hook;   // Prefiller::set_chunk_hook
     std::vector<float> tap_buf;
 
     Impl(PrefillBinding bb, int chunk, bool profile) : b(std::move(bb)), cfg(*b.cfg), C(chunk), prof(profile), st(b.stream) {
@@ -408,7 +408,6 @@ struct Prefiller::Impl {
         y = m.take<float>(T * E);
         hist_tmp = m.take<float>(9 * HD);
         conv_tmp = m.take<float>(std::size_t(CD) * 3);
-        hprev_mid = m.take<float>(HD);
         emb_dev = b.mtp_hprev ? m.take<float>(T * E) : nullptr;
         eng_dev = m.take<std::uint8_t>(T * 16 * b.engram_row_bytes);   // 72 (IQ4_NL) or 80 (Q4_1, M12.1) bytes per row
         route_log = m.take<int>(std::size_t(n_layer) * kRouteKeep * 8);
@@ -516,7 +515,7 @@ struct Prefiller::Impl {
     // attach() it again; anything else would put the scratch on live expert slots or on KV rows.
     std::uint8_t* short_base(int rows) const {
         const std::size_t pitch = b.cache->pitch();
-        const std::uint8_t* top = b.cache->arena() + std::size_t(b.cache->active_slots()) * pitch;
+        const std::uint8_t* top = b.cache->row(b.cache->active_slots());
         if (ext_mem + ext_bytes != top || ext_bytes != std::size_t(b.cache->lend_slots()) * pitch)
             throw std::logic_error("prefill: the attached memory is not the lendable block of the expert cache");
         return ext_mem + (ext_bytes - std::size_t(rows) * pitch);
@@ -651,12 +650,10 @@ struct Prefiller::Impl {
         tick("hc mix out");
     }
 
-    int slot(long p) const { return b.ring == 1 ? 0 : static_cast<int>(((p % b.ring) + b.ring) % b.ring); }
-
     void ple_layer(const PfLayer& L, int T, int pos0) {
         const std::size_t hist_slot = std::size_t(9) * HD;
-        float* hin = b.ple_hist + slot(pos0 - 1) * hist_slot;
-        float* hout = b.ple_hist + slot(pos0 + T - 1) * hist_slot;
+        float* hin = b.state->history(b.state->slot(pos0 - 1));
+        float* hout = b.state->history(b.state->slot(pos0 + T - 1));
         MAAVO_HIP(hipMemcpyAsync(hist_tmp, hin, hist_slot * 4, hipMemcpyDeviceToDevice, st));
         // Ebf: the engram values as the A operand of the key / value GEMMs: BF16 for BF16 weights, F16 for quantized ones (M12.1; engram_var.co, loaded only for such files)
         const bool pq = L.ple_key.kind == PfLin::Quant;
@@ -670,39 +667,38 @@ struct Prefiller::Impl {
         lo("pf_ple_gate", dim3(T * HC), 256, static_cast<const float*>(key), static_cast<const float*>(value), static_cast<const float*>(H), L.ple_nk, L.ple_nq, L.ple_nc, eps, Gp, Nn);
         lo("pf_ple_conv", dim3(HD / 256, T), 256, H, static_cast<const float*>(Gp), static_cast<const float*>(Nn), static_cast<const float*>(hist_tmp), L.ple_conv);
         lo("pf_ple_hist", dim3(HD / 256, 9), 256, static_cast<const float*>(Nn), static_cast<const float*>(hist_tmp), hout, T);
-        if (mid_rows > 0) lo("pf_ple_hist", dim3(HD / 256, 9), 256, static_cast<const float*>(Nn), static_cast<const float*>(hist_tmp), b.ple_hist + std::size_t(mid_slot) * hist_slot, mid_rows);
+        if (mid_rows > 0) lo("pf_ple_hist", dim3(HD / 256, 9), 256, static_cast<const float*>(Nn), static_cast<const float*>(hist_tmp), b.image + StateImage::history(b.state->blocks()), mid_rows);
         tick("ple");
     }
 
     void gdn_layer(const PfLayer& L, int T, int pos0) {
-        const std::size_t sS = std::size_t(NV) * 128 * 128, sC = std::size_t(CD) * 3;
-        float* S_in = L.gdn_S + slot(pos0 - 1) * sS;
-        float* S_out = L.gdn_S + slot(pos0 + T - 1) * sS;
-        float* c_in = L.gdn_conv + slot(pos0 - 1) * sC;
-        float* c_out = L.gdn_conv + slot(pos0 + T - 1) * sC;
+        const int g = L.gdn_index;
+        float* const S = b.state->S(g);   // every workgroup reads its rows before it writes them
+        float* c_in = b.state->conv(g, b.state->slot(pos0 - 1));
+        float* c_out = b.state->conv(g, b.state->slot(pos0 + T - 1));
         gemm(L.qkvz, a16, E, T, qkvz, 12288);
         gemm(L.beta_alpha, a16, E, T, ba, 64);
         tick("gdn gemm in");
-        MAAVO_HIP(hipMemcpyAsync(conv_tmp, c_in, sC * 4, hipMemcpyDeviceToDevice, st));
+        MAAVO_HIP(hipMemcpyAsync(conv_tmp, c_in, std::size_t(maavo_pk::kCSlot) * 4, hipMemcpyDeviceToDevice, st));
         if (convn)
             lo("pf_gdn_convn", dim3(CD / 256, T), 256, static_cast<const float*>(qkvz), L.conv1d, static_cast<const float*>(conv_tmp), c_out, u, static_cast<const float*>(ba), L.dt, L.A,
                beta, gdec, T, eps);
         else
             lo("pf_gdn_conv", dim3(CD / 256, T), 256, static_cast<const float*>(qkvz), L.conv1d, static_cast<const float*>(conv_tmp), c_out, u, static_cast<const float*>(ba), L.dt, L.A,
                beta, gdec, T);
-        if (mid_rows > 0) lo("pf_gdn_convstate", dim3(CD / 256), 256, static_cast<const float*>(qkvz), static_cast<const float*>(conv_tmp), L.gdn_conv + std::size_t(mid_slot) * sC, mid_rows);
+        if (mid_rows > 0) lo("pf_gdn_convstate", dim3(CD / 256), 256, static_cast<const float*>(qkvz), static_cast<const float*>(conv_tmp), b.image + StateImage::conv(g), mid_rows);
         if (!convn) lo("pf_gdn_norm", dim3(T * 32), 128, u, eps);
         tick("gdn conv+norm");
         if (gdnc) {   // M6.6b: sub-chunk c covers the positions pos0 - a0 + 64 c .. + 63 (a0 = pos0 mod 64: padding rows in front of the first)
             const int a0 = pos0 & 63, nch = (a0 + T + 63) >> 6;
             lo("pf_gdn_c1", dim3(16, nch), 256, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), T, a0, gc_kh, gc_kt, gc_qh, gc_t, gc_p, gc_g);
             lo("pf_gdn_c2", dim3(NV * 4), 128, static_cast<const float*>(u), static_cast<const std::uint16_t*>(gc_kh), static_cast<const std::uint16_t*>(gc_kt), static_cast<const std::uint16_t*>(gc_qh),
-               static_cast<const std::uint16_t*>(gc_t), static_cast<const std::uint16_t*>(gc_p), static_cast<const float*>(gc_g), static_cast<const float*>(S_in), S_out, os, T, a0, nch,
-               mid_rows > 0 ? L.gdn_S + std::size_t(mid_slot) * sS : nullptr, mid_rows > 0 ? (a0 + mid_rows - 1) >> 6 : -1);
+               static_cast<const std::uint16_t*>(gc_t), static_cast<const std::uint16_t*>(gc_p), static_cast<const float*>(gc_g), static_cast<const float*>(S), S, os, T, a0, nch,
+               mid_rows > 0 ? b.image + g * StateImage::kBlock : nullptr, mid_rows > 0 ? (a0 + mid_rows - 1) >> 6 : -1);
         } else if (scan3)
-            lo("pf_gdn_scan3_k4", dim3(64), 256, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), static_cast<const float*>(S_in), S_out, os, T);
+            lo("pf_gdn_scan3_k4", dim3(64), 256, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), static_cast<const float*>(S), S, os, T);
         else
-            lo(scan2 ? "pf_gdn_scan2" : "pf_gdn_scan", dim3(64), 128, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), static_cast<const float*>(S_in), S_out, os, T);
+            lo(scan2 ? "pf_gdn_scan2" : "pf_gdn_scan", dim3(64), 128, static_cast<const float*>(u), static_cast<const float*>(beta), static_cast<const float*>(gdec), static_cast<const float*>(S), S, os, T);
         tick("gdn scan");
         lo("pf_gdn_out", dim3(T * 32), 128, static_cast<const float*>(os), static_cast<const float*>(qkvz), L.ssm_norm, eps, og16);
         gemm(L.ssm_out, og16, 4096, T, y, E);
@@ -1022,7 +1018,7 @@ struct Prefiller::Impl {
         const PfLayer& L = b.mtp_layer;
         std::uint16_t* X = reinterpret_cast<std::uint16_t*>(gate32);
         lo("pf_mtp_prep", dim3(T), 256, static_cast<const float*>(emb_dev), static_cast<const float*>(H), static_cast<const float*>(b.mtp_hprev), b.mtp_enorm, b.mtp_hnorm, eps, X);
-        if (mid_rows > 0) MAAVO_HIP(hipMemcpyAsync(hprev_mid, H + std::size_t(mid_rows - 1) * HD, HD * 4, hipMemcpyDeviceToDevice, st));
+        if (mid_rows > 0) MAAVO_HIP(hipMemcpyAsync(b.image + StateImage::size(b.state->blocks()), H + std::size_t(mid_rows - 1) * HD, HD * 4, hipMemcpyDeviceToHost, st));
         MAAVO_HIP(hipMemcpyAsync(b.mtp_hprev, H + std::size_t(T - 1) * HD, HD * 4, hipMemcpyDeviceToDevice, st));
         gemm(b.mtp_eh, X, 4096, T * 4, H, E);
         hc_mix(L.hc_attn, H, T, a16, abf);
@@ -1231,7 +1227,10 @@ void Prefiller::debug_fail_gather() { p_->fail_gather = true; }
 bool Prefiller::poll_cancel() const { return p_->cancel && p_->cancel(); }
 void Prefiller::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 void Prefiller::set_progress(std::function<void(int)> f) { p_->progress = std::move(f); }
-void Prefiller::set_chunk_hook(std::function<void(int, const float*, int)> f) { p_->chunk_hook = std::move(f); }
+void Prefiller::set_chunk_hook(std::function<void(int, bool)> f) {
+    if (!p_->b.image) throw std::logic_error("prefill: a chunk hook needs memory for the state inside a chunk");
+    p_->chunk_hook = std::move(f);
+}
 void Prefiller::set_tap(std::function<void(int, int, int, const float*)> f) { p_->tap = std::move(f); }
 void Prefiller::kv_guard_set_limit(int positions) {
     p_->kvg_limit = positions;
@@ -1271,20 +1270,17 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
     if (I.EV) I.EV->launches = 0;
     if (I.OI) I.OI->launches = 0;
     if (I.b.defer_mem && !I.lending) throw std::logic_error("prefill: memory not attached");
+    if (I.b.state->behind(pos0) != 0) throw std::logic_error("prefill: the recurrent state does not stand in front of position " + std::to_string(pos0));
     using Clock = std::chrono::steady_clock;
     auto since = [](Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); };
     // The cuts of the run
     const int G = I.gdnc ? I.cut_grid_() : 0;   // M6.6c: chunk ends on a grid (base + multiples of G, G a multiple of 64)
     const int base = cut_base(run0 < 0 ? pos0 : run0);   // M9.17: a follow-up is not cut where it happens to cross an absolute multiple of G (each chunk copies its missing experts again)
     const int pos_end = pos0 + n;
-    // The aligned checkpoint position A = the last multiple of 64 of an unaligned run end: when it lies inside the last chunk (p = its start) the chunk records the recurrent state there
-    // on the way (mid_M, into a spare ring slot) instead of splitting off a tail chunk; without ring slots to spare (ring 1) the tail chunk is split off (split, tail_cut = A).
-    int mid_M = -1, tail_cut = pos_end;
-    if (G > 0 && final_piece && I.chunk_hook && (pos_end & 63) != 0 && (pos_end & ~63) > pos0) {
-        const int A = pos_end & ~63, p = std::max(pos0, base + ((pos_end - 1 - base) / G) * G);
-        if (A > p) { if (I.b.ring > 1) mid_M = A; else tail_cut = A; }
-    }
-    auto grid_end = [&](int p) { return std::min(pos_end, p < tail_cut ? std::min(tail_cut, base + ((p - base) / G + 1) * G) : pos_end); };
+    // The aligned checkpoint position of an unaligned run end is the last multiple of 64 (mid_M). When it lies inside the last chunk, the chunk records the recurrent state there on the way.
+    int mid_M = -1;
+    if (G > 0 && final_piece && I.chunk_hook && (pos_end & 63) != 0 && (pos_end & ~63) > std::max(pos0, base + ((pos_end - 1 - base) / G) * G)) mid_M = pos_end & ~63;
+    auto grid_end = [&](int p) { return std::min(pos_end, base + ((p - base) / G + 1) * G); };
     // M6.3: the attention kernels evaluate tokens in pairs (2k, 2k + 1 of the chunk) that share their K/V tiles, so the rounding of a token depends on its partner. With the
     // prefix cache on, a run that ends on an odd position evaluates its last token as a chunk of its own: the chunk hook (the engine's checkpoint) then sees the even position
     // n - 1, and a later run resumed from that checkpoint pairs the tokens exactly as one uninterrupted run does.
@@ -1330,23 +1326,24 @@ void Prefiller::run(const std::int32_t* tokens, int n, int pos0, std::vector<std
             if (lone_last && c0 + T == n && T > 1) --T;
             I.hist_ref = &history;
             I.mid_rows = mid_M > 0 && c0 + T >= n ? mid_M - (pos0 + c0) : 0;
-            I.mid_slot = I.b.ring > 1 ? static_cast<int>((((pos_end - 2) % I.b.ring) + I.b.ring) % I.b.ring) : 0;
             I.nxt_T = G > 0 && c0 + T < n ? grid_end(pos0 + c0 + T) - (pos0 + c0 + T) : std::min(I.C, n - c0 - T);
             I.nxt_tokens = I.nxt_T > 0 ? tokens + c0 + T : nullptr;
             I.nxt_pos0 = pos0 + c0 + T;
+            I.b.state->lose();   // until the chunk is complete
             I.chunk(tokens + c0, T, pos0 + c0, history, c0 + T >= n, argmax_last, want, n, pos0);
+            I.b.state->rebase(pos0 + c0 + T);
             ++st.chunks;
             st.tokens_done = c0 + T;
             if (I.progress) I.progress(pos0 + c0 + T);
-            if (I.mid_rows > 0) {   // M6.6c: the aligned checkpoint inside this last chunk: its state is in the spare ring slot, the hidden state of its last row in hprev_mid
+            if (I.mid_rows > 0) {   // M6.6c: the aligned checkpoint inside this last chunk
                 const auto tk = Clock::now();
-                I.chunk_hook(mid_M, I.hprev_mid, I.mid_slot);
+                I.chunk_hook(mid_M, true);
                 st.hook_ms += since(tk);
             }
             I.mid_rows = 0;
             if (I.chunk_hook && c0 + T < n) {   // the end of the run is handled by the caller
                 const auto tk = Clock::now();
-                I.chunk_hook(pos0 + c0 + T, nullptr, -1);
+                I.chunk_hook(pos0 + c0 + T, false);
                 st.hook_ms += since(tk);
             }
         }

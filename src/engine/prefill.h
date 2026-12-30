@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "engine/expert_cache.h"   // (before the HIP header: its macros break later standard includes)
+#include "engine/recurrent.h"
 
 #include <hip/hip_runtime.h>
 
@@ -45,8 +46,7 @@ struct PfLayer {
     const void* experts = nullptr;           // device table [256] of {gate, up, down} pointers
     PfLin ple_key, ple_value;
     const float *ple_nk = nullptr, *ple_nq = nullptr, *ple_nc = nullptr, *ple_conv = nullptr;
-    float* gdn_S = nullptr;                  // [ring][32][128][128]
-    float* gdn_conv = nullptr;               // [ring][8192][3]
+    int gdn_index = -1;                      // place among the GDN blocks of PrefillBinding::state
     void *Kc = nullptr, *Vc = nullptr, *idxraw = nullptr, *pooled = nullptr;   // F16 (Kc / Vc: int8 rows with the F16 scales Ks / Vs [pos][2] when PfBinding::kv_i8)
     void *Ks = nullptr, *Vs = nullptr;
     int kpool = 0;
@@ -61,8 +61,8 @@ struct PrefillBinding {
     float theta_scale = 0;
     int max_ctx = 0;
     bool kv_i8 = false;                      // M7.1: int8 K / V caches (PfLayer::Ks / Vs hold the scales)
-    int ring = 1;                            // recurrent-state snapshots per layer (kRing in window mode, else 1)
-    float* ple_hist = nullptr;               // [ring][9][8192]
+    Recurrent* state = nullptr;              // of the sequence; S stands in front of the first position of a call
+    float* image = nullptr;                  // pinned: a checkpoint position inside a chunk leaves its state here (StateImage, then the hidden state of the MTP block); needed with a chunk hook
     const std::uint8_t* tok_embd = nullptr;
     std::size_t embd_row_bytes = 0;
     quant::DequantFn embd_deq = nullptr;
@@ -147,7 +147,8 @@ public:
     int cut_grid() const;
     bool run_grid() const;          // M9.17: MAAVO_PF_RUNGRID: chunk ends counted from the run's start (rounded down to 64) instead of from position 0
     int cut_base(int run0) const;   // M9.17: the chunk ends of a run that starts at run0 are cut_base + k * cut_grid
-    void set_chunk_hook(std::function<void(int pos_end, const float* hprev, int ring_slot)> f);   // M6.6c: hprev / ring_slot are set (non-null / >= 0) for a checkpoint inside the last chunk of a run: its state is in that ring slot and the hidden state of the position before it is *hprev (device)
+    // in_image: pos_end lies inside the last chunk of a run (M6.6c), and its state is in PrefillBinding::image once the stream has drained; the sequence itself is already further.
+    void set_chunk_hook(std::function<void(int pos_end, bool in_image)> f);
     // M7.11: KV overrun guard of the prefill code object (a no-op when it was built without MAAVO_KV_GUARD=1): the limit is the number of addressable KV positions.
     void kv_guard_set_limit(int positions);
     gpu::KvGuardHit kv_guard_take();

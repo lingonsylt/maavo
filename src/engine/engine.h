@@ -21,9 +21,16 @@ namespace maavo::engine {
 // the window and MTP kernels read, and a policy thread that refills the slots (src/engine/expert_cache.h). Auto: Vram when all experts fit, else Cache in
 // window mode, else HostPinned (everything read zero-copy).
 enum class ExpertMode { Auto, Vram, HostPinned, Cache };
-// How decode runs. Window: a pass of 1..4 consecutive positions is one launch of a persistent kernel (decode_window.hip, all phases over one grid of workgroups); a ring of recurrent-state
-// snapshots lets a speculative window be rolled back. Ops: one kernel launch per operation, one position at a time: slow, the reference the window kernel is tested against.
+// How decode runs. Window: a pass of 1..4 consecutive positions is one launch of a persistent kernel (decode_window.hip, all phases over one grid of workgroups), and the
+// tokens of the last pass can be taken back. Ops: one kernel launch per operation, one position at a time: slow, the reference the window kernel is tested against.
 enum class ExecMode { Ops, Window };
+
+// Workgroups of the grid that compute nothing: they read the weights of a window pass into the Infinity Cache ahead of it (decode_stream.h). The results do not depend on them.
+struct Streamers {
+    int workgroups = -1;                // 0 to 8, none on a grid below 40 workgroups. -1: 2, but none on a grid of more than 56, where nobody has measured them
+    int depth = 4;                      // pages of 4 KB a wave of theirs has on their way: 4, 8, 16 or 32
+    int mib = 24;                       // how far they read ahead
+};
 
 struct EngineOptions {
     int max_ctx = 4096;                 // positions of KV / indexer storage per QSA layer
@@ -33,6 +40,7 @@ struct EngineOptions {
     int wgs = 0;                        // workgroups of the window and draft kernels' grid (0: 60, one per compute unit)
     bool prof = false;                  // window mode: record the time of every phase and workgroup of a pass (EngineStats::phase_us_last_eval, wg_timeline_us)
     int miss_lanes = 8;                 // workgroups that serve the missing experts of a window pass (decode_moe.h); 0: off. At most a quarter of the grid, none below 24 workgroups
+    Streamers streamers;
     // M5.2: native MTP draft (window mode only). Loads block 40 (own experts, own KV / indexer cache), the eh_proj / enorm / hnorm / hc_head tensors and a
     // reduced-vocabulary draft head (the mtp_vocab most frequent tokens, gathered rows of the output head, built at load time).
     bool mtp = false;
@@ -43,7 +51,8 @@ struct EngineOptions {
     int mtp_request_rows = 0;           // V7: of the mtp_vocab rows, this many follow the request: decode() gives them to tokens of its prompt that are not among the first
                                         // mtp_vocab - mtp_request_rows entries of the list (see Engine::mtp_request_rows). 0: the whole head is the list. Multiple of 4 not required
     // M4.1 expert cache (ExpertMode::Cache)
-    int cache_slots = 0;                // slots per layer; 0: as many as the free VRAM allows after everything else (minus cache_reserve_mib)
+    int cache_slots = 0;                // slots per trunk layer; 0: as many as the free VRAM allows after everything else (minus cache_reserve_mib)
+    int mtp_slots = 0;                  // slots of the MTP block; 0: 160, fewer when VRAM is short (setup_cache), and as many as cache_slots when that is given
     int cache_reserve_mib = 512;        // VRAM left free for the driver, the desktop and the engram / logits staging
     double cache_halflife = 125.0;      // LFU decay half-life in tokens (M2.3)
     std::string cache_profile;          // expert usage profile (config/expert_profile_iq4xs.bin); empty: slots fill on demand
@@ -105,7 +114,9 @@ struct EngineStats {
     // the last window pass
     unsigned barriers_last_eval = 0;
     unsigned long long moe_union_sum = 0, moe_union_cnt = 0;   // cumulative: distinct experts per MoE layer of the window kernel (sum, number of layers)
-    int wgs = 0;                        // workgroups of the grid
+    unsigned stream_pages = 0;          // cumulative, modulo 2^32: pages of 4 KB that the streamers have read ahead of window passes,
+    int stream_pages_pass = 0;          // of this many that a pass with the screened head reads whatever its routes
+    int wgs = 0, workers = 0;           // workgroups of the grid; those of a window pass that compute, the others read ahead
     std::vector<double> wg_timeline_us;       // EngineOptions::prof: [phase][wg][2]: end of the workgroup's own work / barrier seen open, us since kernel start
     std::vector<std::pair<int, double>> phase_us_last_eval;   // EngineOptions::prof: (phase, microseconds until its barrier opened), maavo_pk::Phase
     // MTP draft (last mtp_draft call): host wall time (launch to result), kernel barriers, steps run, per-phase times of WG 0 (--prof)
@@ -122,6 +133,7 @@ struct EngineStats {
     std::size_t vram_free_before_cache = 0;   // M4.1: free VRAM when the arena was sized
     // M7.2
     int cache_slots_initial = 0;        // slots per layer at open
+    int mtp_slots = 0;                  // of the MTP block
     int cache_slots_retired = 0;        // slot rows handed to the KV cache so far (cache_slots = initial - retired)
     std::size_t kv_mapped_bytes = 0;    // addressable (handed over) KV / indexer memory, chunk-rounded (all QSA layers incl. the MTP block)
     int kv_positions = 0;               // positions currently addressable
@@ -205,6 +217,7 @@ public:
     void debug_set_round_opts(unsigned mask);   // task V2: see EngineOptions::round_opts (A/B of both arms on one engine)
     int miss_lanes() const;                      // workgroups that serve missing experts in window passes (EngineOptions::miss_lanes)
     void debug_set_miss_lanes(int lanes);        // A/B on one engine; needs the expert cache
+    void debug_set_streamers(const Streamers& s);   // A/B on one engine: EngineOptions::streamers
     // A/B of kernel builds on one engine (maavo-long --mode ab): loads the objects decode_window_n1..n4.co and decode_mtp.co that the directory holds and returns the number of the build
     // (1, 2, ..). debug_select_kernels: passes from now on run that build, and build 0 (the engine's own) for the objects it lacks. The builds must agree on decode_params.h
     int debug_add_kernels(const std::string& dir);
@@ -361,8 +374,8 @@ public:
     // Debug: called after every layer of every prefill chunk with the residual H [T][8192] (host copy; slow). Needs prefill_chunk > 0.
     void set_prefill_tap(std::function<void(int il, int T, int pos0, const float* H)> f);
     bool prefill_available() const;
-    // M6.2 debug: the recurrent and cached state after n_past() tokens, as host floats: "gdn_S" (32 x 128 x 128) and "gdn_conv" (8192 x 3) of every GDN layer (ring slot of the last
-    // position), "K", "V" ([n_past][512]), "idxraw" ([n_past][128]) and "pooled" ([n_past / 4][128]) of every QSA layer (F16 widened), "ple_hist" (9 x 8192, layer -1). Synchronises the stream.
+    // Debug: the recurrent and cached state after n_past() tokens, as host floats: "gdn_S" (32 x 128 x 128) and "gdn_conv" (8192 x 3) of every GDN layer, "K", "V" ([n_past][512]), "idxraw"
+    // ([n_past][128]) and "pooled" ([n_past / 4][128]) of every QSA layer (F16 widened), "ple_hist" (9 x 8192, layer -1). Synchronises the stream.
     struct StateTensor { std::string name; int layer = -1; std::vector<float> data; };
     std::vector<StateTensor> state_snapshot(bool mtp = false) const;   // mtp: also the K / V / indexer rows of the MTP block, as layer n_layer, [mtp_past()] rows
     // Window mode (ExecMode::Window): evaluates tokens[0..n) at positions start_pos .. start_pos + n - 1 (start_pos must equal n_past(),
@@ -370,24 +383,24 @@ public:
     // position to argmax[0..n) (lower id on ties) and, if logits != nullptr, n_vocab floats per position. Throws on error.
     void eval_window(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax, float* logits = nullptr);
     // Window mode: discards the positions >= to_pos (KV length and the recurrent states are those after position to_pos - 1).
-    // Valid for start of the last window <= to_pos <= n_past(); anything older throws.
+    // Valid for window_start() <= to_pos <= n_past(); anything older throws.
     void rollback(int to_pos);
-    int window_start() const;            // first position of the last window (rollback limit)
+    int window_start() const;            // first position of the last window; n_past() when its tokens cannot be taken back any more (after a prefill, a park, a spill or save_state)
 
     // ---- multi-session window (docs/design/m10_concurrency.md section 2; window mode) ------------------------------------------
     // Session 0 is the live sequence (the primary: its KV stays in the engine's per-layer regions). Sessions 1..S are secondaries: resident copies of a sequence, each with its own
-    // recurrent-state ring of R snapshots and its KV / indexer rows (all QSA layers, the MTP block's included) in pages of kMsPage positions of a page pool, plus its history, its
+    // recurrent state (recurrent.h) and its KV / indexer rows (all QSA layers, the MTP block's included) in pages of kMsPage positions of a page pool, plus its history, its
     // MTP position count and kept MTP hidden state. eval_ms() evaluates tokens of up to four sessions in ONE pass of the decode_window_ms kernels (the window kernel built for several
     // sequences); every token's logits and argmax are bit-identical to that session's own eval_window passes.
-    // ms_configure: allocates the S rings (S x R x 63.1 MiB) and the page pool (pool_bytes, whole pages) from free VRAM with hipMalloc (in cache mode leave room with
-    // cache_reserve_mib or cache_slots: the expert arena takes the free VRAM at open). R = 2..kRing (a secondary takes at most R - 1 tokens per pass). Fails with a reason; repeated
+    // ms_configure: allocates the S recurrent states (71.4 + R x 3.1 MiB each) and the page pool (pool_bytes, whole pages) from free VRAM with hipMalloc (in cache mode leave room with
+    // cache_reserve_mib or cache_slots: the expert arena takes the free VRAM at open). R = 2..kRing: a secondary takes at most R - 1 tokens per pass. Fails with a reason; repeated
     // calls with the same S / R / pool keep everything, other values need every secondary dropped.
     bool ms_configure(int sessions, int ring, std::size_t pool_bytes, std::string& error);
     void ms_release();                                  // drops every secondary and frees the rings, the pool and the module's buffers (ms_configure again to use it)
     struct MsInfo {
         bool on = false;
         int sessions = 0, ring = 0;
-        std::size_t page_bytes = 0, ring_bytes = 0, pool_bytes = 0;   // one page; all rings; the pool
+        std::size_t page_bytes = 0, ring_bytes = 0, pool_bytes = 0;   // one page; the recurrent states; the pool
         int pages = 0, pages_free = 0;
         bool int8 = false;
         std::uint64_t passes = 0;

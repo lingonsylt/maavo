@@ -1,9 +1,10 @@
 // Kernels around a window pass.
 //   window_in     host inputs of any window pass: embedding rows (one stream per token, replicated to the HC streams here), engram rows, the table changes of the expert cache and its state.
 //                 A shader copy, so the stream has no switch to the DMA engine and back in front of the window kernel.
-//   round_verify  the verification of a fused sampled round, without penalties and for 1 <= top_k <= grid: the decision and the draw of the general sampler (sampler.hip, mode 1), from candidate
+//   round_verify  the verification of a fused sampled round, without penalties and for 1 <= top_k <= workers of the window pass: the decision and the draw of the general sampler (sampler.hip, mode 1), from candidate
 //                 lists (small_sampler.h); or of copied drafts (RoundVerify::point). It also copies what the host needs from the window launch (control block, argmax, routing log) into the round's
 //                 mail and publishes it with one flag store.
+//   gdn_fold      the matrices S of the GDN blocks, which a window pass leaves behind as the factors of its tokens
 #include <hip/hip_runtime.h>
 
 #include "round_params.h"
@@ -58,7 +59,7 @@ extern "C" __global__ __launch_bounds__(256) void round_verify(RoundVerify A) {
     const maavo_smp::Prm& P = A.prm;
     // candidates of every row
     for (int r = 0; r < nr; ++r) {
-        const float bound = small_smp::cand_bound(A.cand_v + r * nwg, nwg, P.top_k, t, &s_l);
+        const float bound = small_smp::cand_bound(A.cand_v + r * A.parts, A.parts, P.top_k, t, &s_l);
         const int per = ((A.n_vocab >> 2) + nwg - 1) / nwg * 4, lo = min(A.n_vocab, wg * per), hi = min(A.n_vocab, lo + per);
         small_smp::cand_scan(A.z + (size_t)r * A.n_vocab, lo, hi, bound, t, A.cand + r);
     }
@@ -138,5 +139,43 @@ extern "C" __global__ __launch_bounds__(256) void round_verify(RoundVerify A) {
             __hip_atomic_store(&A.bar->cnt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             __hip_atomic_store(&A.bar->exit, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
+    }
+}
+
+// A workgroup per head. The steps of a decode pass (decode_gdn.h, gdn_quarter): the same operations in the same order, so the same bits.
+extern "C" __global__ __launch_bounds__(128) void gdn_fold(Fold A) {
+#pragma clang fp contract(off)
+    using namespace maavo_pk;
+    __shared__ float s_key[kFactors][kGH], s_delta[kFactors][kGH], s_decay[kFactors];
+    const int block = blockIdx.x / kNV, head = blockIdx.x % kNV, c = threadIdx.x, steps = A.to - A.from;
+    for (int r = 0; r < steps; ++r) {
+        const float* f = A.F + ((size_t)block * kFactors + (unsigned)(A.from + r) % kFactors) * kFSlot;
+        s_key[r][c] = f[head % kKeyHeads * kGH + spread_at(c)];
+        s_delta[r][c] = f[kFDelta + head * kGH + c];
+        if (c == 0) s_decay[r] = f[kFDecay + head];
+    }
+    const int row = (head * kGH + c) * kGH;
+    const float4* const in = reinterpret_cast<const float4*>(A.S + (size_t)block * kSSlot + row);
+    float s[kGH];
+#pragma unroll
+    for (int i = 0; i < kGH; i += 4) {
+        const float4 v = in[i / 4];
+        s[i] = v.x; s[i + 1] = v.y; s[i + 2] = v.z; s[i + 3] = v.w;
+    }
+    __syncthreads();
+    for (int r = 0; r < steps; ++r) {
+        const float delta = s_delta[r][c], decay = s_decay[r];
+#pragma unroll
+        for (int i = 0; i < kGH; ++i) s[i] = __builtin_fmaf(s_key[r][i], delta, s[i] * decay);
+    }
+    float4* const out = reinterpret_cast<float4*>(A.out_S + block * A.out_S_step + row);
+#pragma unroll
+    for (int i = 0; i < kGH; i += 4) out[i / 4] = make_float4(s[i], s[i + 1], s[i + 2], s[i + 3]);
+    if (!A.out_conv) return;
+    constexpr int kShare = kCSlot / (kNV * kGH);   // floats per thread
+#pragma unroll
+    for (int i = 0; i < kShare; ++i) {
+        const int at = (head * kGH + c) * kShare + i;
+        A.out_conv[block * A.out_conv_step + at] = A.conv[block * A.conv_step + at];
     }
 }

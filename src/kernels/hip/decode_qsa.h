@@ -8,7 +8,7 @@
 template <int NT, class T>
 __device__ __forceinline__ void phase_qsa_in(const PGlobalW* G, const PLayer* Ly, const Here& me, Gate& gate) {
     const PlainJob<NT, 3> qkv{{plain_mat(Ly->q, G->Qf, 8192), plain_mat(Ly->k, G->Kp, 512), plain_mat(Ly->v, G->Vp, 512)}};
-    const int before = dense_flow<T, kE, NT, 4, 2>(qkv, G->xq_a, G->xm_a, me, me.wg, me.nwg, gate);
+    const int before = dense_flow<T, kE, NT, 2, NT == 1 ? 4 : 3>(qkv, G->xq_a, G->xm_a, me, me.wg, me.nwg, gate);
     constexpr int RPW = 2, DEP = NT > 2 ? 3 : 4;   // the activations of a step are 8 registers per token
     const PlainJob<NT, 2> idx{{plain_mat(Ly->idx_k, G->Ik, 128), plain_mat(Ly->idx_q, G->Iq, 512)}};
     const int busy = before % me.nwg, idle = me.nwg - busy, tiles = (idx.rows() + 8 * RPW - 1) / (8 * RPW);
@@ -155,13 +155,12 @@ struct Scorer {
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
             if (n >= tokens) break;
-            float d[4 * kScoreBlocks];
+            Floats<4 * kScoreBlocks> d;
 #pragma unroll
             for (int j = 0; j < kScoreBlocks; ++j)
 #pragma unroll
-                for (int h = 0; h < 4; ++h) d[4 * j + h] = __builtin_fmaf(q[n][h].w, k[j][3], __builtin_fmaf(q[n][h].z, k[j][2], __builtin_fmaf(q[n][h].x, k[j][0], q[n][h].y * k[j][1])));
-            scatter_sum<4 * kScoreBlocks>(d, me.lane);
-            const float p = fmaxf(d[0], 0.f), p1 = xs(p, 1), p2 = xs(p, 2), p3 = xs(p1, 2);
+                for (int h = 0; h < 4; ++h) d.v[4 * j + h] = __builtin_fmaf(q[n][h].w, k[j][3], __builtin_fmaf(q[n][h].z, k[j][2], __builtin_fmaf(q[n][h].x, k[j][0], q[n][h].y * k[j][1])));
+            const float p = fmaxf(lane_sums<5, 1, 0xFFFFFFFFull>(d).v[0], 0.f), p1 = xs(p, 1), p2 = xs(p, 2), p3 = xs(p1, 2);
             const float sum = __builtin_fmaf(p3, scale, __builtin_fmaf(p2, scale, __builtin_fmaf(p1, scale, p * scale)));
             if ((me.lane & 3) == 0 && mine < nv) out[(size_t)n * out_stride + mine] = sum;
         }
@@ -347,11 +346,12 @@ __device__ __forceinline__ void phase_qsa_topk(const PGlobalW* G, int pos0, cons
 // one wave per 32 channels of a head merges the chunks.
 //
 // A unit goes in rounds of kCells cells, and a wave requests everything it needs for a round at once.
-constexpr int kMinChunk = 32, kMaxChunks = 32;     // cells of a chunk at least; chunks per group (the merge holds one per lane)
-constexpr int kCells = 80;                         // cells of a round: a whole unit on a grid of 52 or more workgroups (2051 cells in 26 chunks)
+constexpr int kMinChunk = 32;                      // cells of a chunk at least
+constexpr int kCells = 88;                         // cells of a round: a whole unit of this model (at most 2051 cells in 24 chunks)
 constexpr int kKeyCells = kCells / 8;              // a wave scores every eighth cell, 8 channels per lane,
 constexpr int kValueCells = kCells / 2;            // and a thread sums over every other cell, 2 channels
 static_assert(kKeyCells <= 32 && kValueCells <= 64 && kValueCells % 4 == 0 && kCells <= 96);
+static_assert(kAttnChunks <= 32, "the merge holds a chunk per lane");
 
 // The cells of a token: the positions of its selected blocks in ascending order, then those behind the last full block
 struct Cells {
@@ -362,18 +362,18 @@ struct Cells {
         return c < chosen ? block * 4 + (c & 3) : tail + (c - chosen);
     }
 };
-// Chunks per group of the tokens, and the first unit of every token. A function of the token's position and of the grid only: all workgroups make the same plan, and a token gets the same bits in
-// every window. The cells it counts are the most the token can have: the selection may hold fewer blocks.
+// Chunks per group of the tokens, and the first unit of every token. A function of the token's position only: all workgroups make the same plan, and a token gets the same bits in every window and
+// on every grid. The cells it counts are the most the token can have: the selection may hold fewer blocks.
 template <int NT>
 struct AttnPlan {
     int cells[NT], chunks[NT], first[NT + 1];
-    __device__ __forceinline__ AttnPlan(const PGlobalW* G, int pos0, int nwg) {
+    __device__ __forceinline__ AttnPlan(const PGlobalW* G, int pos0) {
         first[0] = 0;
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
             const int pos = token_pos(pos0, n), nv = full_blocks(pos);
             cells[n] = min(nv, G->idx_top_blocks) * 4 + (pos + 1 - nv * 4);
-            chunks[n] = max(1, min((cells[n] + kMinChunk - 1) / kMinChunk, min(min(nwg / 2, kMaxChunks), kAttnUnits / (2 * kWMax))));
+            chunks[n] = max(1, min((cells[n] + kMinChunk - 1) / kMinChunk, kAttnChunks));
             first[n + 1] = first[n] + 2 * chunks[n];
         }
     }
@@ -535,9 +535,9 @@ __device__ __forceinline__ void attn_unit(const PGlobalW* G, const PKv& kv, cons
 // Channels blk * 32 .. of head h of token n from the S units u0, u0 + 1, ..; gate: the channel's gate in front of the sigmoid
 __device__ __forceinline__ void attn_merge(const PGlobalW* G, int n, int h, int blk, int u0, int S, float gate, int lane) {
     const int hh = h & 7, d = blk * 32 + lane;
-    float a[kMaxChunks];
+    float a[kAttnChunks];
 #pragma unroll
-    for (int k = 0; k < kMaxChunks; ++k) a[k] = G->apart[(size_t)(u0 + min(k, S - 1)) * kAttnPart + 16 + hh * 256 + d];
+    for (int k = 0; k < kAttnChunks; ++k) a[k] = G->apart[(size_t)(u0 + min(k, S - 1)) * kAttnPart + 16 + hh * 256 + d];
     const float PK_AS* const mine = G->apart + (size_t)(u0 + min(lane, S - 1)) * kAttnPart + hh;   // lane j: maximum and sum of chunk j
     float m = mine[0];
     const float l = mine[8];
@@ -551,15 +551,15 @@ __device__ __forceinline__ void attn_merge(const PGlobalW* G, int n, int h, int 
     for (int i = 16; i > 0; i >>= 1) L += xs(L, i);
     float A = 0.f;
 #pragma unroll
-    for (int k = 0; k < kMaxChunks; ++k) {
+    for (int k = 0; k < kAttnChunks; ++k) {
         const float fk = as_f(lane_of(as_i(f), k));
         A += fk != 0.f ? fk * a[k] : 0.f;
     }
-    put_quant(G->xq_b + (size_t)n * 2 * kMix, (XMeta*)G->xm_b + (size_t)n * 2 * (kMix / 32), kMix, h * 8 + blk, quantize((A / L) * sigm(gate)));
+    put_quant(G->xq_b, G->xm_b, kMix, n, h * 8 + blk, quantize((A / L) * sigm(gate)));
 }
 template <int NT, bool I8>
 __device__ __forceinline__ void phase_qsa_attn(const PGlobalW* G, const PLayer* Ly, int pos0, const Here& me, Gate& gate) {
-    const AttnPlan<NT> plan(G, pos0, me.nwg);
+    const AttnPlan<NT> plan(G, pos0);
     int chosen[NT];   // written by the phases before: past the scalar cache
 #pragma unroll
     for (int n = 0; n < NT; ++n) chosen[n] = (int)load_now(G->nsel + n) * 4;

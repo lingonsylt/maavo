@@ -27,6 +27,7 @@
 #include "engine/file_variant.h"
 #include "engine/head_sketch.h"
 #include "engine/prefill.h"
+#include "engine/recurrent.h"
 #include "engine/sampler.h"
 #include "engine/sampler_history.h"
 #include "engine/vision_gpu.h"
@@ -78,8 +79,7 @@ struct LayerW {
     Lin ple_key, ple_value;
     const float *ple_nk = nullptr, *ple_nq = nullptr, *ple_nc = nullptr, *ple_conv = nullptr;
     // state
-    float* gdn_S = nullptr;
-    float* gdn_conv = nullptr;
+    int gdn_index = -1;   // place among the GDN blocks (Recurrent)
     _Float16 *Kc = nullptr, *Vc = nullptr, *idxraw = nullptr, *pooled = nullptr;   // kv_int8: Kc / Vc are int8 [pos][512]
     _Float16 *Ks = nullptr, *Vs = nullptr;                                          // kv_int8: F16 scales [pos][2]
 };
@@ -197,6 +197,7 @@ struct Engine::Impl {
     std::vector<CacheGeom> cgeom;        // per bound block: layout of the pinned expert-major store (one record per expert: gate | up | down)
     gpu::VmmRegion slot_vmm;            // M7.2: the slot-major arena (2 MiB chunks, all mapped at open); its top chunks are also mapped into KV ranges (M7.4c)
     std::size_t cache_pitch = 0;        // bytes of one slot row
+    std::size_t cache_head = 0;         // bytes of the MTP block's cells, in front of the rows
     int cache_lend = 0;                 // slots lent to the batched prefill
     // M7.4c static KV mapping: per QSA layer six regions (K, V, Ks, Vs, idxraw, pooled), all mapped at open (see EngineOptions::kv_initial_positions). The arena is declared above kvr: the KV
     // ranges alias its handles and are released first.
@@ -236,7 +237,8 @@ struct Engine::Impl {
     DeviceBuffer cache_rng;             // M4.1c: [n_bind] PCacheRng records (table pointer ranges), filled by the cache controller
     std::unique_ptr<ExpertCache> cache;
     std::vector<std::vector<float>> converted;
-    float* ple_hist = nullptr;
+    Recurrent rec;                      // of the live sequence, in `state`
+    float* h_image = nullptr;           // pinned [image_bytes()]: a state image on its way to a checkpoint (image_buffer())
     // M6.1 batched prefill
     std::unique_ptr<Prefiller> pf;
     Engine::PrefillInfo pf_info;
@@ -287,7 +289,7 @@ struct Engine::Impl {
     std::uint8_t* h_engw = nullptr;                // pinned [kWMax][16]: their engram rows
     maavo_pk::PSched* h_sched = nullptr;           // pinned: the expert cache as a pass finds it, and the miss lanes; null without the cache
     std::unique_ptr<gpu::Module> ops_mod;          // round_ops
-    hipFunction_t f_window_in = nullptr;
+    hipFunction_t f_window_in = nullptr, f_fold = nullptr;
     template <class F>
     void each_decode_module(F f) const {
         for (const Kernels& k : kernels) {
@@ -298,6 +300,17 @@ struct Engine::Impl {
     void setup_decode();
     maavo_pk::PLayer decode_layer(int il) const;
     void decode_dimensions(maavo_pk::PGlobalW& g) const;
+    // Throws instead of taking fewer than asked for: the workgroups that compute must stay at least kMinWg
+    void set_streamers(const Streamers& s) {
+        constexpr int kMost = 8, kGrid = 40;
+        static_assert(kGrid - kMost >= maavo_pk::kMinWg);
+        if (s.workgroups < -1 || s.workgroups > kMost || (s.workgroups > 0 && wgs < kGrid))
+            throw std::invalid_argument("unsupported: " + std::to_string(s.workgroups) + " streamers on a grid of " + std::to_string(wgs) + " workgroups (at most " + std::to_string(kMost) + ", and none below " + std::to_string(kGrid) + ")");
+        if ((s.depth != 4 && s.depth != 8 && s.depth != 16 && s.depth != 32) || s.mib < 1 || s.mib > 64)
+            throw std::invalid_argument("unsupported: streamers with a depth of " + std::to_string(s.depth) + " pages, " + std::to_string(s.mib) + " MiB ahead (4, 8, 16 or 32 pages, 1 to 64 MiB)");
+        trunk.split_grid(wgs, s.workgroups >= 0 ? s.workgroups : wgs >= kGrid && wgs <= 56 ? 2 : 0, s.depth, s.mib);
+        st.workers = trunk.g.n_wg;
+    }
     // One launch. Its number tells the records it leaves in the scratch memory from those of the launch before
     template <class Token, class... A>
     void launch(const DecodeObject& k, const DecodeProgram& p, Token& tk, const A&... more) {
@@ -439,6 +452,7 @@ struct Engine::Impl {
         int n_past = 0, win_start = 0, mtp_n = 0;
         std::vector<std::int32_t> history;
         std::vector<std::vector<int>> pages;      // [QSA layer index qi][page] pool page of positions [1024 page, 1024 page + 1024)
+        Recurrent rec;                            // in Ms::rings
     };
     struct Ms {
         bool on = false;
@@ -456,9 +470,6 @@ struct Engine::Impl {
     } ms;
     void ms_setup(int S, int R, std::size_t pool_bytes);
     void ms_desc_upload();
-    float* ms_gdn_S(int sid, int g, int slot) const;     // g: index among the GDN blocks
-    float* ms_gdn_conv(int sid, int g, int slot) const;
-    float* ms_hist(int sid, int slot) const;
     int ms_append_pages(int sid, int n) const;
     void ms_pages_ensure(int sid, int qi, int npos);
     void ms_pt_upload(int sid);
@@ -708,17 +719,17 @@ struct Engine::Impl {
         if (ple_quant) quantize(Eg, E);
         lin(Lw.ple_key, Eg, key);
         lin(Lw.ple_value, Eg, value);
-        L("ple_inject", HC, 256, static_cast<const float*>(key), static_cast<const float*>(value), H, ple_hist, Lw.ple_nk,
+        L("ple_inject", HC, 256, static_cast<const float*>(key), static_cast<const float*>(value), H, rec.history(), Lw.ple_nk,
           Lw.ple_nq, Lw.ple_nc, Lw.ple_conv, cfg.rms_eps);
     }
 
     void gdn_layer(const LayerW& Lw) {
         lin(Lw.qkvz, a, qkvz);
         lin(Lw.beta_alpha, a, ba);
-        L("gdn_conv", CD / 256, 256, static_cast<const float*>(qkvz), Lw.conv1d, Lw.gdn_conv, u, static_cast<const float*>(ba), Lw.dt,
+        L("gdn_conv", CD / 256, 256, static_cast<const float*>(qkvz), Lw.conv1d, rec.conv(Lw.gdn_index), u, static_cast<const float*>(ba), Lw.dt,
           Lw.A, beta, gdec, CD, NV);
         L("gdn_step", NV, 128, static_cast<const float*>(u), static_cast<const float*>(qkvz), static_cast<const float*>(beta),
-          static_cast<const float*>(gdec), Lw.ssm_norm, Lw.gdn_S, og, cfg.rms_eps);
+          static_cast<const float*>(gdec), Lw.ssm_norm, rec.S(Lw.gdn_index), og, cfg.rms_eps);
         quantize(og, static_cast<int>(cfg.ssm_d_inner));
         lin(Lw.ssm_out, og, y);
     }
@@ -795,6 +806,7 @@ struct Engine::Impl {
         kv_shrink();   // M7.4: a new context starts with the initial KV mapping and gets the retired slot rows back
         MAAVO_HIP(hipMemsetAsync(state.data(), 0, state.size(), stream));
         MAAVO_HIP(hipStreamSynchronize(stream));
+        rec.rebase(0);
         history.clear();
         images.clear();
         link_uid = 0;
@@ -810,6 +822,56 @@ struct Engine::Impl {
         ckpt_drop_after(-1);
     }
 
+    // ---- recurrent state (recurrent.h) ---------------------------------------------------------------------------------------------------------
+    void launch_fold(maavo_rnd::Fold f) {
+        void* args[] = {&f};
+        MAAVO_HIP(hipModuleLaunchKernel(f_fold, rec.blocks() * NV, 1, 1, maavo_pk::kGH, 1, 1, 0, stream, args, nullptr));
+    }
+    // S of the live sequence takes the steps of the tokens evaluated so far. They cannot be taken back afterwards.
+    void settle() {
+        if (rec.behind(n_past) == 0) return;
+        launch_fold(rec.fold(n_past));
+        rec.rebase(n_past);
+    }
+    // The state in front of position pos, from one sequence to another (async)
+    void copy_state(const Recurrent& from, Recurrent& to, int pos) {
+        const maavo_rnd::Fold f = from.fold(pos, to);
+        to.lose();
+        launch_fold(f);
+        MAAVO_HIP(hipMemcpyAsync(to.history(to.slot(pos - 1)), from.history(from.slot(pos - 1)), std::size_t(maavo_pk::kHistSlot) * 4, hipMemcpyDeviceToDevice, stream));
+        to.rebase(pos);
+    }
+    // A state image as checkpoints, parked images and state files hold it: StateImage, then the kept hidden state of the MTP block
+    std::size_t image_bytes() const { return StateImage::size(rec.blocks()) * 4 + (mtp.on ? std::size_t(HD) * 4 : 0); }
+    float* image_buffer() {
+        if (!h_image) {
+            MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_image), image_bytes(), hipHostMallocDefault));
+            pinned.push_back(h_image);
+        }
+        return h_image;
+    }
+    // Writes the image of the state in front of position pos into image_buffer() (async). The sequence stays as it is.
+    void write_image(int pos) {
+        launch_fold(rec.fold(pos, image_buffer()));
+        float* const history = h_image + StateImage::history(rec.blocks());
+        MAAVO_HIP(hipMemcpyAsync(history, rec.history(rec.slot(pos - 1)), std::size_t(maavo_pk::kHistSlot) * 4, hipMemcpyDeviceToHost, stream));
+        if (mtp.on) MAAVO_HIP(hipMemcpyAsync(history + maavo_pk::kHistSlot, mtp.hprev, std::size_t(HD) * 4, hipMemcpyDeviceToHost, stream));
+    }
+    // Where the parts of an image lie on the device, for a sequence of pos positions: to read them (after settle()) or to write them (the caller sets the base)
+    using Ranges = std::vector<std::pair<std::uint8_t*, std::size_t>>;
+    Ranges state_ranges(int pos) const {
+        Ranges r;
+        const auto add = [&](float* p, std::size_t n) { r.emplace_back(reinterpret_cast<std::uint8_t*>(p), n * 4); };
+        const int slot = rec.slot(pos - 1);
+        for (int g = 0; g < rec.blocks(); ++g) {
+            add(rec.S(g), maavo_pk::kSSlot);
+            add(rec.conv(g, slot), maavo_pk::kCSlot);
+        }
+        add(rec.history(slot), maavo_pk::kHistSlot);
+        if (mtp.on) add(mtp.hprev, HD);
+        return r;
+    }
+
     // ---- prefix cache (M7.1) -------------------------------------------------------------------------------------------------------------------
     struct Ckpt {
         int pos = 0;                                   // tokens evaluated; the snapshot is the recurrent state after position pos - 1
@@ -819,8 +881,10 @@ struct Engine::Impl {
     std::vector<Ckpt> ckpts;                           // sorted by pos
     std::shared_ptr<ParkPool> park_pool;               // M10.2 (Engine::park_configure); null: parking unavailable
     std::shared_ptr<SpillStaging> spill;               // M10.6a (Engine::spill_configure); null: no spill tier
-    // M10.2: the decision of prefix_restore on any (history, n_past, MTP-in-step, checkpoints) set: returns kept, *best = the checkpoint to load (nullptr: continue or reset)
-    static int restore_plan(const std::vector<std::int32_t>& hist, int np, bool mtp_ok, const std::vector<Ckpt>& ck, const std::int32_t* tokens, int n, const Ckpt** best,
+    // A prefill can go on from the live sequence: the MTP block has all its tokens, and no failed evaluation has lost its recurrent state
+    bool can_continue() const { return (!mtp.on || mtp.n == n_past) && !rec.lost(); }
+    // M10.2: the decision of prefix_restore on any (history, n_past, can continue, checkpoints) set: returns kept, *best = the checkpoint to load (nullptr: continue or reset)
+    static int restore_plan(const std::vector<std::int32_t>& hist, int np, bool can_go_on, const std::vector<Ckpt>& ck, const std::int32_t* tokens, int n, const Ckpt** best,
                             const char** how, int* lcp_out) {
         const int cap = n - 1;
         const int hs = static_cast<int>(hist.size());
@@ -831,25 +895,12 @@ struct Engine::Impl {
         *how = "reset";
         // the whole timeline is a prefix of the prompt: continue it. Only from an even position (M6.3): the paired attention kernels make a run that starts on an odd position round
         // differently from one uninterrupted run; the checkpoint one token earlier (taken at the end of an odd-length prefill) serves instead.
-        if (lcp == hs && hs == np && hs >= 1 && hs <= cap && (hs & 1) == 0 && mtp_ok) { *how = "continue"; return hs; }
+        if (lcp == hs && hs == np && hs >= 1 && hs <= cap && (hs & 1) == 0 && can_go_on) { *how = "continue"; return hs; }
         const int lim = std::min(lcp, cap);
         for (const Ckpt& c : ck)
             if (c.pos <= lim && (!*best || c.pos > (*best)->pos) && c.hash == fnv(tokens, c.pos)) *best = &c;
         if (*best) { *how = "checkpoint"; return (*best)->pos; }
         return 0;
-    }
-    // M10.2: the fixed-size part of a park image (recurrent state of the last position, PLE history, MTP hidden state): device ranges in image order, at the start of the image
-    void park_fixed(int np, std::vector<std::pair<std::uint8_t*, std::size_t>>& out) {
-        out.clear();
-        const std::size_t sl = slot_of(np - 1);
-        for (int il = 0; il < static_cast<int>(layers.size()); ++il) {
-            LayerW& L = layers[il];
-            if (!L.gdn) continue;
-            out.emplace_back(reinterpret_cast<std::uint8_t*>(L.gdn_S + sl * std::size_t(NV) * 128 * 128), std::size_t(NV) * 128 * 128 * 4);
-            out.emplace_back(reinterpret_cast<std::uint8_t*>(L.gdn_conv + sl * std::size_t(CD) * 3), std::size_t(CD) * 3 * 4);
-        }
-        out.emplace_back(reinterpret_cast<std::uint8_t*>(ple_hist + sl * std::size_t(9) * HD), std::size_t(9) * HD * 4);
-        if (mtp.on) out.emplace_back(reinterpret_cast<std::uint8_t*>(mtp.hprev), std::size_t(HD) * 4);
     }
     // M10.2b: lowest position written since the live sequence was unpark-linked to an image (rows below it are the image's rows); lw_np for the main layers, lw_mtp for the MTP block
     std::uint64_t link_uid = 0;
@@ -921,12 +972,6 @@ struct Engine::Impl {
         return h;
     }
     std::size_t ring_n() const { return use_ring() ? maavo_pk::kRing : 1; }
-    std::size_t slot_of(int p) const { const long r = static_cast<long>(ring_n()); return static_cast<std::size_t>(((p % r) + r) % r); }
-    std::size_t ckpt_size() const {
-        std::size_t n_g = 0;
-        for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) n_g += layers[il].gdn;
-        return n_g * (std::size_t(NV) * 128 * 128 * 4 + std::size_t(CD) * 3 * 4) + std::size_t(9) * HD * 4 + (mtp.on ? std::size_t(HD) * 4 : 0);
-    }
     std::vector<std::unique_ptr<std::uint8_t[]>> blob_pool;
     // M9.3: one spare snapshot buffer, allocated and touched on a background thread after a take that found the pool empty, so that the first touch of fresh pages (7 ms to 288 ms
     // per 66 MiB measured in the agent replay, more under memory pressure) is not paid inside a request
@@ -976,13 +1021,13 @@ struct Engine::Impl {
         if (pos_end % opt.prefix_interval != 0) return false;
         return pf_run0 < 0 || (pos_end - pf_run0) % opt.prefill_chunk == 0;
     }
-    // hprev / slot_over: a checkpoint inside the last chunk of a prefill run (M6.6c): the state is in ring slot slot_over, the MTP hidden state in *hprev; history holds the whole run then
-    void ckpt_take(int pos, const float* hprev = nullptr, int slot_over = -1) {
+    // in_image: a position inside the last chunk of a prefill run. The run has left its state in image_buffer(), and history holds the whole run.
+    void ckpt_take(int pos, bool in_image = false) {
         if (opt.prefix_cache_mib <= 0) return;
-        if (pos < 1 || (hprev ? pos > static_cast<int>(history.size()) : pos != static_cast<int>(history.size()))) return;
+        if (pos < 1 || (in_image ? pos > static_cast<int>(history.size()) : pos != static_cast<int>(history.size()))) return;
         for (const Ckpt& c : ckpts) if (c.pos == pos) return;
         const auto t0 = std::chrono::steady_clock::now();
-        if (ckpt_bytes_one == 0) ckpt_bytes_one = ckpt_size();
+        if (ckpt_bytes_one == 0) ckpt_bytes_one = image_bytes();
         const std::size_t cap = std::size_t(opt.prefix_cache_mib) << 20;
         if (ckpt_bytes_one > cap) return;
         // evict until one more fits: the checkpoint closest to its lower neighbour goes first (cheapest to lose); the newest one and the one at the largest position stay
@@ -1000,7 +1045,7 @@ struct Engine::Impl {
             ckpts.erase(ckpts.begin() + static_cast<std::ptrdiff_t>(v));
             ++pfx.evicted;
         }
-        MAAVO_HIP(hipStreamSynchronize(stream));
+        if (!in_image) write_image(pos);
         Ckpt c;
         c.pos = pos;
         c.hash = fnv(history.data(), pos);
@@ -1008,16 +1053,8 @@ struct Engine::Impl {
         if (!blob_pool.empty()) { c.blob = std::move(blob_pool.back()); blob_pool.pop_back(); }
         else c.blob = blob_take_fresh();
         pfx.alloc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count();
-        std::uint8_t* d = c.blob.get();
-        const std::size_t sl = slot_over >= 0 ? static_cast<std::size_t>(slot_over) : slot_of(pos - 1);
-        for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
-            const LayerW& L = layers[il];
-            if (!L.gdn) continue;
-            MAAVO_HIP(hipMemcpy(d, L.gdn_S + sl * std::size_t(NV) * 128 * 128, std::size_t(NV) * 128 * 128 * 4, hipMemcpyDeviceToHost)); d += std::size_t(NV) * 128 * 128 * 4;
-            MAAVO_HIP(hipMemcpy(d, L.gdn_conv + sl * std::size_t(CD) * 3, std::size_t(CD) * 3 * 4, hipMemcpyDeviceToHost)); d += std::size_t(CD) * 3 * 4;
-        }
-        MAAVO_HIP(hipMemcpy(d, ple_hist + sl * std::size_t(9) * HD, std::size_t(9) * HD * 4, hipMemcpyDeviceToHost)); d += std::size_t(9) * HD * 4;
-        if (mtp.on) MAAVO_HIP(hipMemcpy(d, hprev ? hprev : mtp.hprev, std::size_t(HD) * 4, hipMemcpyDeviceToHost));
+        MAAVO_HIP(hipStreamSynchronize(stream));
+        std::memcpy(c.blob.get(), h_image, ckpt_bytes_one);
         auto it = ckpts.begin();
         while (it != ckpts.end() && it->pos < pos) ++it;
         ckpts.insert(it, std::move(c));
@@ -1027,16 +1064,13 @@ struct Engine::Impl {
     }
     void ckpt_load(const Ckpt& c) {
         const std::uint8_t* d = c.blob.get();
-        const std::size_t sl = slot_of(c.pos - 1);
-        for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
-            const LayerW& L = layers[il];
-            if (!L.gdn) continue;
-            MAAVO_HIP(hipMemcpyAsync(L.gdn_S + sl * std::size_t(NV) * 128 * 128, d, std::size_t(NV) * 128 * 128 * 4, hipMemcpyHostToDevice, stream)); d += std::size_t(NV) * 128 * 128 * 4;
-            MAAVO_HIP(hipMemcpyAsync(L.gdn_conv + sl * std::size_t(CD) * 3, d, std::size_t(CD) * 3 * 4, hipMemcpyHostToDevice, stream)); d += std::size_t(CD) * 3 * 4;
+        rec.lose();
+        for (const auto& [dev, n] : state_ranges(c.pos)) {
+            MAAVO_HIP(hipMemcpyAsync(dev, d, n, hipMemcpyHostToDevice, stream));
+            d += n;
         }
-        MAAVO_HIP(hipMemcpyAsync(ple_hist + sl * std::size_t(9) * HD, d, std::size_t(9) * HD * 4, hipMemcpyHostToDevice, stream)); d += std::size_t(9) * HD * 4;
-        if (mtp.on) MAAVO_HIP(hipMemcpyAsync(mtp.hprev, d, std::size_t(HD) * 4, hipMemcpyHostToDevice, stream));
         MAAVO_HIP(hipStreamSynchronize(stream));   // the pageable source must stay valid until the copies are done
+        rec.rebase(c.pos);
     }
 };
 
@@ -1163,7 +1197,7 @@ void Engine::Impl::kv_static_map() {
     // the rest: arena chunks from the top
     const std::size_t A = slot_vmm.chunks();
     const std::size_t keep_rows = std::size_t(cache_lend) + 4;   // ExpertCache::retire keeps at least lend + 4 slot rows
-    const std::size_t first_ok = (keep_rows * cache_pitch + g - 1) / g;   // lowest arena chunk that lies entirely above the kept rows
+    const std::size_t first_ok = (cache_head + keep_rows * cache_pitch + g - 1) / g;   // lowest arena chunk that lies entirely above the kept rows
     const std::size_t k_cap = A > first_ok ? A - first_ok : 0;
     const std::size_t n_alias = sched.size() - extra, k_map = std::min(n_alias, k_cap);
     kv_alias_first.clear();
@@ -1191,7 +1225,7 @@ int Engine::Impl::kv_rows_for(int alias_chunks) const {
     if (alias_chunks <= 0) return 0;
     const std::size_t g = slot_vmm.chunk();
     const std::size_t j = slot_vmm.chunks() - std::size_t(alias_chunks);   // lowest arena chunk in use
-    const int keep = int(j * g / cache_pitch);                              // rows that lie entirely below it stay active
+    const int keep = j * g > cache_head ? int((j * g - cache_head) / cache_pitch) : 0;   // rows that lie entirely below it stay active
     return std::max(0, st.cache_slots_initial - keep);
 }
 // Zeroes (shader fill) the addressable bytes of every region that were not zeroed yet (chunk-rounded) and waits for it.
@@ -1259,7 +1293,7 @@ void Engine::Impl::kv_grow_to(int target) {
         st.cache_slots = act;
         st.cache_slots_retired = st.cache_slots_initial - act;
         if (pf && cache_lend > 0)   // the lendable block moved down below the retired rows
-            pf->attach(slot_vmm.base() + std::size_t(cache->lend_first()) * cache_pitch, std::size_t(cache_lend) * cache_pitch);
+            pf->attach(cache->row(cache->lend_first()), std::size_t(cache_lend) * cache_pitch);
     }
     kv_pos = target;
     kv_zero_active();   // hand-over: the chunks that come into use hold expert slots (or stale KV) and are zeroed before any kernel reads them
@@ -1286,13 +1320,13 @@ void Engine::Impl::kv_shrink() {
     }
     if (retired > 0) {
         const int s0 = cache->active_slots();
-        dev_zero(slot_vmm.base() + std::size_t(s0) * cache_pitch, std::size_t(retired) * cache_pitch);   // the rows held KV: zeroed before the cache refills them
+        dev_zero(cache->row(s0), std::size_t(retired) * cache_pitch);   // the rows held KV: zeroed before the cache refills them
         MAAVO_HIP(hipStreamSynchronize(stream));
         const int act = cache->unretire(retired);
         st.cache_slots = act;
         st.cache_slots_retired = st.cache_slots_initial - act;
         st.cache_slots_returned += retired;
-        if (pf && cache_lend > 0) pf->attach(slot_vmm.base() + std::size_t(cache->lend_first()) * cache_pitch, std::size_t(cache_lend) * cache_pitch);
+        if (pf && cache_lend > 0) pf->attach(cache->row(cache->lend_first()), std::size_t(cache_lend) * cache_pitch);
         if (opt.verbose) std::fprintf(stderr, "engine: reset gave back %d slot rows, expert cache slots per layer %d\n", retired, act);
     }
 }
@@ -1312,10 +1346,8 @@ void Engine::Impl::allocate(std::string&) {
     std::size_t exp_bytes = 0;
     for (const ExpertSrc& e : expert_src) exp_bytes += e.g->n_bytes + e.u->n_bytes + e.d->n_bytes;
     // state
-    const std::size_t ring = use_ring() ? maavo_pk::kRing : 1;   // window mode: kRing snapshots of every recurrent state
-    const std::size_t gdn_b = std::size_t(n_gdn) * ring * (std::size_t(NV) * 128 * 128 * 4 + std::size_t(CD) * 3 * 4);
-    const std::size_t ple_b = ring * std::size_t(9) * HD * 4;
-    const std::size_t state_b = align_up(gdn_b + ple_b + 4096 * n_qsa * 4, 4096) + (1 << 20);   // the KV / indexer storage is separate (M7.2: VMM regions)
+    const int ring = static_cast<int>(ring_n());
+    const std::size_t state_b = Recurrent::bytes(n_gdn, ring, use_ring());   // the KV / indexer storage is separate (M7.2: VMM regions)
     st.vram_dense_bytes = dense;
     st.vram_state_bytes = state_b;   // + the mapped KV (EngineStats::kv_mapped_bytes)
 
@@ -1546,18 +1578,8 @@ void Engine::Impl::allocate(std::string&) {
 
     // state
     state.alloc(state_b);
-    {
-        std::uint8_t* p = state.as<std::uint8_t>();
-        auto take = [&](std::size_t b) { std::uint8_t* r = p; p += align_up(b, 256); return r; };
-        for (int il = 0; il < n_bind; ++il) {
-            LayerW& Lw = layers[il];
-            if (Lw.gdn) {
-                Lw.gdn_S = reinterpret_cast<float*>(take(ring * std::size_t(NV) * 128 * 128 * 4));
-                Lw.gdn_conv = reinterpret_cast<float*>(take(ring * std::size_t(CD) * 3 * 4));
-            }
-        }
-        ple_hist = reinterpret_cast<float*>(take(ple_b));
-    }
+    rec.place(state.data(), n_gdn, ring, use_ring());
+    for (int il = 0, g = 0; il < n_bind; ++il) if (layers[il].gdn) layers[il].gdn_index = g++;
     // KV / indexer regions (M7.2): virtual ranges for max_ctx positions, physical memory mapped for the first kv_init positions (all of max_ctx unless the cache can give memory back)
     {
         const std::size_t g = gpu::VmmRegion::granularity();
@@ -1706,6 +1728,8 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
         I.moe = std::make_unique<gpu::MoeKernels>();
         I.ops = std::make_unique<gpu::OpsLauncher>();
         if (opt.exec == ExecMode::Ops && I.engram->type_id == quant::GGML_Q4_1) I.evar = std::make_unique<gpu::OpsLauncher>("engram_var");
+        I.ops_mod = std::make_unique<gpu::Module>("round_ops");
+        I.f_fold = I.ops_mod->function("gdn_fold");
         phase("module load (gemv, moe, ops)");
         I.theta_scale = std::pow(I.cfg.rope_freq_base, -2.0f / static_cast<float>(I.cfg.n_rot));
         I.wgs = opt.wgs > 0 ? opt.wgs : 60;
@@ -1843,8 +1867,7 @@ maavo_pk::PLayer Engine::Impl::decode_layer(int il) const {
         o.beta_alpha = table_of(L.beta_alpha);
         o.ssm_out = table_of(L.ssm_out);
         o.conv1d = L.conv1d; o.dt = L.dt; o.A = L.A; o.ssm_norm = L.ssm_norm;
-        o.st.gdn_S = L.gdn_S;
-        o.st.gdn_conv = L.gdn_conv;
+        o.st = rec.of_block(L.gdn_index);
     } else {
         o.q = table_of(L.q);
         o.k = table_of(L.k);
@@ -1873,7 +1896,6 @@ maavo_pk::PLayer Engine::Impl::decode_layer(int il) const {
 
 // What the window pass and the draft chain have in common
 void Engine::Impl::decode_dimensions(maavo_pk::PGlobalW& g) const {
-    g.n_wg = wgs;
     g.rms_eps = cfg.rms_eps;
     g.theta_scale = theta_scale;
     g.n_rot = static_cast<int>(cfg.n_rot);
@@ -1889,7 +1911,8 @@ void Engine::Impl::setup_decode() {
     MAAVO_HIP(hipDeviceGetAttribute(&coop, hipDeviceAttributeCooperativeLaunch, dev));
     MAAVO_HIP(hipDeviceGetAttribute(&wall_khz, hipDeviceAttributeWallClockRate, dev));
     if (!coop) throw std::runtime_error("unavailable: the device has no cooperative launch, which the decode kernels need");
-    if (wgs > kProfWg) throw std::runtime_error("unsupported: decode kernels on more than " + std::to_string(kProfWg) + " workgroups");
+    if (wgs < kMinWg || wgs > kProfWg)
+        throw std::runtime_error("unsupported: decode kernels on " + std::to_string(wgs) + " workgroups (" + std::to_string(kMinWg) + " to " + std::to_string(kProfWg) + ")");
 
     std::vector<PLayer> table;
     int flips = 1;   // of the residual's two buffers: one per hyper-connection, one per PLE block
@@ -1902,6 +1925,7 @@ void Engine::Impl::setup_decode() {
     trunk_layers.upload(table.data(), trunk_layers.size());
     PGlobalW& g = trunk.g;
     decode_dimensions(g);
+    set_streamers(opt.streamers);
     g.layers = trunk_layers.as<PLayer>();
     g.n_layer = static_cast<int>(cfg.n_layer);
     g.head_hc = table_of(head_hc);
@@ -1910,16 +1934,15 @@ void Engine::Impl::setup_decode() {
     g.n_vocab = static_cast<int>(cfg.n_vocab);
     g.engram_row_bytes = static_cast<int>(engram_row_bytes);
     g.engram_type = static_cast<int>(engram->type_id);
-    g.ple_hist = ple_hist;
+    g.ple_hist = rec.history();
     trunk.open(table.data(), nullptr, mode == ExpertMode::Cache, opt.prof);
     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_emb), std::size_t(kWMax) * E * 4, hipHostMallocDefault));
     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_engw), std::size_t(kWMax) * 16 * engram_row_bytes, hipHostMallocDefault));
     if (mode == ExpertMode::Cache) {
         MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_sched), sizeof(PSched), hipHostMallocDefault));
         *h_sched = {};
-        h_sched->lanes = wgs < kLaneMinWg ? 0 : std::clamp(opt.miss_lanes, 0, wgs / 4);
+        h_sched->lanes = g.n_wg < kLaneMinWg ? 0 : std::clamp(opt.miss_lanes, 0, g.n_wg / 4);
     }
-    ops_mod = std::make_unique<gpu::Module>("round_ops");
     f_window_in = ops_mod->function("window_in");
     kernels.emplace_back();
     for (int n = 1; n <= kWMax; ++n) kernels[0].window[n - 1] = std::make_unique<DecodeObject>("decode_window_n" + std::to_string(n), "decode_window", g);
@@ -1928,7 +1951,9 @@ void Engine::Impl::setup_decode() {
         if (round_opts & kRoundChain) setup_round();
     }
     st.wgs = wgs;
-    if (opt.verbose) std::fprintf(stderr, "engine: decode kernels for 1..%d tokens per pass, %d workgroups, %.1f MiB of working memory\n", kWMax, wgs, trunk.bytes() / 1048576.0);
+    st.stream_pages_pass = trunk.static_pages();
+    if (opt.verbose)
+        std::fprintf(stderr, "engine: decode kernels for 1..%d tokens per pass, %d workgroups, %d of them read weights ahead, %.1f MiB of working memory\n", kWMax, wgs, g.streamers, trunk.bytes() / 1048576.0);
 }
 
 // ---- MTP draft ---------------------------------------------------------------------------------------------------------------------------------
@@ -2004,6 +2029,7 @@ void Engine::Impl::setup_mtp() {
     M.table.alloc(sizeof t);
     PGlobalW& g = M.chain.g;
     decode_dimensions(g);
+    M.chain.split_grid(wgs, 0, 8, 0);
     g.mtp = M.table.as<PMtp>();
     g.layers = &g.mtp->layer;
     g.n_layer = 1;
@@ -2162,31 +2188,32 @@ void Engine::Impl::check_bad_ptr(const maavo_pk::Ctl& c) {
     cache->device_errors(c.bad_ptr, b);
 }
 
-// Arena of S slots per layer from the free VRAM that is left after everything else is allocated; seeds it from the usage profile.
+// The expert cache takes the VRAM that is left after everything else is allocated; seeds it from the usage profile.
 void Engine::Impl::setup_cache() {
-    // a row: one cell per layer. The trunk layers share their cells, so each of these holds the largest trunk expert.
-    std::size_t cell = 0, sum_stride = 0;
-    std::vector<std::size_t> cell_off;
+    // a row: one cell per trunk layer. They share their cells, so each of these holds the largest trunk expert.
+    std::size_t cell = 0;
     for (std::size_t il = 0; il < cfg.n_layer; ++il) cell = std::max(cell, cgeom[il].g.stride);
-    for (std::size_t il = 0; il < cgeom.size(); ++il) {
-        cell_off.push_back(sum_stride);
-        sum_stride += il < cfg.n_layer ? cell : cgeom[il].g.stride;
-    }
+    const std::size_t pitch = cfg.n_layer * cell, mtp_cell = cgeom.size() > cfg.n_layer ? cgeom[cfg.n_layer].g.stride : 0;
     std::size_t free_b = 0, total_b = 0;
     gpu::vram_info(free_b, total_b);
     const std::size_t reserve = std::size_t(opt.cache_reserve_mib) << 20;
     if (free_b <= reserve) throw std::runtime_error("unavailable: no VRAM left for the expert cache (" + std::to_string(free_b >> 20) + " MiB free, reserve " + std::to_string(reserve >> 20) + " MiB)");
-    int slots = opt.cache_slots > 0 ? opt.cache_slots : static_cast<int>(std::min<std::size_t>(256, (free_b - reserve) / sum_stride));
-    if (slots > 256) slots = 256;
+    const auto rows_in = [&](std::size_t bytes, std::size_t row) { return static_cast<int>(std::min<std::size_t>(256, bytes / row)); };
+    int slots = opt.cache_slots > 0 ? std::min(opt.cache_slots, 256) : rows_in(free_b - reserve, pitch + mtp_cell);
+    // The MTP block gets more cells than a trunk layer: its experts are missed three times as dearly (0.12 ms each: every step of the draft chain waits for the whole of them), and the gain per cell
+    // falls to that of the trunk's at about 160 (docs/reports/task_read_ahead_report.md)
+    const int mtp_slots = mtp_cell == 0 ? 0 : opt.mtp_slots > 0 ? std::min(opt.mtp_slots, 256) : opt.cache_slots > 0 ? slots : std::max(slots, std::min(160, 2 * slots));
+    if (opt.cache_slots <= 0) slots = rows_in(free_b - reserve - std::min(free_b - reserve, std::size_t(mtp_slots) * mtp_cell), pitch);
     if (slots < 4) throw std::runtime_error("unavailable: the expert cache would get fewer than 4 slots per layer (" + std::to_string(free_b >> 20) + " MiB free)");
-    const std::size_t arena_b = std::size_t(slots) * sum_stride;
-    cache_pitch = sum_stride;
+    cache_head = std::size_t(mtp_slots) * mtp_cell;
+    cache_pitch = pitch;
+    const std::size_t arena_b = cache_head + std::size_t(slots) * pitch;
     if (arena_b + reserve > free_b && opt.cache_slots > 0) throw std::runtime_error("unavailable: " + std::to_string(slots) + " slots per layer need " + std::to_string(arena_b >> 20) + " MiB, only " + std::to_string(free_b >> 20) + " MiB free");
     // M6.2: the top `lend` slots of every layer form one contiguous block (slot-major: slot row k holds slot (slots - lend + k) of layer 0, 1, ...) that the batched prefill uses as
     // scratch and staging memory while the slots are lent (ExpertCache::lend)
     int lend = 0;
     if (pf && opt.prefill_lend) {
-        lend = static_cast<int>((pf->required_bytes() + sum_stride - 1) / sum_stride);
+        lend = static_cast<int>((pf->required_bytes() + pitch - 1) / pitch);
         if (lend > slots - 4) throw std::runtime_error("unavailable: the batched prefill scratch (" + std::to_string(pf->required_bytes() >> 20) + " MiB) needs " + std::to_string(lend) + " of the " + std::to_string(slots) + " slots per layer; lower --prefill-chunk or the staging size");
     }
     cache_lend = lend;
@@ -2201,13 +2228,13 @@ void Engine::Impl::setup_cache() {
         L.table = const_cast<ExpertPtrsHost*>(layers[il].experts);
         L.rng_dev = cache_rng.as<std::uint8_t>() + il * sizeof(maavo_pk::PCacheRng);
         L.geom = cgeom[il].g;
-        L.cell_off = cell_off[il];
         L.pool = il < cfg.n_layer ? 0 : 1;
         cl.push_back(L);
     }
     ExpertCacheCfg cc;
     cc.arena = slot_vmm.base();
-    cc.pitch = sum_stride;
+    cc.mtp_slots = mtp_slots;
+    cc.pitch = pitch;
     cc.slots = slots;
     cc.lend_slots = lend;
     cc.halflife = opt.cache_halflife;
@@ -2221,17 +2248,18 @@ void Engine::Impl::setup_cache() {
     cache->seed();
     ph("cache: seed (shader copy of resident experts)");
     if (lend > 0) {
-        pf->attach(slot_vmm.base() + std::size_t(cache->lend_first()) * sum_stride, std::size_t(lend) * sum_stride);
+        pf->attach(cache->row(cache->lend_first()), std::size_t(lend) * pitch);
         pf->bind_cache(cache.get());
     }
     st.vram_cache_bytes = arena_b;
     st.cache_slots = slots;
     st.cache_slots_initial = slots;
+    st.mtp_slots = mtp_slots;
     st.vram_free_before_cache = free_b;
     if (opt.verbose)
-        std::fprintf(stderr, "engine: expert cache arena %.0f MiB = %d slots x %zu layers (free VRAM was %.0f MiB, reserve %d MiB, %.1f%% of the experts resident)%s\n", arena_b / 1048576.0, slots,
-                     cgeom.size(), free_b / 1048576.0, opt.cache_reserve_mib, 100.0 * slots / 256.0,
-                     lend > 0 ? (", top " + std::to_string(lend) + " slots per layer lent to the batched prefill scratch (" + std::to_string(std::size_t(lend) * sum_stride >> 20) + " MiB)").c_str() : "");
+        std::fprintf(stderr, "engine: expert cache arena %.0f MiB = %d slots x %d layers + %d for the MTP block (free VRAM was %.0f MiB, reserve %d MiB, %.1f%% of the trunk's experts resident)%s\n", arena_b / 1048576.0,
+                     slots, static_cast<int>(cfg.n_layer), mtp_slots, free_b / 1048576.0, opt.cache_reserve_mib, 100.0 * slots / 256.0,
+                     lend > 0 ? (", top " + std::to_string(lend) + " slots per layer lent to the batched prefill scratch (" + std::to_string(std::size_t(lend) * pitch >> 20) + " MiB)").c_str() : "");
 }
 
 bool Engine::has_expert_cache() const { return impl_->cache != nullptr; }
@@ -2372,7 +2400,6 @@ const char* Engine::Impl::sketch_blocker() const {
     using namespace maavo_pk;
     if (opt.exec != ExecMode::Window) return "it is a part of the window kernel";
     if (cfg.n_vocab % kSketchRows) return "the size of the vocabulary is not a multiple of 8";
-    if (wgs < kScreenMinWg) return "the grid has fewer than 16 workgroups";
     if (static_cast<int>(cfg.n_vocab) / kSketchRows < 8 * wgs) return "the vocabulary has fewer than 64 tokens per workgroup";
     return nullptr;
 }
@@ -2506,6 +2533,7 @@ maavo_rnd::RoundVerify Engine::Impl::round_verify_args(int k, std::uint64_t seed
     a.n_vocab = static_cast<int>(cfg.n_vocab);
     a.z = trunk.g.logits;
     a.cand_v = trunk.g.cand_v;
+    a.parts = trunk.g.n_wg;
     a.cand = rnd.cv;
     a.seed = seed;
     a.index0 = index0;
@@ -2539,7 +2567,7 @@ const char* Engine::round_blocker(const sampling::Params& sp) const {
     if (!I.images.empty()) return "the sequence has images";
     if (sp.greedy()) return "the request is greedy";
     if (sp.has_penalties()) return "the request has penalties";
-    if (sp.top_k < 1 || sp.top_k > std::min(I.wgs, maavo_rnd::kMaxSmallK)) return "top_k is off or larger than 48 or the workgroup count";
+    if (sp.top_k < 1 || sp.top_k > std::min(I.trunk.g.n_wg, maavo_rnd::kMaxSmallK)) return "top_k is off or larger than 48 or the number of workgroups that compute";
     return nullptr;
 }
 void Engine::note_round_ordinary(const char* why) {
@@ -2785,6 +2813,7 @@ void Engine::Impl::end_window(int n, ExpertCache::PassGuard& pg, const char* who
     st.barriers_last_eval = r.ctl.barriers;
     st.moe_union_sum = r.ctl.usum;
     st.moe_union_cnt = r.ctl.ucnt;
+    st.stream_pages = r.ctl.streamed;
     if (opt.prof) {
         st.phase_us_last_eval = trunk.phase_times(wall_khz);
         st.wg_timeline_us = trunk.workgroup_times(wall_khz);
@@ -2806,9 +2835,8 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     tk.prof = opt.prof;
     tk.sched = pass_sched() != nullptr;
     tk.img = image_pos(start_pos, "eval_window");
+    tk.fold = rec.pass(start_pos, n);
     const auto t0 = std::chrono::steady_clock::now();
-    history.resize(static_cast<std::size_t>(start_pos));
-    history.insert(history.end(), tokens, tokens + n);
     if (!rnd.verify) {   // a fused round has gathered them already
         Position t[kWMax], at = before(history, start_pos);
         for (int i = 0; i < n; ++i) t[i] = at = {tokens[i], at.tok, at.p1};
@@ -2820,6 +2848,7 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     ExpertCache::PassGuard pg(cache.get(), table, pass_sched());
     window_inputs(n, table);
     if (rnd.fail(4)) MAAVO_HIP(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(&trunk.g.ctl->abort), 1, 1, stream));   // test: every workgroup gives up at its first barrier
+    rec.begin(tk.fold);
     launch(window_kernel(n), trunk, tk);
     if (rnd.verify) (*rnd.verify)();
     if (host_logits) MAAVO_HIP(hipMemcpyAsync(host_logits, trunk.g.logits, std::size_t(n) * cfg.n_vocab * 4, hipMemcpyDeviceToHost, stream));
@@ -2853,7 +2882,10 @@ void Engine::Impl::eval_window(const std::int32_t* tokens, int n, int start_pos,
     st.win_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
     st.win_post_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw1).count();
     if (argmax) std::copy_n(r.tokens, n, argmax);
+    rec.end(tk.fold, start_pos);
     note_write(start_pos);
+    history.resize(static_cast<std::size_t>(start_pos));
+    history.insert(history.end(), tokens, tokens + n);
     n_past = start_pos + n;
     win_start = start_pos;
     win_n = n;
@@ -2869,17 +2901,18 @@ void Engine::eval_window(const std::int32_t* tokens, int n, int start_pos, std::
     impl_->eval_window(tokens, n, start_pos, argmax, logits);
 }
 
-int Engine::window_start() const { return impl_->win_start; }
+int Engine::window_start() const { return std::max(impl_->win_start, impl_->rec.base()); }
 
 void Engine::rollback(int to_pos) {
     Impl& I = *impl_;
     if (I.opt.exec != ExecMode::Window) throw std::runtime_error("rollback needs the window exec mode");
-    if (to_pos < I.win_start || to_pos > I.n_past)
-        throw std::runtime_error("rollback: position " + std::to_string(to_pos) + " is outside the last window [" + std::to_string(I.win_start) + ", " +
+    (void)I.rec.behind(I.n_past);   // throws when the state is lost
+    if (to_pos < window_start() || to_pos > I.n_past)
+        throw std::runtime_error("rollback: position " + std::to_string(to_pos) + " is outside the last window [" + std::to_string(window_start()) + ", " +
                                  std::to_string(I.n_past) + "]; older recurrent-state snapshots are gone");
-    // The state after position p lives in ring slot p mod kRing and the window just evaluated overwrote only the slots of its own
-    // positions, so every position in [win_start - 1, n_past - 1] still has an intact snapshot; KV entries >= to_pos are rewritten by the
-    // next evaluation (and are never read before: attention is bounded by the position).
+    // The short states after position p live in ring slot p mod kRing, and the window just evaluated overwrote only the slots of its own positions, so every position in [win_start - 1, n_past - 1]
+    // still has an intact snapshot. S stands in front of that window or earlier. KV entries >= to_pos are rewritten by the next evaluation (and are never read before: attention is bounded by the
+    // position).
     I.note_write(to_pos);
     I.n_past = to_pos;
     I.history.resize(to_pos);
@@ -2925,7 +2958,7 @@ void Engine::Impl::setup_prefill() {
         p.experts = L.experts;
         p.ple_key = lin(L.ple_key); p.ple_value = lin(L.ple_value);
         p.ple_nk = L.ple_nk; p.ple_nq = L.ple_nq; p.ple_nc = L.ple_nc; p.ple_conv = L.ple_conv;
-        p.gdn_S = L.gdn_S; p.gdn_conv = L.gdn_conv;
+        p.gdn_index = L.gdn_index;
         p.Kc = L.Kc; p.Vc = L.Vc; p.Ks = L.Ks; p.Vs = L.Vs; p.idxraw = L.idxraw; p.pooled = L.pooled;
         p.kpool = cfg.kpool(il);
         pb.layers.push_back(p);
@@ -2936,8 +2969,7 @@ void Engine::Impl::setup_prefill() {
     pb.theta_scale = theta_scale;
     pb.max_ctx = opt.max_ctx;
     pb.kv_i8 = opt.kv_int8;
-    pb.ring = use_ring() ? maavo_pk::kRing : 1;
-    pb.ple_hist = ple_hist;
+    pb.state = &rec;
     pb.tok_embd = tok_embd->data;
     pb.embd_row_bytes = embd_row_bytes;
     pb.embd_deq = embd_deq;
@@ -2976,10 +3008,11 @@ void Engine::Impl::setup_prefill() {
         }
     }
     pb.defer_mem = mode == ExpertMode::Cache && opt.prefill_lend;
+    const bool checkpoints = opt.prefix_cache_mib > 0 && opt.prefix_interval > 0;
+    if (checkpoints) pb.image = image_buffer();
     const int pb_stage = pb.stage_cap;
     pf = std::make_unique<Prefiller>(std::move(pb), opt.prefill_chunk, opt.prefill_prof);
-    if (opt.prefix_cache_mib > 0 && opt.prefix_interval > 0)
-        pf->set_chunk_hook([this](int pos_end, const float* hprev, int slot) { if (hprev || pf_ckpt_due(pos_end)) ckpt_take(pos_end, hprev, slot); });   // pf_end: an odd end of the run is cut off one token early (M6.3)
+    if (checkpoints) pf->set_chunk_hook([this](int pos_end, bool in_image) { if (in_image || pf_ckpt_due(pos_end)) ckpt_take(pos_end, in_image); });   // pf_end: an odd end of the run is cut off one token early (M6.3)
     if (opt.verbose)
         std::fprintf(stderr, "engine: batched prefill, chunk %d tokens, scratch %.0f MiB%s\n", opt.prefill_chunk, pf->scratch_bytes() / 1048576.0,
                      pb_stage ? (", expert staging " + std::to_string(2 * pb_stage) + " x " + std::to_string(cgeom[0].g.stride >> 20) + " MiB").c_str() : "");
@@ -3002,9 +3035,15 @@ int Engine::miss_lanes() const { return impl_->h_sched ? impl_->h_sched->lanes :
 void Engine::debug_set_miss_lanes(int lanes) {
     Impl& I = *impl_;
     if (!I.h_sched) throw std::runtime_error("debug_set_miss_lanes: the engine has no expert cache");
-    const int most = I.wgs < maavo_pk::kLaneMinWg ? 0 : I.wgs / 4;
+    const int most = I.trunk.g.n_wg < maavo_pk::kLaneMinWg ? 0 : I.trunk.g.n_wg / 4;
     if (lanes < 0 || lanes > most) throw std::invalid_argument("debug_set_miss_lanes: expected 0 to " + std::to_string(most));
     I.h_sched->lanes = lanes;
+}
+void Engine::debug_set_streamers(const Streamers& s) {
+    Impl& I = *impl_;
+    if (I.opt.exec != ExecMode::Window) throw std::runtime_error("debug_set_streamers needs the window exec mode");
+    MAAVO_HIP(hipStreamSynchronize(I.stream));
+    I.set_streamers(s);
 }
 int Engine::debug_add_kernels(const std::string& dir) {
     Impl& I = *impl_;
@@ -3206,6 +3245,7 @@ int Engine::prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last
     I.pf_info.images_encoded = I.pf_info.image_tokens_encoded = 0;
     PrefillImages pi;
     if (!spans.empty()) pi = I.prefill_images(spans, images, I.n_past);
+    I.settle();
     I.pf->run(tokens, n, I.n_past, I.history, argmax_last, want ? &w : nullptr, ps, final_piece, run0, spans.empty() ? nullptr : &pi);
     I.kvg_poll("prefill");
     const int done = ps.tokens_done;
@@ -3299,7 +3339,7 @@ int Engine::prefix_restore(const std::int32_t* tokens, int n) {
     const Impl::Ckpt* best = nullptr;
     const char* how = "reset";
     int lcp = 0;
-    int kept = Impl::restore_plan(I.history, I.n_past, !I.mtp.on || I.mtp.n == I.n_past, I.ckpts, tokens, n, &best, &how, &lcp);
+    int kept = Impl::restore_plan(I.history, I.n_past, I.can_continue(), I.ckpts, tokens, n, &best, &how, &lcp);
     I.pfx.lcp = lcp;
     if (best) { I.tail_pos = -1; I.tail_hash = 0; I.ckpt_load(*best); }
     if (kept == 0) {
@@ -3326,7 +3366,7 @@ Engine::PrefixInfo Engine::prefix_info() const {
     const Impl& I = *impl_;
     PrefixInfo r;
     r.n_ckpt = static_cast<int>(I.ckpts.size());
-    r.ckpt_bytes = I.ckpt_bytes_one ? I.ckpt_bytes_one : I.ckpt_size();
+    r.ckpt_bytes = I.image_bytes();
     r.bytes = r.n_ckpt * r.ckpt_bytes;
     for (const Impl::Ckpt& c : I.ckpts) r.positions.push_back(c.pos);
     r.lcp = I.pfx.lcp;
@@ -3346,14 +3386,10 @@ std::vector<Engine::StateTensor> Engine::state_snapshot(bool mtp) const {
     MAAVO_HIP(hipStreamSynchronize(I.stream));
     if (I.n_past < 1) throw std::runtime_error("state_snapshot: no tokens evaluated");
     int n = I.n_past;
-    const std::size_t ring = I.use_ring() ? maavo_pk::kRing : 1;
-    const std::size_t slot = ring == 1 ? 0 : static_cast<std::size_t>((n - 1) % static_cast<int>(ring));
+    I.write_image(n);
+    MAAVO_HIP(hipStreamSynchronize(I.stream));
     std::vector<StateTensor> out;
-    auto dl_f32 = [&](const void* dev, std::size_t cnt) {
-        std::vector<float> v(cnt);
-        MAAVO_HIP(hipMemcpy(v.data(), dev, cnt * 4, hipMemcpyDeviceToHost));
-        return v;
-    };
+    const auto of_image = [&](std::size_t at, std::size_t cnt) { return std::vector<float>(I.h_image + at, I.h_image + at + cnt); };
     auto dl_f16 = [&](const void* dev, std::size_t cnt) {
         std::vector<_Float16> h(cnt);
         MAAVO_HIP(hipMemcpy(h.data(), dev, cnt * 2, hipMemcpyDeviceToHost));
@@ -3365,8 +3401,8 @@ std::vector<Engine::StateTensor> Engine::state_snapshot(bool mtp) const {
         const LayerW& L = I.layers[il];
         if (il == static_cast<int>(I.cfg.n_layer)) n = I.mtp.n;
         if (L.gdn) {
-            out.push_back({"gdn_S", il, dl_f32(L.gdn_S + slot * std::size_t(NV) * 128 * 128, std::size_t(NV) * 128 * 128)});
-            out.push_back({"gdn_conv", il, dl_f32(L.gdn_conv + slot * std::size_t(CD) * 3, std::size_t(CD) * 3)});
+            out.push_back({"gdn_S", il, of_image(L.gdn_index * StateImage::kBlock, maavo_pk::kSSlot)});
+            out.push_back({"gdn_conv", il, of_image(StateImage::conv(L.gdn_index), maavo_pk::kCSlot)});
         } else {
             if (I.opt.kv_int8) {   // dequantized: int8 x F16 scale per (position, group)
                 auto dl_q = [&](const void* q, const void* sc) {
@@ -3388,7 +3424,7 @@ std::vector<Engine::StateTensor> Engine::state_snapshot(bool mtp) const {
             out.push_back({"pooled", il, dl_f16(L.pooled, std::size_t(n / 4) * 128)});
         }
     }
-    out.push_back({"ple_hist", -1, dl_f32(I.ple_hist + slot * std::size_t(9) * HD, std::size_t(9) * HD)});
+    out.push_back({"ple_hist", -1, of_image(StateImage::history(I.rec.blocks()), maavo_pk::kHistSlot)});
     return out;
 }
 
@@ -3412,11 +3448,10 @@ bool Engine::save_state(const std::string& path, const std::vector<std::int32_t>
         if (I.opt.exec != ExecMode::Window) throw std::runtime_error("unavailable: save_state needs the window exec mode");
         if (I.n_past < 1 || static_cast<int>(I.history.size()) != I.n_past) throw std::runtime_error("unavailable: save_state: no sequence (n_past " + std::to_string(I.n_past) + ", history " + std::to_string(I.history.size()) + ")");
         if (!I.images.empty()) throw std::runtime_error("unavailable: save_state: a sequence with images");
+        I.settle();
         MAAVO_HIP(hipStreamSynchronize(I.stream));
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         if (!f) throw std::runtime_error("cannot write " + path);
-        int n_gdn = 0;
-        for (const LayerW& L : I.layers) n_gdn += L.gdn;
         StateHeader h{};
         std::memcpy(h.magic, kStateMagic, 8);
         h.version = 1;
@@ -3424,7 +3459,7 @@ bool Engine::save_state(const std::string& path, const std::vector<std::int32_t>
         h.kv_int8 = I.opt.kv_int8 ? 1 : 0;
         h.mtp_on = I.mtp.on ? 1 : 0;
         h.mtp_n = static_cast<std::uint32_t>(I.mtp.on ? I.mtp.n : 0);   // the MTP block's KV holds positions [0, mtp_n) (= n_past after a prefill, less after plain window passes)
-        h.n_gdn = static_cast<std::uint32_t>(n_gdn);
+        h.n_gdn = static_cast<std::uint32_t>(I.rec.blocks());
         h.n_qsa = static_cast<std::uint32_t>(I.kv_layer.size());
         h.ring = static_cast<std::uint32_t>(I.ring_n());
         h.n_note = static_cast<std::uint32_t>(note.size());
@@ -3432,7 +3467,6 @@ bool Engine::save_state(const std::string& path, const std::vector<std::int32_t>
         f.write(reinterpret_cast<const char*>(&h), sizeof h);
         f.write(reinterpret_cast<const char*>(note.data()), static_cast<std::streamsize>(note.size() * 4));
         f.write(reinterpret_cast<const char*>(I.history.data()), static_cast<std::streamsize>(I.history.size() * 4));
-        const std::size_t sl = I.slot_of(I.n_past - 1);
         std::vector<std::uint8_t> buf;
         auto put = [&](const void* dev, std::size_t bytes) {   // device -> file in 64 MiB pieces
             constexpr std::size_t kPiece = 64u << 20;
@@ -3443,14 +3477,7 @@ bool Engine::save_state(const std::string& path, const std::vector<std::int32_t>
                 f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(n));
             }
         };
-        for (int il = 0; il < static_cast<int>(I.layers.size()); ++il) {
-            const LayerW& L = I.layers[il];
-            if (!L.gdn) continue;
-            put(L.gdn_S + sl * std::size_t(NV) * 128 * 128, std::size_t(NV) * 128 * 128 * 4);
-            put(L.gdn_conv + sl * std::size_t(CD) * 3, std::size_t(CD) * 3 * 4);
-        }
-        put(I.ple_hist + sl * std::size_t(9) * HD, std::size_t(9) * HD * 4);
-        if (I.mtp.on) put(I.mtp.hprev, std::size_t(HD) * 4);
+        for (const auto& [dev, bytes] : I.state_ranges(I.n_past)) put(dev, bytes);
         for (std::size_t qi = 0; qi < I.kv_layer.size(); ++qi)
             for (int b = 0; b < 6; ++b) {
                 const gpu::VmmRegion& r = I.kvr[qi * 6 + b];
@@ -3475,11 +3502,9 @@ bool Engine::load_state(const std::string& path, std::vector<std::int32_t>& note
         StateHeader h{};
         f.read(reinterpret_cast<char*>(&h), sizeof h);
         if (!f || std::memcmp(h.magic, kStateMagic, 8) != 0 || h.version != 1) throw std::runtime_error(path + " is not a maavo state file (version 1)");
-        int n_gdn = 0;
-        for (const LayerW& L : I.layers) n_gdn += L.gdn;
         if (h.kv_int8 != (I.opt.kv_int8 ? 1u : 0u)) throw std::runtime_error("state file was saved with kv_int8 " + std::to_string(h.kv_int8) + ", this engine runs " + std::to_string(I.opt.kv_int8));
         if (h.mtp_on != (I.mtp.on ? 1u : 0u)) throw std::runtime_error("state file was saved with MTP " + std::string(h.mtp_on ? "on" : "off") + ", this engine runs it " + (I.mtp.on ? "on" : "off"));
-        if (h.n_gdn != static_cast<std::uint32_t>(n_gdn) || h.n_qsa != I.kv_layer.size() || h.ring != I.ring_n() || h.fingerprint != I.state_fingerprint())
+        if (h.n_gdn != static_cast<std::uint32_t>(I.rec.blocks()) || h.n_qsa != I.kv_layer.size() || h.ring != I.ring_n() || h.fingerprint != I.state_fingerprint())
             throw std::runtime_error("state file was saved by an engine with a different model or layer layout (fingerprint mismatch)");
         if (h.mtp_n > h.n_past) throw std::runtime_error("state file is corrupt (mtp_n > n_past)");
         if (h.n_past < 1 || static_cast<int>(h.n_past) > I.opt.max_ctx) throw std::runtime_error("state file holds " + std::to_string(h.n_past) + " positions, this engine's max_ctx is " + std::to_string(I.opt.max_ctx));
@@ -3490,7 +3515,6 @@ bool Engine::load_state(const std::string& path, std::vector<std::int32_t>& note
         if (!f) throw std::runtime_error("state file is truncated");
         I.reset_state();
         I.kv_ensure(static_cast<int>(h.n_past) + 1);   // addressable (and zeroed by the hand-over) before the rows are written
-        const std::size_t sl = I.slot_of(static_cast<int>(h.n_past) - 1);
         std::vector<std::uint8_t> buf;
         auto get = [&](void* dev, std::size_t bytes) {   // file -> device in 64 MiB pieces
             constexpr std::size_t kPiece = 64u << 20;
@@ -3502,14 +3526,7 @@ bool Engine::load_state(const std::string& path, std::vector<std::int32_t>& note
                 MAAVO_HIP(hipMemcpy(static_cast<std::uint8_t*>(dev) + o, buf.data(), n, hipMemcpyHostToDevice));
             }
         };
-        for (int il = 0; il < static_cast<int>(I.layers.size()); ++il) {
-            LayerW& L = I.layers[il];
-            if (!L.gdn) continue;
-            get(L.gdn_S + sl * std::size_t(NV) * 128 * 128, std::size_t(NV) * 128 * 128 * 4);
-            get(L.gdn_conv + sl * std::size_t(CD) * 3, std::size_t(CD) * 3 * 4);
-        }
-        get(I.ple_hist + sl * std::size_t(9) * HD, std::size_t(9) * HD * 4);
-        if (I.mtp.on) get(I.mtp.hprev, std::size_t(HD) * 4);
+        for (const auto& [dev, bytes] : I.state_ranges(static_cast<int>(h.n_past))) get(dev, bytes);
         for (std::size_t qi = 0; qi < I.kv_layer.size(); ++qi)
             for (int b = 0; b < 6; ++b) {
                 gpu::VmmRegion& r = I.kvr[qi * 6 + b];
@@ -3519,6 +3536,7 @@ bool Engine::load_state(const std::string& path, std::vector<std::int32_t>& note
         f.peek();
         if (!f.eof()) throw std::runtime_error("state file has trailing bytes");
         I.n_past = static_cast<int>(h.n_past);
+        I.rec.rebase(I.n_past);
         I.history = std::move(hist);
         if (I.mtp.on) I.mtp.n = static_cast<int>(h.mtp_n);
         I.win_start = I.n_past;
@@ -3571,7 +3589,7 @@ bool Engine::park_configure(std::size_t budget_bytes, bool prealloc, std::string
         if (I.opt.prefix_cache_mib <= 0) throw std::runtime_error("unavailable: parking needs the prefix cache (EngineOptions::prefix_cache_mib > 0)");
         if (I.park_pool && I.park_pool->images > 0) throw std::runtime_error("park_configure: images are still parked");
         // The layout fingerprint must be stable even if the first spill predates any checkpoint.
-        I.ckpt_bytes_one = I.ckpt_size();
+        I.ckpt_bytes_one = I.image_bytes();
         if ((std::size_t(I.opt.prefix_cache_mib) << 20) < 2 * I.ckpt_bytes_one)
             throw std::runtime_error("unavailable: prefix cache must hold both prompt and decode checkpoints");
         if (budget_bytes < ParkPool::kBlock) throw std::runtime_error("park budget " + std::to_string(budget_bytes >> 20) + " MiB is below one block (" + std::to_string(ParkPool::kBlock >> 20) + " MiB)");
@@ -3607,9 +3625,7 @@ Engine::Impl::ParkPlan Engine::Impl::park_plan(const Engine::ParkedState* prev) 
     Impl& I = const_cast<Impl&>(*this);
     const void* self = this;
     ParkPlan P;
-    std::vector<std::pair<std::uint8_t*, std::size_t>> fx;
-    I.park_fixed(I.n_past, fx);
-    for (const auto& r : fx) P.fixed += r.second;
+    P.fixed = I.image_bytes();
     const int mtp_n = I.mtp.on ? I.mtp.n : 0;
     const std::size_t nr = I.kv_layer.size() * 6;
     P.now.assign(nr, 0);
@@ -3667,12 +3683,11 @@ Engine::ParkedPtr Engine::park(bool keep_live, int keep_ckpts, ParkIo& io, std::
     try {
         if (!I.park_pool) throw std::runtime_error("unavailable: no park pool (park_configure was not called or failed)");
         if (I.n_past < 1 || static_cast<int>(I.history.size()) != I.n_past) throw std::runtime_error("nothing to park (n_past " + std::to_string(I.n_past) + ", history " + std::to_string(I.history.size()) + ")");
+        I.settle();
         MAAVO_HIP(hipStreamSynchronize(I.stream));
         const int mtp_n = I.mtp.on ? I.mtp.n : 0;
         const Impl::ParkPlan P = I.park_plan(prev.get());
         std::shared_ptr<ParkedState> st;
-        std::vector<std::pair<std::uint8_t*, std::size_t>> fx;
-        I.park_fixed(I.n_past, fx);
         const std::size_t nr = I.kv_layer.size() * 6;
         const auto tc = std::chrono::steady_clock::now();
         if (P.incr) {
@@ -3715,7 +3730,7 @@ Engine::ParkedPtr Engine::park(bool keep_live, int keep_ckpts, ParkIo& io, std::
         }
         {   // the fixed part, in place
             std::size_t host = 0;
-            for (const auto& rg : fx) { I.park_span(st->pages, host, rg.first, rg.second, true); host += rg.second; }
+            for (const auto& [dev, n] : I.state_ranges(I.n_past)) { I.park_span(st->pages, host, dev, n, true); host += n; }
         }
         MAAVO_HIP(hipStreamSynchronize(I.stream));
         io.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
@@ -3764,10 +3779,8 @@ bool Engine::unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& er
         I.kv_ensure(s.n_past + 1);   // addressable (and zeroed by the hand-over) before the rows are written
         const auto tc = std::chrono::steady_clock::now();
         io.kv_ms = std::chrono::duration<double, std::milli>(tc - t0).count();
-        std::vector<std::pair<std::uint8_t*, std::size_t>> fx;
-        I.park_fixed(s.n_past, fx);
         std::size_t host = 0, bytes = 0;
-        for (const auto& rg : fx) { I.park_span(s.pages, host, rg.first, rg.second, false); host += rg.second; bytes += rg.second; }
+        for (const auto& [dev, n] : I.state_ranges(s.n_past)) { I.park_span(s.pages, host, dev, n, false); host += n; bytes += n; }
         if (bytes != s.fixed) throw std::logic_error("unpark: image layout mismatch");
         for (std::size_t r = 0; r < s.segs.size(); ++r) {
             std::size_t have = 0;
@@ -3781,6 +3794,7 @@ bool Engine::unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& er
         MAAVO_HIP(hipStreamSynchronize(I.stream));
         io.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
         I.n_past = s.n_past;
+        I.rec.rebase(I.n_past);
         I.history = s.history;
         I.images = s.images;
         if (s.dirty_tail) { I.tail_pos = s.n_past; I.tail_hash = Impl::fnv(I.history.data(), s.n_past); }
@@ -3812,7 +3826,7 @@ int Engine::prefix_probe(const std::int32_t* tokens, int n, int* lcp) const {
     if (n < 1) return 0;
     const Impl::Ckpt* best = nullptr;
     const char* how = nullptr;
-    return Impl::restore_plan(I.history, I.n_past, !I.mtp.on || I.mtp.n == I.n_past, I.ckpts, tokens, n, &best, &how, lcp);
+    return Impl::restore_plan(I.history, I.n_past, I.can_continue(), I.ckpts, tokens, n, &best, &how, lcp);
 }
 
 int Engine::park_probe(const ParkedState& s, const std::int32_t* tokens, int n, int* lcp) const {
@@ -3964,7 +3978,7 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
         std::vector<std::int32_t> hist;
         std::vector<ImageSpan> images;
         std::vector<const Impl::Ckpt*> ck_all;
-        std::vector<std::pair<std::uint8_t*, std::size_t>> fx;
+        Impl::Ranges fx;
         std::size_t fixed = 0, tail = 0, dead = 0, image_bytes = 0;
         int np = 0, mtp_n = 0;
         const std::size_t nr = I.kv_layer.size() * 6;
@@ -3983,9 +3997,10 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
             for (const auto& c : img->ckpts) ck_all.push_back(&c);
         } else {
             if (I.n_past < 1 || static_cast<int>(I.history.size()) != I.n_past) throw std::runtime_error("nothing to spill (n_past " + std::to_string(I.n_past) + ")");
+            I.settle();
             MAAVO_HIP(hipStreamSynchronize(I.stream));
             const Impl::ParkPlan P = I.park_plan(nullptr);
-            I.park_fixed(I.n_past, fx);
+            fx = I.state_ranges(I.n_past);
             segs.assign(nr, {});
             std::size_t host = P.fixed;
             for (std::size_t r = 0; r < nr; ++r)
@@ -4402,10 +4417,8 @@ bool Engine::spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo
         // device ranges in stream order: the fixed part, then every segment
         struct Span { std::size_t host; std::uint8_t* dev; std::size_t len; };
         std::vector<Span> spans;
-        std::vector<std::pair<std::uint8_t*, std::size_t>> fx;
-        I.park_fixed(static_cast<int>(h.n_past), fx);
         std::size_t hpos = 0, live = 0;
-        for (const auto& r : fx) { spans.push_back({hpos, r.first, r.second}); hpos += r.second; }
+        for (const auto& [dev, n] : I.state_ranges(static_cast<int>(h.n_past))) { spans.push_back({hpos, dev, n}); hpos += n; }
         if (hpos != h.fixed) throw std::logic_error("spill restore: image layout mismatch (fixed part)");
         live = hpos;
         for (std::size_t r = 0; r < J.segs.size(); ++r) {
@@ -4458,6 +4471,7 @@ bool Engine::spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo
         io.io_ms = std::chrono::duration<double, std::milli>(J.t_io1 - J.t_io0).count();
         // the sequence is live (as after unpark)
         I.n_past = static_cast<int>(h.n_past);
+        I.rec.rebase(I.n_past);
         I.history = J.hist;
         I.images = J.images;
         if (h.dirty_tail) { I.tail_pos = I.n_past; I.tail_hash = Impl::fnv(I.history.data(), I.n_past); }
@@ -4508,14 +4522,12 @@ bool Engine::spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo
 }
 
 // ---- M10.3: multi-session window ------------------------------------------------------------------------------------------------------------------------------------
-// Descriptor slot 0 is the live sequence: its rings are the engine's (kRing slots) and its KV view is flat (the per-layer regions, row = position). Slots 1..S are the
-// secondaries: rings of R slots in ms.rings, KV in pages of the pool. A page is [K 1024 rows | V 1024 rows | idx 1024 x 256 B | pooled 256 x 256 B] (rows of 512 x esz bytes;
+// Descriptor slot 0 is the live sequence: its recurrent state is the engine's (kRing slots) and its KV view is flat (the per-layer regions, row = position). Slots 1..S are the
+// secondaries: recurrent states with R slots in ms.rings, KV in pages of the pool. A page is [K 1024 rows | V 1024 rows | idx 1024 x 256 B | pooled 256 x 256 B] (rows of 512 x esz bytes;
 // the page size is a whole number of rows), the int8 scales of a K / V row live in two side arrays indexed by the row's pool-wide index (decode_params.h, PKv).
 void Engine::Impl::ms_setup(int S, int R, std::size_t pool_bytes) {
     using namespace maavo_pk;
     const int n_bind = static_cast<int>(layers.size());
-    int n_gdn = 0;
-    for (const LayerW& L : layers) n_gdn += L.gdn ? 1 : 0;
     const bool i8 = opt.kv_int8 != 0;
     const std::size_t esz = i8 ? 1 : 2;
     ms.rowb = 512 * esz;
@@ -4525,8 +4537,8 @@ void Engine::Impl::ms_setup(int S, int R, std::size_t pool_bytes) {
     if (ms.npages < 1) throw std::runtime_error("unavailable: ms_configure: the pool holds no page (" + std::to_string(ms.page_bytes) + " bytes per page)");
     ms.nq = static_cast<int>(kv_layer.size());
     ms.maxpg = (opt.max_ctx + kMsPage - 1) / kMsPage;
-    const std::size_t slot_f = std::size_t(n_gdn) * (std::size_t(kSSlot) + kCSlot) + kHistSlot;   // floats of one ring slot of one session
-    ms.ring_bytes = std::size_t(S) * R * slot_f * 4;
+    const std::size_t rec_bytes = Recurrent::bytes(rec.blocks(), R, true);   // of a session
+    ms.ring_bytes = S * rec_bytes;
     const std::size_t mK = ms.page_bytes / ms.rowb;
     std::size_t free_b = 0, tot = 0;
     gpu::vram_info(free_b, tot);
@@ -4556,6 +4568,7 @@ void Engine::Impl::ms_setup(int S, int R, std::size_t pool_bytes) {
     for (int p = ms.npages - 1; p >= 0; --p) ms.free_pages.push_back(p);
     ms.sess.assign(kMsSlots, MsSess{});
     for (MsSess& m : ms.sess) m.pages.assign(ms.nq, {});
+    for (int s = 1; s <= S; ++s) ms.sess[s].rec.place(ms.rings.as<std::uint8_t>() + (s - 1) * rec_bytes, rec.blocks(), R, true);
     ms.S = S;
     ms.R = R;
     ms.on = true;
@@ -4563,27 +4576,6 @@ void Engine::Impl::ms_setup(int S, int R, std::size_t pool_bytes) {
     if (opt.verbose)
         std::fprintf(stderr, "engine: multi-session window: %d secondaries, ring %d (%.1f MiB), page pool %d pages of %zu B (%.1f MiB, %s KV)\n", S, R, ms.ring_bytes / 1048576.0, ms.npages,
                      ms.page_bytes, std::size_t(ms.npages) * ms.page_bytes / 1048576.0, i8 ? "int8" : "F16");
-}
-float* Engine::Impl::ms_gdn_S(int sid, int g, int slot) const {
-    int n_gdn = 0;
-    for (const LayerW& L : layers) n_gdn += L.gdn ? 1 : 0;
-    const std::size_t slot_f = std::size_t(n_gdn) * (std::size_t(maavo_pk::kSSlot) + maavo_pk::kCSlot) + maavo_pk::kHistSlot;
-    float* base = ms.rings.as<float>() + std::size_t(sid - 1) * ms.R * slot_f;   // session: [gdn_S: n_gdn][R][kSSlot] [conv: n_gdn][R][kCSlot] [hist: R][kHistSlot]
-    return base + (std::size_t(g) * ms.R + slot) * maavo_pk::kSSlot;
-}
-float* Engine::Impl::ms_gdn_conv(int sid, int g, int slot) const {
-    int n_gdn = 0;
-    for (const LayerW& L : layers) n_gdn += L.gdn ? 1 : 0;
-    const std::size_t slot_f = std::size_t(n_gdn) * (std::size_t(maavo_pk::kSSlot) + maavo_pk::kCSlot) + maavo_pk::kHistSlot;
-    float* base = ms.rings.as<float>() + std::size_t(sid - 1) * ms.R * slot_f + std::size_t(n_gdn) * ms.R * maavo_pk::kSSlot;
-    return base + (std::size_t(g) * ms.R + slot) * maavo_pk::kCSlot;
-}
-float* Engine::Impl::ms_hist(int sid, int slot) const {
-    int n_gdn = 0;
-    for (const LayerW& L : layers) n_gdn += L.gdn ? 1 : 0;
-    const std::size_t slot_f = std::size_t(n_gdn) * (std::size_t(maavo_pk::kSSlot) + maavo_pk::kCSlot) + maavo_pk::kHistSlot;
-    float* base = ms.rings.as<float>() + std::size_t(sid - 1) * ms.R * slot_f + std::size_t(n_gdn) * ms.R * (std::size_t(maavo_pk::kSSlot) + maavo_pk::kCSlot);
-    return base + std::size_t(slot) * maavo_pk::kHistSlot;
 }
 void Engine::Impl::ms_desc_upload() {
     using namespace maavo_pk;
@@ -4595,17 +4587,16 @@ void Engine::Impl::ms_desc_upload() {
     std::uint8_t* pool = ms.pool.as<std::uint8_t>();
     const std::size_t mK = ms.page_bytes / ms.rowb, mI = ms.page_bytes / 256;
     for (int s = 0; s <= ms.S; ++s) {
+        const Recurrent& r = s == 0 ? rec : ms.sess[s].rec;
         d[s].R = s == 0 ? kRing : ms.R;
-        d[s].ple_hist = s == 0 ? ple_hist : ms_hist(s, 0);
+        d[s].ple_hist = r.history();
         d[s].L = sl_dev + std::size_t(s) * n_bind;
-        int g = 0, qi = 0;
+        int qi = 0;
         for (int il = 0; il < n_bind; ++il) {
             const LayerW& Lw = layers[il];
             PState& e = sl[std::size_t(s) * n_bind + il];
             if (Lw.gdn) {
-                e.gdn_S = s == 0 ? Lw.gdn_S : ms_gdn_S(s, g, 0);
-                e.gdn_conv = s == 0 ? Lw.gdn_conv : ms_gdn_conv(s, g, 0);
-                ++g;
+                e = r.of_block(Lw.gdn_index);
                 continue;
             }
             PKv& v = e.kv;
@@ -4789,15 +4780,7 @@ bool Engine::ms_store(int sid, std::string& error) {
             I.ms_copy_kv(sid, qi, rows, true);
         }
         I.ms_pt_upload(sid);
-        const std::size_t sp = I.slot_of(np - 1), ss = static_cast<std::size_t>((np - 1) % I.ms.R);
-        int g = 0;
-        for (const LayerW& L : I.layers) {
-            if (!L.gdn) continue;
-            MAAVO_HIP(hipMemcpyAsync(I.ms_gdn_S(sid, g, static_cast<int>(ss)), L.gdn_S + sp * maavo_pk::kSSlot, std::size_t(maavo_pk::kSSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
-            MAAVO_HIP(hipMemcpyAsync(I.ms_gdn_conv(sid, g, static_cast<int>(ss)), L.gdn_conv + sp * maavo_pk::kCSlot, std::size_t(maavo_pk::kCSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
-            ++g;
-        }
-        MAAVO_HIP(hipMemcpyAsync(I.ms_hist(sid, static_cast<int>(ss)), I.ple_hist + sp * maavo_pk::kHistSlot, std::size_t(maavo_pk::kHistSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
+        I.copy_state(I.rec, m.rec, np);
         if (I.mtp.on) MAAVO_HIP(hipMemcpyAsync(I.ms.hprev.as<float>() + std::size_t(sid) * HD, I.mtp.hprev, std::size_t(HD) * 4, hipMemcpyDeviceToDevice, I.stream));
         MAAVO_HIP(hipStreamSynchronize(I.stream));
         m.used = true;
@@ -4819,25 +4802,19 @@ bool Engine::ms_store(int sid, std::string& error) {
 
 bool Engine::ms_load(int sid, std::string& error) {
     Impl& I = *impl_;
+    bool replacing = false;
     try {
         if (!I.ms.on) throw std::runtime_error("ms_load: ms_configure first");
         if (sid < 1 || sid > I.ms.S || !I.ms.sess[sid].used) throw std::runtime_error("ms_load: session " + std::to_string(sid) + " holds no sequence");
         const auto t0 = std::chrono::steady_clock::now();
         const Impl::MsSess& m = I.ms.sess[sid];
         const int np = m.n_past;
+        replacing = true;
         I.reset_state();
         I.kv_ensure(np);
         I.kv_check(0, np, "ms_load");
         for (int qi = 0; qi < I.ms.nq; ++qi) I.ms_copy_kv(sid, qi, I.kv_layer[qi] == static_cast<int>(I.cfg.n_layer) ? m.mtp_n : np, false);
-        const std::size_t sp = I.slot_of(np - 1), ss = static_cast<std::size_t>((np - 1) % I.ms.R);
-        int g = 0;
-        for (const LayerW& L : I.layers) {
-            if (!L.gdn) continue;
-            MAAVO_HIP(hipMemcpyAsync(L.gdn_S + sp * maavo_pk::kSSlot, I.ms_gdn_S(sid, g, static_cast<int>(ss)), std::size_t(maavo_pk::kSSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
-            MAAVO_HIP(hipMemcpyAsync(L.gdn_conv + sp * maavo_pk::kCSlot, I.ms_gdn_conv(sid, g, static_cast<int>(ss)), std::size_t(maavo_pk::kCSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
-            ++g;
-        }
-        MAAVO_HIP(hipMemcpyAsync(I.ple_hist + sp * maavo_pk::kHistSlot, I.ms_hist(sid, static_cast<int>(ss)), std::size_t(maavo_pk::kHistSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
+        I.copy_state(m.rec, I.rec, np);
         if (I.mtp.on) MAAVO_HIP(hipMemcpyAsync(I.mtp.hprev, I.ms.hprev.as<float>() + std::size_t(sid) * HD, std::size_t(HD) * 4, hipMemcpyDeviceToDevice, I.stream));
         MAAVO_HIP(hipStreamSynchronize(I.stream));
         I.history = m.history;
@@ -4851,6 +4828,7 @@ bool Engine::ms_load(int sid, std::string& error) {
         return true;
     } catch (const std::exception& e) {
         error = e.what();
+        if (replacing) try { I.reset_state(); } catch (...) {}   // never leave a half-loaded sequence behind
         return false;
     }
 }
@@ -4884,8 +4862,9 @@ void Engine::ms_rollback(int sid, int to_pos) {
     if (sid == 0) { rollback(to_pos); return; }
     if (!I.ms.on || sid < 1 || sid > I.ms.S || !I.ms.sess[sid].used) throw std::runtime_error("ms_rollback: no session " + std::to_string(sid));
     Impl::MsSess& m = I.ms.sess[sid];
-    if (to_pos < m.win_start || to_pos > m.n_past)
-        throw std::runtime_error("ms_rollback: position " + std::to_string(to_pos) + " is outside the last run [" + std::to_string(m.win_start) + ", " + std::to_string(m.n_past) +
+    const int lowest = std::max(m.win_start, m.rec.base());
+    if (to_pos < lowest || to_pos > m.n_past)
+        throw std::runtime_error("ms_rollback: position " + std::to_string(to_pos) + " is outside the last run [" + std::to_string(lowest) + ", " + std::to_string(m.n_past) +
                                  "] of session " + std::to_string(sid) + "; older recurrent-state snapshots are gone");
     m.n_past = to_pos;
     m.history.resize(to_pos);
@@ -4939,6 +4918,7 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
     // capacity: the live sequence through kv_ensure / kv_check, the secondaries through their pages (every trunk QSA layer; the MTP block's pages grow with its own positions)
     PTokMs tm{};
     int maxp1 = 0;
+    const auto state_of = [&](int sid) -> Recurrent& { return sid == 0 ? rec : ms.sess[sid].rec; };
     try {
         for (int r = 0, i = 0; r < nruns; ++r) {
             const MsRun& x = runs[r];
@@ -4958,6 +4938,7 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
             }
             tm.run_b[r] = i;
             tm.run_w[r] = x.n;
+            tm.fold[r] = state_of(x.sid).pass(start, x.n);
             for (int j = 0; j < x.n; ++j, ++i) {
                 tm.pos[i] = start + j;
                 tm.sid[i] = x.sid;
@@ -4998,6 +4979,7 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
     tk.prof = opt.prof;
     tk.sched = pass_sched() != nullptr;
     tk.img = kNoImages;
+    for (int r = 0; r < nruns; ++r) state_of(runs[r].sid).begin(tm.fold[r]);
     launch(*ms.window[N - 1], trunk, tk, tm);
     if (host_logits) MAAVO_HIP(hipMemcpyAsync(host_logits, trunk.g.logits, std::size_t(N) * cfg.n_vocab * 4, hipMemcpyDeviceToHost, stream));
     win_logits = kNoLogits;
@@ -5012,6 +4994,7 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
     bool primary = false;
     for (int r = 0; r < nruns; ++r) {
         const MsRun& x = runs[r];
+        state_of(x.sid).end(tm.fold[r], tm.pos[tm.run_b[r]]);
         if (x.sid == 0) {
             primary = true;
             const int start = n_past;
@@ -5125,15 +5108,7 @@ bool Engine::ms_load_extend(int sid, std::string& error) {
             if (mtp_layer) I.ms_copy_kv_range(sid, qi, std::min(mtp0, m.mtp_n), m.mtp_n, false);
             else I.ms_copy_kv_range(sid, qi, n0, np, false);
         }
-        const std::size_t sp = I.slot_of(np - 1), ss = static_cast<std::size_t>((np - 1) % I.ms.R);
-        int g = 0;
-        for (const LayerW& L : I.layers) {
-            if (!L.gdn) continue;
-            MAAVO_HIP(hipMemcpyAsync(L.gdn_S + sp * maavo_pk::kSSlot, I.ms_gdn_S(sid, g, static_cast<int>(ss)), std::size_t(maavo_pk::kSSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
-            MAAVO_HIP(hipMemcpyAsync(L.gdn_conv + sp * maavo_pk::kCSlot, I.ms_gdn_conv(sid, g, static_cast<int>(ss)), std::size_t(maavo_pk::kCSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
-            ++g;
-        }
-        MAAVO_HIP(hipMemcpyAsync(I.ple_hist + sp * maavo_pk::kHistSlot, I.ms_hist(sid, static_cast<int>(ss)), std::size_t(maavo_pk::kHistSlot) * 4, hipMemcpyDeviceToDevice, I.stream));
+        I.copy_state(m.rec, I.rec, np);
         if (I.mtp.on) MAAVO_HIP(hipMemcpyAsync(I.mtp.hprev, I.ms.hprev.as<float>() + std::size_t(sid) * HD, std::size_t(HD) * 4, hipMemcpyDeviceToDevice, I.stream));
         MAAVO_HIP(hipStreamSynchronize(I.stream));
         I.history = m.history;

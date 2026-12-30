@@ -1,5 +1,5 @@
 // Task V2: paired A/B of sampled speculative decode rounds at agent-like depths (T = 1, top-k 20, top-p 0.95, adaptive draft length from the static cost table).
-// One engine; the arms are settings that can change between runs (--arms: a list of <round_opts>[:<miss lanes>]), so all arms see the same cache policy, clocks and page cache. A run restores the prefix
+// One engine; the arms are settings that can change between runs (--arms: a list of <round_opts>[:<miss lanes>[:<streamers>[:<depth>[:<MiB ahead>[:<1: all logits, no screened head>]]]]]), so all arms see the same cache policy, clocks and page cache. A run restores the prefix
 // checkpoint of its prompt's group, prefills the tail (as an agent turn does) and decodes N tokens with a fixed seed. Every arm must return the same tokens.
 // Prompts: bench/mtp_study/round_prompts.py. Run from the project root (the draft vocabulary and the cache profile are relative paths).
 // Output on stdout: one "R" line per round and one "S" line per run; scripts: bench/mtp_study/round_ab.py.
@@ -31,7 +31,7 @@ static std::vector<std::string> split(const std::string& s) {
 }
 
 int main(int argc, char** argv) try {
-    std::map<std::string, std::string> a = {{"model", ""}, {"mtp", ""}, {"prompts", ""}, {"arms", "0"}, {"reps", "4"}, {"n", "300"}, {"wgs", "60"}, {"reserve", "758"}, {"slots", "0"},
+    std::map<std::string, std::string> a = {{"model", ""}, {"mtp", ""}, {"prompts", ""}, {"arms", "0"}, {"reps", "4"}, {"n", "300"}, {"wgs", "60"}, {"reserve", "758"}, {"slots", "0"}, {"mtp-slots", "0"},
                                             {"profile", "config/expert_profile_iq4xs.bin"}, {"k", "0"}, {"seed", "9300"}, {"warm", "1"}, {"greedy", "0"}, {"prof", "0"}, {"ctx", "131344"}};
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string key = argv[i] + 2;
@@ -44,14 +44,15 @@ int main(int argc, char** argv) try {
     if (!file) throw std::runtime_error(err);
     auto tk = tok::Tokenizer::from_gguf(*file, err);
     if (!tk) throw std::runtime_error(err);
-    struct Arm { unsigned opts; int lanes; };   // "<round_opts>" or "<round_opts>:<miss lanes>"
+    struct Arm { int opts = 0, lanes = -1, full = 0; engine::Streamers streamers; };
     std::vector<Arm> arm_defs;
     std::vector<unsigned> arms;                 // their numbers
     for (const std::string& s : split(a["arms"])) {
-        const std::size_t c = s.find(':');
-        arm_defs.push_back({static_cast<unsigned>(std::strtoul(s.c_str(), nullptr, 0)), c == std::string::npos ? -1 : std::atoi(s.c_str() + c + 1)});
+        Arm d;
+        if (std::sscanf(s.c_str(), "%i:%d:%d:%d:%d:%d", &d.opts, &d.lanes, &d.streamers.workgroups, &d.streamers.depth, &d.streamers.mib, &d.full) < 1) throw std::runtime_error("--arms: " + s);
+        arm_defs.push_back(d);
         arms.push_back(static_cast<unsigned>(arms.size()));
-        std::printf("A %u round_opts:lanes %s\n", arms.back(), s.c_str());
+        std::printf("A %u round_opts:lanes:streamers:depth:MiB:full_head %s\n", arms.back(), s.c_str());
     }
     const std::vector<std::string> files = split(a["prompts"]);
     std::vector<std::vector<std::int32_t>> prompts;
@@ -75,13 +76,14 @@ int main(int argc, char** argv) try {
     o.exec = engine::ExecMode::Window;
     o.mtp = true;
     o.wgs = num("wgs");
-    o.prof = num("prof") != 0;   // with --greedy 1: mean time per phase of the MTP draft calls ("F" lines)
+    o.prof = num("prof") != 0;   // mean time per phase of the window passes ("V" lines); with --greedy 1 also of the MTP draft calls ("F" lines)
     o.mtp_file = a["mtp"];
     o.mtp_vocab_list = "config/draft_vocab_corpus.i32";
     o.experts = engine::ExpertMode::Cache;
     o.cache_profile = a["profile"];
     o.cache_reserve_mib = num("reserve");
     o.cache_slots = num("slots");
+    o.mtp_slots = num("mtp-slots");
     o.max_ctx = num("ctx");
     o.prefix_cache_mib = 2048;
     auto e = engine::Engine::open(*file, o, err);
@@ -95,8 +97,10 @@ int main(int argc, char** argv) try {
     auto one = [&](std::size_t p, unsigned arm, int rep) {
         const std::vector<std::int32_t>& pr = prompts[p];
         const int n = static_cast<int>(pr.size());
-        e->debug_set_round_opts(arm_defs[arm].opts);
+        e->debug_set_round_opts(static_cast<unsigned>(arm_defs[arm].opts));
         if (arm_defs[arm].lanes >= 0) e->debug_set_miss_lanes(arm_defs[arm].lanes);
+        e->debug_set_streamers(arm_defs[arm].streamers);
+        e->debug_full_head(arm_defs[arm].full != 0);
         const int kept = e->prefix_restore(pr.data(), n);
         const std::uint64_t seed = std::strtoull(a["seed"].c_str(), nullptr, 0) + p;
         std::vector<float> row;
@@ -122,10 +126,12 @@ int main(int argc, char** argv) try {
         std::fflush(stdout);
         std::fprintf(stderr, "RUN %d prompt %zu arm %u rep %d\n", run, p, arm, rep);
         std::map<std::pair<int, int>, std::pair<double, long>> phases;   // (step of the call, phase kind)
+        std::map<int, double> window;                                    // phase kind -> sum over the passes
         long calls = 0;
         engine::GenHooks hooks;
-        if (num("prof")) hooks.cancel = [&] {   // polled before every round: the phase times are those of the previous round's draft call
+        if (num("prof")) hooks.cancel = [&] {   // polled before every round: the phase times are those of the previous round
             ++calls;
+            for (const auto& [kind, us] : e->stats().phase_us_last_eval) window[kind] += us;
             int step = -1;
             for (const auto& [kind, us] : e->stats().mtp_phase_us_last) {
                 if (kind == maavo_pk::P_EMB) ++step;   // the first phase of a step
@@ -137,6 +143,7 @@ int main(int argc, char** argv) try {
         };
         const engine::GenOutcome out = engine::decode(*e, pr, first, gp, eog, &cfg, &st, hooks, &got);
         for (const auto& [sk, v] : phases) std::printf("F %d %zu %u step %d kind %d us_per_call %.2f us_per_phase %.2f per_call %.2f\n", run, p, arm, sk.first, sk.second, v.first / calls, v.first / v.second, double(v.second) / calls);
+        for (const auto& [kind, us] : window) std::printf("V %d %zu %u kind %d us_per_pass %.2f\n", run, p, arm, kind, us / calls);
         const engine::ExpertCacheStats c1 = e->cache_stats();
         const engine::EngineStats& e1 = e->stats();
         if (ref[p].empty()) ref[p] = got;

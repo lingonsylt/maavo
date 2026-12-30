@@ -14,6 +14,7 @@
 #include "decode_head.h"
 #include "decode_moe.h"
 #include "decode_qsa.h"
+#include "decode_stream.h"
 #include "cache_policy.h"
 
 // The phase functions of a code object: class and variant, the type of the phase's matrix or the kind of the experts. The engine reads the list from the symbol table, tells the kernel which variant
@@ -22,14 +23,14 @@
 #define PHASES_OF_TYPE(X, T) X(P_EH, T) X(P_DOWN_A, T) X(P_UP_A, T) X(P_QSA_IN, T) X(P_GDN_OUT, T) X(P_ROUTE, T)
 #define PHASES(X)                                                                                                                                                                     \
     PHASES_OF_TYPE(X, kQ5_K) PHASES_OF_TYPE(X, kQ4_K) PHASES_OF_TYPE(X, kQ8_0) X(P_EMB, 0) X(P_QSA_PREP, 0) X(P_QSA_SCORE, 0) X(P_QSA_TOPK, 0) X(P_QSA_ATTN, 0) X(P_QSA_ATTN, 1)      \
-    X(P_GATE_UP, kQ5K_Q5K) X(P_GATE_UP, kQ4K_Q4K) X(P_GATE_UP, kQ8_Q8) X(P_HIDDEN, 0) X(P_EXPERT_DOWN, kQ5K_Q5K) X(P_EXPERT_DOWN, kQ4K_Q4K) X(P_EXPERT_DOWN, kQ8_Q8)                  \
+    X(P_GATE_UP, kQ5K_Q5K) X(P_GATE_UP, kQ4K_Q4K) X(P_GATE_UP, kQ8_Q8) X(P_EXPERT_DOWN, kQ5K_Q5K) X(P_EXPERT_DOWN, kQ4K_Q4K) X(P_EXPERT_DOWN, kQ8_Q8)                  \
     X(P_HEAD, kQ6_K) X(P_HEAD, kQ5_K) X(P_HEAD, kQ8_0) X(P_CAND, 0) X(P_DRAW, 0)
 #else
 #define PHASES_OF_KIND(X, K) X(P_GATE_UP, K) X(P_EXPERT_DOWN, K)
 #define PHASES(X)                                                                                                                                                                     \
     X(P_PLE_ROWS, 0) X(P_PLE_KV, kBF16) X(P_PLE_KV, kQ8_0) X(P_PLE_ADD, 0) X(P_DOWN_A, kQ8_0) X(P_UP_A, kQ6_K) X(P_UP_A, kQ4_K) X(P_UP_A, kQ8_0)                                      \
     X(P_GDN_IN, kQ5_K) X(P_GDN_IN, kQ4_K) X(P_GDN_IN, kQ6_K) X(P_GDN_IN, kQ8_0) X(P_GDN_STEP, 0) X(P_GDN_OUT, kQ8_0) X(P_GDN_OUT, kQ6_K)                                              \
-    X(P_QSA_IN, kQ8_0) X(P_QSA_IN, kQ6_K) X(P_QSA_PREP, 0) X(P_QSA_SCORE, 0) X(P_QSA_TOPK, 0) X(P_QSA_ATTN, 0) X(P_QSA_ATTN, 1) X(P_ROUTE, kQ8_0) X(P_HIDDEN, 0)                      \
+    X(P_QSA_IN, kQ8_0) X(P_QSA_IN, kQ6_K) X(P_QSA_PREP, 0) X(P_QSA_SCORE, 0) X(P_QSA_TOPK, 0) X(P_QSA_ATTN, 0) X(P_QSA_ATTN, 1) X(P_ROUTE, kQ8_0)                      \
     PHASES_OF_KIND(X, kIQ4XS_Q4K) PHASES_OF_KIND(X, kQ5K_Q5K) PHASES_OF_KIND(X, kIQ2XXS_IQ2XS) PHASES_OF_KIND(X, kIQ2XS_IQ2S) PHASES_OF_KIND(X, kIQ2S_IQ3XXS)                         \
     PHASES_OF_KIND(X, kIQ3XXS_IQ3S) PHASES_OF_KIND(X, kIQ3S_IQ4XS) X(P_HEAD, kQ6_K) X(P_HEAD, kQ5_K) X(P_HEAD, kQ8_0)                                                              \
     X(P_SCREEN, 0) X(P_EXACT, kQ6_K) X(P_EXACT, kQ5_K) X(P_EXACT, kQ8_0)
@@ -83,7 +84,7 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
     tag = (unsigned)uniform((int)tag);
     const Job job = Job::of(word);
     const int wave = (word >> 20) & 7, lane = __lane_id(), il = job.il, phase = job.phase;
-    const Here me{(int)blockIdx.x, G->n_wg, wave, lane, wave * 32 + lane};
+    const Here me{worker_index(G), G->n_wg, wave, lane, wave * 32 + lane};
     const PLayer* Ly = CONST_MEM(PLayer, G->layers + (DRAFT || il == G->n_layer ? 0 : il));
     Gate gate{G->ctl, me, (unsigned)uniform((int)target), job.prof};
     int flags = 0;
@@ -116,6 +117,8 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
 #else
     } else if constexpr (CL == P_GDN_IN) {
         phase_gdn_in<NT, Policy<V>>(G, Ly, pos0, me, gate);
+    } else if constexpr (CL == P_GDN_STEP) {
+        phase_gdn_step<NT>(G, Ly, pos0, me, gate);
     } else if constexpr (CL == P_PLE_KV) {
         phase_ple_kv<NT, V>(G, Ly, me, gate);
     } else if constexpr (CL == P_SCREEN) {
@@ -134,13 +137,11 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
         else if constexpr (CL == P_QSA_SCORE) phase_qsa_score<NT>(G, Ly, pos0, me);
         else if constexpr (CL == P_QSA_TOPK) phase_qsa_topk<NT>(G, pos0, me);
         else if constexpr (CL == P_QSA_ATTN) phase_qsa_attn<NT, V != 0>(G, Ly, pos0, me, gate);
-        else if constexpr (CL == P_HIDDEN) phase_hidden<NT>(G, me);
 #if DRAFT
         else if constexpr (CL == P_EMB) phase_draft_emb(G, il, job.cur, me);
         else if constexpr (CL == P_CAND) phase_draft_cand(G, il, me);
         else phase_draft_last(G, il, me);
 #else
-        else if constexpr (CL == P_GDN_STEP) phase_gdn_step<NT>(G, Ly, pos0, me);
         else if constexpr (CL == P_PLE_ROWS) phase_ple_rows<NT>(G, Ly, me);
         else phase_ple_add<NT>(G, Ly, pos0, job.pend, job.cur, me);
 #endif
@@ -226,10 +227,10 @@ __shared__ PCode s_code[kSlots];       // in LDS: looking it up would cost a loa
 constexpr int kWarmers = 2;            // either of them would do: the second makes up for a late first
 
 // Where this thread is. Computed anew wherever the kernel needs it: a vector register that lives across the call of a phase goes to scratch memory, and reading it back costs a trip to VRAM.
-__device__ __forceinline__ Here here(int nwg, int wave) {
+__device__ __forceinline__ Here here(int wg, int nwg, int wave) {
     int lane;
     asm volatile("v_mbcnt_lo_u32_b32 %0, -1, 0" : "=v"(lane));
-    return {(int)blockIdx.x, nwg, wave, lane, wave * 32 + lane};
+    return {wg, nwg, wave, lane, wave * 32 + lane};
 }
 // Brings the function in a slot of the code table and the tables it reads into L2
 __device__ __forceinline__ void warm(const PGlobalW* G, const PLayer PK_AS* layer, int slot, const Here& me) {
@@ -257,15 +258,17 @@ struct Stamps {
     }
 };
 
-// Across the calls this function holds scalars only (see here())
-__device__ __forceinline__ void decode_kernel(const PGlobalW* G_, const Token& tk) {
-    const PGlobalW* G = CONST_MEM(PGlobalW, G_);
-    const int wg = blockIdx.x, nwg = G->n_wg, wave = uniform((int)threadIdx.x >> 5);
+// The part of a worker: all phases. Across the calls it holds scalars only (see here()). False: given up at a barrier
+__device__ __forceinline__ bool work(const PGlobalW* G, const Token& tk, int wave) {
+    const int wg = worker_index(G), nwg = G->n_wg;
     {
         const int t = threadIdx.x;
         if (t < kSlots) s_code[t] = g_code[t];
         if (t == 0) {
             s_img = tk.img;
+#if !DRAFT && !MULTI
+            s_fold = tk.fold;
+#endif
 #if DRAFT
             s_draft = tk;
 #endif
@@ -303,11 +306,14 @@ __device__ __forceinline__ void decode_kernel(const PGlobalW* G_, const Token& t
             if (p.il < tk.ncatch) job.cur = 0;
         }
 #endif
+#if !DRAFT
+        if (wg == 0 && here(wg, nwg, wave).t == 0) __hip_atomic_store((int*)&G->ctl->at, phase_code(p.il, p.phase), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#endif
         job.il = p.il;
         job.phase = p.phase;
         const int cl = phase_class(p.phase);
         const int r = call_phase(G, variant, p.phase, job.pack(wave), order.pos(p), (tk.seq << 10) | (unsigned)i, target);
-        if (r < 0) return;
+        if (r < 0) return false;
         target += (unsigned)((r & 0xFFFF) * nwg);
         if (cl == P_DOWN_A || p.phase == P_PLE_ADD) { job.cur ^= 1; job.pend = 0; }
         if (cl == P_GDN_OUT) job.pend = 1;
@@ -315,7 +321,7 @@ __device__ __forceinline__ void decode_kernel(const PGlobalW* G_, const Token& t
         const bool end = next.phase == P_END || (r & kEnded);
         if (stamps.p) {
             lds_sync();
-            if (here(nwg, wave).t == 0) {
+            if (here(wg, nwg, wave).t == 0) {
                 const unsigned long long now = wall_clock64();
                 if (i > 0) stamps.end(i - 1, before, wg, s_opened);
                 stamps.done(i, wg, now);
@@ -323,7 +329,7 @@ __device__ __forceinline__ void decode_kernel(const PGlobalW* G_, const Token& t
             }
         }
         if (end) break;
-        const Here me = here(nwg, wave);
+        const Here me = here(wg, nwg, wave);
         arrive(G->ctl, me);
         target += (unsigned)nwg;
         const auto [slot2, variant2] = slot_of(next);
@@ -335,17 +341,30 @@ __device__ __forceinline__ void decode_kernel(const PGlobalW* G_, const Token& t
         variant = variant2;
     }
     group_barrier();
-    const Here me = here(nwg, wave);
-    if (me.t == 0) {
+    if (wg == 0 && here(wg, nwg, wave).t == 0) {
         Ctl PK_AS* const c = G->ctl;
-        if (wg == 0) {
-            c->barriers = target / (unsigned)nwg;
-            if (stamps.p) { stamps.p[2 * (i + 2)] = wall_clock64(); stamps.p[2 * (i + 2) + 1] = kProfEnd; }
-        }
-        // the last workgroup to leave prepares the barrier for the next launch
-        if (__hip_atomic_fetch_add((unsigned*)&c->gen, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == (unsigned)nwg - 1) {
-            __hip_atomic_store((unsigned*)&c->count, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            __hip_atomic_store((unsigned*)&c->gen, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        }
+        c->barriers = target / (unsigned)nwg;
+        __hip_atomic_store((int*)&c->at, kPassOver, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if (stamps.p) { stamps.p[2 * (i + 2)] = wall_clock64(); stamps.p[2 * (i + 2) + 1] = kProfEnd; }
+    }
+    return true;
+}
+
+__device__ __forceinline__ void decode_kernel(const PGlobalW* G_, const Token& tk) {
+    const PGlobalW* G = CONST_MEM(PGlobalW, G_);
+    const int wave = uniform((int)threadIdx.x >> 5);
+#if !DRAFT
+    if (is_streamer(G)) {
+        if (!read_ahead(G, tk, wave)) return;
+    } else
+#endif
+    if (!work(G, tk, wave)) return;
+    // the last workgroup to leave prepares the control block for the next launch
+    group_barrier();
+    Ctl PK_AS* const c = G->ctl;
+    if (here(0, 0, wave).t == 0 && __hip_atomic_fetch_add((unsigned*)&c->gen, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == (unsigned)(G->n_wg + G->streamers) - 1) {
+        __hip_atomic_store((unsigned*)&c->count, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store((int*)&c->at, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store((unsigned*)&c->gen, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
 }

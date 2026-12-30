@@ -4,8 +4,8 @@
 // All experts live in pinned host memory (the store). A VRAM arena holds as many as fit, one per cell. A device table per layer (expert -> {gate, up, down} pointers) points at the expert's
 // cell (hit) or into the store (miss: the kernel then reads the expert over PCIe, without a host round trip).
 //
-// Cells. A row of the arena has one cell per layer and the next row follows it, so whole rows can be lent to the batched prefill as scratch memory (lend) or handed to the growing KV cache
-// (retire). The trunk layers share their cells: the policy is global and a layer has as many experts in VRAM as it earns. The MTP block has larger experts and keeps its own cell in every row.
+// Cells. The trunk layers share theirs: the policy is global and a layer has as many experts in VRAM as it earns. Their cells form rows of one per layer, and whole rows can be lent to the batched
+// prefill as scratch memory (lend) or handed to the growing KV cache (retire). The MTP block has experts of another size and cells of its own, in front of the rows: they are never lent or retired.
 //
 // How an expert gets into a cell:
 //   * Landing. A window kernel with miss lanes (decode_moe.h) copies every expert it misses into a free cell it was given and computes from the copy. The expert crosses the link once, and after
@@ -49,18 +49,18 @@ struct ExpertCacheLayer {
     gpu::ExpertPtrsHost* table = nullptr;        // device table [256] (read by the kernels)
     void* rng_dev = nullptr;                     // device record (PCacheRng) the kernels check this layer's table pointers against
     ExpertGeom geom;
-    std::size_t cell_off = 0;                    // this layer's cell in a row
-    int pool = 0;                                // layers with the same number (consecutive, counted from 0) share their cells
+    int pool = 0;                                // 0: the trunk, whose layers come first; 1: the MTP block
 };
 
 struct ExpertCacheCfg {
-    std::uint8_t* arena = nullptr;    // row 0
-    std::size_t pitch = 0;            // bytes of a row
-    int slots = 0;                    // rows, i.e. cells per layer
+    std::uint8_t* arena = nullptr;    // the cells of the MTP block, then the rows
+    int mtp_slots = 0;                // cells of the MTP block, each of the size of its expert
+    std::size_t pitch = 0;            // bytes of a row, a multiple of the number of trunk layers
+    int slots = 0;                    // rows, i.e. cells per trunk layer
     int lend_slots = 0;               // the topmost active rows that can be lent
     double halflife = 125.0;          // tokens
     double admit_margin = 1.0;        // selections of now an expert must be ahead of the weakest resident before a refill copy replaces it
-    int land_cells = 0;               // free cells of pool 0 that a window pass can land experts in; 0: no window kernel has lanes
+    int land_cells = 0;               // free cells of the trunk that a window pass can land experts in; 0: no window kernel has lanes
     bool audit = false;               // debug: audit() at the end of seed() (the engine calls it after every pass)
     std::string profile;              // usage profile (counts per layer and expert); empty: the cache starts empty
     bool verbose = true;
@@ -94,7 +94,7 @@ public:
 
     int layers() const { return static_cast<int>(L_.size()); }
     int slots() const { return cfg_.slots; }
-    std::uint8_t* arena() const { return cfg_.arena; }
+    std::uint8_t* row(int r) const { return rows_ + static_cast<std::size_t>(r) * cfg_.pitch; }
     std::size_t pitch() const { return cfg_.pitch; }
 
     // Fills the cells with the profile's most used experts and writes the tables. Synchronous.
@@ -193,8 +193,10 @@ private:
     const std::uint8_t* store_ptr(int key) const;
     Pool& pool_of(int layer) { return pools_[static_cast<std::size_t>(L_[static_cast<std::size_t>(layer)].pool)]; }
 
-    // An expert is a key, layer * 256 + id. A cell is row * layers() + lane, the lane being the layer that has its cell at this place of the row.
+    // An expert is a key, layer * 256 + id. The cells are numbered row by row, those of the MTP block follow the ones of all rows.
     ExpertCacheCfg cfg_;
+    std::uint8_t* rows_ = nullptr;         // row 0
+    int n_trunk_ = 0;                      // trunk layers: cells per row
     std::vector<ExpertCacheLayer> L_;
     std::vector<Pool> pools_;
     std::vector<double> score_;            // [key]

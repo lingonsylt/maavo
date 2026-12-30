@@ -1,4 +1,4 @@
-// Parameter structs of a speculative round: the draft chain (decode_mtp.hip) and the kernels around the window pass (round_ops.hip). Plain C layout, shared by host and device.
+// Parameter structs of a round: the draft chain (decode_mtp.hip) and the kernels around the window pass (round_ops.hip). Plain C layout, shared by host and device.
 #pragma once
 #include <stdint.h>
 
@@ -70,13 +70,24 @@ struct WindowIn {                 // host inputs of a window pass, all in pinned
     int sched_words, ntable;      // sched_words 0: the window runs without miss lanes
 };
 
+// The matrices S of the GDN blocks in front of position `to`, from those in front of `from` and the factors of the tokens between (decode_params.h, kFactors)
+struct Fold {
+    const float *S, *F;           // [block][kSSlot], [block][kFactors][kFSlot]
+    float* out_S;                 // [block * out_S_step]; may be S
+    const float* conv;            // [block * conv_step]: snapshots that are copied along,
+    float* out_conv;              // [block * out_conv_step]: to here; null: they are not
+    size_t out_S_step, conv_step, out_conv_step;
+    int from, to;
+};
+
 struct Bar;
 struct RoundVerify {
     maavo_smp::Prm prm;
     int k, n_vocab;
     int point, pt[3];             // point = 1: the drafts are the tokens pt[0..k), not draws from a draft distribution (dtok, drow, qst and inv_map are not read)
     const float* z;               // [k + 1][n_vocab]
-    const float* cand_v;          // [k + 1][grid]: maxima of disjoint parts of every row (written by the window's head)
+    const float* cand_v;          // [k + 1][parts]: maxima of disjoint parts of every row, one of every workgroup that computed in the window pass (PGlobalW::n_wg)
+    int parts;
     const int* dtok; const int* drow;
     const maavo_smp::State* qst;
     const int* inv_map;

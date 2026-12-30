@@ -342,6 +342,7 @@ MAAVO_TEST(specsmp_gate_fused_distribution) { gate_distribution_case(true); }
 // mtp_draft_sampled at exactly those lengths. Drafts, accept counts and final tokens must be identical in every round, which fails if a computed and dropped draft leaves anything
 // behind (sampler states, MTP cache rows, catch-up, penalty history, the RNG). Also: a context limit cuts the gated round, and the request ends where plain sampling ends.
 // fused (task V2): the gated decode runs in fused rounds (the kernel decides), the ungated one on the ordinary path without any round option, so the two also check the fused round itself.
+// Every other fused decode has streamers: fewer workgroups compute then than verify.
 static void gate_replays_ungated_case(bool fused) {
     Fx f;
     std::string err;
@@ -351,13 +352,14 @@ static void gate_replays_ungated_case(bool fused) {
         return;
     }
     engine::Engine& e = *f.eng;
-    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); } } off{e};
+    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); e.debug_set_streamers({}); } } off{e};
     const unsigned mask = fused ? engine::kRoundChain | engine::kRoundCutCatch : 0u;
     const std::uint64_t fused0 = e.stats().round_fused;
     struct Round { int k = 0, steps = 0, m = 0; std::int32_t d[3] = {-1, -1, -1}, token = -1; };
     auto run = [&](const std::vector<std::int32_t>& prompt, const sampling::Params& sp, std::uint64_t seed, int kmax, const sampling::DraftGate* gate, const std::vector<Round>* schedule) {
         std::vector<Round> rs;
         e.debug_set_round_opts(gate ? mask : 0u);
+        e.debug_set_streamers({gate && fused && seed % 2 ? 8 : 0});
         e.reset();
         std::vector<std::int32_t> hist = prompt;
         const int n0 = static_cast<int>(prompt.size());

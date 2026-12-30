@@ -11,8 +11,8 @@ Spec of the math: `docs/spec/qwen4exp_model.md` section 3. Numeric ground truth:
 
 | state | what prefill leaves | who reads it |
 |---|---|---|
-| GDN S, conv state (30 layers) | the state after position `p_last` in ring slot `p_last mod kRing` (window mode) or slot 0 (ops mode) | decode / window kernel |
-| PLE history (9 x 8192) | same slot rule | window kernel |
+| GDN S (30 layers) | the state after position `p_last`, in place; the sequence then has no factors (`Recurrent::rebase`, `src/engine/recurrent.h`) | decode / window kernel |
+| conv state (30 layers), PLE history (9 x 8192) | the state after position `p_last` in ring slot `p_last mod kRing` | decode / window kernel |
 | KV (F16 `Kc`, `Vc`), indexer raw keys (F16), pooled keys (F16) of the 10 QSA layers | every position `0..p_last`; pooled keys of every completed block | decode / window kernel |
 | `n_past`, `history` (token list for the engram n-gram hash) | updated | engine |
 | MTP block cache (block 40 K/V/indexer) | filled for every prefilled position when `mtp` is on (needs the trunk hidden state of the previous position: available in the chunk, section 7) | `mtp_draft` |
@@ -96,7 +96,7 @@ come from the 9-vector history (`hist[9 + t - d]`); `H += G + silu(C)`. The new 
    This is arithmetically the CPU recurrence (same fma order inside a column up to the block-sum-free dot), so it matches the decode kernel numerically and
    needs no new numerics validation. Cost [ESTIMATE]: about 600 cycles per token step (3 dependent 128-long loops, 4 independent accumulators) = 0.3 us;
    2048 tokens x 30 layers x 0.3 us / (parallel blocks do not add) = 18 ms per 2048-token chunk, i.e. 2.8% of the chunk at target speed.
-   After the scan: `pf_gdn_out`: gated RMSNorm per (token, head): `rmsnorm(o) * ssm_norm * sigmoid(z)` -> F16 `og [T][4096]`. The final S goes to the ring slot.
+   After the scan: `pf_gdn_out`: gated RMSNorm per (token, head): `rmsnorm(o) * ssm_norm * sigmoid(z)` -> F16 `og [T][4096]`. The final S replaces the one the chunk started from.
    **Chunked WY form** (the form the task asks to design): for a chunk of C tokens with cumulative log-decay `G_t = sum_{s<=t} g_s`:
    `d_t = beta_t (v_t - e^{G_t} S_in^T k_t - sum_{r<t} e^{G_t-G_r} (k_r . k_t) d_r)`, i.e. `(I + L) D = R`, `L[t][r] = beta_t e^{G_t-G_r} k_t.k_r` (r < t),
    `R_t = beta_t (v_t - e^{G_t} S_in^T k_t)`; `o_t = (e^{G_t} S_in^T q_t + sum_{s<=t} e^{G_t-G_s} (q_t.k_s) d_s) / sqrt(128)`;
@@ -158,7 +158,7 @@ With `ExpertMode::Vram` the table points into VRAM and nothing is special. With 
 
 ## 4. Decode state after prefill (exactness requirements)
 
-- GDN S / conv / PLE history: ring slot `p_last mod kRing` in window mode (zeros elsewhere are never read before being written); slot 0 in ops mode; the other ring slots are left as they are.
+- GDN S is updated in place; conv state and PLE history go to ring slot `p_last mod kRing` (zeros elsewhere are never read before being written), the other ring slots are left as they are. A chunk that fails leaves a state that belongs to no position: `Recurrent::lose()` in front of it, `rebase()` behind it.
 - `Kc, Vc, idxraw` for `0..p_last`, `pooled` for blocks `0..(p_last+1)/4 - 1`; the decode kernels read exactly these.
 - `n_past = n`, `history` = prompt tokens; `win_start = n_past` (nothing to roll back).
 - The first decode token uses `H` of its own embedding only, so no residual crosses the boundary. The MTP cache (7) is the only other state.

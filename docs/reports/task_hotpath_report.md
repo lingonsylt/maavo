@@ -4,17 +4,19 @@ Three changes to the decode path of the regular model. Raw data: `bench/results/
 
 ## Result
 
-Sampled rounds as in production (server defaults, monitors settings: 52 workgroups, 5120 MiB reserve), 8 prompts of 19K to 40K tokens, two builds in the order A B B A in one lock hold, 2104 paired rounds, all replies token for token the same (`D/m1.*`):
+Sampled rounds as in production (server defaults, monitors settings: 52 workgroups, 5120 MiB reserve), 8 prompts of 19K to 40K tokens, two builds in the order A B B A in one lock hold, 1052 paired rounds, all replies token for token the same (`D/m1.*`):
 
 | | main (`43da4e5`) | this branch | difference (95% interval) |
 |---|---|---|---|
-| ms per round | 16.212 | 12.891 | **-3.321 [-3.564, -3.077], -20.48%** |
-| ms per round, without the first 8 rounds of a reply | 15.564 | 12.567 | -2.997 [-3.089, -2.906] |
+| ms per round | 16.021 | 12.753 | **-3.267 [-3.500, -3.035], -20.39%** |
+| ms per round, without the first 8 rounds of a reply | 15.443 | 12.499 | -2.945 [-3.031, -2.859] |
 | tokens/s (two runs each) | 137.13, 136.71 | 171.45, 172.20 | |
 
-About a third of it comes from the expert cache: an earlier build with only that change took 16.228 → 15.095 ms per round, -1.133 [-1.371, -0.895], and wrote 147.10 and 146.95 tokens/s (`D/land1.*`).
+The script that paired the rounds first counted the warm-up run of every prompt too. The differences here were computed again without it on 2026-12-30; the tokens/s never included it.
 
-The first two rounds after a prefill took 43.530 ms on average on main and take 16.639 ms now. That is the stall the drafting report saw.
+About a third of it comes from the expert cache: an earlier build with only that change took 16.037 → 14.939 ms per round, -1.098 [-1.335, -0.862], and wrote 147.10 and 146.95 tokens/s (`D/land1.*`).
+
+The first two rounds after a prefill took 44.242 ms on average on main and take 15.463 ms now. That is the stall the drafting report saw.
 
 ## 1. Missing experts are computed beside the hits
 

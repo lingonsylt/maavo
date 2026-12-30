@@ -1,6 +1,6 @@
 # Status
 
-Last updated 2026-12-29. Keep this page short: change a line when your work changes it, and put the details in a report. The full history is section 14 of `docs/archive/MASTER_PLAN.md`; "log" below means that section.
+Last updated 2026-12-30. Keep this page short: change a line when your work changes it, and put the details in a report. The full history is section 14 of `docs/archive/MASTER_PLAN.md`; "log" below means that section.
 
 ## Done
 
@@ -21,10 +21,11 @@ Decode speed at the server's default sampling, tokens/s (`docs/reports/round_202
 Since then (the table was not measured again):
 
 - Drafts copied from the text (`MAAVO_SPEC_COPY=24`): 3.24% less time per token when a reply rewrites a file, no change elsewhere (`docs/reports/drafting_2026-12.md`).
-- Code, weights and missing experts of the decode window arrive ahead of time: 20.48% less time per round, 137 → 172 tokens/s on 8 prompts of 19K to 40K tokens, regular model, monitors settings (`docs/reports/task_hotpath_report.md`).
-- One set of decode kernels for every model file, window size and the draft chain: 7.07% less time per round, 172 → 185 tokens/s on the same prompts; the abliterated model 31.10% less, 96 → 140 (`docs/reports/task_decode_shell_report.md`).
-- Weights leave the caches first, faster sparse attention, the hardware's own instruction prefetch: 10.62% less time per round, 185 → 207 tokens/s on the same prompts (`docs/reports/task_cache_policy_report.md`).
-- The output head finds the best rows in a two-bit sketch of its matrix and computes only those: 4.21% less time per round, 207 → 216 tokens/s on the same prompts (`docs/reports/task_screened_head_report.md`).
+- Code, weights and missing experts of the decode window arrive ahead of time: 20.39% less time per round, 137 → 172 tokens/s on 8 prompts of 19K to 40K tokens, regular model, monitors settings (`docs/reports/task_hotpath_report.md`).
+- One set of decode kernels for every model file, window size and the draft chain: 7.09% less time per round, 172 → 185 tokens/s on the same prompts; the abliterated model 31.11% less, 96 → 140 (`docs/reports/task_decode_shell_report.md`).
+- Weights leave the caches first, faster sparse attention, the hardware's own instruction prefetch: 10.72% less time per round, 185 → 207 tokens/s on the same prompts (`docs/reports/task_cache_policy_report.md`).
+- The output head finds the best rows in a two-bit sketch of its matrix and computes only those: 3.95% less time per round, 207 → 216 tokens/s on the same prompts (`docs/reports/task_screened_head_report.md`).
+- Two workgroups read weights ahead into the Infinity Cache, activations in 16 bits, a recurrent state that takes 229 MiB less: 16.4% less time per token, 220 → 263 tokens/s on the same prompts with two seeds (`docs/reports/task_read_ahead_report.md`).
 
 The original target was a median of 180 tokens/s on short prompts. Short prompts were not measured again since December; the 8 long prompts above are past it.
 
@@ -47,7 +48,7 @@ Not verified:
 - copied drafts headless and with the abliterated model;
 - stutter with a screen attached since the December round;
 - speed with images, or with `--concurrent`, with all December switches on;
-- headless speed since the decode window changed (`task_hotpath_report.md`, `task_decode_shell_report.md`, `task_cache_policy_report.md`, `task_screened_head_report.md`), and the abliterated model's since the third of them;
+- headless speed since the decode window changed (`task_hotpath_report.md` and the four reports after it), and the abliterated model's since the third of them. The workgroups that read ahead are off on a full grid until somebody measures them there;
 - images with UD-IQ3_XXS (no longer refused).
 
 Known limits: images do not work with `--concurrent`. The release package has no expert profile.
@@ -85,7 +86,7 @@ Reports are in `docs/reports/`.
 - Only shaders write expert-cache slots.
 - End prefill chunks and place checkpoints at multiples of 64 positions; anywhere else the recurrent scan rounds differently and prefix reuse stops being exact.
 - A persistent kernel does not share the GPU with other work.
-- Logits depend on the number of workgroups at long context: attention adds up in chunks, and their number follows the grid. Compare only runs with equal grids.
+- The logits do not depend on the number of workgroups, on the tokens per pass or on who reads ahead. A reply that changes with one of them is a bug: that is how the last one was found (`task_read_ahead_report.md`).
 - `scripts/serve_env.sh` switches the production options of a speculative round on; the engine's own defaults stay off.
 - Background disk work during decode needs a rate limit and its own decode A/B.
 

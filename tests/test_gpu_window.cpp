@@ -210,6 +210,108 @@ MAAVO_TEST(window_rollback) {
     CHECK(threw);
 }
 
+// Memory holds the recurrent state as it was in front of an earlier position than the next one (engine/recurrent.h). Where that is must not show: neither in the state read out nor in the logits,
+// also after tokens have been taken back.
+MAAVO_TEST(window_state_base) {
+    Fx f;
+    std::string err;
+    if (!open_fx(f, err)) { CHECK(err.empty()); return; }
+    engine::Engine& e = *f.eng;
+    const std::string file = (fs::temp_directory_path() / "maavo_window_base.state").string();
+    const std::vector<std::int32_t>& toks = kPrompt;
+    const int T = static_cast<int>(toks.size());
+    // evaluates the tokens in passes of the given sizes. twice: every pass runs with other tokens first and is taken back. save: the state in memory moves up to the last token after every pass
+    std::vector<float> logits(f.V);
+    const auto run = [&](const std::vector<int>& sizes, bool twice, bool save) {
+        e.reset();
+        for (int pos = 0, i = 0; pos < T; ++i) {
+            const int n = std::min(sizes[static_cast<std::size_t>(i) % sizes.size()], T - pos);
+            if (twice) {
+                const std::int32_t other[4] = {15673 + pos, 314, 1204, 6587};
+                e.eval_window(other, n, pos, nullptr, nullptr);
+                CHECK(e.window_start() == pos);
+                e.rollback(pos + n / 2);   // in two steps
+                e.rollback(pos);
+            }
+            std::vector<float> l(static_cast<std::size_t>(n) * f.V);
+            e.eval_window(toks.data() + pos, n, pos, nullptr, l.data());
+            pos += n;
+            std::copy(l.end() - static_cast<std::ptrdiff_t>(f.V), l.end(), logits.begin());
+            if (save) {
+                CHECK(e.save_state(file, {}, err));
+                CHECK(e.window_start() == pos);
+            }
+        }
+        return e.state_snapshot();
+    };
+    const auto want = run({1}, false, true);
+    const std::vector<float> want_logits = logits;
+    int bad = 0, runs = 0;
+    for (const std::vector<int>& sizes : {std::vector<int>{1}, {2}, {3}, {4}, {3, 1, 4, 2}, {4, 4, 1}})
+        for (bool twice : {false, true}) {
+            const int d = gputest::state_diff(want, run(sizes, twice, false));
+            const bool same = std::memcmp(logits.data(), want_logits.data(), f.V * 4) == 0;
+            if (d != 0 || !same) { ++bad; std::printf("       passes of %d.., %s: %d state tensors and %s logits differ\n", sizes[0], twice ? "every one twice" : "once", d, same ? "no" : "the"); }
+            ++runs;
+        }
+    std::printf("       %d of %d ways to evaluate %d tokens leave another state or other logits\n", bad, runs, T);
+    CHECK(bad == 0);
+    std::remove(file.c_str());
+}
+
+// A pass that fails. While it does not write S back the sequence goes on as if nothing had happened, otherwise nothing but a reset helps.
+MAAVO_TEST(window_failed_pass) {
+    Fx f;
+    std::string err;
+    if (!open_fx(f, err)) { CHECK(err.empty()); return; }
+    engine::Engine& e = *f.eng;
+    const std::string file = (fs::temp_directory_path() / "maavo_window_failed.state").string();
+    const std::vector<std::int32_t>& toks = kPrompt;
+    const auto throws = [](const char* part, auto&& g) {
+        try { g(); } catch (const std::exception& x) {
+            if (std::strstr(x.what(), part)) return true;
+            std::printf("       another error: %s\n", x.what());
+        }
+        return false;
+    };
+    // settings that the grid cannot carry are refused, not cut down
+    CHECK(throws("streamers", [&] { e.debug_set_streamers({9}); }));
+    CHECK(throws("streamers", [&] { e.debug_set_streamers({2, 5}); }));
+    // tokens from..to - 1 one by one, then a pass of four; the logits of the last token
+    const auto go = [&](int from, int to) {
+        std::vector<float> l(4 * f.V);
+        for (int pos = from; pos < to; ++pos) e.eval_window(toks.data() + pos, 1, pos, nullptr, nullptr);
+        e.eval_window(toks.data() + to, 4, to, nullptr, l.data());
+        return std::vector<float>(l.end() - static_cast<std::ptrdiff_t>(f.V), l.end());
+    };
+    constexpr int kLast = 18;
+    e.reset();
+    const std::vector<float> want = go(0, kLast);
+    int unharmed = 0, lost = 0;
+    for (int at = 1; at <= 16; ++at) {
+        e.reset();
+        for (int pos = 0; pos < at; ++pos) e.eval_window(toks.data() + pos, 1, pos, nullptr, nullptr);
+        e.debug_fail_round(4, 0);
+        CHECK(throws("timed out", [&] { e.eval_window(toks.data() + at, 1, at, nullptr, nullptr); }));
+        CHECK(e.n_past() == at);
+        try {
+            CHECK(go(at, kLast) == want);
+            ++unharmed;
+        } catch (const std::exception& x) {
+            CHECK(std::strstr(x.what(), "state was lost") != nullptr);
+            CHECK(throws("state was lost", [&] { e.state_snapshot(); }));
+            CHECK(throws("state was lost", [&] { e.rollback(at); }));
+            CHECK(!e.save_state(file, {}, err) && err.find("state was lost") != std::string::npos);
+            ++lost;
+        }
+    }
+    std::printf("       a failed pass after 1 to 16 tokens: %d times without harm, %d times the state was lost\n", unharmed, lost);
+    CHECK(unharmed == 15 && lost == 1);
+    e.reset();
+    CHECK(go(0, kLast) == want);   // a reset makes the engine whole again
+    std::remove(file.c_str());
+}
+
 // Positions around 2048 (> 512 pooled blocks): the indexer top-k selection is active for the window tokens past 2047. Windows of 2..4 tokens
 // and a rollback must again equal the sequential single-token passes bit for bit. The context is filled with a deterministic pseudo-random
 // token sequence (the content is irrelevant for the equality, only the code path matters).

@@ -82,7 +82,7 @@ void DecodeProgram::choose_functions(const PLayer* layers, const PMtp* mtp) {
         }
         typed(P_ROUTE, {L.sh_gate, L.sh_up});
         fixed(P_ROUTE, {L.router}, kF32);
-        plain({P_GATE_UP, P_HIDDEN, P_EXPERT_DOWN});
+        plain({P_GATE_UP, P_EXPERT_DOWN});
         fixed(P_EXPERT_DOWN, {L.sh_down}, mtp ? down_type(L.moe_kind) : static_cast<int>(kQ8_0));
         for (int b = 0; b < 4; ++b) if ((L.moe_kind >> b) & 1) g.expert_kind[b] |= bit;
     }
@@ -95,10 +95,68 @@ void DecodeProgram::choose_functions(const PLayer* layers, const PMtp* mtp) {
     }
 }
 
+void DecodeProgram::split_grid(int wgs, int streamers, int depth, int mib) {
+    const auto standing = [&](int from) { return std::max(std::min(wgs, kWgps) - from, 0) + std::max(wgs - kWgps - from, 0); };   // workgroups on the WGPs from `from` on
+    int from = kWgps;
+    while (from > 0 && standing(from - 1) <= streamers) --from;
+    g.stream_from = from;
+    g.streamers = standing(from);
+    g.n_wg = wgs - g.streamers;
+    g.stream_depth = depth;
+    g.stream_ahead = mib * 256;
+    if (table_.size()) table_.upload(&g, sizeof g);
+}
+
+// What the streamers read: the matrices of a pass that do not depend on the routing, in the order of the phases
+std::vector<PStream> DecodeProgram::matrices(const PLayer* layers) const {
+    std::vector<PStream> list;
+    int first = 0;
+    const auto memory = [&](int il, int phase, const void* w, std::size_t bytes) {
+        const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(w), from = a / 128 * 128, lines = (a + bytes + 127) / 128 - a / 128;
+        const int pages = static_cast<int>((lines + 31) / 32);
+        list.push_back({reinterpret_cast<const void*>(from), pages, first, static_cast<int>((lines - 1) * 128), phase_code(il, phase)});
+        first += pages;
+    };
+    const auto matrix = [&](int il, int phase, const PLin& m) {
+        const std::size_t n = std::size_t(m.rows) * static_cast<std::size_t>(m.cols);
+        if (m.type == kF32 || m.type == kBF16) return memory(il, phase, m.w, n * (m.type == kF32 ? 4 : 2));
+        const gpu::WTypeInfo& t = gpu::wtype_info(static_cast<gpu::WType>(m.type));
+        memory(il, phase, m.w, n / static_cast<std::size_t>(t.block_elems) * static_cast<std::size_t>(t.block_bytes));
+    };
+    for (int il = 0; il < g.n_layer; ++il) {
+        const PLayer& L = layers[il];
+        if (L.has_ple) for (const PLin* m : {&L.ple_key, &L.ple_value}) matrix(il, P_PLE_KV, *m);
+        matrix(il, P_DOWN_A, L.hc_attn.down);
+        matrix(il, P_UP_A, L.hc_attn.up);
+        if (L.gdn) {
+            matrix(il, P_GDN_IN, L.qkvz);
+            matrix(il, P_GDN_IN, L.beta_alpha);
+            memory(il, P_GDN_STEP, L.st.gdn_S, std::size_t(kSSlot) * 4);
+            matrix(il, P_GDN_OUT, L.ssm_out);
+        } else {
+            for (const PLin* m : {&L.q, &L.k, &L.v, &L.idx_q, &L.idx_k}) matrix(il, P_QSA_IN, *m);
+            matrix(il, P_QSA_OUT, L.o);
+        }
+        matrix(il, P_DOWN_F, L.hc_ffn.down);
+        matrix(il, P_UP_F, L.hc_ffn.up);
+        for (const PLin* m : {&L.sh_gate, &L.sh_up, &L.router}) matrix(il, P_ROUTE, *m);
+        matrix(il, P_EXPERT_DOWN, L.sh_down);
+    }
+    matrix(g.n_layer, P_DOWN_H, g.head_hc.down);
+    matrix(g.n_layer, P_UP_H, g.head_hc.up);
+    const int fork = first;              // a pass has one of the two
+    matrix(g.n_layer, P_HEAD, g.output);
+    first = fork;
+    if (g.sketch) memory(g.n_layer, P_SCREEN, g.sketch, std::size_t(g.output.rows) / kSketchRows * kSketchBlock);
+    return list;
+}
+
 void DecodeProgram::open(const PLayer* layers, const PMtp* mtp, bool log_routes, bool profile) {
     choose_functions(layers, mtp);
     constexpr std::size_t W = kWMax, F = sizeof(float), META = 8;   // META: bytes per 32 activations and term
-    const std::size_t nwg = static_cast<std::size_t>(g.n_wg);
+    const std::size_t nwg = static_cast<std::size_t>(g.n_wg + g.streamers);   // split_grid() may turn them all into workers
+    std::vector<PStream> list;
+    if (!mtp) list = matrices(layers);
     ArrayPlan a;
     DecodeReply* out = nullptr;
     a.add(out, sizeof(DecodeReply));
@@ -150,7 +208,11 @@ void DecodeProgram::open(const PLayer* layers, const PMtp* mtp, bool log_routes,
     a.add(g.cand_v, W * nwg * F);
     a.add(g.cand_i, W * nwg * sizeof(int));
     if (g.sketch) a.add(g.lead, W * 8 * nwg * F);
+    a.add(g.stream, list.size() * sizeof(PStream));
     a.place(memory_);
+    if (!list.empty()) MAAVO_HIP(hipMemcpyHtoD(reinterpret_cast<hipDeviceptr_t>(const_cast<PStream*>(g.stream)), list.data(), list.size() * sizeof(PStream)));
+    g.n_stream = static_cast<int>(list.size());
+    if (!list.empty()) static_pages_ = list.back().first + list.back().pages;
     g.ctl = &out->ctl;
     g.out_token = out->tokens;
     g.route_log = log_routes ? out->routes : nullptr;

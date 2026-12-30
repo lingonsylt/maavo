@@ -100,7 +100,7 @@ void usage() {
         "  --max-tokens-cap N        upper limit for max_tokens (0: only the context limits)\n"
         "engine options (real backend):\n"
         "  --ctx N (4096)  --experts auto|vram|host|cache  --exec ops|window (window)\n"
-        "  --wgs N           workgroups of the window kernel (0: 60, one per compute unit)\n"
+        "  --wgs N           workgroups of the window kernel, 24 to 128 (0: 60, one per compute unit)\n"
         "  --miss-lanes N    with the expert cache: this many of them compute the missing experts and keep them (8); 0: all read them, and copies refill the cache\n"
         "  --spec K          speculative decoding with the MTP draft, K = 1..3 fixed (0: off); sampled requests use exact\n"
         "                    DEFAULT (M5.5, --exec window): adaptive k <= 3 with --mtp-list config/draft_vocab_corpus.i32 (relative to the working directory); --no-spec turns it off\n"
@@ -137,7 +137,7 @@ void usage() {
         "  --concurrent N    M10.4: serve up to N (2..4) requests at once: their decode tokens share one window pass (continuous batching), prompts are prefilled in pieces\n"
         "                    between the passes. Needs --sessions >= N (N + 2 recommended), --prefix-reuse, --spec or --no-spec as usual. Default off (one request at a time).\n"
         "  --conc-pool-mib N    VRAM page pool of the decoding secondaries (default 2048; a 32K secondary takes 363 pages: 838 MiB F16, 476 MiB int8). The engine's\n"
-        "                    --cache-reserve is raised by this pool + the secondaries' rings N x 2 x 63.1 MiB + 64 MiB, which the expert cache gives up.\n"
+        "                    --cache-reserve is raised by this pool + the secondaries' recurrent states N x 80 MiB + 64 MiB, which the expert cache gives up.\n"
         "  --conc-chunk N    prefill piece while other requests decode (default 1024, even)\n"
         "  --conc-phi X      share of GPU time a prefill gets while others decode (default 0.5)\n"
         "  --conc-prefill-wait-ms X   a new prompt waits up to X ms while others decode (default 1000, the design's W_max;\n"
@@ -315,10 +315,10 @@ int main(int argc, char** argv) {
         eo.kv_int8 = a.kv_int8;
         eo.cache_slots = a.cache_slots;
         eo.cache_reserve_mib = a.cache_reserve;
-        if (a.concurrent > 1) {   // M10.4: the secondaries' rings and page pool are allocated after the open, from the VRAM the expert cache leaves free
-            const int extra = a.conc_pool_mib + a.concurrent * 2 * 64 + 64;
+        if (a.concurrent > 1) {   // M10.4: the secondaries' recurrent states (77.6 MiB each) and page pool are allocated after the open, from the VRAM the expert cache leaves free
+            const int extra = a.conc_pool_mib + a.concurrent * 80 + 64;
             eo.cache_reserve_mib = a.cache_reserve + extra;
-            std::fprintf(stderr, "concurrent: --cache-reserve raised from %d to %d MiB (page pool %d MiB, rings of %d secondaries, 64 MiB headroom)\n", a.cache_reserve, eo.cache_reserve_mib,
+            std::fprintf(stderr, "concurrent: --cache-reserve raised from %d to %d MiB (page pool %d MiB, recurrent states of %d secondaries, 64 MiB headroom)\n", a.cache_reserve, eo.cache_reserve_mib,
                          a.conc_pool_mib, a.concurrent);
         }
         eo.cache_profile = a.cache_profile;

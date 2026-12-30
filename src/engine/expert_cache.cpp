@@ -20,7 +20,7 @@ constexpr int kE = 256;                  // experts per layer
 constexpr int kFree = -1, kOff = -2;     // ExpertCache::owner_: no expert; the row is lent or retired
 constexpr int kMaxCopies = 64;           // refill copies in flight
 constexpr int kCopyWgs = 8;              // workgroups of a refill copy: enough for the whole link, and a wider copy slows the pass beside it more (task V3)
-constexpr int kSpare = 32, kSpareOwn = 4;   // free cells of a pool without landing, so that refill copies can start at once; the second one for a pool of one layer
+constexpr int kSpare = 32, kSpareMtp = 4;   // free cells of the trunk without landing and of the MTP block, so that refill copies can start at once
 constexpr std::size_t kTableBytes = kE * sizeof(gpu::ExpertPtrsHost);
 static_assert(sizeof(gpu::ExpertPtrsHost) == 24);
 
@@ -53,22 +53,26 @@ ExpertCache::ExpertCache(const ExpertCacheCfg& cfg, std::vector<ExpertCacheLayer
     if (cfg_.lend_slots < 0 || cfg_.lend_slots >= cfg_.slots) throw std::runtime_error("expert cache: lend_slots " + std::to_string(cfg_.lend_slots) + " out of range");
     if (!(cfg_.admit_margin >= 0) || !std::isfinite(cfg_.admit_margin) || !(cfg_.halflife > 0)) throw std::runtime_error("expert cache: admission margin or half-life out of range");
     if (!cfg_.arena || L_.empty() || L_.size() > maavo_pk::kLogLayers || cfg_.pitch == 0) throw std::runtime_error("expert cache: no arena or no layers");
-    for (const ExpertCacheLayer& L : L_) {
-        const int il = static_cast<int>(&L - L_.data());
-        if (L.pool == static_cast<int>(pools_.size())) pools_.push_back({.first = il});
-        else if (L.pool != static_cast<int>(pools_.size()) - 1) throw std::runtime_error("expert cache: the layers of a pool must be consecutive");
-        ++pools_.back().n;
-    }
+    n_trunk_ = static_cast<int>(std::count_if(L_.begin(), L_.end(), [](const ExpertCacheLayer& L) { return L.pool == 0; }));
+    const int n_mtp = static_cast<int>(L_.size()) - n_trunk_;
+    if (n_trunk_ < 1 || n_mtp > 1 || L_[0].pool != 0 || (n_mtp == 1 && L_.back().pool != 1)) throw std::runtime_error("expert cache: expected the trunk layers and behind them at most one MTP block");
+    if (n_mtp == 1 ? cfg_.mtp_slots < 1 || cfg_.mtp_slots > kE : cfg_.mtp_slots != 0) throw std::runtime_error("expert cache: slot count " + std::to_string(cfg_.mtp_slots) + " of the MTP block out of range");
+    if (cfg_.pitch % static_cast<std::size_t>(n_trunk_)) throw std::runtime_error("expert cache: a row cannot be divided among the trunk layers");
+    rows_ = cfg_.arena + static_cast<std::size_t>(cfg_.mtp_slots) * L_.back().geom.stride;
+    pools_.push_back({.first = 0, .n = n_trunk_});
+    if (n_mtp == 1) pools_.push_back({.first = n_trunk_, .n = 1});
     const std::size_t nl = L_.size();
     score_.assign(nl * kE, 0.0);
     where_.assign(nl * kE, -1);
     is_dirty_.assign(nl * kE, 0);
     bits_.assign(nl * 4, 0);
-    owner_.assign(nl * static_cast<std::size_t>(cfg_.slots), kFree);
+    const int row_cells = n_trunk_ * cfg_.slots;
+    owner_.assign(static_cast<std::size_t>(row_cells + cfg_.mtp_slots), kFree);
     for (Pool& P : pools_) {
-        const int cells = P.n * cfg_.slots;
-        P.spare = std::min(P.n == 1 ? kSpareOwn : &P == pools_.data() && cfg_.land_cells > 0 ? cfg_.land_cells : kSpare, cells / 4);
-        for (int c = cells - 1; c >= 0; --c) P.free.push_back(c / P.n * static_cast<int>(nl) + P.first + c % P.n);   // the lowest rows are used first
+        const bool trunk = &P == pools_.data();
+        const int first = trunk ? 0 : row_cells, cells = trunk ? row_cells : cfg_.mtp_slots;
+        P.spare = std::min(!trunk ? kSpareMtp : cfg_.land_cells > 0 ? cfg_.land_cells : kSpare, cells / 4);
+        for (int c = first + cells - 1; c >= first; --c) P.free.push_back(c);   // the lowest rows are used first
     }
     reset_stats();
     hipStream_t hs = nullptr;
@@ -82,7 +86,7 @@ ExpertCache::ExpertCache(const ExpertCacheCfg& cfg, std::vector<ExpertCacheLayer
     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&stage_), nl * kTableBytes, hipHostMallocDefault));
     for (auto& l : list_) MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&l), nl * kE * 32, hipHostMallocDefault));
     // Every table and cell starts as zeros written by a shader: no cache line of an earlier allocation at the same address survives
-    zero_dev(cfg_.arena, static_cast<std::size_t>(cfg_.slots) * cfg_.pitch);
+    zero_dev(cfg_.arena, static_cast<std::size_t>(row(cfg_.slots) - cfg_.arena));
     for (const ExpertCacheLayer& L : L_) zero_dev(L.table, kTableBytes);
     write_rng();
 }
@@ -99,8 +103,9 @@ ExpertCache::~ExpertCache() {
 }
 
 std::uint8_t* ExpertCache::cell_ptr(int cell) const {
-    const int nl = layers();
-    return cfg_.arena + static_cast<std::size_t>(cell / nl) * cfg_.pitch + L_[static_cast<std::size_t>(cell % nl)].cell_off;
+    const int row_cells = n_trunk_ * cfg_.slots;
+    if (cell >= row_cells) return cfg_.arena + static_cast<std::size_t>(cell - row_cells) * L_.back().geom.stride;
+    return rows_ + static_cast<std::size_t>(cell) * (cfg_.pitch / static_cast<std::size_t>(n_trunk_));
 }
 const std::uint8_t* ExpertCache::store_ptr(int key) const {
     const ExpertCacheLayer& L = L_[static_cast<std::size_t>(key / kE)];
@@ -156,14 +161,14 @@ void ExpertCache::upload_words(void* dst, const void* src, std::size_t n) {
     MAAVO_HIP(hipModuleLaunchKernel(static_cast<hipFunction_t>(fn_words_), 1, 1, 1, 256, 1, 1, 0, s, args, nullptr));
     MAAVO_HIP(hipStreamSynchronize(s));
 }
-// The ranges the table pointers of every layer must lie in: its store and the active rows
+// The ranges the table pointers of every layer must lie in: its store, and the arena without the retired rows
 void ExpertCache::write_rng() {
     for (const ExpertCacheLayer& L : L_) {
         maavo_pk::PCacheRng r{};
         r.host_lo = addr(L.host_dev);
         r.host_hi = r.host_lo + kE * L.geom.stride;
         r.arena_lo = addr(cfg_.arena);
-        r.arena_hi = r.arena_lo + static_cast<std::size_t>(active_slots()) * cfg_.pitch;
+        r.arena_hi = addr(row(active_slots()));
         r.stride = L.geom.stride;
         for (int k = 0; k < 3; ++k) r.off[k] = static_cast<unsigned>(L.geom.off[k]);
         upload_words(L.rng_dev, &r, sizeof r);
@@ -258,8 +263,8 @@ void ExpertCache::seed() {
     });
     if (cfg_.audit) audit();
     if (cfg_.verbose)
-        std::fprintf(stderr, "expert cache: %d slots per layer x %d layers, seeded %.0f MiB in %.0f ms (%s), policy LFU with decay (half-life %.0f), %s, admission margin of refill copies %.2f\n", cfg_.slots,
-                     layers(), static_cast<double>(st_.seed_bytes) / 1048576.0, st_.seed_ms, cfg_.profile.empty() ? "no profile: slots fill on demand" : cfg_.profile.c_str(), cfg_.halflife,
+        std::fprintf(stderr, "expert cache: %d slots per layer x %d layers%s, seeded %.0f MiB in %.0f ms (%s), policy LFU with decay (half-life %.0f), %s, admission margin of refill copies %.2f\n", cfg_.slots,
+                     n_trunk_, cfg_.mtp_slots > 0 ? (" and " + std::to_string(cfg_.mtp_slots) + " for the MTP block").c_str() : "", static_cast<double>(st_.seed_bytes) / 1048576.0, st_.seed_ms, cfg_.profile.empty() ? "no profile: slots fill on demand" : cfg_.profile.c_str(), cfg_.halflife,
                      cfg_.land_cells > 0 ? ("window passes land missing experts in " + std::to_string(pools_[0].spare) + " free slots").c_str() : "no landing", cfg_.admit_margin);
 }
 
@@ -281,9 +286,9 @@ void ExpertCache::begin(void* stream, Updates* changes, maavo_pk::PSched* sched)
             land_.assign(P.free.end() - landing_, P.free.end());
             P.free.resize(P.free.size() - land_.size());
             std::copy(bits_.begin(), bits_.end(), &sched->res[0][0]);
-            sched->arena = addr(cfg_.arena);
+            sched->arena = addr(rows_);
             sched->nland = landing_;
-            for (std::size_t i = 0; i < land_.size(); ++i) sched->land[i] = static_cast<unsigned>((cell_ptr(land_[i]) - cfg_.arena) / 256);
+            for (std::size_t i = 0; i < land_.size(); ++i) sched->land[i] = static_cast<unsigned>((cell_ptr(land_[i]) - rows_) / 256);
         }
         in_pass_ = true;
     });
@@ -447,25 +452,21 @@ void ExpertCache::take_rows(int first, int last) {
     poll();
     guarded([&] {
         finish_copies(true);
-        for (int c = first * layers(); c < last * layers(); ++c) {
+        for (int c = first * n_trunk_; c < last * n_trunk_; ++c) {
             if (owner_[static_cast<std::size_t>(c)] >= 0) evict(owner_[static_cast<std::size_t>(c)]);
             owner_[static_cast<std::size_t>(c)] = kOff;
         }
-        for (Pool& P : pools_)
-            for (auto* v : {&P.free, &P.fresh}) std::erase_if(*v, [&](int c) { return owner_[static_cast<std::size_t>(c)] == kOff; });
+        for (auto* v : {&pools_[0].free, &pools_[0].fresh}) std::erase_if(*v, [&](int c) { return owner_[static_cast<std::size_t>(c)] == kOff; });
         apply_updates();
     });
 }
 void ExpertCache::return_rows(int first, int last) {
-    for (Pool& P : pools_) {
-        std::vector<int> cells;
-        for (int row = last - 1; row >= first; --row)
-            for (int l = P.first; l < P.first + P.n; ++l) {
-                cells.push_back(row * layers() + l);
-                owner_[static_cast<std::size_t>(cells.back())] = kFree;
-            }
-        P.free.insert(P.free.begin(), cells.begin(), cells.end());   // used last: the next loan empties them again
+    std::vector<int> cells;
+    for (int c = last * n_trunk_ - 1; c >= first * n_trunk_; --c) {
+        cells.push_back(c);
+        owner_[static_cast<std::size_t>(c)] = kFree;
     }
+    pools_[0].free.insert(pools_[0].free.begin(), cells.begin(), cells.end());   // used last: the next loan empties them again
 }
 
 void ExpertCache::lend(int rows) {
