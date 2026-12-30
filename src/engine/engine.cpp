@@ -300,7 +300,10 @@ struct Engine::Impl {
     void setup_decode();
     maavo_pk::PLayer decode_layer(int il) const;
     void decode_dimensions(maavo_pk::PGlobalW& g) const;
-    void set_streamers(const Streamers& s) { trunk.split_grid(wgs, wgs < 40 ? 0 : s.workgroups >= 0 ? s.workgroups : wgs <= 56 ? 2 : 0, s.depth, s.mib); }
+    void set_streamers(const Streamers& s) {
+        trunk.split_grid(wgs, wgs < 40 ? 0 : s.workgroups >= 0 ? s.workgroups : wgs <= 56 ? 2 : 0, s.depth, s.mib);
+        st.workers = trunk.g.n_wg;
+    }
     // One launch. Its number tells the records it leaves in the scratch memory from those of the launch before
     template <class Token, class... A>
     void launch(const DecodeObject& k, const DecodeProgram& p, Token& tk, const A&... more) {
@@ -2191,7 +2194,7 @@ void Engine::Impl::setup_cache() {
     const auto rows_in = [&](std::size_t bytes, std::size_t row) { return static_cast<int>(std::min<std::size_t>(256, bytes / row)); };
     int slots = opt.cache_slots > 0 ? std::min(opt.cache_slots, 256) : rows_in(free_b - reserve, pitch + mtp_cell);
     // The MTP block gets more cells than a trunk layer: its experts are missed three times as dearly (0.12 ms each: every step of the draft chain waits for the whole of them), and the gain per cell
-    // falls to that of the trunk's at about 160 (docs/reports/task_mtp_cells_report.md)
+    // falls to that of the trunk's at about 160 (docs/reports/task_read_ahead_report.md)
     const int mtp_slots = mtp_cell == 0 ? 0 : opt.mtp_slots > 0 ? std::min(opt.mtp_slots, 256) : opt.cache_slots > 0 ? slots : std::max(slots, std::min(160, 2 * slots));
     if (opt.cache_slots <= 0) slots = rows_in(free_b - reserve - std::min(free_b - reserve, std::size_t(mtp_slots) * mtp_cell), pitch);
     if (slots < 4) throw std::runtime_error("unavailable: the expert cache would get fewer than 4 slots per layer (" + std::to_string(free_b >> 20) + " MiB free)");

@@ -39,7 +39,7 @@ public:
             ++p.timed;
         }
     }
-    void add(const engine::EngineStats& st) { add(st.phase_us_last_eval, st.wg_timeline_us, st.wgs); }
+    void add(const engine::EngineStats& st) { add(st.phase_us_last_eval, st.wg_timeline_us, st.workers); }
 
     long launches() const { return launches_; }
     double total_us() const {   // per launch

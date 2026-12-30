@@ -116,7 +116,7 @@ struct EngineStats {
     unsigned long long moe_union_sum = 0, moe_union_cnt = 0;   // cumulative: distinct experts per MoE layer of the window kernel (sum, number of layers)
     unsigned stream_pages = 0;          // cumulative, modulo 2^32: pages of 4 KB that the streamers have read ahead of window passes,
     int stream_pages_pass = 0;          // of this many that a pass with the screened head reads whatever its routes
-    int wgs = 0;                        // workgroups of the grid
+    int wgs = 0, workers = 0;           // workgroups of the grid; those of a window pass that compute, the others read ahead
     std::vector<double> wg_timeline_us;       // EngineOptions::prof: [phase][wg][2]: end of the workgroup's own work / barrier seen open, us since kernel start
     std::vector<std::pair<int, double>> phase_us_last_eval;   // EngineOptions::prof: (phase, microseconds until its barrier opened), maavo_pk::Phase
     // MTP draft (last mtp_draft call): host wall time (launch to result), kernel barriers, steps run, per-phase times of WG 0 (--prof)
