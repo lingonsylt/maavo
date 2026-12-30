@@ -43,7 +43,8 @@ Settings tried for the streamers, against 2 workgroups, 4 pages on their way per
 - KL gate of the decode kernels: mean KLD 0.006250, top-1 98.3879% (limits 0.021615 and 96.590%; before: 0.005586). The difference per chunk is +0.000664 ± 0.001206.
 - The logits of 96 positions behind 3000 tokens are the same bits for 1, 2, 3 and 4 tokens per pass, on 52 workgroups and on grids of 45 to 51.
 - The kernels ran in the CPU emulator (`tests/emu`) over 48 positions before they ran on the card: no read of memory that nobody has written, no address outside an allocation, the same logits for 1 to 4 tokens per pass.
-- CHECKS_PLACEHOLDER
+- All 24 tests of `ctest` passed on the card (2034 s of test time in four lock holds), with the streamers on, as they are by default.
+- Needles: 6 of 6 found. Prefix reuse: 5 of 5 turns give the same logits as a full prefill, bit for bit.
 
 ## Not measured
 
