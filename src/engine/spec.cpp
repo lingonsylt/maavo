@@ -72,7 +72,7 @@ std::int32_t prefill_window(Engine& e, const std::vector<std::int32_t>& prompt, 
     for (int p = start; p < n; p += 4) {
         const int w = std::min(4, n - p);
         const bool final_window = p + w >= n;
-        if (sampled && final_window) e.eval_window_keep(prompt.data() + p, w, p, am);
+        if (sampled && final_window) e.eval_window_keep(prompt.data() + p, w, p, *sp, am);
         else e.eval_window(prompt.data() + p, w, p, am, nullptr);
         last = am[w - 1];
         last_w = w;
@@ -85,17 +85,6 @@ std::int32_t prefill_window(Engine& e, const std::vector<std::int32_t>& prompt, 
     }
     if (sampled && last_w > 0) last = e.sample_row(last_w - 1, *sp, prompt.data(), n, seed, 0);
     return last;
-}
-
-// M9.5b debug (MAAVO_M95B_TRACE=1): one line per verified row: absolute position, window size N, row, argmax, top-2 ids and logits, row hash. Greedy only.
-static bool m95b_trace() {
-    static const bool on = [] { const char* tv = std::getenv("MAAVO_M95B_TRACE"); return tv && *tv == '1'; }();
-    return on;
-}
-static void m95b_row(Engine& e, int row, int pos, int n, int j, std::int32_t am) {
-    std::int32_t id[2]; float v[2]; std::uint64_t h;
-    e.debug_row(row, id, v, &h);
-    std::fprintf(stderr, "M95B pos=%d N=%d row=%d am=%d top=%d:%.9g,%d:%.9g h=%016llx\n", pos, n, j, am, id[0], v[0], id[1], v[1], static_cast<unsigned long long>(h));
 }
 
 // V1: MAAVO_SPEC_GATE, see SpecConfig::gate
@@ -181,14 +170,10 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
             if (gp.ctx_limit > 0 && pos >= gp.ctx_limit) { o.stop = GenStop::MaxTokens; o.context_limited = true; return finish(); }
             std::int32_t am = -1;
             if (sampled) {
-                e.eval_window_keep(&next, 1, pos, &am);
+                e.eval_window_keep(&next, 1, pos, sp, &am);
                 next = e.sample_row(0, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated));
             } else if (e.exec_mode() == ExecMode::Window) {
-                if (m95b_trace()) {
-                    e.eval_window_keep(&next, 1, pos, &am);
-                    m95b_row(e, 0, pos, 1, 0, am);
-                } else
-                    e.eval_window(&next, 1, pos, &am, nullptr);   // as in M5.2: the N = 1 window pass is the greedy reference
+                e.eval_window(&next, 1, pos, &am, nullptr);
                 next = am;
             } else {
                 e.eval(next, pos, nullptr, &am);   // other execution modes (no window pass)
@@ -242,7 +227,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
             e.mtp_draft(cpos0, ctoks, hsel, nc, 0, nullptr);
             std::int32_t next;
             if (sampled) {
-                e.eval_window_keep(&pend, 1, P, &next);
+                e.eval_window_keep(&pend, 1, P, sp, &next);
                 next = e.sample_row(0, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated));
             } else {
                 e.eval_window(&pend, 1, P, &next);
@@ -294,7 +279,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
             m = rr.v.accepted;
             final_tok = rr.v.token;
         } else if (sampled) {
-            e.eval_window_keep(win, k + 1, P, am);
+            e.eval_window_keep(win, k + 1, P, sp, am);
             const double ts0 = now_ms();
             const Engine::VerifyResult vr = copied ? e.verify_copied(k, sp, hist.data(), static_cast<int>(hist.size()), drafts, gp.seed, static_cast<std::uint64_t>(o.n_generated))
                                                    : e.spec_verify(k, sp, hist.data(), static_cast<int>(hist.size()), drafts, gp.seed, static_cast<std::uint64_t>(o.n_generated));
@@ -302,11 +287,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
             m = vr.accepted;
             final_tok = vr.token;
         } else {
-            if (m95b_trace()) {
-                e.eval_window_keep(win, k + 1, P, am);
-                for (int j = 0; j < k + 1; ++j) m95b_row(e, j, P + j, k + 1, j, am[j]);
-            } else
-                e.eval_window(win, k + 1, P, am, nullptr);
+            e.eval_window(win, k + 1, P, am, nullptr);
             while (m < k && am[m] == drafts[m]) ++m;
             final_tok = am[m];
         }

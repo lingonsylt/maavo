@@ -11,9 +11,10 @@
 //   --mode statecheck  prefill L tokens, save the state, decode 32 tokens and hash their logits; reset, load the state, decode again: the logits and tokens must be bit-identical
 //   --mode passes   M7.7: ms per window pass at fixed N (--ns 1,2,3,4) at depth --lens L, replaying the greedy continuation (all drafts "accepted"), with cache counters and, with --prof,
 //                   the per-phase profile; --fixk K (1..3) in depth mode runs fixed-k speculation and prints draft / verify ms per round
-//   --mode ab       paired comparison of kernel builds in one process: --ab DIR[,DIR..] names directories with other builds of the decode objects. Every pass of the
-//                   replay runs once cold (its experts may be missing) and then once per build from the same state, in rotated order; the draft chain likewise. Prints the paired
-//                   differences, with --prof per phase (--wg-prof: per workgroup), and counts passes whose tokens (with --hash-logits: logits) differ from the engine's own build
+//   --mode ab       paired comparison of kernel builds in one process: --ab DIR[,DIR..] names directories with other builds of the decode objects; the word `full` in the list is the engine's own
+//                   build with the full output head. Every pass of the replay runs once cold (its experts may be missing) and then once per build from the same state, in rotated order;
+//                   the draft chain likewise. The passes compute what a sampler with top_k = --top (default 20) needs. Prints the paired differences, with --prof per phase
+//                   (--wg-prof: per workgroup), and counts passes whose tokens (with --hash-logits, which takes the full head: logits) differ from the engine's own build
 //   --mode mspasses M10.3: ms per pass of the multi-session window (C=2 k=1, C=4 k=0) against the single-session window passes at depth --lens L (run_mspasses)
 //   --mode quick    M7.5: the quick benchmark in ONE engine process (scripts/bench/quick.sh): plain and adaptive-spec decode on short prompts, prefill, plain and spec decode at depth
 // Corpus: --text FILE (default bench/long/long_corpus.txt, multilingual text, specifications and technical reports).
@@ -50,7 +51,7 @@ struct Args {
     std::string save_state, load_state, state_dir, qprompts = "bench/prompts/chat_1.txt,bench/prompts/code_1.txt,bench/prompts/math_1.txt", summary_file;
     std::string ns = "1,2,3,4", lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script, ab;
     double halflife = 125.0;
-    int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, wgs = 0, qprefill = 16384, qdepth = 32768;
+    int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, wgs = 0, top = 20, qprefill = 16384, qdepth = 32768;
     bool spec = true, plain = true, mtp = true, prof = false, wg_prof = false, hash_logits = false;
 };
 
@@ -76,6 +77,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--cache-halflife") { std::string t; if (!nx(t)) return false; a.halflife = std::atof(t.c_str()); }
         else if (s == "--ns") { if (!nx(a.ns)) return false; }
         else if (s == "--ab") { if (!nx(a.ab)) return false; }
+        else if (s == "--top") { if (!ni(a.top)) return false; }
         else if (s == "--fixk") { if (!ni(a.fixk)) return false; }
         else if (s == "--warm") { if (!ni(a.warm)) return false; }
         else if (s == "--lens") { if (!nx(a.lens)) return false; }
@@ -1130,22 +1132,32 @@ int run_spillcheck(Ctx& c) {
 // The replay of --mode passes, but every pass runs 1 + 2 K times from the same state (rollback in between): first cold by the builds in turn, then by all K builds in rotated order with every
 // expert of the pass resident, twice each, and the second one counts: it finds in the caches of the card what a pass of the same build left there, as in production. The runs are paired, so a
 // few hundred passes resolve differences of some tens of microseconds. Then the same for the draft chain (one catch-up token, three drafts), behind a chain and a window pass of the same build.
-// --ab: directories with decode_window_n1..n4.co and decode_mtp.co (Engine::debug_add_kernels); build 0 is the engine's own.
+// --ab: directories with decode_window_n1..n4.co and decode_mtp.co (Engine::debug_add_kernels), or `full` for the full output head; build 0 is the engine's own.
 int run_ab(Ctx& c) {
     const Args& a = c.a;
-    std::vector<std::string> dirs;
+    struct Build { std::string name; int kernels; };
+    std::vector<Build> builds{{"the engine's own", 0}};
     for (std::size_t p0 = 0; p0 < a.ab.size();) {
         const std::size_t p1 = std::min(a.ab.find(',', p0), a.ab.size());
-        dirs.push_back(a.ab.substr(p0, p1 - p0));
+        builds.push_back({a.ab.substr(p0, p1 - p0), 0});
         p0 = p1 + 1;
     }
-    if (dirs.empty()) { std::fprintf(stderr, "--mode ab needs --ab DIR[,DIR..]\n"); return 1; }
+    if (builds.size() < 2) { std::fprintf(stderr, "--mode ab needs --ab DIR|full[,..]\n"); return 1; }
     const int L = split_ints(a.lens).at(0), total = a.warm + a.n;
     std::string err;
     if (!open_all(c, a.ctx > 0 ? a.ctx : L + total + 16, a.spec, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     engine::Engine& e = *c.eng;
-    for (const std::string& d : dirs) e.debug_add_kernels(d);
-    const int K = static_cast<int>(dirs.size()) + 1;
+    const auto full_head = [](const Build& b) { return b.name == "full"; };
+    for (std::size_t k = 1; k < builds.size(); ++k) if (!full_head(builds[k])) builds[k].kernels = e.debug_add_kernels(builds[k].name);
+    const auto select = [&](int k) {
+        const Build& b = builds[static_cast<std::size_t>(k)];
+        e.debug_select_kernels(b.kernels);
+        e.debug_full_head(full_head(b));
+    };
+    const int K = static_cast<int>(builds.size());
+    sampling::Params sp;   // of the sampler the passes work for
+    sp.temperature = 1.f;
+    sp.top_k = a.top;
     const std::vector<std::int32_t> prompt = build_prompt(c, L, a.text_off, kQuestion, err);
     if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     std::int32_t first = -1;
@@ -1161,8 +1173,8 @@ int run_ab(Ctx& c) {
         e.eval_window(&seq.back(), 1, e.n_past(), &nx, nullptr);
         seq.push_back(nx);
     }
-    std::printf("AB L=%d, %d slots/layer, %d workgroups; build 0: the engine's own", L, e.stats().cache_slots, e.stats().wgs);
-    for (int k = 1; k < K; ++k) std::printf(", %d: %s", k, dirs[static_cast<std::size_t>(k) - 1].c_str());
+    std::printf("AB L=%d, %d slots/layer, %d workgroups, top_k %d; builds", L, e.stats().cache_slots, e.stats().wgs, a.top);
+    for (int k = 0; k < K; ++k) std::printf("%s %d: %s", k ? "," : "", k, builds[static_cast<std::size_t>(k)].name.c_str());
     std::printf("\n");
     const std::size_t V = e.config().n_vocab;
     std::vector<float> ref, got;   // logits of the cold and of the last run of a group
@@ -1180,7 +1192,7 @@ int run_ab(Ctx& c) {
             for (int q = 0; q <= K; ++q) {
                 const int k = q == 0 ? g % K : (g + q) % K;
                 Arm& arm = arms[static_cast<std::size_t>(k)];
-                e.debug_select_kernels(k);
+                select(k);
                 if (q > 0) before();
                 const Run r = launch();
                 if (g < skip) continue;
@@ -1198,7 +1210,7 @@ int run_ab(Ctx& c) {
                 for (std::size_t i = 0; i < ref.size(); ++i) arm.logit_max = std::max(arm.logit_max, double(std::fabs(ref[i] - got[i])));
             }
         }
-        e.debug_select_kernels(0);
+        select(0);
         const auto stat = [](const std::vector<double>& v, double& mean, double& ci) {   // 95% interval of the mean
             mean = ci = 0;
             for (double x : v) mean += x / static_cast<double>(v.size());
@@ -1216,7 +1228,9 @@ int run_ab(Ctx& c) {
                         dm, dm - dci, dm + dci, qmed(d), np, cm, cci, arm.missing / std::max<double>(1.0, double(arm.cold.size())), 1000.0 * arm.miss_ms / std::max(1.0, arm.missing), arm.token_diff,
                         ref.empty() ? "" : (", other logits " + std::to_string(arm.logit_diff) + " (by " + std::to_string(arm.logit_max) + " at most)").c_str());
         }
-        if (a.prof) for (const int phase : arms[0].profile.phases()) {
+        std::vector<int> phases;   // of any build
+        for (const Arm& arm : arms) for (const int p : arm.profile.phases()) if (std::find(phases.begin(), phases.end(), p) == phases.end()) phases.push_back(p);
+        for (const int phase : phases) {
             std::printf("  PH %s %-34s %8.1f us", what.c_str(), maavo_pk::phase_name(phase), arms[0].profile.us(phase));
             for (int k = 1; k < K; ++k) std::printf(" %+8.1f", arms[static_cast<std::size_t>(k)].profile.us(phase) - arms[0].profile.us(phase));
             std::printf("\n");
@@ -1233,7 +1247,8 @@ int run_ab(Ctx& c) {
             if (e.n_past() != pos) e.rollback(pos);
             Run r;
             const double t0 = now_s();
-            e.eval_window(seq.data() + fed, N, pos, r.tokens, a.hash_logits ? got.data() : nullptr);
+            if (a.hash_logits) e.eval_window(seq.data() + fed, N, pos, r.tokens, got.data());
+            else e.eval_window_keep(seq.data() + fed, N, pos, sp, r.tokens);
             r.ms = (now_s() - t0) * 1000.0;
             return r;
         };

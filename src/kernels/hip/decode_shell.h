@@ -31,7 +31,8 @@
     X(P_GDN_IN, kQ5_K) X(P_GDN_IN, kQ4_K) X(P_GDN_IN, kQ6_K) X(P_GDN_IN, kQ8_0) X(P_GDN_STEP, 0) X(P_GDN_OUT, kQ8_0) X(P_GDN_OUT, kQ6_K)                                              \
     X(P_QSA_IN, kQ8_0) X(P_QSA_IN, kQ6_K) X(P_QSA_PREP, 0) X(P_QSA_SCORE, 0) X(P_QSA_TOPK, 0) X(P_QSA_ATTN, 0) X(P_QSA_ATTN, 1) X(P_ROUTE, kQ8_0) X(P_HIDDEN, 0)                      \
     PHASES_OF_KIND(X, kIQ4XS_Q4K) PHASES_OF_KIND(X, kQ5K_Q5K) PHASES_OF_KIND(X, kIQ2XXS_IQ2XS) PHASES_OF_KIND(X, kIQ2XS_IQ2S) PHASES_OF_KIND(X, kIQ2S_IQ3XXS)                         \
-    PHASES_OF_KIND(X, kIQ3XXS_IQ3S) PHASES_OF_KIND(X, kIQ3S_IQ4XS) X(P_HEAD, kQ6_K) X(P_HEAD, kQ5_K) X(P_HEAD, kQ8_0)
+    PHASES_OF_KIND(X, kIQ3XXS_IQ3S) PHASES_OF_KIND(X, kIQ3S_IQ4XS) X(P_HEAD, kQ6_K) X(P_HEAD, kQ5_K) X(P_HEAD, kQ8_0)                                                              \
+    X(P_SCREEN, 0) X(P_EXACT, kQ6_K) X(P_EXACT, kQ5_K) X(P_EXACT, kQ8_0)
 #endif
 
 // ---------------------------------------------------------------------------------------------
@@ -42,8 +43,14 @@ struct Job {
     int il, phase;            // block (draft: step), phase
     int cur, pend;            // half of Hb with the residual streams; half layer whose output is not added yet: 1 mixer, 2 experts, 0 none
     bool sched, prof, logits;
-    __device__ __forceinline__ int pack(int wave) const { return il | (phase << 8) | (cur << 14) | (pend << 15) | ((int)sched << 17) | ((int)prof << 18) | ((int)logits << 19) | (wave << 20); }
-    __device__ __forceinline__ static Job of(int d) { return {d & 255, (d >> 8) & 63, (d >> 14) & 1, (d >> 15) & 3, ((d >> 17) & 1) != 0, ((d >> 18) & 1) != 0, ((d >> 19) & 1) != 0}; }
+    int top;                  // of the screened head
+    __device__ __forceinline__ int pack(int wave) const {
+        return il | (phase << 8) | (cur << 14) | (pend << 15) | ((int)sched << 17) | ((int)prof << 18) | ((int)logits << 19) | (wave << 20) | (top << 23);
+    }
+    __device__ __forceinline__ static Job of(int d) {
+        return {d & 255, (d >> 8) & 63, (d >> 14) & 1, (d >> 15) & 3, ((d >> 17) & 1) != 0, ((d >> 18) & 1) != 0, ((d >> 19) & 1) != 0, (d >> 23) & 127};
+    }
+    static_assert(kScreenTop < 128);
 };
 constexpr int kEnded = 1 << 16;   // result of a phase function: the chain ends here
 
@@ -51,12 +58,12 @@ constexpr int kEnded = 1 << 16;   // result of a phase function: the chain ends 
 // stay out of the Infinity Cache. That one belongs to the draft head: the drafts of a round read it once each, and it fits.
 template <int CL>
 __device__ __forceinline__ void cache_policy() {
-    if constexpr (CL == P_EH || CL == P_PLE_KV || CL == P_GDN_IN || CL == P_GDN_OUT || CL == P_QSA_IN || CL == P_GATE_UP) {
+    if constexpr (CL == P_EH || CL == P_PLE_KV || CL == P_GDN_IN || CL == P_GDN_OUT || CL == P_QSA_IN || CL == P_GATE_UP || CL == P_SCREEN) {
         CACHE_POLICY("load slc dlc");
     } else if constexpr (CL == P_GDN_STEP) {
         CACHE_POLICY("load slc dlc");
         CACHE_POLICY("store slc dlc");
-    } else if constexpr (CL == P_DOWN_A || CL == P_UP_A || CL == P_QSA_SCORE || CL == P_QSA_ATTN || CL == P_ROUTE || CL == P_EXPERT_DOWN || (CL == P_HEAD && !DRAFT)) {
+    } else if constexpr (CL == P_DOWN_A || CL == P_UP_A || CL == P_QSA_SCORE || CL == P_QSA_ATTN || CL == P_ROUTE || CL == P_EXPERT_DOWN || (CL == P_HEAD && !DRAFT) || CL == P_EXACT) {
         CACHE_POLICY("load dlc");
     }
 }
@@ -111,8 +118,11 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
         phase_gdn_in<NT, Policy<V>>(G, Ly, pos0, me, gate);
     } else if constexpr (CL == P_PLE_KV) {
         phase_ple_kv<NT, V>(G, Ly, me, gate);
-    } else if constexpr (CL == P_HEAD) {   // the last phase of a pass: the best rows of the grid too
-        phase_head<NT, Policy<V>>(G, job.logits ? G->logits : nullptr, me, gate);
+    } else if constexpr (CL == P_SCREEN) {
+        phase_screen<NT>(G, G->logits, me, gate);
+    } else if constexpr (CL == P_HEAD || CL == P_EXACT) {   // the last phase of a pass: the best rows of the grid too
+        if constexpr (CL == P_HEAD) phase_head<NT, Policy<V>>(G, job.logits ? G->logits : nullptr, me, gate);
+        else phase_exact<NT, Policy<V>>(G, G->logits, job.top, me, gate);
         if (gate.next() && me.wg == 0 && wave < NT) {
             const int row = grid_best(G, wave, me);
             if (lane == 0) G->out_token[wave] = row;
@@ -173,7 +183,7 @@ struct Order {
             case P_GDN_IN: return {i, P_QSA_IN};
             case P_QSA_SCORE: return i < full ? start(i + 1) : Step{i, full_blocks(pos0 + i) > blocks ? P_QSA_SCORE : P_QSA_ATTN};
             case P_DOWN_H: return i >= heads ? Step{i, P_DOWN_H} : start(i + 1);
-            case P_CAND: return cand ? Step{i, P_CAND} : next;
+            case P_SCREEN: return cand ? Step{i, P_CAND} : next;   // behind the head
             case P_DRAW: return next;
             default: return {i, k};
         }
@@ -185,9 +195,9 @@ typedef PTokenW Token;
 struct Order {
     unsigned long long gdn, ple;  // bit il: block il is a GDN block, has the PLE phases
     int nl, pos0;
-    bool head, topk;              // topk: a token has more pooled blocks than it attends to
+    bool head, screen, topk;      // screen: the screened head; topk: a token has more pooled blocks than it attends to
     __device__ __forceinline__ Order(const PGlobalW* G, const Token& tk)
-        : gdn(G->gdn_layers), ple(G->ple_layers), nl(G->n_layer), pos0(tk.pos0), head(tk.want_head != 0), topk(full_blocks(tk.pos0 + NT - 1) > G->idx_top_blocks) {}
+        : gdn(G->gdn_layers), ple(G->ple_layers), nl(G->n_layer), pos0(tk.pos0), head(tk.want_head != 0), screen(tk.top > 0), topk(full_blocks(tk.pos0 + NT - 1) > G->idx_top_blocks) {}
     __device__ __forceinline__ Step start(int il) const {
         if (il == nl) return {il, head ? (int)P_DOWN_H : (int)P_END};
         return {il, (ple >> il) & 1 ? P_PLE_ROWS : P_DOWN_A};
@@ -200,7 +210,8 @@ struct Order {
             case P_QSA_IN: return {il, P_DOWN_F};       // P_GDN_OUT was the last phase of the mixer
             case P_QSA_SCORE: return {il, topk ? P_QSA_SCORE : P_QSA_ATTN};
             case P_DOWN_H: return start(il + 1);
-            case P_CAND: return {il, P_END};
+            case P_HEAD: return {il, screen ? P_SCREEN : P_HEAD};
+            case P_SCREEN: case P_CAND: return {il, P_END};
             default: return {il, k};
         }
     }
@@ -265,10 +276,11 @@ __device__ __forceinline__ void decode_kernel(const PGlobalW* G_, const Token& t
     const Stamps stamps{tk.prof ? G->prof : nullptr};
     if (stamps.p && wg == 0 && threadIdx.x == 0) { stamps.p[0] = wall_clock64(); stamps.p[1] = kProfStart; }
 
-    Job job{0, 0, 0, 0, false, tk.prof != 0, false};
+    Job job{0, 0, 0, 0, false, tk.prof != 0, false, 0};
 #if !DRAFT
     job.sched = tk.sched != 0;
     job.logits = tk.want_logits != 0;
+    job.top = tk.top;
 #endif
     const auto slot_of = [&](Step p) {   // of the code table; the variant is at the same place of a table of its own
         int kind = 0;

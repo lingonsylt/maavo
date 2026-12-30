@@ -24,6 +24,7 @@ Since then (the table was not measured again):
 - Code, weights and missing experts of the decode window arrive ahead of time: 20.48% less time per round, 137 → 172 tokens/s on 8 prompts of 19K to 40K tokens, regular model, monitors settings (`docs/reports/task_hotpath_report.md`).
 - One set of decode kernels for every model file, window size and the draft chain: 7.07% less time per round, 172 → 185 tokens/s on the same prompts; the abliterated model 31.10% less, 96 → 140 (`docs/reports/task_decode_shell_report.md`).
 - Weights leave the caches first, faster sparse attention, the hardware's own instruction prefetch: 10.62% less time per round, 185 → 207 tokens/s on the same prompts (`docs/reports/task_cache_policy_report.md`).
+- The output head finds the best rows in a two-bit sketch of its matrix and computes only those: 4.21% less time per round, 207 → 216 tokens/s on the same prompts (`docs/reports/task_screened_head_report.md`).
 
 The original target was a median of 180 tokens/s on short prompts. Short prompts were not measured again since December; the 8 long prompts above are past it.
 
@@ -46,7 +47,7 @@ Not verified:
 - copied drafts headless and with the abliterated model;
 - stutter with a screen attached since the December round;
 - speed with images, or with `--concurrent`, with all December switches on;
-- headless speed since the decode window changed (`task_hotpath_report.md`, `task_decode_shell_report.md`, `task_cache_policy_report.md`), and the abliterated model's since the last of the three;
+- headless speed since the decode window changed (`task_hotpath_report.md`, `task_decode_shell_report.md`, `task_cache_policy_report.md`, `task_screened_head_report.md`), and the abliterated model's since the third of them;
 - images with UD-IQ3_XXS (no longer refused).
 
 Known limits: images do not work with `--concurrent`. The release package has no expert profile.

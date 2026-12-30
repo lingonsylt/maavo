@@ -89,6 +89,10 @@ void DecodeProgram::choose_functions(const PLayer* layers, const PMtp* mtp) {
     typed(P_DOWN_H, {g.head_hc.down});
     typed(P_UP_H, {g.head_hc.up});
     typed(P_HEAD, {g.output});
+    if (g.sketch) {
+        plain({P_SCREEN});
+        typed(P_EXACT, {g.output});
+    }
 }
 
 void DecodeProgram::open(const PLayer* layers, const PMtp* mtp, bool log_routes, bool profile) {
@@ -145,6 +149,7 @@ void DecodeProgram::open(const PLayer* layers, const PMtp* mtp, bool log_routes,
     a.add(g.shout, W * kE * F);
     a.add(g.cand_v, W * nwg * F);
     a.add(g.cand_i, W * nwg * sizeof(int));
+    if (g.sketch) a.add(g.lead, W * 8 * nwg * F);
     a.place(memory_);
     g.ctl = &out->ctl;
     g.out_token = out->tokens;

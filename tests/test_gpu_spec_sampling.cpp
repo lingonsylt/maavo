@@ -303,7 +303,7 @@ static void gate_distribution_case(bool fused) {
                 e.mtp_draft_sampled(cpos, ctoks, hsel, nc, 1, A, hist.data(), static_cast<int>(hist.size()), seed, index, d);
                 const int k = peek ? d[0] % 2 == 0 : static_cast<int>((static_cast<std::uint64_t>(i) + index) % 2);
                 const std::int32_t win[2] = {hist.back(), d[0]};
-                e.eval_window_keep(win, k + 1, P, am);
+                e.eval_window_keep(win, k + 1, P, A, am);
                 engine::Engine::VerifyResult v;
                 if (k > 0) v = e.spec_verify(1, A, hist.data(), static_cast<int>(hist.size()), d, seed, index);
                 else v.token = e.sample_row(0, A, hist.data(), static_cast<int>(hist.size()), seed, index);
@@ -380,7 +380,7 @@ static void gate_replays_ungated_case(bool fused) {
             std::int32_t win[4] = {hist.back()};
             for (int j = 0; j < r.k; ++j) win[1 + j] = r.d[j] = d[j];
             if (!whole) {
-                e.eval_window_keep(win, r.k + 1, P, am);
+                e.eval_window_keep(win, r.k + 1, P, sp, am);
                 v = e.spec_verify(r.k, sp, hist.data(), nh, d, seed, index);
             }
             if (v.accepted < r.k) e.rollback(P + v.accepted + 1);
@@ -511,9 +511,9 @@ MAAVO_TEST(specsmp_window_rows_follow_the_model) {
     e.reset();
     std::int32_t am[4];
     for (int p = 0; p < n; p += 4) e.eval_window(prompt.data() + p, std::min(4, n - p), p, am, nullptr);
-    e.eval_window_keep(win, 4, n, am);
     sampling::Params sp;
     sp.temperature = 1.0f;
+    e.eval_window_keep(win, 4, n, sp, am);
     const int draws = 4000;
     for (int j = 0; j < 4; ++j) {
         std::map<int, int> cnt;
