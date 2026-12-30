@@ -1,7 +1,7 @@
 // Kernels around a window pass.
 //   window_in     host inputs of any window pass: embedding rows (one stream per token, replicated to the HC streams here), engram rows, the table changes of the expert cache and its state.
 //                 A shader copy, so the stream has no switch to the DMA engine and back in front of the window kernel.
-//   round_verify  the verification of a fused sampled round, without penalties and for 1 <= top_k <= grid: the decision and the draw of the general sampler (sampler.hip, mode 1), from candidate
+//   round_verify  the verification of a fused sampled round, without penalties and for 1 <= top_k <= workers of the window pass: the decision and the draw of the general sampler (sampler.hip, mode 1), from candidate
 //                 lists (small_sampler.h); or of copied drafts (RoundVerify::point). It also copies what the host needs from the window launch (control block, argmax, routing log) into the round's
 //                 mail and publishes it with one flag store.
 //   gdn_fold      the matrices S of the GDN blocks, which a window pass leaves behind as the factors of its tokens
@@ -59,7 +59,7 @@ extern "C" __global__ __launch_bounds__(256) void round_verify(RoundVerify A) {
     const maavo_smp::Prm& P = A.prm;
     // candidates of every row
     for (int r = 0; r < nr; ++r) {
-        const float bound = small_smp::cand_bound(A.cand_v + r * nwg, nwg, P.top_k, t, &s_l);
+        const float bound = small_smp::cand_bound(A.cand_v + r * A.parts, A.parts, P.top_k, t, &s_l);
         const int per = ((A.n_vocab >> 2) + nwg - 1) / nwg * 4, lo = min(A.n_vocab, wg * per), hi = min(A.n_vocab, lo + per);
         small_smp::cand_scan(A.z + (size_t)r * A.n_vocab, lo, hi, bound, t, A.cand + r);
     }

@@ -1,5 +1,5 @@
 // Exact top-k / top-p / min-p sampling of one logits row from a short candidate list. Same draws, same cutoff key, same integer weights as the general sampler (sampler.hip) for
-// 1 <= top_k <= min(grid, kMaxSmallK) without penalties:
+// 1 <= top_k <= min(G, kMaxSmallK) without penalties:
 //   * The maxima of G disjoint parts of the row are known (the output head computes them). Their top_k-th largest value is a lower bound of the row's top_k-th largest value, because
 //     top_k different elements reach it. So the elements >= that bound contain every element the filters can keep.
 //   * Every workgroup appends the elements of its slice that reach the bound to the list (cand_scan). After a grid barrier a single workgroup computes the cutoffs, the weights and

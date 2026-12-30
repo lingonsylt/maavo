@@ -2523,6 +2523,7 @@ maavo_rnd::RoundVerify Engine::Impl::round_verify_args(int k, std::uint64_t seed
     a.n_vocab = static_cast<int>(cfg.n_vocab);
     a.z = trunk.g.logits;
     a.cand_v = trunk.g.cand_v;
+    a.parts = trunk.g.n_wg;
     a.cand = rnd.cv;
     a.seed = seed;
     a.index0 = index0;
@@ -2556,7 +2557,7 @@ const char* Engine::round_blocker(const sampling::Params& sp) const {
     if (!I.images.empty()) return "the sequence has images";
     if (sp.greedy()) return "the request is greedy";
     if (sp.has_penalties()) return "the request has penalties";
-    if (sp.top_k < 1 || sp.top_k > std::min(I.wgs, maavo_rnd::kMaxSmallK)) return "top_k is off or larger than 48 or the workgroup count";
+    if (sp.top_k < 1 || sp.top_k > std::min(I.trunk.g.n_wg, maavo_rnd::kMaxSmallK)) return "top_k is off or larger than 48 or the number of workgroups that compute";
     return nullptr;
 }
 void Engine::note_round_ordinary(const char* why) {

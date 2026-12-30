@@ -86,7 +86,8 @@ struct RoundVerify {
     int k, n_vocab;
     int point, pt[3];             // point = 1: the drafts are the tokens pt[0..k), not draws from a draft distribution (dtok, drow, qst and inv_map are not read)
     const float* z;               // [k + 1][n_vocab]
-    const float* cand_v;          // [k + 1][grid]: maxima of disjoint parts of every row (written by the window's head)
+    const float* cand_v;          // [k + 1][parts]: maxima of disjoint parts of every row, one of every workgroup that computed in the window pass (PGlobalW::n_wg)
+    int parts;
     const int* dtok; const int* drow;
     const maavo_smp::State* qst;
     const int* inv_map;
