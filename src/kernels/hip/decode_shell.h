@@ -118,7 +118,7 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
     } else if constexpr (CL == P_GDN_IN) {
         phase_gdn_in<NT, Policy<V>>(G, Ly, pos0, tag, me, gate);
     } else if constexpr (CL == P_GDN_STEP) {
-        phase_gdn_step<NT>(G, Ly, pos0, me, gate);
+        phase_gdn_step<NT>(G, Ly, pos0, tag, me, gate);
     } else if constexpr (CL == P_PLE_KV) {
         phase_ple_kv<NT, V>(G, Ly, me, gate);
     } else if constexpr (CL == P_SCREEN) {
@@ -330,9 +330,12 @@ __device__ __forceinline__ bool work(const PGlobalW* G, const Token& tk, int wav
         }
         if (end) break;
         const Here me = here(wg, nwg, wave);
-        if (wg == 0 && me.t < 2) __hip_atomic_store((unsigned*)G->ctl->ticket[(i + 2) & 3][me.t], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);   // the tickets of the phase after the next: nobody draws them yet
-        arrive(G->ctl, me);
-        target += (unsigned)nwg;
+        clear_counters(G, i, me);
+        if (gdn_flows(NT) && p.phase == P_GDN_IN && !stamps.p) lds_sync();   // no barrier behind this phase (decode_gdn.h)
+        else {
+            arrive(G->ctl, me);
+            target += (unsigned)nwg;
+        }
         const auto [slot2, variant2] = slot_of(next);
         const int last = nwg - (p.phase == P_GATE_UP ? lanes_of(G, uniform(s_union) - uniform(s_resident)) : 0);   // lanes with missing experts are the last to finish
         if (wg >= last - kWarmers && wg < last) warm(G, G->layers + (DRAFT || next.il == G->n_layer ? 0 : next.il), slot2, me);
@@ -364,8 +367,6 @@ __device__ __forceinline__ void decode_kernel(const PGlobalW* G_, const Token& t
     group_barrier();
     Ctl PK_AS* const c = G->ctl;
     if (here(0, 0, wave).t == 0 && __hip_atomic_fetch_add((unsigned*)&c->gen, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == (unsigned)(G->n_wg + G->streamers) - 1) {
-#pragma unroll
-        for (int k = 0; k < 8; ++k) __hip_atomic_store((unsigned*)c->ticket[k >> 1][k & 1], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store((unsigned*)&c->count, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store((int*)&c->at, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store((unsigned*)&c->gen, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);

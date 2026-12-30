@@ -62,17 +62,67 @@ struct ConvJob {
         *reinterpret_cast<float3 PK_AS*>(out + r * 3) = make_float3(s1, s2, x);
     }
 };
-// q, k, v and gate, then beta and alpha
+// The state update of a head needs q, k and v, two thirds of the input projection, and only at its end the gate. There are fewer heads than workgroups. So the workgroups with a head begin with the update as
+// soon as q, k and v are there, while the others compute the last rows of the gate, and no barrier stands between the two phases. What is done is counted in line 0 of the counters of the update.
+constexpr bool gdn_flows(int nt) { return nt > 1; }   // one token: too short for tickets, they cost more than they save
+constexpr int kLateRows = 3072;      // of the gate: about as many as fit into the time of an update
+struct GdnDeal {
+    int late_workers, late_place;    // workgroups for the late rows, and which of them this one is: those without a head, all if there are not enough
+    int head;                        // the first head of this one, every me.nwg-th further one is its own too
+    bool split;
+    __device__ __forceinline__ GdnDeal(const PGlobalW* G, const Here& me) {
+        const int heads = runs() * kNV, rest = me.nwg - heads;
+        split = rest >= 8;
+        late_workers = split ? rest : me.nwg;
+        late_place = place_of(G, me, me.nwg);
+        head = !split ? me.wg : late_place >= rest ? late_place - rest : heads;
+    }
+    __device__ __forceinline__ bool late() const { return late_place < late_workers; }
+    __device__ __forceinline__ bool has_head() const { return head < runs() * kNV; }
+};
+struct GdnReady {
+    unsigned PK_AS* const count;     // waves that have done with: q, k, v, beta and alpha; the late rows
+    Gate& gate;
+    const int lane;
+    __device__ __forceinline__ GdnReady(const PGlobalW* G, unsigned tag, Gate& g, const Here& me) : count(counters(G, tag, 0)), gate(g), lane(me.lane) {}
+    __device__ __forceinline__ void add(int k) const {
+        stores_done();
+        if (lane == 0) __hip_atomic_fetch_add((unsigned*)count + k, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    // If the wave gives up, the phase goes on with what is there and reports it at its end
+    __device__ __forceinline__ void wait(int k, int workers) const {
+        if (gate.ok) gate.ok = wait_until(gate.c, lane, [&] { return load_now(count + k) >= (unsigned)workers * 8; });
+    }
+};
+template <int N>
+struct EarlyJob : ConvJob<N> {
+    const GdnReady& ready;
+    const bool count;
+    __device__ __forceinline__ EarlyJob(const PGlobalW* G, const PLayer* Ly, int pos0, int lane, const GdnReady& r, bool count_) : ConvJob<N>(G, Ly, pos0, lane), ready(r), count(count_) {}
+    __device__ __forceinline__ void first_pool_done() const { if (count) ready.add(0); }
+};
+// q, k, v and gate, then beta and alpha. tag: of the phase
 template <int NT, class T>
 __device__ __forceinline__ void phase_gdn_in(const PGlobalW* G, const PLayer* Ly, int pos0, unsigned tag, const Here& me, Gate& gate) {
-    const ConvJob<NT> job(G, Ly, pos0, me.lane);
     const PlainJob<NT, 1> ba{{plain_mat(Ly->beta_alpha, G->ba, 2 * kNV)}};
-    if constexpr (NT == 1) {   // too short for tickets: they cost more than they save
+    if constexpr (!gdn_flows(NT)) {
+        const ConvJob<NT> job(G, Ly, pos0, me.lane);
         const int before = dense_flow<T, kE, NT, 2, 3>(job, G->xq_a, G->xm_a, me, me.wg, me.nwg, gate);
         dense_more<PolQ8_0, kE, NT, 1, 2>(ba, me, next_tile(me.wg, me.nwg, before), me.nwg);
     } else {
-        ticket_flow<T, kE, NT, NT == 4 ? 2 : 4, 2>(G, tag, job, G->xq_a, G->xm_a, me, gate);
-        ticket_more<PolQ8_0, kE, NT, 1, 2>(G, tag, ba, me);
+        constexpr int ROWS = NT == 4 ? 2 : 4;
+        static_assert(kLateRows % ROWS == 0 && kLateRows <= kMix);
+        const GdnDeal deal(G, me);
+        const GdnReady ready(G, tag + 1, gate, me);
+        EarlyJob<NT> job(G, Ly, pos0, me.lane, ready, deal.split);
+        const int early = (job.nrow - kLateRows) / ROWS;
+        if (!deal.late()) job.nrow -= kLateRows;
+        const Pool first{counters(G, tag, 0), me.wave * me.nwg + deal.late_place, me.nwg * 8};
+        const Pool second{counters(G, tag + 1, 1), early + me.wave * deal.late_workers + deal.late_place, early + deal.late_workers * 8};
+        ticket_flow<T, kE, NT, ROWS, 2>(Tickets(first, deal.late() ? early : kNoEnd, second), job, G->xq_a, G->xm_a, me, gate);
+        if (deal.has_head()) ticket_more<PolQ8_0, kE, NT, 1, 2>(G, tag, ba, me);
+        if (!deal.split || !deal.late()) ready.add(0);
+        if (deal.late()) ready.add(1);
     }
 }
 
@@ -129,8 +179,9 @@ __device__ __forceinline__ float sum_squares(const float4& v) {
     return ((as_f(lane_of(w, 0)) + as_f(lane_of(w, 8))) + as_f(lane_of(w, 16))) + as_f(lane_of(w, 24));
 }
 
-template <int NT>
-__device__ __forceinline__ void gdn_factors(const PGlobalW* G, const PLayer* Ly, int j, const Run& run, const Seq& seq, const Here& me, Gate& gate) {
+// come: waits for the projections
+template <int NT, class F>
+__device__ __forceinline__ void gdn_factors(const PGlobalW* G, const PLayer* Ly, int j, const Run& run, const Seq& seq, const Here& me, const F& come) {
 #pragma clang fp contract(off)
     constexpr int M = (kReplay + 3) / 4;
     HeadShare<NT>& x = *reinterpret_cast<HeadShare<NT>*>(s_x);
@@ -149,7 +200,7 @@ __device__ __forceinline__ void gdn_factors(const PGlobalW* G, const PLayer* Ly,
     }
     const float dt = CONST_MEM(float, Ly->dt)[j], A = CONST_MEM(float, Ly->A)[j];
     issued();
-    gate.pass();
+    come();
     const bool mine = n < run.count;   // a token of the pass
     float4 q, k, v;
     float a, b;
@@ -247,8 +298,9 @@ struct RowSweep {
     template <int... P> __device__ __forceinline__ void rest(std::integer_sequence<int, P...>) { (pair<2 * P>(), ...); }
 };
 
-template <int NT>
-__device__ __forceinline__ void gdn_rows(const PGlobalW* G, const PLayer* Ly, int j, const Run& run, const Seq& seq, const Here& me, Gate& gate) {
+// come: waits for the gate
+template <int NT, class F>
+__device__ __forceinline__ void gdn_rows(const PGlobalW* G, const PLayer* Ly, int j, const Run& run, const Seq& seq, const Here& me, const F& come) {
 #pragma clang fp contract(off)
     HeadShare<NT>& x = *reinterpret_cast<HeadShare<NT>*>(s_x);
     const int c = me.t, past = seq.pos - run.base;
@@ -261,11 +313,14 @@ __device__ __forceinline__ void gdn_rows(const PGlobalW* G, const PLayer* Ly, in
     }
     const float weight = Ly->ssm_norm[c];
     issued();
-    gate.pass();
     float z[NT];
+    const auto load_z = [&] {
+        come();
 #pragma unroll
-    for (int n = 0; n < NT; ++n) z[n] = G->z[(size_t)(run.first + (n < run.count ? n : 0)) * kMix + j * kGH + c];
-    issued();
+        for (int n = 0; n < NT; ++n) z[n] = G->z[(size_t)(run.first + (n < run.count ? n : 0)) * kMix + j * kGH + c];
+        issued();
+    };
+    if constexpr (!gdn_flows(NT)) load_z();
     lds_sync();   // the factors are there
 
     float k[8], sum = 0.f, decay = as_f(uniform(as_i(x.decay[0])));
@@ -298,6 +353,7 @@ __device__ __forceinline__ void gdn_rows(const PGlobalW* G, const PLayer* Ly, in
         for (int i = 0; i < 8; ++i) k[i] = k1[i];
     }
 
+    if constexpr (gdn_flows(NT)) load_z();
     float o[NT], s[NT], v[NT];
 #pragma unroll
     for (int n = 0; n < NT; ++n) {
@@ -327,15 +383,18 @@ __device__ __forceinline__ void gdn_rows(const PGlobalW* G, const PLayer* Ly, in
     }
 }
 template <int NT>
-__device__ __forceinline__ void phase_gdn_step(const PGlobalW* G, const PLayer* Ly, int pos0, const Here& me, Gate& gate) {
+__device__ __forceinline__ void phase_gdn_step(const PGlobalW* G, const PLayer* Ly, int pos0, unsigned tag, const Here& me, Gate& gate) {
     static_assert(sizeof(HeadShare<NT>) <= sizeof s_x);
-    for (int i = me.wg; i < runs() * kNV; i += me.nwg) {
+    if (gdn_flows(NT) && gate.prof) gate.pass();   // a profiled pass keeps the barrier, for the times of the two phases
+    const GdnReady ready(G, tag, gate, me);
+    const GdnDeal deal(G, me);
+    for (int i = gdn_flows(NT) ? deal.head : me.wg; i < runs() * kNV; i += me.nwg) {
         const Run run = run_of<NT>(i / kNV);
         const Seq seq = seq_of(G, Ly, pos0, run.first);
-        if (me.wave < 4) gdn_rows<NT>(G, Ly, i % kNV, run, seq, me, gate);
-        else gdn_factors<NT>(G, Ly, i % kNV, run, seq, me, gate);
+        if (me.wave < 4) gdn_rows<NT>(G, Ly, i % kNV, run, seq, me, [&] { if constexpr (gdn_flows(NT)) ready.wait(1, deal.late_workers); else gate.pass(); });
+        else gdn_factors<NT>(G, Ly, i % kNV, run, seq, me, [&] { if constexpr (gdn_flows(NT)) ready.wait(0, me.nwg); else gate.pass(); });
     }
-    gate.pass();
+    if (!gdn_flows(NT)) gate.pass();
 }
 
 // Output projections of the token mixers: kE rows of kMix columns. Five rows per wave are enough for 52 workgroups, six for 43.

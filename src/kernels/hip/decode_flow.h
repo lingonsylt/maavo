@@ -210,6 +210,7 @@ struct Flow {
         if constexpr (IT == NIT - 1) {
             if (many) finish<N>(g, -1, aux[SL]);
             else finish<1>(g, only, aux[SL]);
+            if constexpr (requires { src.done(g); }) src.done(g);
         }
     }
     template <int... J>
@@ -473,17 +474,35 @@ struct DenseSrc {
 //
 // The ticket for a group is requested together with the weights of the group before, in front of them, so that it is there when it is needed. The request must not depend on a condition (see above), and
 // it is one for the whole line of the counter: lane l adds to word l, and only lane 0 adds something.
+//
+// Behind the groups of the first pool there may be those of a second one, with its own counter and for some of the waves only. They go over to it without a gap: the first ticket that finds the first
+// pool empty stands for the wave's own group of the second.
+struct Pool {
+    unsigned PK_AS* line;            // the counter of the tickets
+    int own, base;                   // the wave's own group; the group of ticket 0
+};
+constexpr int kNoEnd = 0x7fffffff;
 struct Tickets {
-    unsigned PK_AS* const line;
-    const int waves;                 // that begin with a group of their own
+    mutable unsigned PK_AS* line;
+    mutable int base;
     mutable int group[4];            // the group that is computed and those behind it that are requested
     mutable unsigned drawn;          // lane 0: the ticket for the next one
+    const int end;                   // of the groups of the first pool, if there is another one
+    const Pool second;
     // job 0 or 1 of the phase. own: the wave's first group, if it is one of the `waves`
-    __device__ __forceinline__ Tickets(const PGlobalW* G, unsigned tag, int job, int own, int waves_)
-        : line(pin((unsigned PK_AS*)G->ctl->ticket[tag & 3][job])), waves(waves_), group{own, own, own, own}, drawn((unsigned)(own - waves_)) {}
+    __device__ __forceinline__ Tickets(const PGlobalW* G, unsigned tag, int job, int own, int waves)
+        : Tickets({counters(G, tag, job), own, waves}, kNoEnd, {}) {}
+    __device__ __forceinline__ Tickets(const Pool& first, int end_, const Pool& second_)
+        : line(first.line), base(first.base), group{first.own, first.own, first.own, first.own}, drawn((unsigned)(first.own - first.base)), end(end_), second(second_) {}
     // The next group of this wave
     __device__ __forceinline__ int draw() const {
-        const int lane = __lane_id(), g = waves + uniform((int)drawn);
+        const int lane = __lane_id();
+        int g = base + uniform((int)drawn);
+        if (g >= end && base != second.base) {
+            g = second.own;
+            base = second.base;
+            line = second.line;
+        }
         drawn = __hip_atomic_fetch_add((unsigned*)(line + lane), lane == 0 ? 1u : 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         issued();
         return g;
@@ -519,6 +538,8 @@ struct TicketSrc {
     }
     template <int AHEAD> __device__ __forceinline__ void load_aux(int i, int n, Aux& x) const { job.load(row0<AHEAD>(), i, n, x); }
     __device__ __forceinline__ void store(int, int i, int n, const float (&v)[1], const Aux& x) const { job.store(tk.group[0] * RPW, i, n, v[0], x); }
+    // Behind a group: a job may want to know when the wave goes over to the second pool
+    __device__ __forceinline__ void done(int) const requires requires(const Job& j) { j.first_pool_done(); } { if (tk.group[0] < tk.end && tk.group[1] >= tk.end) job.first_pool_done(); }
 };
 
 // K matrices of the same type one after another, each with its own output y[n * ys + row]
@@ -580,11 +601,10 @@ __device__ __forceinline__ void dense_more(const Job& job, const Here& me, int t
     f.begin();
     f.run(nullptr);
 }
-// The same with tickets: job 0 of the phase
+// The same with tickets
 template <class T, int COLS, int N, int RPW, int DEP, class Job>
-__device__ __forceinline__ void ticket_flow(const PGlobalW* G, unsigned tag, const Job& job, const int8_t PK_AS* xq, const void PK_AS* xm, const Here& me, Gate& gate) {
+__device__ __forceinline__ void ticket_flow(const Tickets& tk, const Job& job, const int8_t PK_AS* xq, const void PK_AS* xm, const Here& me, Gate& gate) {
     using Src = TicketSrc<T, COLS, N, RPW, Job>;
-    const Tickets tk(G, tag, 0, me.wave * me.nwg + place_of(G, me, me.nwg), me.nwg * 8);
     const Src src(job, tk);
     const LdsX<T, COLS, N> act(me.lane);
     Flow<T, COLS, N, RPW, 1, DEP, Src> f(src, act, me.lane);
