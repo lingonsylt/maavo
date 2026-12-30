@@ -18,7 +18,7 @@ struct SketchRow {
 void sketch_row(const float* w, SketchRow& out);
 
 std::size_t sketch_bytes(std::size_t rows);
-// The sketch of a matrix with 2048 columns whose rows lie one after another, `row_bytes` apart, in the format that `dequant` reads. rows: a multiple of kSketchRows. Runs on `threads` threads.
-std::unique_ptr<std::uint8_t[]> sketch_matrix(const std::uint8_t* w, std::size_t row_bytes, std::size_t rows, quant::DequantFn dequant, int threads);
+// The sketch of a matrix with 2048 columns whose rows lie one after another, `row_bytes` apart, in the format that `dequant` reads. rows: a multiple of kSketchRows. Runs on a thread per core.
+std::unique_ptr<std::uint8_t[]> sketch_matrix(const std::uint8_t* w, std::size_t row_bytes, std::size_t rows, quant::DequantFn dequant);
 
 } // namespace maavo::engine

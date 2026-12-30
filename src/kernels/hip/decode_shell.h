@@ -24,7 +24,7 @@
 #define PHASES(X)                                                                                                                                                                     \
     PHASES_OF_TYPE(X, kQ5_K) PHASES_OF_TYPE(X, kQ4_K) PHASES_OF_TYPE(X, kQ8_0) X(P_EMB, 0) X(P_QSA_PREP, 0) X(P_QSA_SCORE, 0) X(P_QSA_TOPK, 0) X(P_QSA_ATTN, 0) X(P_QSA_ATTN, 1)      \
     X(P_GATE_UP, kQ5K_Q5K) X(P_GATE_UP, kQ4K_Q4K) X(P_GATE_UP, kQ8_Q8) X(P_EXPERT_DOWN, kQ5K_Q5K) X(P_EXPERT_DOWN, kQ4K_Q4K) X(P_EXPERT_DOWN, kQ8_Q8)                  \
-    X(P_HEAD, kQ6_K) X(P_HEAD, kQ5_K) X(P_HEAD, kQ8_0) X(P_CAND, 0) X(P_DRAW, 0)
+    X(P_HEAD, kQ6_K) X(P_HEAD, kQ5_K) X(P_HEAD, kQ8_0) X(P_SCREEN, 0) X(P_EXACT, kQ6_K) X(P_EXACT, kQ5_K) X(P_EXACT, kQ8_0) X(P_CAND, 0) X(P_DRAW, 0)
 #else
 #define PHASES_OF_KIND(X, K) X(P_GATE_UP, K) X(P_EXPERT_DOWN, K)
 #define PHASES(X)                                                                                                                                                                     \
@@ -55,16 +55,19 @@ struct Job {
 };
 constexpr int kEnded = 1 << 16;   // result of a phase function: the chain ends here
 
-// What a phase leaves in the caches, by measurement (docs/reports/task_cache_policy_report.md). Weights and the recurrent state leave L2 first, except where the waves of a phase share lines, and
-// stay out of the Infinity Cache. That one belongs to the draft head: the drafts of a round read it once each, and it fits.
+// What a phase leaves in the caches, by measurement (docs/reports/task_cache_policy_report.md). Weights and the recurrent state leave L2 first, except where the waves of a phase share lines. In a
+// window pass they stay out of the Infinity Cache too, which belongs to the streamers. A draft chain keeps there what every step reads, about 50 MB; the experts and the full head would not fit.
 template <int CL>
 __device__ __forceinline__ void cache_policy() {
-    if constexpr (CL == P_EH || CL == P_PLE_KV || CL == P_GDN_IN || CL == P_GDN_OUT || CL == P_QSA_IN || CL == P_GATE_UP || CL == P_SCREEN) {
+    if constexpr (DRAFT && (CL == P_EH || CL == P_QSA_IN || CL == P_GDN_OUT || CL == P_SCREEN)) {
+        CACHE_POLICY("load slc");
+    } else if constexpr (DRAFT && (CL == P_DOWN_A || CL == P_UP_A || CL == P_ROUTE || CL == P_EXACT)) {
+    } else if constexpr (CL == P_PLE_KV || CL == P_GDN_IN || CL == P_GDN_OUT || CL == P_QSA_IN || CL == P_GATE_UP || CL == P_SCREEN) {
         CACHE_POLICY("load slc dlc");
     } else if constexpr (CL == P_GDN_STEP) {
         CACHE_POLICY("load slc dlc");
         CACHE_POLICY("store slc dlc");
-    } else if constexpr (CL == P_DOWN_A || CL == P_UP_A || CL == P_QSA_SCORE || CL == P_QSA_ATTN || CL == P_ROUTE || CL == P_EXPERT_DOWN || (CL == P_HEAD && !DRAFT) || CL == P_EXACT) {
+    } else if constexpr (CL == P_DOWN_A || CL == P_UP_A || CL == P_QSA_SCORE || CL == P_QSA_ATTN || CL == P_ROUTE || CL == P_EXPERT_DOWN || CL == P_HEAD || CL == P_EXACT) {
         CACHE_POLICY("load dlc");
     }
 }
@@ -112,8 +115,11 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
     } else if constexpr (CL == P_EH) {
         if (!phase_draft_in<Policy<V>>(G, il, job.cur, me, gate)) flags = kEnded;
     } else if constexpr (CL == P_HEAD) {
-        float PK_AS* const z = s_draft.logits;
-        phase_head<NT, Policy<V>>(G, z ? z + (size_t)draft_of(il) * G->n_vocab : nullptr, me, gate);
+        phase_head<NT, Policy<V>>(G, draft_logits(G, il), me, gate);
+    } else if constexpr (CL == P_SCREEN) {
+        phase_screen<NT>(G, draft_logits(G, il), me, gate);
+    } else if constexpr (CL == P_EXACT) {
+        phase_exact<NT, Policy<V>>(G, draft_logits(G, il), job.top, me, gate);
 #else
     } else if constexpr (CL == P_GDN_IN) {
         phase_gdn_in<NT, Policy<V>>(G, Ly, pos0, tag, me, gate);
@@ -170,10 +176,10 @@ typedef PTokenM Token;
 struct Order {
     int pos0, blocks;             // position of step 0; pooled blocks a token attends to at most
     int full, heads, steps;       // steps before `full` end when their rows are stored, those from `heads` on have a head
-    bool cand, last;              // the drafts are sampled; the last one is drawn in a phase of its own
+    bool screen, cand, last;      // the screened head; the drafts are sampled; the last one is drawn in a phase of its own
     __device__ __forceinline__ Order(const PGlobalW* G, const Token& tk)
         : pos0(tk.pos0), blocks(G->idx_top_blocks), full(tk.cut_catch ? tk.ncatch - (tk.nd > 0) : 0), heads(tk.nd > 0 ? tk.ncatch - 1 : tk.ncatch), steps(tk.ncatch + max(tk.nd - 1, 0)),
-          cand(tk.ds.mail != nullptr), last(tk.nd > 0 && !tk.skip_out) {}
+          screen(tk.top > 0), cand(tk.ds.mail != nullptr), last(tk.nd > 0 && !tk.skip_out) {}
     __device__ __forceinline__ Step start(int i) const { return {i, i < steps ? (int)P_EMB : (int)P_END}; }
     __device__ __forceinline__ int pos(Step p) const { return pos0 + p.il; }
     __device__ __forceinline__ Step after(Step p) const {
@@ -184,7 +190,8 @@ struct Order {
             case P_GDN_IN: return {i, P_QSA_IN};
             case P_QSA_SCORE: return i < full ? start(i + 1) : Step{i, full_blocks(pos0 + i) > blocks ? P_QSA_SCORE : P_QSA_ATTN};
             case P_DOWN_H: return i >= heads ? Step{i, P_DOWN_H} : start(i + 1);
-            case P_SCREEN: return cand ? Step{i, P_CAND} : next;   // behind the head
+            case P_HEAD: return {i, screen ? P_SCREEN : P_HEAD};
+            case P_SCREEN: case P_CAND: return cand ? Step{i, P_CAND} : next;   // behind the head
             case P_DRAW: return next;
             default: return {i, k};
         }
@@ -283,8 +290,8 @@ __device__ __forceinline__ bool work(const PGlobalW* G, const Token& tk, int wav
 #if !DRAFT
     job.sched = tk.sched != 0;
     job.logits = tk.want_logits != 0;
-    job.top = tk.top;
 #endif
+    job.top = tk.top;
     const auto slot_of = [&](Step p) {   // of the code table; the variant is at the same place of a table of its own
         int kind = 0;
         if (p.phase == P_GATE_UP || p.phase == P_EXPERT_DOWN) {

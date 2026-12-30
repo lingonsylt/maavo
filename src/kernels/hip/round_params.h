@@ -125,11 +125,11 @@ struct PTokenM {
     int cut_catch;                // 1: a step whose hidden state nobody reads (every catch-up step in front of the first head) ends when its K, V and indexer rows are stored; it logs no experts
     int skip_out;                 // 1: d_tok and d_row are not written
     unsigned seq;                 // as PTokenW::seq
-    int pad;
+    int top;                      // as PTokenW::top. > 0: `logits` is not null
     const int PK_AS * chain_row;  // not null: the first token is row *chain_row of the draft vocabulary, and emb_cat is not read
     const float PK_AS * emb_cat;  // [kMaxCatch][kE] embeddings of the catch-up tokens
     const float PK_AS * hsrc[kMaxCatch];     // [kHD] each: their hidden states
-    float PK_AS * logits;         // [nd][n_rows]; null: nobody wants them
+    float PK_AS * logits;         // [nd][n_rows]; null: nobody wants them. A greedy chain has room for one row: every step overwrites it
     int PK_AS * route_log;        // [step][8] the experts of every step; null: off
     PImagePos img;
     int pad2;

@@ -14,7 +14,7 @@ namespace maavo::engine {
 
 using namespace maavo_pk;
 
-constexpr int kLanes = 32, kLaneCols = kE / kLanes;
+constexpr int kLanes = kSketchLanes, kLaneCols = kE / kLanes;
 static_assert(sizeof SketchRow::h == kE && sizeof SketchRow::step == kLanes);
 
 // Two bits and one step for 64 weights: the step is half of the largest weight, so that no weight lies outside the outer levels. The unit is not the one with the smallest error. That one would make
@@ -57,7 +57,7 @@ void sketch_row(const float* w, SketchRow& out) {
 
 std::size_t sketch_bytes(std::size_t rows) { return rows / kSketchRows * kSketchBlock; }
 
-std::unique_ptr<std::uint8_t[]> sketch_matrix(const std::uint8_t* w, std::size_t row_bytes, std::size_t rows, quant::DequantFn dequant, int threads) {
+std::unique_ptr<std::uint8_t[]> sketch_matrix(const std::uint8_t* w, std::size_t row_bytes, std::size_t rows, quant::DequantFn dequant) {
     if (rows % kSketchRows) throw std::invalid_argument("sketch_matrix: the number of rows is not a multiple of 8");
     std::unique_ptr<std::uint8_t[]> out(new std::uint8_t[sketch_bytes(rows)]);
     std::atomic<std::size_t> next{0};
@@ -85,7 +85,7 @@ std::unique_ptr<std::uint8_t[]> sketch_matrix(const std::uint8_t* w, std::size_t
             }
     };
     std::vector<std::thread> pool;
-    for (int i = 1; i < threads; ++i) pool.emplace_back(work);
+    for (int i = 1; i < std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 8); ++i) pool.emplace_back(work);
     work();
     for (std::thread& t : pool) t.join();
     return out;

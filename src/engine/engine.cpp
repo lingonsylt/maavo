@@ -369,6 +369,7 @@ struct Engine::Impl {
         int *d_tok = nullptr, *d_row = nullptr;    // [kMaxDraft]: the drafts
         float* h_emb = nullptr;                    // pinned [kMaxCatch][E]: embeddings of the catch-up tokens
         DeviceBuffer head_rows, emb, idmap;        // of every row: the row of the output head, the row of token_embd (both as in the file), the token id
+        DeviceBuffer sketch;                       // of head_rows (head_sketch.h); empty: the drafts have no screened head
         std::vector<std::int32_t> idmap_h;
         // rows [rows - req_rows, rows) follow the request (Engine::mtp_request_rows)
         int req_rows = 0;
@@ -423,7 +424,8 @@ struct Engine::Impl {
     static constexpr int kNoLogits = -1, kAllLogits = 0;
     int win_logits = kNoLogits;
     bool full_head = false;                        // Engine::debug_full_head
-    const char* sketch_blocker() const;
+    const char* sketch_blocker(std::size_t rows) const;
+    int screened(const std::uint8_t* sketch, int keep) const;
     void head_args(maavo_pk::PTokenW& tk, bool argmax, int keep) const;
     void check_logits(const char* who, int row, const sampling::Params& sp) const;
     bool win_was_ms = false;                       // M10.3: the last window pass was an eval_ms pass (rows are pass rows of several sessions: spec_verify refuses)
@@ -1371,7 +1373,7 @@ void Engine::Impl::allocate(std::string&) {
     // dense arena
     std::size_t dense = 0;
     for (const Slot& s : plan) dense += align_up(s.bytes, 256);
-    const char* const no_sketch = opt.screened_head ? sketch_blocker() : "switched off";
+    const char* const no_sketch = opt.screened_head ? sketch_blocker(cfg.n_vocab) : "switched off";
     const std::size_t sketch_b = no_sketch ? 0 : sketch_bytes(cfg.n_vocab);   // behind the weights
     if (no_sketch && opt.exec == ExecMode::Window) std::fprintf(stderr, "engine: screened output head %s%s; every pass computes all logits\n", opt.screened_head ? "unavailable: " : "", no_sketch);
     dense += sketch_b;
@@ -1508,8 +1510,7 @@ void Engine::Impl::allocate(std::string&) {
             if (sketch_b) {
                 const auto t0 = std::chrono::steady_clock::now();
                 const gguf::TensorInfo* t = find("output.weight");
-                const int threads = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 8);
-                head_sketch = upload(sketch_matrix(t->data, t->n_bytes / cfg.n_vocab, cfg.n_vocab, quant::dequant_fn(t->type_id), threads).get(), sketch_b);
+                head_sketch = upload(sketch_matrix(t->data, t->n_bytes / cfg.n_vocab, cfg.n_vocab, quant::dequant_fn(t->type_id)).get(), sketch_b);
                 if (opt.verbose)
                     std::fprintf(stderr, "engine: sketch of the output matrix: %.0f MiB, made in %.0f ms\n", sketch_b / 1048576.0,
                                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -1991,6 +1992,9 @@ void Engine::Impl::setup_decode() {
         std::fprintf(stderr, "engine: decode kernels for 1..%d tokens per pass, %d workgroups, %d of them read weights ahead, %.1f MiB of working memory\n", kWMax, wgs, g.streamers, trunk.bytes() / 1048576.0);
 }
 
+// How many of the best logits of a row a draw with these parameters depends on; Impl::kAllLogits: on all of them
+static int best_needed(const sampling::Params& sp) { return sp.has_penalties() ? 0 : sp.greedy() ? 1 : std::max(sp.top_k, 0); }
+
 // ---- MTP draft ---------------------------------------------------------------------------------------------------------------------------------
 void Engine::Impl::setup_mtp() {
     using namespace maavo_pk;
@@ -2030,8 +2034,14 @@ void Engine::Impl::setup_mtp() {
         for (std::size_t i = 0; i < ids.size(); ++i) std::memcpy(r.data() + i * row, source(ids[i]), row);
         buf.alloc(r.size());
         buf.upload(r.data(), r.size());
+        return r;
     };
-    rows_of(M.head_rows, static_cast<std::size_t>(M.head_row), [&](std::int32_t t) { return ot->data + static_cast<std::size_t>(t) * M.head_row; });
+    const std::vector<std::uint8_t> head = rows_of(M.head_rows, static_cast<std::size_t>(M.head_row), [&](std::int32_t t) { return ot->data + static_cast<std::size_t>(t) * M.head_row; });
+    if (const char* const no_sketch = head_sketch ? sketch_blocker(ids.size()) : nullptr) std::fprintf(stderr, "engine: screened draft head unavailable: %s\n", no_sketch);
+    else if (head_sketch) {
+        M.sketch.alloc(sketch_bytes(ids.size()));
+        M.sketch.upload(sketch_matrix(head.data(), static_cast<std::size_t>(M.head_row), ids.size(), quant::dequant_fn(ot->type_id)).get(), M.sketch.size());
+    }
     rows_of(M.emb, embd_row_bytes, [&](std::int32_t t) { return embedding_row(t); });
     M.idmap.alloc(ids.size() * 4);
     M.idmap.upload(ids.data(), ids.size() * 4);
@@ -2072,6 +2082,7 @@ void Engine::Impl::setup_mtp() {
     g.output = table_of(output);
     g.output.w = M.head_rows.data();
     g.output.rows = M.rows;
+    g.sketch = M.sketch.size() ? M.sketch.as<std::uint8_t>() : nullptr;
     g.n_vocab = M.rows;
     M.chain.open(&t.layer, &t, mode == ExpertMode::Cache, opt.prof);
     t.d_tok = M.d_tok = g.out_token;
@@ -2079,7 +2090,7 @@ void Engine::Impl::setup_mtp() {
     M.table.upload(&t, sizeof t);
     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_emb), std::size_t(kMaxCatch) * E * 4, hipHostMallocDefault));
     kernels[0].draft = std::make_unique<DecodeObject>("decode_mtp", "decode_mtp", g);
-    st.vram_mtp_bytes = M.dense_bytes + M.head_rows.size() + M.emb.size() + M.idmap.size() + M.memory.size() + M.chain.bytes();
+    st.vram_mtp_bytes = M.dense_bytes + M.head_rows.size() + M.sketch.size() + M.emb.size() + M.idmap.size() + M.memory.size() + M.chain.bytes();
     if (mode == ExpertMode::Vram) {
         const ExpertSrc& e = expert_src[cfg.n_layer];
         st.vram_mtp_bytes += e.g->n_bytes + e.u->n_bytes + e.d->n_bytes;
@@ -2128,6 +2139,8 @@ void Engine::Impl::mtp_request_rows(const std::int32_t* prompt, int n) {
         maavo_dr::RowFill a{};
         a.head_src = M.head_src;
         a.head_dst = M.head_rows.as<std::uint8_t>();
+        a.sketch_src = head_sketch;
+        a.sketch_dst = M.sketch.size() ? M.sketch.as<std::uint8_t>() : nullptr;
         a.emb_src = emb;
         a.emb_dst = M.emb.as<std::uint8_t>();
         a.idmap = M.idmap.as<int>();
@@ -2200,6 +2213,8 @@ void Engine::Impl::end_chain(const int* routes, int steps, ExpertCache::PassGuar
 void Engine::Impl::mtp_draft(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, std::int32_t* drafts) {
     const auto t0 = std::chrono::steady_clock::now();
     maavo_pk::PTokenM tk = chain_args("mtp_draft", pos0, ctoks, hsel, ncatch, nd);
+    tk.top = screened(mtp.chain.g.sketch, 1);
+    if (tk.top) tk.logits = mtp.logits;
     if (cache) cache->check();
     ExpertCache::PassGuard pg(cache.get());
     launch(draft_kernel(), mtp.chain, tk);
@@ -2323,6 +2338,11 @@ long Engine::mtp_rows_audit() {
     M.idmap.download(ids.data(), R * 4);
     const gguf::TensorInfo* ot = I.find("output.weight");
     long bad = 0;
+    if (M.sketch.size()) {
+        std::vector<std::uint8_t> sketch(M.sketch.size());
+        M.sketch.download(sketch.data(), sketch.size());
+        bad += std::memcmp(sketch.data(), sketch_matrix(head.data(), hb, R, quant::dequant_fn(ot->type_id)).get(), sketch.size()) != 0;
+    }
     std::vector<std::int32_t> inv(I.cfg.n_vocab, -1);
     for (std::size_t i = 0; i < R; ++i) {
         const std::int32_t t = M.idmap_h[i];
@@ -2373,6 +2393,7 @@ int Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const i
     first.nd = 1;
     first.skip_out = 1;   // the sampler writes d_tok and d_row
     first.logits = M.logits;
+    first.top = screened(M.chain.g.sketch, best_needed(sp));
     GpuSampler& S = sampler();
     M.draft_epoch = M.rows_epoch;
     if (cache) cache->check();
@@ -2427,22 +2448,23 @@ int Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const i
 }
 
 // ---- the output head -----------------------------------------------------------------------------------------------------------------------------
-// How many of the best logits of a row a draw with these parameters depends on; Impl::kAllLogits: on all of them
-static int best_needed(const sampling::Params& sp) { return sp.has_penalties() ? 0 : sp.greedy() ? 1 : std::max(sp.top_k, 0); }
-
-// Why the window kernel cannot look for the best logits in a sketch of the output matrix (decode_head.h); null: it can
-const char* Engine::Impl::sketch_blocker() const {
+// Why the decode kernels cannot look for the best logits of a head in a sketch of its matrix (decode_head.h); null: they can
+const char* Engine::Impl::sketch_blocker(std::size_t rows) const {
     using namespace maavo_pk;
     if (opt.exec != ExecMode::Window) return "it is a part of the window kernel";
-    if (cfg.n_vocab % kSketchRows) return "the size of the vocabulary is not a multiple of 8";
-    if (static_cast<int>(cfg.n_vocab) / kSketchRows < 8 * wgs) return "the vocabulary has fewer than 64 tokens per workgroup";
+    if (rows % kSketchRows) return "the number of its rows is not a multiple of 8";
+    if (rows / kSketchRows < 8 * static_cast<std::size_t>(wgs)) return "it has fewer than 64 rows per workgroup";
     return nullptr;
 }
+// For a caller who needs `keep` of the best logits of a head: how many of them the kernel looks for in the sketch. 0: it computes all logits
+int Engine::Impl::screened(const std::uint8_t* sketch, int keep) const {
+    return sketch && !full_head && keep != kAllLogits && keep <= maavo_pk::kScreenTop ? std::max(keep, 1) : 0;
+}
 void Engine::Impl::head_args(maavo_pk::PTokenW& tk, bool argmax, int keep) const {
-    const bool screened = trunk.g.sketch && !full_head && keep != kAllLogits && keep <= maavo_pk::kScreenTop;
+    const int top = screened(trunk.g.sketch, keep);
     tk.want_head = argmax || keep != kNoLogits;
-    tk.want_logits = tk.want_head && (screened || keep != kNoLogits);
-    tk.top = tk.want_head && screened ? std::max(keep, 1) : 0;
+    tk.want_logits = tk.want_head && (top || keep != kNoLogits);
+    tk.top = tk.want_head ? top : 0;
 }
 void Engine::Impl::check_logits(const char* who, int row, const sampling::Params& sp) const {
     if (win_logits == kNoLogits || row < 0 || row >= win_n)
@@ -2639,6 +2661,7 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
     const GpuSampler::DraftBuffers db = S.draft_buffers();
     ++I.rnd.seq;
     tk.logits = db.qbuf;
+    tk.top = I.screened(M.chain.g.sketch, best_needed(sp));
     tk.route_log = mail.mtp_routes;
     GpuSampler::fill_params(sp, tk.ds.prm);
     tk.ds.seed = seed;

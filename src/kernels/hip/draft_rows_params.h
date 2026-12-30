@@ -7,6 +7,8 @@ namespace maavo_dr {
 struct RowFill {
     const uint8_t* head_src;   // full output head in VRAM, row = token id
     uint8_t* head_dst;         // draft head rows
+    const uint8_t* sketch_src; // sketches of the two (decode_params.h); null: there are none
+    uint8_t* sketch_dst;
     const uint8_t* emb_src;    // pinned host [n][emb_row]
     uint8_t* emb_dst;          // draft embedding rows
     int* idmap;                // [rows] token id of every row

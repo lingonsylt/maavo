@@ -56,8 +56,8 @@ constexpr int down_type(int kind) {
 //   steps  [32 lanes][8 rows] bytes: the step of the 64 columns of a lane
 //   rows   [8 rows] PSketchRow
 struct PSketchRow { float unit, err; };          // err: root mean square error of a weight
-constexpr int kSketchRows = 8, kSketchCodes = kE / 4;    // rows of a block, bytes of the codes of a row
-constexpr int kSketchSteps = kSketchRows * kSketchCodes, kSketchUnits = kSketchSteps + 32 * kSketchRows, kSketchBlock = kSketchUnits + kSketchRows * 8;   // offsets in a block, its size
+constexpr int kSketchRows = 8, kSketchLanes = 32, kSketchCodes = kE / 4;    // rows of a block; steps, and bytes of codes of a row
+constexpr int kSketchSteps = kSketchRows * kSketchCodes, kSketchUnits = kSketchSteps + kSketchLanes * kSketchRows, kSketchBlock = kSketchUnits + kSketchRows * 8;   // offsets in a block, its size
 constexpr int kScreenTop = 48;       // largest number of best rows the screened head is asked for
 
 // ---------------------------------------------------------------------------------------------

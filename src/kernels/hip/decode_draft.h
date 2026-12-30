@@ -16,6 +16,12 @@ __device__ __forceinline__ const PMtp* mtp_of(const PGlobalW* G) { return CONST_
 __device__ __forceinline__ int draft_of(int step) { return step - (uniform(s_draft.ncatch) - 1); }
 __device__ __forceinline__ bool sampled() { return uniform((int)(s_draft.ds.mail != nullptr)) != 0; }
 
+// Where the head of a step leaves its logits; null: nobody wants them. Those of a greedy chain are needed until its next step
+__device__ __forceinline__ float PK_AS* draft_logits(const PGlobalW* G, int step) {
+    float PK_AS* const z = s_draft.logits;
+    return z ? z + (size_t)(sampled() ? draft_of(step) : 0) * G->n_vocab : nullptr;
+}
+
 // ---------------------------------------------------------------------------------------------
 // The next token
 
