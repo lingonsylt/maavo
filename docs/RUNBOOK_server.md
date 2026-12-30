@@ -10,7 +10,7 @@ cmake --build build_release -j4
 systemd-run --user --unit=maavo-server --working-directory=$PWD scripts/serve.sh      # stop: systemctl --user stop maavo-server
 ```
 `scripts/serve.sh` runs UD-IQ4_XS with the expert cache, adaptive MTP speculation, batched prefill (chunk 4096), ctx 131344 and prefix reuse across turns, on 127.0.0.1:8081 (extra arguments are passed on, e.g. `--host 0.0.0.0 --api-key KEY`). It holds the GPU lock while it runs, so GPU tests and benchmarks wait. Open takes about 21 s. Checked 2026-12-15: chat, tool calls, Anthropic streaming, a 20,558-token prompt (8.8 s cold) and its follow-up turn with 20,558 tokens reused (0.77 s).
-It also switches on the changes of 2026-12-24 (`scripts/serve_env.sh`, `docs/reports/round_2026-12.md`). To turn one off until the next start, for example: `MAAVO_SPEC_GATE=0 maavo restart`. The others are `MAAVO_ROUND_OPTS=0`, `MAAVO_SPEC_COPY=0` (drafts copied from the text, `docs/reports/drafting_2026-12.md`; a number from 4 to 1024 is the match length, 24 in production) and `MAAVO_MISS_LANES=0` (missing experts are read by all workgroups and refilled by copies). A restart drops all sessions.
+It also switches on the changes of 2026-12-24 (`scripts/serve_env.sh`, `docs/reports/round_2026-12.md`). To turn one off until the next start, for example: `MAAVO_SPEC_GATE=0 maavo restart`. The others are `MAAVO_ROUND_OPTS=0`, `MAAVO_SPEC_COPY=0` (drafts copied from the text, `docs/reports/drafting_2026-12.md`; a number from 4 to 1024 is the match length, 24 in production) `MAAVO_MISS_LANES=0` (missing experts are read by all workgroups and refilled by copies) and `MAAVO_HEAD=full` (every pass computes all 248,320 logits, instead of only those that a sketch of the output matrix cannot rule out; frees the 131 MiB of the sketch, costs about 0.4 ms per round, `docs/reports/task_screened_head_report.md`). A restart drops all sessions.
 Clients: OpenAI base URL `http://127.0.0.1:8081/v1`, Anthropic base URL `http://127.0.0.1:8081`, any API key. One request at a time (FIFO queue).
 The "Limits" section below predates M6 and M7: window mode now runs to 131344 positions, and prefix reuse works with speculation (engine checkpoints, M7.1).
 
@@ -168,7 +168,7 @@ A request is **greedy** when `temperature` is absent or 0 and no penalty is set 
 
 Order: penalties, temperature, top_k, top_p, min_p, then the draw. Invalid values (negative temperature, `top_p` > 1, a negative repeat penalty, a non-integer seed, ...) are refused with 400 `invalid_value`, never clamped.
 
-With `--spec K` a sampled request uses exact speculative rejection sampling against the MTP draft head (needs the reduced head, `--mtp-vocab 32768 --mtp-list ...`; with the full head the request fails with an "unavailable" error instead of falling back): the tokens have the same distribution as plain sampling, the acceptance rate falls with the temperature (see docs/reports/task_m5.3_report.md for numbers).
+With `--spec K` a sampled request uses exact speculative rejection sampling against the MTP draft head (`--mtp-vocab 32768 --mtp-list ...`: any multiple of 4 up to the whole vocabulary; 0, which once stood for the whole vocabulary, is refused): the tokens have the same distribution as plain sampling, the acceptance rate falls with the temperature (see docs/reports/task_m5.3_report.md for numbers).
 
 Still refused with 400 (`unsupported_parameter`): `n > 1`, `best_of > 1`, `logprobs` / `top_logprobs`, `logit_bias`, `response_format` other than text, `echo`, `suffix`.
 

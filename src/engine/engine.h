@@ -41,6 +41,7 @@ struct EngineOptions {
     bool prof = false;                  // window mode: record the time of every phase and workgroup of a pass (EngineStats::phase_us_last_eval, wg_timeline_us)
     int miss_lanes = 8;                 // workgroups that serve the missing experts of a window pass (decode_moe.h); 0: off. At most a quarter of the grid, none below 24 workgroups
     Streamers streamers;
+    bool screened_head = true;          // window mode: find the best logits in a sketch of the output matrix (decode_head.h). false: compute all, without the 131 MiB of the sketch
     // M5.2: native MTP draft (window mode only). Loads block 40 (own experts, own KV / indexer cache), the eh_proj / enorm / hnorm / hc_head tensors and a
     // reduced-vocabulary draft head (the mtp_vocab most frequent tokens, gathered rows of the output head, built at load time).
     bool mtp = false;
@@ -537,6 +538,11 @@ public:
     // after each layer, so it is slow.
     using DebugHook = std::function<void(const char* name, int il, const float* data, int n)>;
     void set_debug_hook(DebugHook hook);
+    // Tests, to compare the two exec modes on equal choices. debug_routes (window mode with the expert cache): the experts of position `row` of the last pass, experts[n_layer][8].
+    // debug_set_routes (ops mode): `choose` gets the router's 256 logits of a block and names its 8 experts.
+    using RouteHook = std::function<void(int il, const float* logits, int* experts)>;
+    void debug_routes(int row, int* experts) const;
+    void debug_set_routes(RouteHook choose);
 
 private:
     Engine();

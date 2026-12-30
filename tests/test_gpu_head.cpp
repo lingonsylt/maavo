@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "engine/head_sketch.h"
+#include "engine/spec.h"
 #include "gpu_pool.h"
 #include "kernels/hip/decode_params.h"
 #include "test_framework.h"
@@ -26,7 +27,7 @@ MAAVO_TEST(window_head_sketch) {
         for (int j = 0; j < kE; ++j) w[std::size_t(r) * kE + j] = r == 3 ? 0.f : gauss(rng) * std::exp2(static_cast<float>(r % 7 - 3 - j / 64 % 3));   // a row of zeros; lanes of different sizes
     w[5 * kE + 100] = 50.f;   // a weight far outside the others
     const auto floats = [](const void* src, float* dst, std::uint64_t n) { std::memcpy(dst, src, n * 4); };
-    const auto sketch = engine::sketch_matrix(reinterpret_cast<const std::uint8_t*>(w.data()), kE * 4, ROWS, floats, 3);
+    const auto sketch = engine::sketch_matrix(reinterpret_cast<const std::uint8_t*>(w.data()), kE * 4, ROWS, floats);
     double worst_scale = 0, worst_err = 0;
     int wrong = 0, outside = 0;
     for (int r = 0; r < ROWS; ++r) {
@@ -167,4 +168,46 @@ MAAVO_TEST(window_screened_head) {
     e->rollback(pos);
     e->eval_window_keep(&text.back(), 1, pos, best(60), &am);   // more than the screened head is made for
     CHECK(!refused(best(60)));
+}
+
+// Drafts from the same state with both heads of the MTP block are the same: those of a greedy chain, those of the general sampler, which needs a launch for each, and those of a fused round.
+MAAVO_TEST(window_screened_drafts) {
+    std::string err;
+    const std::string path = gputest::find_iq2_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
+    engine::Engine* const e = gputest::pool_engine(path, gputest::iq2w_options(), err);
+    if (!e) std::printf("engine: %s\n", err.c_str());
+    CHECK(e != nullptr);
+    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); e.debug_full_head(false); } } off{*e};
+    e->debug_set_round_opts(engine::kRoundChain | engine::kRoundCutCatch);
+    CHECK(e->mtp_rows_audit() == 0);
+    const std::vector<std::int32_t> prompt = {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 814, 20139, 1204, 264, 5010, 1898, 13325, 264};
+    constexpr int KINDS = 3, ND = 3;
+    int drafts = 0, other[KINDS] = {};
+    e->reset();
+    std::vector<std::int32_t> text = prompt;
+    text.push_back(engine::prefill_window(*e, prompt, true, nullptr, 0));
+    for (int i = 0; i < 24; ++i) {
+        const int pos = static_cast<int>(text.size()) - 1, kept = -1;
+        const std::int32_t token = text.back();
+        const std::uint64_t index = static_cast<std::uint64_t>(pos);
+        const sampling::Params sp = best(std::vector<int>{20, 48, 2}[static_cast<std::size_t>(i % 3)]);
+        std::int32_t d[2][KINDS][ND], am[4];
+        for (int h = 0; h < 2; ++h) {
+            e->debug_full_head(h == 0);
+            e->mtp_draft(pos, &token, &kept, 1, ND, d[h][0]);
+            e->mtp_draft_sampled(pos, &token, &kept, 1, ND, sp, nullptr, 0, 3, index, d[h][1]);
+            (void)e->sampled_round(pos, &token, &kept, 1, ND, sp, nullptr, 0, 3, index, token, pos, d[h][2], am);
+            e->rollback(pos);
+        }
+        for (int j = 0; j < ND; ++j, ++drafts) {
+            for (int k = 0; k < KINDS; ++k) other[k] += d[0][k][j] != d[1][k][j];
+            CHECK(d[0][1][j] == d[0][2][j]);
+        }
+        e->eval_window_keep(&token, 1, pos, sp, am);
+        e->mtp_keep_hidden(0);
+        text.push_back(e->sample_row(0, sp, nullptr, 0, 3, index));
+    }
+    std::printf("       %d drafts with both heads: other tokens in a greedy chain %d, from the general sampler %d, in a fused round %d\n", drafts, other[0], other[1], other[2]);
+    for (const int n : other) CHECK(n == 0);
 }

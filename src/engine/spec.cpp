@@ -87,17 +87,18 @@ std::int32_t prefill_window(Engine& e, const std::vector<std::int32_t>& prompt, 
     return last;
 }
 
-// V1: MAAVO_SPEC_GATE, see SpecConfig::gate
+// MAAVO_SPEC_GATE, see SpecConfig::gate
 const sampling::DraftGate& env_draft_gate() {
     env_copy_min();
     static const sampling::DraftGate g = [] {
         sampling::DraftGate r;
         const char* v = std::getenv("MAAVO_SPEC_GATE");
         if (!v || !*v || std::string(v) == "0") return r;
-        if (std::string(v) == "1") { r.first = 0.9; r.second = 0.7; }
-        else if (std::sscanf(v, "%lf,%lf", &r.first, &r.second) != 2 || !(r.first > 0 && r.first <= 1 && r.second > 0 && r.second <= 1))
-            throw std::runtime_error("MAAVO_SPEC_GATE: expected 0, 1 or <first>,<second> in (0, 1], got '" + std::string(v) + "'");
-        std::fprintf(stderr, "decode: confidence gate on for sampled rounds (first %g, second %g)\n", r.first, r.second);
+        const auto share = [](double x) { return x >= 0 && x <= 1; };
+        if (std::string(v) == "1") r = {0.9, 0.85, 0.6, 0.5};
+        else if (std::sscanf(v, "%lf,%lf,%lf,%lf", &r.first, &r.second, &r.two, &r.three) != 4 || !(share(r.first) && share(r.second) && share(r.two) && share(r.three) && r.on()))
+            throw std::runtime_error("MAAVO_SPEC_GATE: expected 0, 1 or <first>,<second>,<two>,<three> between 0 and 1, got '" + std::string(v) + "'");
+        std::fprintf(stderr, "decode: confidence gate on for sampled rounds (compute more drafts at %g and %g, verify two at %g, three at %g)\n", r.first, r.second, r.two, r.three);
         return r;
     }();
     return g;

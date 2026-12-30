@@ -81,31 +81,50 @@ __device__ __forceinline__ unsigned load_now(const void PK_AS* p) {
     asm volatile("s_load_b32 %0, %1, 0x0 glc dlc\n\ts_waitcnt lgkmcnt(0)" : "=s"(v) : "s"(u) : "memory");
     return v;
 }
+// What this wave has stored is in L2. Its loads may still be on their way
+__device__ __forceinline__ void stores_done() { asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory"); }
 __device__ __forceinline__ void group_barrier() { asm volatile("s_waitcnt lgkmcnt(0)\n\ts_waitcnt_vscnt null, 0x0\n\ts_barrier" ::: "memory"); }
 __device__ __forceinline__ void arrive(Ctl PK_AS* c, const Here& me) {
     group_barrier();
     if (me.t == 0) __hip_atomic_fetch_add((unsigned*)&c->count, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }
-__device__ __forceinline__ bool wait_open(Ctl PK_AS* c, const Here& me, unsigned target, bool prof) {
-    if (me.wave == 0) {
-        int ok = 1;
-        if (load_now(&c->count) < target) {
-            const unsigned long long t0 = wall_clock64();
-            for (unsigned spins = 1; load_now(&c->count) < target; ++spins) {
-                if (spins & 63u) continue;
-                if (load_now(&c->abort) || wall_clock64() - t0 > kGiveUp) {
-                    if (me.lane == 0) __hip_atomic_store((unsigned*)&c->abort, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-                    ok = 0;
-                    break;
-                }
-            }
+// The calling wave waits until come() is true. False: it gave up, or another one did
+template <class F>
+__device__ __forceinline__ bool wait_until(Ctl PK_AS* c, int lane, F&& come) {
+    if (come()) return true;
+    const unsigned long long t0 = wall_clock64();
+    for (unsigned spins = 1; !come(); ++spins) {
+        if (spins & 63u) continue;
+        if (load_now(&c->abort) || wall_clock64() - t0 > kGiveUp) {
+            if (lane == 0) __hip_atomic_store((unsigned*)&c->abort, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            return false;
         }
+    }
+    return true;
+}
+// The calling workgroup waits until come() is true. What the others have stored before that is valid then
+template <class F>
+__device__ __forceinline__ bool group_wait(Ctl PK_AS* c, const Here& me, bool prof, F&& come) {
+    if (me.wave == 0) {
+        const int ok = wait_until(c, me.lane, come);
         if (me.lane == 0) s_open = ok;
         if (prof) { const unsigned long long now = wall_clock64(); if (me.lane == 0) s_opened = now; }
     }
     group_barrier();
     asm volatile("buffer_gl0_inv\n\tbuffer_gl1_inv" ::: "memory");
     return uniform(s_open) != 0;
+}
+__device__ __forceinline__ bool wait_open(Ctl PK_AS* c, const Here& me, unsigned target, bool prof) {
+    return group_wait(c, me, prof, [&] { return load_now(&c->count) >= target; });
+}
+
+// Counters of a phase in the control block, a line of 32 words for each of two purposes. They are zero when the phase begins: worker 0 clears them four phases before. That leaves room for phases that
+// do not wait at the barrier in front of them.
+__device__ __forceinline__ unsigned PK_AS* counters(const PGlobalW* G, unsigned tag, int line) { return pin((unsigned PK_AS*)G->ctl->ticket[tag & 7][line]); }
+__device__ __forceinline__ void clear_counters(const PGlobalW* G, int phase, const Here& me) {
+    if (me.wg != 0 || me.t >= 64) return;
+#pragma unroll 1
+    for (int i = phase ? phase + 4 : 2; i <= phase + 4; ++i) __hip_atomic_store((unsigned*)&G->ctl->ticket[i & 7][me.wave][me.lane], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);   // phases 0 and 1 have none
 }
 
 // The barriers as a phase sees them. It starts with the one behind the phase before still in front of it.
@@ -131,6 +150,30 @@ struct Gate {
         return ok = wait_open(c, me, target, false);
     }
 };
+
+// Barriers among some of the workgroups of a phase, `us`: a word of the phase's counters for each
+struct Meet {
+    unsigned PK_AS* count;
+    const Here& us;
+    Gate& gate;
+    __device__ __forceinline__ bool next() {
+        group_barrier();
+        if (us.t == 0) __hip_atomic_fetch_add((unsigned*)count, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        gate.ok = group_wait(gate.c, us, false, [&] { return load_now(count) >= (unsigned)us.nwg; });
+        ++count;
+        return gate.ok;
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
+// Workers that have a WGP for themselves (decode_stream.h). They are faster than two that share one.
+__device__ __forceinline__ int first_lone(const PGlobalW* G) { return max(G->n_wg + G->streamers - kWgps, 0); }
+__device__ __forceinline__ int lone_workers(const PGlobalW* G) { return max(min(G->n_wg + G->streamers, G->stream_from) - first_lone(G), 0); }
+// Place of a worker among the first n in a deal that goes round: what is left over in the last round falls to the first places, and these are the workers above.
+__device__ __forceinline__ int place_of(const PGlobalW* G, const Here& me, int n) {
+    const int p = me.wg - first_lone(G);
+    return p < 0 ? p + n : p;
+}
 
 // ---------------------------------------------------------------------------------------------
 // Small math

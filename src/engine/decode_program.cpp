@@ -74,14 +74,14 @@ void DecodeProgram::choose_functions(const PLayer* layers, const PMtp* mtp) {
             fixed(P_GDN_IN, {L.beta_alpha}, kQ8_0);
             typed(P_GDN_OUT, {L.ssm_out});
         } else {
-            plain({P_QSA_PREP, P_QSA_SCORE, P_QSA_TOPK});
+            plain({P_QSA_PREP});
             plain({P_QSA_ATTN}, L.kv_i8);
             typed(P_QSA_IN, {L.q, L.k, L.v});
             fixed(P_QSA_IN, {L.idx_q, L.idx_k}, kBF16);
             typed(P_QSA_OUT, {L.o});
         }
         typed(P_ROUTE, {L.sh_gate, L.sh_up});
-        fixed(P_ROUTE, {L.router}, kF32);
+        fixed(P_ROUTE, {L.router}, kBF16);
         plain({P_GATE_UP, P_EXPERT_DOWN});
         fixed(P_EXPERT_DOWN, {L.sh_down}, mtp ? down_type(L.moe_kind) : static_cast<int>(kQ8_0));
         for (int b = 0; b < 4; ++b) if ((L.moe_kind >> b) & 1) g.expert_kind[b] |= bit;

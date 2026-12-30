@@ -1561,7 +1561,14 @@ MAAVO_TEST(prefill_m68_identity) {
         auto W = rnd(std::size_t(NE) * K, 81, 0.02f);
         for (int e = 0; e < 40; ++e) std::copy(W.begin() + std::size_t(2 * e) * K, W.begin() + std::size_t(2 * e + 1) * K, W.begin() + std::size_t(2 * e + 1) * K);   // duplicated rows: exact logit ties
         auto gw = rnd(K, 82, 0.05f);
+        std::vector<std::uint16_t> Wh(W.size());   // the new kernels read it as BF16
+        for (std::size_t i = 0; i < W.size(); ++i) {
+            const std::uint32_t bits = std::bit_cast<std::uint32_t>(W[i]) & 0xFFFF0000u;
+            W[i] = std::bit_cast<float>(bits);
+            Wh[i] = static_cast<std::uint16_t>(bits >> 16);
+        }
         auto dW = up(W), dgw = up(gw);
+        auto dWh = up(Wh);
         for (int T : {37, 300, 600, 1100, 2000, 4096}) {
             auto A = rnd(std::size_t(T) * K, 83 + T);
             auto dA = up(A);
@@ -1587,10 +1594,10 @@ MAAVO_TEST(prefill_m68_identity) {
                 DeviceBuffer di(std::size_t(T) * 32), dw(std::size_t(T) * 32), ds(std::size_t(T) * 4), dl2(std::size_t(T) * NE * 4);
                 auto new_path = [&] {
                     if (v == 1) {
-                        O.launch("pf_router_lg16", dim3((T + 15) / 16, 4), 256, nullptr, dA.as<float>(), dW.as<float>(), T, dl2.as<float>());
+                        O.launch("pf_router_lg16", dim3((T + 15) / 16, 4), 256, nullptr, dA.as<float>(), dWh.as<std::uint16_t>(), T, dl2.as<float>());
                         O.launch("pf_route_w", dim3((T + 7) / 8), 256, nullptr, dl2.as<float>(), dgw.as<float>(), dA.as<float>(), T, di.as<int>(), dw.as<float>(), ds.as<float>());
                     } else {
-                        O.launch(v == 32 ? "pf_router_topk32" : "pf_router_topk16", dim3((T + v - 1) / v), 256, nullptr, dA.as<float>(), dW.as<float>(), dgw.as<float>(), T, di.as<int>(), dw.as<float>(),
+                        O.launch(v == 32 ? "pf_router_topk32" : "pf_router_topk16", dim3((T + v - 1) / v), 256, nullptr, dA.as<float>(), dWh.as<std::uint16_t>(), dgw.as<float>(), T, di.as<int>(), dw.as<float>(),
                                  ds.as<float>(), dl2.as<float>());
                     }
                 };

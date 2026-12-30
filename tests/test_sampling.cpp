@@ -360,7 +360,7 @@ MAAVO_TEST(samp_spec_wrong_residual_is_detected) {
     CHECK(worst > 1e-3);
 }
 
-// V1, the confidence gate (DraftGate): exact law of four output tokens, by enumeration of every draft path. p and q are random conditional distributions on a 4-token vocabulary, different after
+// The confidence gate (DraftGate): exact law of four output tokens, by enumeration of every draft path. p and q are random conditional distributions on a 4-token vocabulary, different after
 // every prefix. A round computes and verifies as many drafts as the gate says, positions after the round are drawn from p. The law must equal plain sampling. Negative control: the same
 // code with a rule that looks at the drawn token itself (keep draft 2 when q_2(x_2) is large) must differ.
 MAAVO_TEST(samp_gate_is_exact_and_a_peeking_gate_is_not) {
@@ -383,7 +383,8 @@ MAAVO_TEST(samp_gate_is_exact_and_a_peeking_gate_is_not) {
         };
         auto p_of = [&](int key) -> const std::vector<double>& { return fill(P, key); };
         auto q_of = [&](int key) -> const std::vector<double>& { return fill(Q, key); };
-        const DraftGate gate{0.25 + 0.4 * ud(g), 0.1 + 0.3 * ud(g)};
+        const double first = 0.25 + 0.4 * ud(g), second = 0.1 + 0.3 * ud(g);
+        const DraftGate gate{first, second, second * ud(g), 0.05 + 0.2 * ud(g)};
         for (int peek = 0; peek < 2; ++peek) {
             std::map<int, double> out;
             std::function<void(int, int, double)> plain = [&](int key, int len, double mass) {
@@ -431,6 +432,6 @@ MAAVO_TEST(samp_gate_is_exact_and_a_peeking_gate_is_not) {
     }
     std::printf("gate: max |law - plain| %.3g over 60 random models (paths that keep 1 / 2 / 3 drafts: %ld / %ld / %ld); peeking rule: smallest deviation %.3g\n", worst, kept[1], kept[2], kept[3], worst_peek);
     CHECK(worst < 1e-14);
-    CHECK(kept[1] > 0 && kept[3] > 0);
+    CHECK(kept[1] > 0 && kept[2] > 0 && kept[3] > 0);
     CHECK(worst_peek > 1e-3);
 }

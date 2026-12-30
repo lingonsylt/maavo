@@ -424,7 +424,7 @@ static void round_gate_case(const std::string& path, int request_rows, const std
     auto eog = [&](std::int32_t t) { return f.tk->is_eog(t); };
     const std::vector<sampling::Params> sps = round_settings();
     struct G { sampling::DraftGate gate; int kmax; };
-    const G gates[] = {{{0.9, 0.7}, 3}, {{0.5, 0.25}, 3}, {{0.5, 0.25}, 2}};   // the default; one that computes the third draft more often; the second draft's own decision is the last one
+    const G gates[] = {{{0.9, 0.85, 0.6, 0.5}, 3}, {{0.5, 0.25, 0.1, 0.2}, 3}, {{0.5, 0.25, 0.3, 0}, 2}};   // the default; one that computes the third draft more often; at most two drafts
     const engine::EngineStats s0 = e.stats();
     int runs = 0, bad = 0;
     long rounds = 0, by_k[4] = {}, steps = 0;
@@ -465,8 +465,8 @@ static void round_gate_case(const std::string& path, int request_rows, const std
                         ++bad;
                         std::size_t i = 0;
                         while (i < out.size() && i < ref.size() && out[i] == ref[i]) ++i;
-                        std::printf("MISMATCH prompt %zu sampling %zu gate %g/%g kmax %d mask %u: first difference at token %zu of %zu, rounds %ld (reference %ld), drafts computed %ld (%ld), n_past %d (%d), mtp_past %d\n",
-                                    pi, s, g.gate.first, g.gate.second, g.kmax, mask, i, ref.size(), st.rounds, rs.rounds, st.draft_steps, rs.draft_steps, e.n_past(), np, e.mtp_past());
+                        std::printf("MISMATCH prompt %zu sampling %zu gate %g/%g/%g/%g kmax %d mask %u: first difference at token %zu of %zu, rounds %ld (reference %ld), drafts computed %ld (%ld), n_past %d (%d), mtp_past %d\n",
+                                    pi, s, g.gate.first, g.gate.second, g.gate.two, g.gate.three, g.kmax, mask, i, ref.size(), st.rounds, rs.rounds, st.draft_steps, rs.draft_steps, e.n_past(), np, e.mtp_past());
                     }
                 }
             }
@@ -749,7 +749,7 @@ MAAVO_TEST(spec_copied_drafts) {
     const std::vector<std::int32_t> ids = f.tk->encode(text, true, false);
     engine::SpecConfig sc;
     sc.adaptive = sc.static_cost = true;
-    sc.gate = {0.9, 0.7};
+    sc.gate = {0.9, 0.85, 0.6, 0.5};
     engine::SpecConfig off_sc = sc;
     off_sc.copy_min = -1;
     sc.copy_min = 2;

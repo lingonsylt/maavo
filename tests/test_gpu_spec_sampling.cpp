@@ -250,7 +250,7 @@ static void gate_distribution_case(bool fused) {
     sc.kmax = 3;
     sc.static_cost = true;
     const Sample pA = collect(f, prompt, A, false, sc, n, fused ? 21000000 : 11000000), pB = fused ? Sample{} : collect(f, prompt, B, false, sc, n, 13000000);
-    sc.gate = {0.15, 0.05};
+    sc.gate = {0.15, 0.05, 0.02, 0.02};
     const std::uint64_t f0 = e.stats().round_fused, b0 = e.stats().round_fallbacks;
     if (fused) e.debug_set_round_opts(engine::kRoundChain | engine::kRoundCutCatch);
     struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); } } off{e};
@@ -419,7 +419,7 @@ static void gate_replays_ungated_case(bool fused) {
     std::uint64_t seed = 21000000;
     for (const char* text : texts)
         for (const sampling::Params* sp : sets)
-            for (const sampling::DraftGate gate : {sampling::DraftGate{0.9, 0.7}, sampling::DraftGate{0.4, 0.4}})
+            for (const sampling::DraftGate gate : {sampling::DraftGate{0.9, 0.85, 0.6, 0.5}, sampling::DraftGate{0.4, 0.4, 0.2, 0.3}})
                 for (int kmax : {3, 2, 1}) {
                     const std::vector<std::int32_t> prompt = f.tk->encode(text, false, false);
                     ++seed;
@@ -451,7 +451,7 @@ static void gate_replays_ungated_case(bool fused) {
     engine::SpecConfig sc;
     sc.adaptive = true;
     sc.static_cost = true;
-    sc.gate = {0.2, 0.05};
+    sc.gate = {0.2, 0.05, 0.02, 0.02};
     auto never = [](std::int32_t) { return false; };
     for (int space = 0; space <= 9; ++space) {
         engine::GenParams gp;

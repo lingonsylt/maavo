@@ -2590,7 +2590,7 @@ __device__ __forceinline__ void route_token(const float (&lg)[8], const float* a
 // and the TMt tokens tg * TMt ..; tg is uniform within a wave (EXG >= 32). EQ = 1: the router tail runs in the same kernel (rlog optional);
 // EQ > 1: only the logits are written (rlog), pf_route_w finishes.
 template <int TM, int KT, int EQ>
-__device__ __forceinline__ void router_gemm(const float* __restrict__ A, const float* __restrict__ W, const float* __restrict__ gate_w, int T, int* ids, float* wts, float* sgate, float* rlog) {
+__device__ __forceinline__ void router_gemm(const float* __restrict__ A, const unsigned short* __restrict__ W, const float* __restrict__ gate_w, int T, int* ids, float* wts, float* sgate, float* rlog) {
     constexpr int K = 2048, NE = 256, NEX = NE / EQ, EPT = EQ == 1 ? 4 : 2, EXG = NEX / EPT, TGN = 256 / EXG, TMt = TM / TGN;
     constexpr int PW = NEX + 4, KV = KT / 4, WV = NEX * KT / 4 / 256, TH = TM < 16 ? TM : 16;   // TH: tokens per logit staging pass of the tail
     constexpr int SM = KT * PW > TH * (NE + 1) ? KT * PW : TH * (NE + 1);
@@ -2606,12 +2606,12 @@ __device__ __forceinline__ void router_gemm(const float* __restrict__ A, const f
     for (int i = 0; i < TMt; ++i)
 #pragma unroll
         for (int j = 0; j < EPT; ++j) acc[i][j] = 0.f;
-    float4 rw[WV];
+    uint2 rw[WV];   // four BF16 each
     auto fetch = [&](int k0) {
 #pragma unroll
         for (int r = 0; r < WV; ++r) {
             const int v = tid + 256 * r, row = v / KV, kc = (v % KV) * 4;
-            rw[r] = *reinterpret_cast<const float4*>(W + (size_t)(n0 + row) * K + k0 + kc);
+            rw[r] = *reinterpret_cast<const uint2*>(W + (size_t)(n0 + row) * K + k0 + kc);
         }
     };
     fetch(0);
@@ -2619,7 +2619,8 @@ __device__ __forceinline__ void router_gemm(const float* __restrict__ A, const f
 #pragma unroll
         for (int r = 0; r < WV; ++r) {
             const int v = tid + 256 * r, row = v / KV, kc = (v % KV) * 4;
-            Ws[(kc + 0) * PW + row] = rw[r].x; Ws[(kc + 1) * PW + row] = rw[r].y; Ws[(kc + 2) * PW + row] = rw[r].z; Ws[(kc + 3) * PW + row] = rw[r].w;
+            unsigned* const to = reinterpret_cast<unsigned*>(Ws) + kc * PW + row;
+            to[0] = rw[r].x << 16; to[PW] = rw[r].x & 0xffff0000u; to[2 * PW] = rw[r].y << 16; to[3 * PW] = rw[r].y & 0xffff0000u;
         }
         __syncthreads();
         if (k0 + KT < K) fetch(k0 + KT);
@@ -2683,14 +2684,14 @@ __device__ __forceinline__ void router_gemm(const float* __restrict__ A, const f
     }
 }
 // T >= 1920: TM 32 (T >= 3840) or 16 tokens x all experts, tail fused. grid = ceil(T / TM).
-extern "C" __global__ __launch_bounds__(256) void pf_router_topk32(const float* A, const float* W, const float* gate_w, int T, int* ids, float* wts, float* sgate, float* rlog) {
+extern "C" __global__ __launch_bounds__(256) void pf_router_topk32(const float* A, const unsigned short* W, const float* gate_w, int T, int* ids, float* wts, float* sgate, float* rlog) {
     router_gemm<32, 16, 1>(A, W, gate_w, T, ids, wts, sgate, rlog);
 }
-extern "C" __global__ __launch_bounds__(256) void pf_router_topk16(const float* A, const float* W, const float* gate_w, int T, int* ids, float* wts, float* sgate, float* rlog) {
+extern "C" __global__ __launch_bounds__(256) void pf_router_topk16(const float* A, const unsigned short* W, const float* gate_w, int T, int* ids, float* wts, float* sgate, float* rlog) {
     router_gemm<16, 16, 1>(A, W, gate_w, T, ids, wts, sgate, rlog);
 }
 // Short chunks: 16 tokens x a quarter of the experts per block (4x the blocks), 64-k tiles; logits to rlog, then pf_route_w. grid = (ceil(T / 16), 4).
-extern "C" __global__ __launch_bounds__(256) void pf_router_lg16(const float* A, const float* W, int T, float* rlog) {
+extern "C" __global__ __launch_bounds__(256) void pf_router_lg16(const float* A, const unsigned short* W, int T, float* rlog) {
     router_gemm<16, 64, 4>(A, W, nullptr, T, nullptr, nullptr, nullptr, rlog);
 }
 // Router tail alone, one wave per token (the arithmetic of pf_route). grid = ceil(T / 8), block 256.

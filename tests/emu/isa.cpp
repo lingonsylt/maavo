@@ -619,9 +619,11 @@ template <int WORDS> void load_scalar(Wave& w, const Inst& i) {
     for (int k = 0; k < WORDS; ++k) w.s[i.d.reg + k] = x[k];
     if (i.glc) {
         const u32* const p = reinterpret_cast<const u32*>(a);
-        const int k = w.seen[0] == p || !w.seen[0] ? 0 : 1;
-        w.seen[k] = p;
-        w.seen_value[k] = x[0];
+        const int k = w.seen[0].at == p || !w.seen[0].at ? 0 : 1;
+        w.seen[k] = {p, WORDS};
+        u32 h = 0;
+        for (const u32 word : x) h = h * 0x01000193u + word;
+        w.seen_sum[k] = h;
         w.polled = w.pc;
         w.vague = false;
     }
@@ -637,6 +639,14 @@ template <int WORDS, int PAIRS> void ds_load(Wave& w, const Inst& i) {
     const u32 last = static_cast<u32>(PAIRS == 1 ? i.offset : std::max(i.offset, i.offset1) * i.unit) + WORDS * 4, m = w.exec();
     const u32 high = std::max(_mm512_mask_reduce_max_epu32(static_cast<__mmask16>(m), _mm512_load_si512(addr.l)), _mm512_mask_reduce_max_epu32(static_cast<__mmask16>(m >> 16), _mm512_load_si512(addr.l + 16)));
     if (m && u64{high} + last <= w.g->lds.size()) {
+        if constexpr (PAIRS == 1 && WORDS <= 2) {
+            const Wave::Look look{reinterpret_cast<const u32*>(w.g->lds.data() + addr.l[std::countr_zero(m)] + i.offset), WORDS};
+            const u32 sum = look.sum();
+            w.mate_same = look.at == w.mate.at && sum == w.mate_sum && w.pc == w.mate_pc ? w.mate_same + 1 : 0;
+            w.mate = look;
+            w.mate_sum = sum;
+            w.mate_pc = w.pc;
+        }
         for (int p = 0; p < PAIRS; ++p)
             gather<WORDS>(reinterpret_cast<u32 (*)[32]>(w.v[i.d.reg + p * WORDS].l), w.g->lds.data() + (PAIRS == 1 ? i.offset : (p ? i.offset1 : i.offset) * i.unit), addr.l, m);
         return;
@@ -723,7 +733,15 @@ template <auto F> void saveexec(Wave& w, const Inst& i) {
 template <int N> u32 shift_add(u32 a, u32 b, bool& scc) { const u64 r = (u64{a} << N) + b; scc = r >> 32 != 0; return static_cast<u32>(r); }
 
 void jump(Wave& w, const Inst& i) {
-    if (i.target < w.polled && w.polled <= w.pc && w.pc - i.target < 128) w.state = Wave::Poll;
+    if (i.target < w.polled && w.polled <= w.pc && w.pc - i.target < 1024) w.state = Wave::Poll;
+    else if (w.mate_same >= 16 && i.target < w.mate_pc && w.mate_pc <= w.pc && w.pc - i.target < 64) {
+        w.state = Wave::Poll;
+        w.seen[0] = w.mate;
+        w.seen_sum[0] = w.mate_sum;
+        w.seen[1] = {};
+        w.vague = false;
+        w.mate_same = 0;
+    }
     w.pc = i.target;
 }
 template <auto F> void branch(Wave& w, const Inst& i) { if (F(w)) jump(w, i); }
@@ -787,6 +805,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             {"v_clz_i32_u32", V1(u32, a ? std::countl_zero(a) : -1)}, {"v_ctz_i32_b32", V1(u32, a ? std::countr_zero(a) : -1)},
             {"v_min_i32", V2(i32, i32, a < b ? a : b)}, {"v_max_i32", V2(i32, i32, a > b ? a : b)}, {"v_min_u32", V2(u32, u32, a < b ? a : b)}, {"v_max_u32", V2(u32, u32, a > b ? a : b)},
             {"v_med3_i32", V3(i32, i32, i32, std::max(std::min(a, b), std::min(std::max(a, b), c)))}, {"v_maxmin_i32", V3(i32, i32, i32, std::min(std::max(a, b), c))},
+            {"v_max3_i32", V3(i32, i32, i32, std::max(std::max(a, b), c))}, {"v_min3_i32", V3(i32, i32, i32, std::min(std::min(a, b), c))},
             {"v_dot4_i32_iu8", FN(dot4)},
             {"v_add_co_u32", FN(carry<[](u64 a, u64 b, u64) { return a + b; }>, TwoOut)}, {"v_sub_co_u32", FN(carry<[](u64 a, u64 b, u64) { return a - b; }>, TwoOut)},
             {"v_add_co_ci_u32", FN(carry<[](u64 a, u64 b, u64 c) { return a + b + c; }>, TwoOut)}, {"v_sub_co_ci_u32", FN(carry<[](u64 a, u64 b, u64 c) { return a - b - c; }>, TwoOut)},

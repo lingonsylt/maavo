@@ -14,7 +14,16 @@ __shared__ PTokenM s_draft;      // argument of the launch
 __device__ __forceinline__ const PMtp* mtp_of(const PGlobalW* G) { return CONST_MEM(PMtp, G->mtp); }
 // The draft that the head of a step produces
 __device__ __forceinline__ int draft_of(int step) { return step - (uniform(s_draft.ncatch) - 1); }
+// Steps before this one end when their rows are stored
+__device__ __forceinline__ int full_steps(const PTokenM& tk) { return tk.cut_catch ? tk.ncatch - (tk.nd > 0) : 0; }
+__device__ __forceinline__ int full_steps() { return uniform(full_steps(s_draft)); }
 __device__ __forceinline__ bool sampled() { return uniform((int)(s_draft.ds.mail != nullptr)) != 0; }
+
+// Where the head of a step leaves its logits; null: nobody wants them. Those of a greedy chain are needed until its next step
+__device__ __forceinline__ float PK_AS* draft_logits(const PGlobalW* G, int step) {
+    float PK_AS* const z = s_draft.logits;
+    return z ? z + (size_t)(sampled() ? draft_of(step) : 0) * G->n_vocab : nullptr;
+}
 
 // ---------------------------------------------------------------------------------------------
 // The next token

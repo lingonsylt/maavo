@@ -13,4 +13,4 @@ source scripts/serve_env.sh
 exec scripts/gpu_run.sh "$B/maavo-server" --model "$MODEL" --model-id qwen4-35b-a3b \
     --exec window --experts cache --cache-profile config/expert_profile_iq4xs.bin \
     --ctx 131344 --spec 3 --spec-adaptive --mtp-vocab 32768 --mtp-list config/draft_vocab_agent.i32 --mtp-request-rows 2048 \
-    --miss-lanes "${MAAVO_MISS_LANES:-8}" --prefix-reuse --sessions 4 --port 8081 "$@"
+    --miss-lanes "${MAAVO_MISS_LANES:-8}" --head "${MAAVO_HEAD:-screened}" --prefix-reuse --sessions 4 --port 8081 "$@"

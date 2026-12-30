@@ -435,7 +435,9 @@ MAAVO_TEST(window_state_roundtrip) {
     std::remove(state_file.c_str());
 }
 
-// The window kernel against the reference path of the engine: the same greedy tokens, logits that agree up to rounding, and one launch per token
+// The window kernel against the reference path of the engine (ExecMode::Ops), every position of a prompt and a greedy reply. The two round differently, and where two experts are as good as equal
+// that can change the choice, and with it every logit behind it. So the reference takes the experts that the window kernel chose, and each choice must be one that the reference's own router allows:
+// no expert left out may beat one that was taken by more than rounding.
 MAAVO_TEST(window_matches_ops) {
     gputest::pool_close();   // this test opens engines of its own
     const std::string path = find_iq2_model();
@@ -444,41 +446,68 @@ MAAVO_TEST(window_matches_ops) {
     auto file = gguf::GgufFile::open(path, err);
     CHECK(file != nullptr);
     constexpr int kGen = 24;
-    struct Run {
-        std::vector<std::int32_t> ids;
-        std::vector<float> logits;   // of the last evaluated token
-        std::uint64_t launches = 0;
-        unsigned barriers = 0;
-    } run[2];
-    for (int m = 0; m < 2; ++m) {
+    const std::size_t P = kPrompt.size(), all = P + kGen;
+    const auto open = [&](engine::ExecMode exec) {
         engine::EngineOptions eo;
         eo.prefill_chunk = 0;
         eo.max_ctx = 128;
         eo.verbose = false;
-        eo.exec = m ? engine::ExecMode::Window : engine::ExecMode::Ops;
-        auto eng = gputest::open_engine(*file, eo, err);
-        if (!eng) std::printf("open failed: %s\n", err.c_str());
-        CHECK(eng != nullptr);
-        std::int32_t next = -1;
-        int pos = 0;
-        for (std::int32_t t : kPrompt) eng->eval(t, pos++, nullptr, &next);
-        run[m].logits.assign(eng->config().n_vocab, 0.f);
-        for (int i = 0; i < kGen; ++i) {
-            run[m].ids.push_back(next);
-            eng->eval(next, pos++, run[m].logits.data(), &next);
+        eo.exec = exec;
+        if (exec == engine::ExecMode::Window) eo.experts = engine::ExpertMode::Cache;   // it lists the experts of a pass
+        auto e = gputest::open_engine(*file, eo, err);
+        if (!e) std::printf("open failed: %s\n", err.c_str());
+        return e;
+    };
+    std::vector<std::int32_t> toks = kPrompt;
+    std::vector<int> routes;       // [position][block][8]
+    std::vector<float> logits;     // [position][vocabulary]
+    std::size_t V = 0, blocks = 0;
+    {
+        auto e = open(engine::ExecMode::Window);
+        CHECK(e != nullptr);
+        if (!e) return;
+        V = e->config().n_vocab, blocks = e->config().n_layer;
+        logits.resize(all * V);
+        routes.resize(all * blocks * 8);
+        for (std::size_t i = 0; i < all; ++i) {
+            std::int32_t next = -1;
+            e->eval(toks[i], static_cast<int>(i), logits.data() + i * V, &next);
+            e->debug_routes(0, routes.data() + i * blocks * 8);
+            if (toks.size() == i + 1) toks.push_back(next);
         }
-        run[m].launches = eng->stats().launches_last_eval;
-        run[m].barriers = eng->stats().barriers_last_eval;
+        CHECK(e->stats().launches_last_eval == 1 && e->stats().barriers_last_eval > 100);
     }
-    double dd = 0, rr = 0;
-    for (std::size_t k = 0; k < run[0].logits.size(); ++k) {
-        const double df = double(run[1].logits[k]) - run[0].logits[k];
-        dd += df * df;
-        rr += double(run[0].logits[k]) * run[0].logits[k];
+    auto e = open(engine::ExecMode::Ops);
+    CHECK(e != nullptr);
+    if (!e) return;
+    std::size_t at = 0, others = 0, other_ids = 0;
+    double gap = -1e9, worst = 0;
+    e->debug_set_routes([&](int il, const float* l, int* experts) {
+        std::copy_n(routes.data() + (at * blocks + static_cast<std::size_t>(il)) * 8, 8, experts);
+        bool taken[256] = {};
+        for (int r = 0; r < 8; ++r) taken[experts[r]] = true;
+        CHECK(std::count(taken, taken + 256, true) == 8);
+        double in = 1e9, out = -1e9;
+        for (int x = 0; x < 256; ++x) (taken[x] ? in = std::min(in, double(l[x])) : out = std::max(out, double(l[x])));
+        others += out > in;
+        gap = std::max(gap, out - in);
+    });
+    std::vector<float> ref(V);
+    for (; at < all; ++at) {
+        std::int32_t next = -1;
+        e->eval(toks[at], static_cast<int>(at), ref.data(), &next);
+        double dd = 0, rr = 0;
+        for (std::size_t k = 0; k < V; ++k) {
+            const double df = double(logits[at * V + k]) - ref[k];
+            dd += df * df;
+            rr += double(ref[k]) * ref[k];
+        }
+        worst = std::max(worst, std::sqrt(dd / rr));
+        other_ids += at >= P - 1 && next != toks[at + 1];
     }
-    std::printf("       %d greedy tokens %s, final logits rel-rms %.3e; window: %llu launch, %u barriers per token; ops: %llu launches\n", kGen, run[0].ids == run[1].ids ? "equal" : "DIFFERENT", std::sqrt(dd / rr),
-                static_cast<unsigned long long>(run[1].launches), run[1].barriers, static_cast<unsigned long long>(run[0].launches));
-    CHECK(run[0].ids == run[1].ids);
-    CHECK(std::sqrt(dd / rr) < 2e-2);   // the two paths round differently (one or two hyper-connection phases, attention in chunks), and a routing near-tie can fall the other way
-    CHECK(run[1].launches == 1 && run[1].barriers > 100);
+    std::printf("       %zu positions with the same experts: logits rel-rms at most %.3e, %zu of %d greedy tokens differ; %zu of %zu choices are not the reference's own, by at most %.3e\n", all, worst, other_ids, kGen + 1,
+                others, all * blocks, others ? gap : 0.0);
+    CHECK(worst < 1e-3);
+    CHECK(gap < 2e-3);
+    CHECK(other_ids == 0);
 }
