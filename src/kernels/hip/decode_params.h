@@ -101,6 +101,16 @@ struct PCode {
     int lines;          // its length in lines of 128 bytes
 };
 
+// What the streamers of a window pass read ahead (decode_stream.h): the matrices that do not depend on the routing, in the order of the phases. In pages of 4 KB
+struct PStream {
+    const void PK_AS * w;            // on a line of 128 bytes
+    int pages, first;                // of the matrix; in front of it
+    int last;                        // byte offset of the last line
+    int code;                        // of the phase that reads it
+};
+constexpr int phase_code(int il, int phase) { return il * 64 + phase; }   // grows along a pass
+constexpr int kWgps = 30;            // of the card: workgroups i and i + kWgps of a launch share one
+
 // Stamps of a profiled launch, in ticks of the wall clock
 constexpr int kProfPairs = 8192;     // workgroup 0: (time, phase that ended then); phase kProfStart in front of the first, kProfEnd behind the last
 constexpr int kProfBar = 1024, kProfWg = 128;   // behind them, per phase and workgroup: own work done, barrier seen open
@@ -183,15 +193,16 @@ struct Ctl {
     unsigned count;  unsigned _p0[63];       // grid barrier: arrivals
     unsigned gen;    unsigned _p1[63];       // workgroups that have left
     unsigned abort;  unsigned _p2[63];       // a workgroup gave up at a barrier
+    int at;          unsigned _p5[63];       // code of the phase that worker 0 has begun
     unsigned barriers;                       // passed in the launch
     unsigned usum, ucnt;                     // experts of all blocks, blocks: running sums over the passes
     unsigned bad_ptr;                        // pointers of the expert table outside PCacheRng (running sum; they were not followed)
     unsigned bad_blk, bad_id, bad_k;         // the last one: block, expert, 0..2 = gate, up, down
-    unsigned _p3;
+    unsigned streamed;                       // pages the streamers have read (running sum)
     unsigned long long bad_val;              // and its value
     unsigned _p4[54];
 };
-static_assert(sizeof(Ctl) == 1024);
+static_assert(sizeof(Ctl) == 1280);
 
 // The expert cache as the engine saw it just before the pass. It only decides which workgroup computes what, and where a missing expert is kept: the weights are read through the expert table.
 constexpr int kLandMax = 96;
@@ -217,7 +228,12 @@ constexpr PImagePos kNoImages = {0, -1, {0, 0, 0}};
 struct PGlobalW {
     const PLayer PK_AS * layers;     // [n_layer]
     const PMtp PK_AS * mtp;          // draft chain only
-    int n_layer, n_wg;               // n_wg: workgroups of the launch
+    int n_layer, n_wg;               // n_wg: workgroups that compute, the workers
+    int stream_from, streamers;      // the others read ahead: they are the ones on the WGPs from stream_from on; their number
+    const PStream PK_AS * stream;    // [n_stream] what they read
+    int n_stream;
+    int stream_ahead, stream_depth;  // pages: most between the pass and what they read; of a wave on their way
+    int pad;
     PHc head_hc;
     PLin output;
     const uint8_t PK_AS * sketch;    // [output.rows / 8][kSketchBlock] of the output matrix; null: no screened head

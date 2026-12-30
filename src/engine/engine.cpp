@@ -299,6 +299,7 @@ struct Engine::Impl {
     void setup_decode();
     maavo_pk::PLayer decode_layer(int il) const;
     void decode_dimensions(maavo_pk::PGlobalW& g) const;
+    int streamers() const { return wgs < 40 ? 0 : opt.streamers; }
     // One launch. Its number tells the records it leaves in the scratch memory from those of the launch before
     template <class Token, class... A>
     void launch(const DecodeObject& k, const DecodeProgram& p, Token& tk, const A&... more) {
@@ -1884,7 +1885,6 @@ maavo_pk::PLayer Engine::Impl::decode_layer(int il) const {
 
 // What the window pass and the draft chain have in common
 void Engine::Impl::decode_dimensions(maavo_pk::PGlobalW& g) const {
-    g.n_wg = wgs;
     g.rms_eps = cfg.rms_eps;
     g.theta_scale = theta_scale;
     g.n_rot = static_cast<int>(cfg.n_rot);
@@ -1913,6 +1913,7 @@ void Engine::Impl::setup_decode() {
     trunk_layers.upload(table.data(), trunk_layers.size());
     PGlobalW& g = trunk.g;
     decode_dimensions(g);
+    trunk.split_grid(wgs, streamers(), opt.stream_depth, opt.stream_mib);
     g.layers = trunk_layers.as<PLayer>();
     g.n_layer = static_cast<int>(cfg.n_layer);
     g.head_hc = table_of(head_hc);
@@ -1928,7 +1929,7 @@ void Engine::Impl::setup_decode() {
     if (mode == ExpertMode::Cache) {
         MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_sched), sizeof(PSched), hipHostMallocDefault));
         *h_sched = {};
-        h_sched->lanes = wgs < kLaneMinWg ? 0 : std::clamp(opt.miss_lanes, 0, wgs / 4);
+        h_sched->lanes = g.n_wg < kLaneMinWg ? 0 : std::clamp(opt.miss_lanes, 0, g.n_wg / 4);
     }
     f_window_in = ops_mod->function("window_in");
     kernels.emplace_back();
@@ -1938,7 +1939,9 @@ void Engine::Impl::setup_decode() {
         if (round_opts & kRoundChain) setup_round();
     }
     st.wgs = wgs;
-    if (opt.verbose) std::fprintf(stderr, "engine: decode kernels for 1..%d tokens per pass, %d workgroups, %.1f MiB of working memory\n", kWMax, wgs, trunk.bytes() / 1048576.0);
+    st.stream_pages_pass = trunk.static_pages();
+    if (opt.verbose)
+        std::fprintf(stderr, "engine: decode kernels for 1..%d tokens per pass, %d workgroups, %d of them read weights ahead, %.1f MiB of working memory\n", kWMax, wgs, g.streamers, trunk.bytes() / 1048576.0);
 }
 
 // ---- MTP draft ---------------------------------------------------------------------------------------------------------------------------------
@@ -2014,6 +2017,7 @@ void Engine::Impl::setup_mtp() {
     M.table.alloc(sizeof t);
     PGlobalW& g = M.chain.g;
     decode_dimensions(g);
+    M.chain.split_grid(wgs, 0, 8, 0);
     g.mtp = M.table.as<PMtp>();
     g.layers = &g.mtp->layer;
     g.n_layer = 1;
@@ -2795,6 +2799,7 @@ void Engine::Impl::end_window(int n, ExpertCache::PassGuard& pg, const char* who
     st.barriers_last_eval = r.ctl.barriers;
     st.moe_union_sum = r.ctl.usum;
     st.moe_union_cnt = r.ctl.ucnt;
+    st.stream_pages = r.ctl.streamed;
     if (opt.prof) {
         st.phase_us_last_eval = trunk.phase_times(wall_khz);
         st.wg_timeline_us = trunk.workgroup_times(wall_khz);
@@ -3016,9 +3021,16 @@ int Engine::miss_lanes() const { return impl_->h_sched ? impl_->h_sched->lanes :
 void Engine::debug_set_miss_lanes(int lanes) {
     Impl& I = *impl_;
     if (!I.h_sched) throw std::runtime_error("debug_set_miss_lanes: the engine has no expert cache");
-    const int most = I.wgs < maavo_pk::kLaneMinWg ? 0 : I.wgs / 4;
+    const int most = I.trunk.g.n_wg < maavo_pk::kLaneMinWg ? 0 : I.trunk.g.n_wg / 4;
     if (lanes < 0 || lanes > most) throw std::invalid_argument("debug_set_miss_lanes: expected 0 to " + std::to_string(most));
     I.h_sched->lanes = lanes;
+}
+void Engine::debug_set_streamers(int workgroups, int depth, int mib) {
+    Impl& I = *impl_;
+    if (I.opt.exec != ExecMode::Window) throw std::runtime_error("debug_set_streamers needs the window exec mode");
+    if (workgroups < 0 || workgroups > 8 || (workgroups > 0 && I.wgs < 40)) throw std::invalid_argument("debug_set_streamers: expected 0 to 8 workgroups, and none on a grid below 40");
+    MAAVO_HIP(hipStreamSynchronize(I.stream));
+    I.trunk.split_grid(I.wgs, workgroups, depth, mib);
 }
 int Engine::debug_add_kernels(const std::string& dir) {
     Impl& I = *impl_;

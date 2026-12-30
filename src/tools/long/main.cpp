@@ -12,7 +12,8 @@
 //   --mode passes   M7.7: ms per window pass at fixed N (--ns 1,2,3,4) at depth --lens L, replaying the greedy continuation (all drafts "accepted"), with cache counters and, with --prof,
 //                   the per-phase profile; --fixk K (1..3) in depth mode runs fixed-k speculation and prints draft / verify ms per round
 //   --mode ab       paired comparison of kernel builds in one process: --ab DIR[,DIR..] names directories with other builds of the decode objects; the word `full` in the list is the engine's own
-//                   build with the full output head. Every pass of the replay runs once cold (its experts may be missing) and then once per build from the same state, in rotated order;
+//                   build with the full output head, `stream:WORKGROUPS:DEPTH:MIB` the same build with that many streamers (Engine::debug_set_streamers).
+//                   Every pass of the replay runs once cold (its experts may be missing) and then once per build from the same state, in rotated order;
 //                   the draft chain likewise. The passes compute what a sampler with top_k = --top (default 20) needs. Prints the paired differences, with --prof per phase
 //                   (--wg-prof: per workgroup), and counts passes whose tokens (with --hash-logits, which takes the full head: logits) differ from the engine's own build
 //   --mode mspasses M10.3: ms per pass of the multi-session window (C=2 k=1, C=4 k=0) against the single-session window passes at depth --lens L (run_mspasses)
@@ -51,7 +52,7 @@ struct Args {
     std::string save_state, load_state, state_dir, qprompts = "bench/prompts/chat_1.txt,bench/prompts/code_1.txt,bench/prompts/math_1.txt", summary_file;
     std::string ns = "1,2,3,4", lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script, ab;
     double halflife = 125.0;
-    int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, wgs = 0, top = 20, qprefill = 16384, qdepth = 32768;
+    int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, wgs = 0, streamers = 0, stream_depth = 8, stream_mib = 16, top = 20, qprefill = 16384, qdepth = 32768;
     bool spec = true, plain = true, mtp = true, prof = false, wg_prof = false, hash_logits = false;
 };
 
@@ -92,6 +93,10 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--ctx") { if (!ni(a.ctx)) return false; }
         else if (s == "--cache-slots") { if (!ni(a.cache_slots)) return false; }
         else if (s == "--wgs") { if (!ni(a.wgs)) return false; }     // workgroups of the window kernel (0: the engine default)
+        else if (s == "--streamers") {   // WORKGROUPS[:DEPTH[:MIB]]: EngineOptions::streamers, stream_depth, stream_mib
+            std::string t;
+            if (!nx(t) || std::sscanf(t.c_str(), "%d:%d:%d", &a.streamers, &a.stream_depth, &a.stream_mib) < 1) return false;
+        }
         else if (s == "--cache-reserve") { if (!ni(a.cache_reserve)) return false; }
         else if (s == "--dump-n") { if (!ni(a.dump_n)) return false; }
         else if (s == "--dump-win") { if (!ni(a.dump_win)) return false; }
@@ -179,6 +184,9 @@ bool open_all(Ctx& c, int max_ctx, bool want_mtp, std::string& err) {
     eo.experts = engine::ExpertMode::Cache;
     eo.exec = engine::ExecMode::Window;
     eo.wgs = a.wgs;
+    eo.streamers = a.streamers;
+    eo.stream_depth = a.stream_depth;
+    eo.stream_mib = a.stream_mib;
     eo.cache_slots = a.cache_slots;
     eo.cache_reserve_mib = a.cache_reserve;
     eo.cache_profile = a.cache_profile;
@@ -760,6 +768,7 @@ int run_passes(Ctx& c) {
                 std::vector<float> hl(nhash > 0 ? static_cast<std::size_t>(N) * e.config().n_vocab : 0);
                 std::uint64_t lhash = 1469598103934665603ull;
                 long mism = 0;
+                const unsigned pages = e.stats().stream_pages;
                 for (int p = 0; fed + N <= total; ++p) {
                     if (p == warm_passes && e.has_expert_cache()) { e.cache_sync(); e.cache_reset_stats(); }
                     std::int32_t am4[4] = {};
@@ -792,6 +801,7 @@ int run_passes(Ctx& c) {
                     const double ttok = cs.trunk_records / 40.0;
                     std::printf(" | %d slots, %.3f misses per token-eval, zero-copy %.1f KiB/pass", e.stats().cache_slots, ttok > 0 ? double(cs.trunk_misses) / ttok : 0.0, cs.passes ? cs.zero_copy_bytes / 1024.0 / cs.passes : 0.0);
                 }
+                if (a.streamers > 0) std::printf(" | %.1f of %.1f MB of weights read ahead per pass", (e.stats().stream_pages - pages) * 4096e-6 / (fed / N), e.stats().stream_pages_pass * 4096e-6);
                 std::printf("\n");
                 if (a.prof && r + 1 == a.runs && measured > 0) {
                     std::printf("  PROF L=%d N=%d (host mean %.1f us)\n", L, N, mean * 1000.0);
@@ -1132,10 +1142,11 @@ int run_spillcheck(Ctx& c) {
 // The replay of --mode passes, but every pass runs 1 + 2 K times from the same state (rollback in between): first cold by the builds in turn, then by all K builds in rotated order with every
 // expert of the pass resident, twice each, and the second one counts: it finds in the caches of the card what a pass of the same build left there, as in production. The runs are paired, so a
 // few hundred passes resolve differences of some tens of microseconds. Then the same for the draft chain (one catch-up token, three drafts), behind a chain and a window pass of the same build.
-// --ab: directories with decode_window_n1..n4.co and decode_mtp.co (Engine::debug_add_kernels), or `full` for the full output head; build 0 is the engine's own.
+// --ab: directories with decode_window_n1..n4.co and decode_mtp.co (Engine::debug_add_kernels), `full` for the full output head, or `stream:WORKGROUPS:DEPTH:MIB` for passes with so many
+// streamers (Engine::debug_set_streamers); build 0 is the engine's own, without streamers.
 int run_ab(Ctx& c) {
     const Args& a = c.a;
-    struct Build { std::string name; int kernels; };
+    struct Build { std::string name; int kernels; int streamers = 0, depth = 8, mib = 0; };
     std::vector<Build> builds{{"the engine's own", 0}};
     for (std::size_t p0 = 0; p0 < a.ab.size();) {
         const std::size_t p1 = std::min(a.ab.find(',', p0), a.ab.size());
@@ -1148,11 +1159,15 @@ int run_ab(Ctx& c) {
     if (!open_all(c, a.ctx > 0 ? a.ctx : L + total + 16, a.spec, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     engine::Engine& e = *c.eng;
     const auto full_head = [](const Build& b) { return b.name == "full"; };
-    for (std::size_t k = 1; k < builds.size(); ++k) if (!full_head(builds[k])) builds[k].kernels = e.debug_add_kernels(builds[k].name);
+    for (std::size_t k = 1; k < builds.size(); ++k) {
+        Build& b = builds[k];
+        if (std::sscanf(b.name.c_str(), "stream:%d:%d:%d", &b.streamers, &b.depth, &b.mib) != 3 && !full_head(b)) b.kernels = e.debug_add_kernels(b.name);
+    }
     const auto select = [&](int k) {
         const Build& b = builds[static_cast<std::size_t>(k)];
         e.debug_select_kernels(b.kernels);
         e.debug_full_head(full_head(b));
+        e.debug_set_streamers(b.streamers, b.depth, b.mib);
     };
     const int K = static_cast<int>(builds.size());
     sampling::Params sp;   // of the sampler the passes work for
@@ -1182,7 +1197,7 @@ int run_ab(Ctx& c) {
     struct Run { double ms = 0; std::int32_t tokens[4] = {-1, -1, -1, -1}; };
     // Groups of launches: next(g) prepares group g, launch() does it once and can be repeated, before() runs in front of a launch that counts. `skip`: groups that only warm up
     const auto compare = [&](const std::string& what, int groups, int skip, const auto& next, const auto& before, const auto& launch, const auto& profile_of) {
-        struct Arm { std::vector<double> warm, cold; double missing = 0, miss_ms = 0; tools::PhaseProfile profile; long token_diff = 0, logit_diff = 0; double logit_max = 0; };
+        struct Arm { std::vector<double> warm, cold; double missing = 0, miss_ms = 0, pages = 0; tools::PhaseProfile profile; long token_diff = 0, logit_diff = 0; double logit_max = 0; };
         std::vector<Arm> arms(static_cast<std::size_t>(K));
         const auto misses = [&] { return e.has_expert_cache() ? static_cast<double>(e.cache_stats().union_misses) : 0.0; };   // of the passes in front of the last one
         for (int g = 0; g < groups; ++g) {
@@ -1194,7 +1209,9 @@ int run_ab(Ctx& c) {
                 Arm& arm = arms[static_cast<std::size_t>(k)];
                 select(k);
                 if (q > 0) before();
+                const unsigned pages = e.stats().stream_pages;
                 const Run r = launch();
+                if (g >= skip && q > 0) arm.pages += e.stats().stream_pages - pages;
                 if (g < skip) continue;
                 (q == 0 ? arm.cold : arm.warm).push_back(r.ms);
                 if (q == 0) { cold = r; ref.swap(got); got.resize(ref.size()); continue; }
@@ -1227,6 +1244,7 @@ int run_ab(Ctx& c) {
             std::printf("AB %s build %d: %.3f ms resident, difference %+.3f [%+.3f, %+.3f], median %+.3f (%zu groups); cold %.3f +- %.3f, %.1f missing experts of %.1f us; other tokens %ld%s\n", what.c_str(), k, m,
                         dm, dm - dci, dm + dci, qmed(d), np, cm, cci, arm.missing / std::max<double>(1.0, double(arm.cold.size())), 1000.0 * arm.miss_ms / std::max(1.0, arm.missing), arm.token_diff,
                         ref.empty() ? "" : (", other logits " + std::to_string(arm.logit_diff) + " (by " + std::to_string(arm.logit_max) + " at most)").c_str());
+            if (arm.pages > 0) std::printf("AB %s build %d: %.1f of %.1f MB of weights read ahead\n", what.c_str(), k, arm.pages / static_cast<double>(np) * 4096e-6, e.stats().stream_pages_pass * 4096e-6);
         }
         std::vector<int> phases;   // of any build
         for (const Arm& arm : arms) for (const int p : arm.profile.phases()) if (std::find(phases.begin(), phases.end(), p) == phases.end()) phases.push_back(p);
