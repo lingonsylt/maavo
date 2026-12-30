@@ -17,20 +17,43 @@ __device__ __forceinline__ int worker_index(const PGlobalW* G) {
     return i < kWgps ? i : i - (kWgps - from) - max(i - kWgps - from, 0);
 }
 
-// One wave of the streamers. DEPTH: pages it has on their way. absent: bit p: the pass has no phase p. Returns the number of pages it has read, or -1 when the workers have given up.
+// Where the pass is, for the waves of a streamer: Ctl::at in the lower half, in the upper one the first page of the list that is too far ahead
+__shared__ unsigned long long s_pass;
+__device__ __forceinline__ void tell(int at, int limit) { __atomic_store_n(&s_pass, (unsigned long long)(unsigned)limit << 32 | (unsigned)at, __ATOMIC_RELAXED); }
+
+// Wave 0 of a streamer follows the pass, so that the others never wait for an answer from global memory, which takes longest when they have the most to do. False: the workers have given up.
+static __device__ __attribute__((noinline, not_tail_called)) bool follow_pass(unsigned glo, unsigned ghi) {
+    const PGlobalW* G = CONST_MEM(PGlobalW, ((unsigned long long)(unsigned)uniform((int)ghi) << 32) | (unsigned)uniform((int)glo));
+    const PStream* const list = CONST_MEM(PStream, G->stream);
+    Ctl PK_AS* const c = G->ctl;
+    const int n = G->n_stream, ahead = G->stream_ahead;
+    const unsigned long long t0 = wall_clock64();
+    int begun = 0;                       // entries of the list whose phase has begun
+    for (unsigned spins = 1;; ++spins) {
+        const int at = (int)load_now(&c->at);
+        while (begun < n && list[begun].code <= at) ++begun;
+        tell(at, (begun < n ? list[begun].first : kPassOver - ahead) + ahead);
+        if (at == kPassOver) return true;
+        if ((spins & 63u) == 0 && (load_now(&c->abort) || wall_clock64() - t0 > kGiveUp)) {
+            tell(kPassOver, 0);
+            return false;
+        }
+    }
+}
+
+// Another wave of the streamers, number `me` of `waves`. DEPTH: pages it has on their way. absent: bit p: the pass has no phase p. Returns the number of pages it has read.
 //
 // A page of 4 KB is one load, a word of each of its 32 lines. Nobody looks at the words, so the loads are written as assembly: they share a register, and the compiler neither waits for them nor
 // drops them.
 template <int DEPTH>
-static __device__ __attribute__((noinline, not_tail_called)) int stream_weights(unsigned glo, unsigned ghi, int me, unsigned absent) {
+static __device__ __attribute__((noinline, not_tail_called)) int stream_weights(unsigned glo, unsigned ghi, int me, int waves, unsigned absent) {
     const PGlobalW* G = CONST_MEM(PGlobalW, ((unsigned long long)(unsigned)uniform((int)ghi) << 32) | (unsigned)uniform((int)glo));
     me = uniform(me);
+    waves = uniform(waves);
     absent = (unsigned)uniform((int)absent);
     const PStream* const list = CONST_MEM(PStream, G->stream);
-    Ctl PK_AS* const c = G->ctl;
-    const int waves = G->streamers * 8, n = G->n_stream, ahead = G->stream_ahead, lane = __lane_id();
-    int at = 0, begun = 0;               // the phase the pass is in; entries of the list whose phase has begun
-    int limit = 0, fresh = 0;            // first page that is too far ahead; pages to read before the next look at Ctl::at
+    const int n = G->n_stream, lane = __lane_id();
+    int at = 0, limit = 0, fresh = 0;    // the last look at s_pass; pages to read before the next one
     int pages = 0;
     unsigned sink;
     asm volatile("" : "=v"(sink));
@@ -40,16 +63,12 @@ static __device__ __attribute__((noinline, not_tail_called)) int stream_weights(
         const void PK_AS* const w = pin((const char PK_AS*)s.w);
         for (int p = ((me - s.first) % waves + waves) % waves; p < s.pages; p += waves) {
             if (--fresh < 0 || s.first + p >= limit) {
-                const unsigned long long t0 = wall_clock64();
-                for (unsigned spins = 1;; ++spins) {
-                    at = (int)load_now(&c->at);
-                    if (at == kPassOver) break;
-                    while (begun < n && list[begun].code <= at) ++begun;
-                    limit = (begun < n ? list[begun].first : kPassOver - ahead) + ahead;
-                    if (s.first + p < limit) break;
-                    if ((spins & 63u) == 0 && (load_now(&c->abort) || wall_clock64() - t0 > kGiveUp)) return -1;
-                }
-                fresh = 8;
+                do {
+                    const unsigned long long pass = __atomic_load_n(&s_pass, __ATOMIC_RELAXED);
+                    at = uniform((int)pass);
+                    limit = uniform((int)(pass >> 32));
+                } while (s.first + p >= limit && at != kPassOver);
+                fresh = 4;
             }
             if (s.code <= at) break;     // too late, or the pass is over
             asm volatile("global_load_b32 %0, %1, %2 slc\n\ts_waitcnt vmcnt(%3)" : "+v"(sink) : "v"(min(p * 4096 + lane * 128, s.last)), "s"(w), "n"(DEPTH - 1));
@@ -63,23 +82,25 @@ static __device__ __attribute__((noinline, not_tail_called)) int stream_weights(
 #if !DRAFT
 // The part of a streamer in a pass. False: the workers have given up
 __device__ __forceinline__ bool read_ahead(const PGlobalW* G, const PTokenW& tk, int wave) {
+    const unsigned long long g = (unsigned long long)G;
+    const unsigned lo = (unsigned)g, hi = (unsigned)(g >> 32);
+    if (wave == 0) tell(0, 0);
+    lds_sync();
+    if (wave == 0) return follow_pass(lo, hi);
     unsigned absent = 0;
     if (!tk.want_head) absent = 1u << P_DOWN_H | 1u << P_UP_H | 1u << P_HEAD | 1u << P_SCREEN;
     else absent = 1u << (tk.top > 0 ? P_HEAD : P_SCREEN);
 #if MULTI
     absent |= 1u << P_GDN_STEP;          // the list has the state of the primary sequence
 #endif
-    const unsigned long long g = (unsigned long long)G;
-    const unsigned lo = (unsigned)g, hi = (unsigned)(g >> 32);
-    const int i = blockIdx.x, from = G->stream_from, me = (i < kWgps ? i - from : i - 2 * from) * 8 + wave;   // the ones on the second places follow the others
+    const int i = blockIdx.x, from = G->stream_from, me = (i < kWgps ? i - from : i - 2 * from) * 7 + wave - 1, waves = G->streamers * 7;   // the ones on the second places follow the others
     int pages;
     switch (G->stream_depth) {
-        case 4: pages = stream_weights<4>(lo, hi, me, absent); break;
-        case 8: pages = stream_weights<8>(lo, hi, me, absent); break;
-        default: pages = stream_weights<16>(lo, hi, me, absent); break;
+        case 4: pages = stream_weights<4>(lo, hi, me, waves, absent); break;
+        case 8: pages = stream_weights<8>(lo, hi, me, waves, absent); break;
+        case 16: pages = stream_weights<16>(lo, hi, me, waves, absent); break;
+        default: pages = stream_weights<32>(lo, hi, me, waves, absent); break;
     }
-    pages = uniform(pages);
-    if (pages < 0) return false;
     if (__lane_id() == 0) __hip_atomic_fetch_add((unsigned*)&G->ctl->streamed, (unsigned)pages, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     return true;
 }

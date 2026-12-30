@@ -34,7 +34,7 @@ struct EngineOptions {
     bool prof = false;                  // window mode: record the time of every phase and workgroup of a pass (EngineStats::phase_us_last_eval, wg_timeline_us)
     int miss_lanes = 8;                 // workgroups that serve the missing experts of a window pass (decode_moe.h); 0: off. At most a quarter of the grid, none below 24 workgroups
     int streamers = 0;                  // workgroups of the grid that read weights ahead of a window pass (decode_stream.h) and compute nothing; none on a grid below 40 workgroups
-    int stream_depth = 8;               // pages of 4 KB a wave of theirs has on their way: 4, 8 or 16
+    int stream_depth = 8;               // pages of 4 KB a wave of theirs has on their way: 4, 8, 16 or 32
     int stream_mib = 16;                // how far they read ahead
     // M5.2: native MTP draft (window mode only). Loads block 40 (own experts, own KV / indexer cache), the eh_proj / enorm / hnorm / hc_head tensors and a
     // reduced-vocabulary draft head (the mtp_vocab most frequent tokens, gathered rows of the output head, built at load time).
@@ -212,7 +212,7 @@ public:
     void debug_set_round_opts(unsigned mask);   // task V2: see EngineOptions::round_opts (A/B of both arms on one engine)
     int miss_lanes() const;                      // workgroups that serve missing experts in window passes (EngineOptions::miss_lanes)
     void debug_set_miss_lanes(int lanes);        // A/B on one engine; needs the expert cache
-    void debug_set_streamers(int workgroups, int depth, int mib);   // A/B on one engine: EngineOptions::streamers, stream_depth, stream_mib. Fewer workers give logits with other rounding
+    void debug_set_streamers(int workgroups, int depth, int mib);   // A/B on one engine: EngineOptions::streamers, stream_depth, stream_mib
     // A/B of kernel builds on one engine (maavo-long --mode ab): loads the objects decode_window_n1..n4.co and decode_mtp.co that the directory holds and returns the number of the build
     // (1, 2, ..). debug_select_kernels: passes from now on run that build, and build 0 (the engine's own) for the objects it lacks. The builds must agree on decode_params.h
     int debug_add_kernels(const std::string& dir);
