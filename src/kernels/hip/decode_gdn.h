@@ -64,11 +64,16 @@ struct ConvJob {
 };
 // q, k, v and gate, then beta and alpha
 template <int NT, class T>
-__device__ __forceinline__ void phase_gdn_in(const PGlobalW* G, const PLayer* Ly, int pos0, const Here& me, Gate& gate) {
+__device__ __forceinline__ void phase_gdn_in(const PGlobalW* G, const PLayer* Ly, int pos0, unsigned tag, const Here& me, Gate& gate) {
     const ConvJob<NT> job(G, Ly, pos0, me.lane);
-    const int before = dense_flow<T, kE, NT, NT == 2 || NT == 3 ? 4 : 2, NT == 1 ? 3 : 2>(job, G->xq_a, G->xm_a, me, me.wg, me.nwg, gate);
     const PlainJob<NT, 1> ba{{plain_mat(Ly->beta_alpha, G->ba, 2 * kNV)}};
-    dense_more<PolQ8_0, kE, NT, 1, 2>(ba, me, next_tile(me.wg, me.nwg, before), me.nwg);
+    if constexpr (NT == 1) {   // too short for tickets: they cost more than they save
+        const int before = dense_flow<T, kE, NT, 2, 3>(job, G->xq_a, G->xm_a, me, me.wg, me.nwg, gate);
+        dense_more<PolQ8_0, kE, NT, 1, 2>(ba, me, next_tile(me.wg, me.nwg, before), me.nwg);
+    } else {
+        ticket_flow<T, kE, NT, NT == 4 ? 2 : 4, 2>(G, tag, job, G->xq_a, G->xm_a, me, gate);
+        ticket_more<PolQ8_0, kE, NT, 1, 2>(G, tag, ba, me);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -337,6 +342,13 @@ __device__ __forceinline__ void phase_gdn_step(const PGlobalW* G, const PLayer* 
 template <int NT, class T>
 __device__ __forceinline__ void phase_mixer_out(const PGlobalW* G, const PLin& L, const Here& me, Gate& gate) {
     if constexpr (RowShape<T, kMix>::NIT == 2) sweep<T, kMix, NT, 3, 2>(L, G->xq_b, G->xm_b, G->ybuf, kE, me, gate);   // Q6_K: more rows do not fit the registers
-    else if (me.nwg * 8 * 5 >= L.rows) sweep<T, kMix, NT, 5, 2>(L, G->xq_b, G->xm_b, G->ybuf, kE, me, gate);
-    else sweep<T, kMix, NT, 6, 2>(L, G->xq_b, G->xm_b, G->ybuf, kE, me, gate);
+    else if constexpr (NT <= 2) {
+        if (me.nwg * 8 * 5 >= L.rows) sweep<T, kMix, NT, 5, 2>(L, G->xq_b, G->xm_b, G->ybuf, kE, me, gate);
+        else sweep<T, kMix, NT, 6, 2>(L, G->xq_b, G->xm_b, G->ybuf, kE, me, gate);
+    } else {   // 5 rows per wave, 6 for the waves that are alone on their WGP when that is not enough, or 6 for all
+        const int waves = me.nwg * 8, W = place_of(G, me, me.nwg) * 8 + me.wave, lone = lone_workers(G) * 8;
+        const int six = waves * 5 >= L.rows ? 0 : waves * 5 + lone >= L.rows ? lone : waves, row = W * 5 + min(W, six), round = waves * 5 + six;
+        if (W < six) sweep_from<T, kMix, NT, 6, 2>(row, round, L, G->xq_b, G->xm_b, G->ybuf, kE, me, gate);
+        else sweep_from<T, kMix, NT, 5, 2>(row, round, L, G->xq_b, G->xm_b, G->ybuf, kE, me, gate);
+    }
 }

@@ -128,15 +128,22 @@ struct Flow {
 
     __device__ __forceinline__ Flow(const Src& s, const Act& a, int lane_) : src(s), lane(lane_), tok(Res::token(lane_ % Res::K)), row(Res::row(lane_ % Res::K)), la(Sh::lane_at(lane_)), act(a) {}
 
-    // J counts the steps of the unrolled loop
-    template <int J, bool X = true>
+    static constexpr bool TICKETS = requires(const Src& s) { s.turn(); };
+    // J counts the steps of the unrolled loop. The step belongs to group g, which is AHEAD groups behind the one that is computed (tickets)
+    template <int J, int AHEAD, bool X = true>
     __device__ __forceinline__ void issue(int g) {
         constexpr int IT = J % NIT, SL = J % DEP;
-        if constexpr (IT == 0) src.bases(g, b);
+        if constexpr (IT == 0) {
+            if constexpr (TICKETS) src.template request<AHEAD>(b);
+            else src.bases(g, b);
+        }
 #pragma unroll
         for (int r = 0; r < NR; ++r) raw[SL][r] = la.template load<IT * Sh::BPI * T::BB - Sh::BIAS>(b[r] + Sh::BIAS);
         if constexpr (X) act.template load<IT>(x[SL]);
-        if constexpr (IT == NIT - 1) src.load_aux(g, row, min(tok, N - 1), aux[SL]);
+        if constexpr (IT == NIT - 1) {
+            if constexpr (TICKETS) src.template load_aux<AHEAD>(row, min(tok, N - 1), aux[SL]);
+            else src.load_aux(g, row, min(tok, N - 1), aux[SL]);
+        }
         issued();
     }
     // The products with token n, into the sums of place `to`
@@ -206,7 +213,7 @@ struct Flow {
         }
     }
     template <int... J>
-    __device__ __forceinline__ void begin(std::integer_sequence<int, J...>) { (issue<J, false>(J / NIT), ...); }
+    __device__ __forceinline__ void begin(std::integer_sequence<int, J...>) { (issue<J, J / NIT + 1, false>(J / NIT), ...); }
     template <int... J>
     __device__ __forceinline__ void ready(std::integer_sequence<int, J...>) { (act.template load<J % NIT>(x[J]), ...); issued(); }
     // Requests the weights of the first DEP - 1 steps; ready(): their activations, once they are valid
@@ -215,17 +222,19 @@ struct Flow {
 
     template <int J>
     __device__ __forceinline__ void step(int g0, const char* tab) {
-        issue<(J + DEP - 1) % UF>(g0 + (J + DEP - 1) / NIT);
+        if constexpr (TICKETS && J % NIT == 0) src.turn();
+        issue<(J + DEP - 1) % UF, (J + DEP - 1) / NIT - J / NIT>(g0 + (J + DEP - 1) / NIT);
         if constexpr (J >= NIT) if (!src.more(g0 + J / NIT)) return;
         compute<J>(g0 + J / NIT, tab);
     }
     template <int... J>
     __device__ __forceinline__ void body(std::integer_sequence<int, J...>, int g0, const char* tab) { (step<J>(g0, tab), ...); }
+    __device__ __forceinline__ bool again(int g) const { if constexpr (TICKETS) return src.again(); else return src.more(g); }
     // All groups; begin() and ready() came first. For waves with at least one group.
     __device__ __forceinline__ void run(const char* tab) {
         int g0 = 0;
         do body(std::make_integer_sequence<int, UF>{}, g0, tab);
-        while (src.more(g0 += UF / NIT));
+        while (again(g0 += UF / NIT));
     }
 };
 
@@ -272,8 +281,8 @@ struct Sweep {
     float acc[RPW * N];
     Act x;
 
-    // rows i * RPW and up, the last ones for an i past the end
-    __device__ __forceinline__ Sweep(const PLin& mat, const Here& h, int i) : me(h), row(min(i * RPW, mat.rows - RPW)), la(Sh::lane_at(h.lane)), x(h.lane) {
+    // rows r and up, the last ones for an r past the end
+    __device__ __forceinline__ Sweep(const PLin& mat, const Here& h, int r) : me(h), row(min(r, mat.rows - RPW)), la(Sh::lane_at(h.lane)), x(h.lane) {
         const uint8_t PK_AS* const w = pin((const uint8_t PK_AS*)mat.w);
 #pragma unroll
         for (int r = 0; r < RPW; ++r) b[r] = w + (size_t)(row + r) * Sh::RB;
@@ -341,15 +350,13 @@ struct Sweep {
         if (n < N && r < RPW) put(y, byte_off((unsigned)(n * ys + row + r) * 4), v);
     }
 };
-// A matrix of long rows from its first weights in front of the barrier to its last row. Every wave of the grid takes RPW rows, more than once in a small grid.
+// A matrix of long rows from its first weights in front of the barrier to its last row. A wave takes RPW rows from `row` on, and in a small grid again every `round` rows.
 // quit(): loaded behind the barrier; not 0: there is nothing to do, and the result is false.
 struct Never { __device__ __forceinline__ unsigned operator()() const { return 0; } };
 template <class T, int COLS, int N, int RPW, int DEP, class Act = HalvesX<T, COLS, N>, class Quit = Never>
-__device__ __forceinline__ bool sweep(const PLin& L, const int8_t PK_AS* xq, const void PK_AS* xm, float PK_AS* y, int ys, const Here& me, Gate& gate, const Quit& quit = {}) {
-    const int waves = me.nwg * 8, rows = L.rows;
-    int i = me.wg * 8 + me.wave;
-    for (int done = 0; done < rows; done += waves * RPW, i += waves) {
-        Sweep<T, COLS, N, RPW, DEP, Act> f(L, me, i);
+__device__ __forceinline__ bool sweep_from(int row, int round, const PLin& L, const int8_t PK_AS* xq, const void PK_AS* xm, float PK_AS* y, int ys, const Here& me, Gate& gate, const Quit& quit = {}) {
+    for (int done = 0; done < L.rows; done += round, row += round) {
+        Sweep<T, COLS, N, RPW, DEP, Act> f(L, me, row);
         f.begin();
         unsigned q = 0;
         if (done == 0) {
@@ -361,6 +368,11 @@ __device__ __forceinline__ bool sweep(const PLin& L, const int8_t PK_AS* xq, con
         f.run(y, ys);
     }
     return true;
+}
+// The same with RPW rows for every wave
+template <class T, int COLS, int N, int RPW, int DEP, class Act = HalvesX<T, COLS, N>, class Quit = Never>
+__device__ __forceinline__ bool sweep(const PLin& L, const int8_t PK_AS* xq, const void PK_AS* xm, float PK_AS* y, int ys, const Here& me, Gate& gate, const Quit& quit = {}) {
+    return sweep_from<T, COLS, N, RPW, DEP, Act>((me.wg * 8 + me.wave) * RPW, me.nwg * 8 * RPW, L, xq, xm, y, ys, me, gate, quit);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -456,6 +468,59 @@ struct DenseSrc {
         if (r0 < job.rows()) job.store(r0, i, n, v[0], x);
     }
 };
+// Tickets. Equal shares do not end at the same time: of two workgroups that share a WGP the older one goes first whenever both could compute, and one that has a WGP for itself is faster than both. In
+// long phases the last wave needed a third longer than the first. So a wave has only its first group for sure and draws a ticket for every further one, from a counter in the control block.
+//
+// The ticket for a group is requested together with the weights of the group before, in front of them, so that it is there when it is needed. The request must not depend on a condition (see above), and
+// it is one for the whole line of the counter: lane l adds to word l, and only lane 0 adds something.
+struct Tickets {
+    unsigned PK_AS* const line;
+    const int waves;                 // that begin with a group of their own
+    mutable int group[4];            // the group that is computed and those behind it that are requested
+    mutable unsigned drawn;          // lane 0: the ticket for the next one
+    // job 0 or 1 of the phase. own: the wave's first group, if it is one of the `waves`
+    __device__ __forceinline__ Tickets(const PGlobalW* G, unsigned tag, int job, int own, int waves_)
+        : line(pin((unsigned PK_AS*)G->ctl->ticket[tag & 3][job])), waves(waves_), group{own, own, own, own}, drawn((unsigned)(own - waves_)) {}
+    // The next group of this wave
+    __device__ __forceinline__ int draw() const {
+        const int lane = __lane_id(), g = waves + uniform((int)drawn);
+        drawn = __hip_atomic_fetch_add((unsigned*)(line + lane), lane == 0 ? 1u : 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        issued();
+        return g;
+    }
+};
+template <class T, int COLS, int N, int RPW, class Job>
+struct TicketSrc {
+    using Sh = RowShape<T, COLS>;
+    static constexpr bool MASKED = false;
+    using Aux = typename Job::Aux;
+    const Job& job;
+    const Tickets& tk;
+    const int groups;
+    __device__ __forceinline__ TicketSrc(const Job& j, const Tickets& t) : job(j), tk(t), groups((j.rows() + RPW - 1) / RPW) {}
+    __device__ __forceinline__ bool any() const { return tk.group[0] < groups; }
+    // The next group is computed from here on
+    __device__ __forceinline__ void turn() const {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) tk.group[i] = tk.group[i + 1];
+    }
+    __device__ __forceinline__ bool more(int) const { return tk.group[0] < groups; }
+    __device__ __forceinline__ bool again() const { return tk.group[1] < groups; }
+    __device__ __forceinline__ unsigned mask(int) const { return ~0u; }
+    // Past the end a wave requests the group again that it computes
+    template <int AHEAD> __device__ __forceinline__ int row0() const { return (tk.group[AHEAD] < groups ? tk.group[AHEAD] : tk.group[0]) * RPW; }
+    template <int AHEAD>
+    __device__ __forceinline__ void request(const uint8_t PK_AS* (&b)[RPW]) const {
+        static_assert(AHEAD < 4);
+        tk.group[AHEAD] = tk.draw();
+        const int r0 = row0<AHEAD>();
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) b[i] = job.addr(r0 + i, Sh::RB);
+    }
+    template <int AHEAD> __device__ __forceinline__ void load_aux(int i, int n, Aux& x) const { job.load(row0<AHEAD>(), i, n, x); }
+    __device__ __forceinline__ void store(int, int i, int n, const float (&v)[1], const Aux& x) const { job.store(tk.group[0] * RPW, i, n, v[0], x); }
+};
+
 // K matrices of the same type one after another, each with its own output y[n * ys + row]
 struct PlainMat {
     const uint8_t PK_AS* w;
@@ -510,6 +575,36 @@ __device__ __forceinline__ void dense_more(const Job& job, const Here& me, int t
     using Src = DenseSrc<T, COLS, N, RPW, Job>;
     const Src src(job, me.wave, tile, step);
     if (!src.more(0)) return;
+    const LdsX<T, COLS, N> act(me.lane);
+    Flow<T, COLS, N, RPW, 1, DEP, Src> f(src, act, me.lane);
+    f.begin();
+    f.run(nullptr);
+}
+// The same with tickets: job 0 of the phase
+template <class T, int COLS, int N, int RPW, int DEP, class Job>
+__device__ __forceinline__ void ticket_flow(const PGlobalW* G, unsigned tag, const Job& job, const int8_t PK_AS* xq, const void PK_AS* xm, const Here& me, Gate& gate) {
+    using Src = TicketSrc<T, COLS, N, RPW, Job>;
+    const Tickets tk(G, tag, 0, me.wave * me.nwg + place_of(G, me, me.nwg), me.nwg * 8);
+    const Src src(job, tk);
+    const LdsX<T, COLS, N> act(me.lane);
+    Flow<T, COLS, N, RPW, 1, DEP, Src> f(src, act, me.lane);
+    const bool any = src.any();
+    if (any) f.begin();
+    gate.pass();
+    Stage<COLS, N> x;
+    x.load(me, xq, xm);
+    x.store(me);
+    if (any) f.run(nullptr);
+}
+// A further job on the activations that are already in s_x, for the waves that are the first to have done with job 0
+template <class T, int COLS, int N, int RPW, int DEP, class Job>
+__device__ __forceinline__ void ticket_more(const PGlobalW* G, unsigned tag, const Job& job, const Here& me) {
+    using Src = TicketSrc<T, COLS, N, RPW, Job>;
+    const Tickets tk(G, tag, 1, 0, 0);
+    (void)tk.draw();
+    tk.group[0] = uniform((int)tk.drawn);   // no group of its own: it waits for the first ticket
+    const Src src(job, tk);
+    if (!src.any()) return;
     const LdsX<T, COLS, N> act(me.lane);
     Flow<T, COLS, N, RPW, 1, DEP, Src> f(src, act, me.lane);
     f.begin();

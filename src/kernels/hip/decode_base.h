@@ -133,6 +133,16 @@ struct Gate {
 };
 
 // ---------------------------------------------------------------------------------------------
+// Workers that have a WGP for themselves (decode_stream.h). They are faster than two that share one.
+__device__ __forceinline__ int first_lone(const PGlobalW* G) { return max(G->n_wg + G->streamers - kWgps, 0); }
+__device__ __forceinline__ int lone_workers(const PGlobalW* G) { return max(min(G->n_wg + G->streamers, G->stream_from) - first_lone(G), 0); }
+// Place of a worker among the first n in a deal that goes round: what is left over in the last round falls to the first places, and these are the workers above.
+__device__ __forceinline__ int place_of(const PGlobalW* G, const Here& me, int n) {
+    const int p = me.wg - first_lone(G);
+    return p < 0 ? p + n : p;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Small math
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }

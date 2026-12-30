@@ -561,7 +561,7 @@ __device__ __forceinline__ void down_combine(const PGlobalW* G, const float* par
 // The down projections of the routed experts (T) and of the shared one (TS)
 template <int NT, class T, class TS>
 __device__ __forceinline__ void phase_expert_down(const PGlobalW* G, const PLayer* Ly, const Here& me, Gate& gate) {
-    constexpr int ROWS = TS::BE == 32 ? 5 : 6;   // rows of the shared expert per wave: 410 or 342 waves take all of them
+    constexpr int ROWS = !DRAFT ? 7 : TS::BE == 32 ? 5 : 6;   // rows of the shared expert that a wave computes at once: 37 workgroups beside the lanes take all of them in one round, 52 those of the draft
     using Shared = Shot<TS, kFF, NT, ROWS>;
     const int R = uniform(s_resident), M = uniform(s_union) - R, nl = lanes_of(G, M), nr = me.nwg - nl;
     float* const part = reinterpret_cast<float*>(s_x);
@@ -573,7 +573,8 @@ __device__ __forceinline__ void phase_expert_down(const PGlobalW* G, const PLaye
         DownFlow<T, NT, 2> f(G, routes, me.wg, nr, me);
         const bool any = f.more(0);
         const uint8_t PK_AS* const w = pin((const uint8_t PK_AS*)Ly->sh_down.w);
-        const auto first_row = [](int i) { return min(i * ROWS, kE - ROWS); };
+        const int waves = nr * 8, shots = waves * ((kE + waves * ROWS - 1) / (waves * ROWS));
+        const auto first_row = [&](int i) { return min(i * kE / shots, kE - ROWS); };   // even shares; what two waves have in common comes out the same
         const auto finish = [&](Shared& sh, int i) {
             const int row = first_row(i);
             sh.compute(nullptr, [&](int n, int r, float v) { G->shout[(size_t)n * kE + row + r] = v; });
@@ -589,7 +590,7 @@ __device__ __forceinline__ void phase_expert_down(const PGlobalW* G, const PLaye
             finish(sh, i);
             if (any) f.run(tab, part);
         }
-        for (i += nr * 8; i * ROWS < kE; i += nr * 8) {   // a small grid
+        for (i += waves; i < shots; i += waves) {   // a small grid
             Shared sh(me.lane);
             sh.weights(w + (size_t)first_row(i) * RowShape<TS, kFF>::RB);
             sh.activations(G->xq_s, G->xm_s);

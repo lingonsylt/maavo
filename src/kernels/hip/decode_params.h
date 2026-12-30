@@ -202,8 +202,9 @@ struct Ctl {
     unsigned streamed;                       // pages the streamers have read (running sum)
     unsigned long long bad_val;              // and its value
     unsigned _p4[54];
+    unsigned ticket[4][2][64];               // [phase of the launch % 4][job]: groups of rows drawn so far (decode_flow.h: Tickets)
 };
-static_assert(sizeof(Ctl) == 1280);
+static_assert(sizeof(Ctl) == 1280 + 2048);
 
 // The expert cache as the engine saw it just before the pass. It only decides which workgroup computes what, and where a missing expert is kept: the weights are read through the expert table.
 constexpr int kLandMax = 96;

@@ -116,7 +116,7 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
         phase_head<NT, Policy<V>>(G, z ? z + (size_t)draft_of(il) * G->n_vocab : nullptr, me, gate);
 #else
     } else if constexpr (CL == P_GDN_IN) {
-        phase_gdn_in<NT, Policy<V>>(G, Ly, pos0, me, gate);
+        phase_gdn_in<NT, Policy<V>>(G, Ly, pos0, tag, me, gate);
     } else if constexpr (CL == P_GDN_STEP) {
         phase_gdn_step<NT>(G, Ly, pos0, me, gate);
     } else if constexpr (CL == P_PLE_KV) {
@@ -330,6 +330,7 @@ __device__ __forceinline__ bool work(const PGlobalW* G, const Token& tk, int wav
         }
         if (end) break;
         const Here me = here(wg, nwg, wave);
+        if (wg == 0 && me.t < 2) __hip_atomic_store((unsigned*)G->ctl->ticket[(i + 2) & 3][me.t], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);   // the tickets of the phase after the next: nobody draws them yet
         arrive(G->ctl, me);
         target += (unsigned)nwg;
         const auto [slot2, variant2] = slot_of(next);
@@ -363,6 +364,8 @@ __device__ __forceinline__ void decode_kernel(const PGlobalW* G_, const Token& t
     group_barrier();
     Ctl PK_AS* const c = G->ctl;
     if (here(0, 0, wave).t == 0 && __hip_atomic_fetch_add((unsigned*)&c->gen, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == (unsigned)(G->n_wg + G->streamers) - 1) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) __hip_atomic_store((unsigned*)c->ticket[k >> 1][k & 1], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store((unsigned*)&c->count, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store((int*)&c->at, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store((unsigned*)&c->gen, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);

@@ -11,7 +11,7 @@
 #pragma once
 #include "decode_flow.h"
 
-constexpr int kDownRows = 10;     // rows of a wave at once: all it has on a grid of 52 workgroups or more
+constexpr int kDownRows = 11;     // rows of a wave at once: all it has on a grid of 48 workgroups or more
 
 // Scale and minimum of sub-block `sub` of a Q4_K or Q5_K block with the header hd: six bits each, those of the sub-blocks 4..7 in two parts
 __device__ __forceinline__ void sub_scales(const u32x4& hd, int sub, float& sc, float& mn) {
