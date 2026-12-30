@@ -1143,14 +1143,14 @@ int run_spillcheck(Ctx& c) {
 // expert of the pass resident, twice each, and the second one counts: it finds in the caches of the card what a pass of the same build left there, as in production. The runs are paired, so a
 // few hundred passes resolve differences of some tens of microseconds. Then the same for the draft chain (one catch-up token, three drafts), behind a chain and a window pass of the same build.
 // --ab: directories with decode_window_n1..n4.co and decode_mtp.co (Engine::debug_add_kernels), `full` for the full output head, or `stream:WORKGROUPS:DEPTH:MIB` for passes with so many
-// streamers (Engine::debug_set_streamers); build 0 is the engine's own, without streamers.
+// streamers (Engine::debug_set_streamers); build 0 is the engine's own. All others have the streamers of --streamers.
 int run_ab(Ctx& c) {
     const Args& a = c.a;
-    struct Build { std::string name; int kernels; int streamers = 0, depth = 8, mib = 0; };
-    std::vector<Build> builds{{"the engine's own", 0}};
+    struct Build { std::string name; int kernels; int streamers, depth, mib; };
+    std::vector<Build> builds{{"the engine's own", 0, a.streamers, a.stream_depth, a.stream_mib}};
     for (std::size_t p0 = 0; p0 < a.ab.size();) {
         const std::size_t p1 = std::min(a.ab.find(',', p0), a.ab.size());
-        builds.push_back({a.ab.substr(p0, p1 - p0), 0});
+        builds.push_back({a.ab.substr(p0, p1 - p0), 0, a.streamers, a.stream_depth, a.stream_mib});
         p0 = p1 + 1;
     }
     if (builds.size() < 2) { std::fprintf(stderr, "--mode ab needs --ab DIR|full[,..]\n"); return 1; }
