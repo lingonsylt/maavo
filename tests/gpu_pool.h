@@ -11,15 +11,17 @@
 // A subtest that needs a fresh engine (open / close behaviour, VMM cycles) simply opens its own and must call pool_close() first so that two engines never coexist.
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "core/gguf/gguf.h"
-#include "gpu_room.h"
 #include "core/tokenizer/tokenizer.h"
 #include "engine/engine.h"
+#include "gpu_room.h"
 
 namespace gputest {
 
@@ -161,6 +163,16 @@ inline maavo::tok::Tokenizer* pool_tokenizer(std::string& err) {
     if (!p.file) { err = "pool_tokenizer: no model file open"; return nullptr; }
     if (!p.tk) p.tk = maavo::tok::Tokenizer::from_gguf(*p.file, err);
     return p.tk.get();
+}
+
+// Tensors of two Engine::state_snapshot()s that differ in any bit; prints the first five
+inline int state_diff(const std::vector<maavo::engine::Engine::StateTensor>& a, const std::vector<maavo::engine::Engine::StateTensor>& b, const char* what = "snapshots") {
+    if (a.size() != b.size()) { std::printf("       %s: %zu and %zu state tensors\n", what, a.size(), b.size()); return 1 << 20; }
+    int d = 0;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (a[i].name != b[i].name || a[i].layer != b[i].layer || a[i].data.size() != b[i].data.size() || (!a[i].data.empty() && std::memcmp(a[i].data.data(), b[i].data.data(), a[i].data.size() * 4) != 0))
+            if (d++ < 5) std::printf("       %s: state differs: %s layer %d\n", what, a[i].name.c_str(), a[i].layer);
+    return d;
 }
 
 }   // namespace gputest

@@ -213,7 +213,7 @@ endif()
 include(cmake/maavo_gpu.cmake)
 if(MAAVO_GPU)
     # Engine (M2.2): simple GPU model runner, the maavo-run tool and the GPU op / forward-pass tests.
-    add_library(maavo_engine STATIC src/engine/engine.cpp src/engine/decode_program.cpp src/engine/head_sketch.cpp src/engine/spec.cpp src/engine/expert_cache.cpp src/engine/prefill.cpp src/engine/vision_gpu.cpp)
+    add_library(maavo_engine STATIC src/engine/engine.cpp src/engine/decode_program.cpp src/engine/head_sketch.cpp src/engine/recurrent.cpp src/engine/spec.cpp src/engine/expert_cache.cpp src/engine/prefill.cpp src/engine/vision_gpu.cpp)
     target_include_directories(maavo_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(maavo_engine PUBLIC maavo_gpu maavo_ref maavo_formats)
     target_compile_options(maavo_engine PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)

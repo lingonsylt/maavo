@@ -3,8 +3,6 @@
 #include "decode_flow.h"
 #include "decode_seq.h"
 
-constexpr int kGH = 128;          // channels of a head
-
 // Rows of the input projection: the first kCD (q, k and v) pass a causal convolution over the last three positions and silu, the rest is the gate of the output.
 // The convolution state in front of the pass comes from memory, the later ones are the values themselves.
 template <int N>
@@ -68,101 +66,267 @@ __device__ __forceinline__ void phase_gdn_in(const PGlobalW* G, const PLayer* Ly
     dense_more<PolQ8_0, kE, NT, 1, 2>(ba, me, next_tile(me.wg, me.nwg, before), me.nwg);
 }
 
-// One head over the tokens of a sequence (delta rule with decay): read S, write S', output. Row c of the state is held by thread c, in registers from the first token to the last.
+// ---------------------------------------------------------------------------------------------
+// The state S of a head over the tokens of a sequence (delta rule with decay). For every token: S = decay * S; delta = (v - S k) * beta; S += delta k^T; output S q.
+//
+// A workgroup takes a head at a time. Waves 0..3 hold its S, thread c row c, in registers from the first load to the last output. Waves 4..7 make the factors: they bring those of the tokens
+// between the base and the pass (PFold), and form those of the pass from the projections, a wave per token. What the rows need of each other goes through LDS.
+//
+// Everything that does not come from the phase before is requested in front of the grid barrier. S arrives in the order of its columns, and the rows work on a quarter as soon as it is there.
+
+// Values that all lanes need, eight registers for a whole key: register m of lane l holds element 16 m + l % 16, and an instruction takes its operand from lane i % 16 of either half of the wave.
+// The other way, a register of 32 equal values per element, would read sixteen times as much from LDS.
+//
+// s + k_I * x, rounded once. In assembly because LLVM puts a broadcast into additions and multiplications by itself, but not into fused ones (GCNDPPCombine).
+template <int I>
+__device__ __forceinline__ float fma_element(const float (&k)[8], float x, float s) {
+    __asm__("v_fmac_f32_dpp %0, %1, %2 row_share:%3 row_mask:0xf bank_mask:0xf" : "+v"(s) : "v"(k[I / 16]), "v"(x), "n"(I % 16));
+    return s;
+}
+__device__ __forceinline__ void load_spread(const float* from, int lane, float (&k)[8]) {
+    const float4* const p = reinterpret_cast<const float4*>(from + spread_at(lane & 15));
+    const float4 a = p[0], b = p[1];
+    k[0] = a.x; k[1] = a.y; k[2] = a.z; k[3] = a.w;
+    k[4] = b.x; k[5] = b.y; k[6] = b.z; k[7] = b.w;
+}
+
+// Four channels, element by element: LLVM leaves a value that is only copied as a whole in scratch memory
+__device__ __forceinline__ float4 four(const float PK_AS* p, int lane) {
+    const float4 PK_AS& a = reinterpret_cast<const float4 PK_AS*>(p)[lane];
+    return make_float4(a.x, a.y, a.z, a.w);
+}
+
 template <int NT>
-__device__ __forceinline__ void gdn_head(const PGlobalW* G, const PLayer* Ly, int j, const Run& run, int pos0, const Here& me) {
-    const int t = me.t, c = t & (kGH - 1), qh = j & 15, nb = run.first, count = run.count;
-    const bool act = t < kGH;
-    const Seq q0 = seq_of(G, Ly, pos0, nb);
-    float* const ls = reinterpret_cast<float*>(s_x);                     // [NT][q, k][kGH]
-    float4 S[kGH / 4];
-    const size_t row = ((size_t)j * kGH + c) * kGH;
-    if (act) {
-        const float PK_AS* from = q0.st->gdn_S + (size_t)q0.slot(1) * kSSlot + row;
+struct HeadShare {                                      // in LDS
+    float past_k[kReplay][kGH], past_d[kReplay][kGH];   // of the tokens since the base: keys (spread), deltas
+    float k[NT][kGH], q[NT][kGH];                       // of the tokens of the pass: keys and queries (spread),
+    float v[NT][kGH];                                   // values; every row puts its output in the place
+    float past_decay[kReplay], decay[NT], beta[NT];
+    float squares[NT][4];                               // of the outputs, summed over a wave
+};
+
+// Sum of the squares of a head's channels, four per lane, added as group_sum adds them with one per lane: by the bits of the channel from the fifth to the first, then over the groups of 32
+__device__ __forceinline__ float sum_squares(const float4& v) {
+#pragma clang fp contract(off)
+    float a[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-        for (int i = 0; i < kGH / 4; ++i) S[i] = *reinterpret_cast<const float4 PK_AS*>(from + 4 * i);
+    for (int e = 0; e < 4; ++e) a[e] = __builtin_fmaf(a[e], a[e], xs(a[e] * a[e], 4));
+#pragma unroll
+    for (int m = 2; m > 0; m >>= 1)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) a[e] += xs(a[e], m);
+    const int w = as_i((a[0] + a[2]) + (a[1] + a[3]));
+    return ((as_f(lane_of(w, 0)) + as_f(lane_of(w, 8))) + as_f(lane_of(w, 16))) + as_f(lane_of(w, 24));
+}
+
+template <int NT>
+__device__ __forceinline__ void gdn_factors(const PGlobalW* G, const PLayer* Ly, int j, const Run& run, const Seq& seq, const Here& me, Gate& gate) {
+#pragma clang fp contract(off)
+    constexpr int M = (kReplay + 3) / 4;
+    HeadShare<NT>& x = *reinterpret_cast<HeadShare<NT>*>(s_x);
+    const int n = me.wave - 4, l = me.lane, key = (j % kKeyHeads) * kGH, past = seq.pos - run.base;
+    float PK_AS* const ring = pin(seq.st->gdn_F);
+    const auto slot = [&](int p) { return ring + (size_t)((unsigned)p % kFactors) * kFSlot; };
+    float4 pk[M], pd[M];
+    float pe[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        if (n + 4 * m >= past) continue;
+        const float PK_AS* const f = slot(run.base + n + 4 * m);
+        pk[m] = four(f + key, l);
+        pd[m] = four(f + kFDelta + j * kGH, l);
+        pe[m] = f[kFDecay + j];
     }
-    const float eps = G->rms_eps, l2eps = eps / (float)kGH, isq = 1.0f / sqrtf((float)kGH);
-    float qv[NT], kv[NT], vc[NT], sq[2 * NT];
+    const float dt = CONST_MEM(float, Ly->dt)[j], A = CONST_MEM(float, Ly->A)[j];
+    issued();
+    gate.pass();
+    const bool mine = n < run.count;   // a token of the pass
+    float4 q, k, v;
+    float a, b;
+    if (mine) {
+        const float PK_AS* const u = G->u + (size_t)(run.first + n) * kCD;
+        const float PK_AS* const ba = G->ba + (size_t)(run.first + n) * 2 * kNV + j;
+        q = four(u + key, l);
+        k = four(u + 2048 + key, l);
+        v = four(u + 4096 + j * kGH, l);
+        b = ba[0];
+        a = ba[kNV];
+        issued();
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const int r = n + 4 * m;
+        if (r >= past) continue;
+        reinterpret_cast<float4*>(x.past_k[r])[l] = pk[m];
+        reinterpret_cast<float4*>(x.past_d[r])[l] = pd[m];
+        if (l == 0) x.past_decay[r] = pe[m];
+    }
+    if (mine) {
+        const float isq = 1.0f / sqrtf((float)kGH), eps = G->rms_eps / (float)kGH;
+        const float qs = 1.0f / sqrtf(sum_squares(q) / (float)kGH + eps), ks = 1.0f / sqrtf(sum_squares(k) / (float)kGH + eps);
+        float PK_AS* const f = slot(seq.pos + n);
+        reinterpret_cast<float4*>(x.v[n])[l] = v;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int i = spread_at(4 * l + e);
+            const float kn = k[e] * ks * isq;
+            x.q[n][i] = q[e] * qs * isq;
+            x.k[n][i] = kn;
+            if (j < kKeyHeads) f[key + i] = kn;
+        }
+        const float alpha = a + dt, beta = sigm(b);
+        const float decay = expf((alpha > 20.f ? alpha : log1pf(expf(alpha))) * A);
+        if (l == 0) {
+            x.beta[n] = beta;
+            x.decay[n] = decay;
+            f[kFDecay + j] = decay;
+        }
+    }
+    lds_sync();   // the rows can start
+    lds_sync();   // they exchange their sums
+}
+
+// Columns 32 B .. 32 B + 31 of a row: the steps of the tokens since the base, then the decay of the first token of the pass and its part of S k
+template <int B, int NT, int... I>
+__device__ __forceinline__ void gdn_quarter(const HeadShare<NT>& x, float (&S)[kGH], float PK_AS* row, const Run& run, int past, const float (&k)[8], float decay, float& sum, const Here& me,
+                                            std::integer_sequence<int, I...>) {
+#pragma clang fp contract(off)
+    struct Step { float2 k; float d, e; };
+    const int at = spread_at(me.lane & 15) + 2 * B;
+    const auto load = [&](int r) { return Step{*reinterpret_cast<const float2*>(&x.past_k[r][at]), x.past_d[r][me.t], x.past_decay[r]}; };
+    (need(S[32 * B + I]), ...);
+    Step next = load(0);
+#pragma nounroll
+    for (int r = 0; r < past; ++r) {
+        need(next.k.x, next.k.y, next.d, next.e);
+        const Step s = next;
+        const float e = as_f(uniform(as_i(s.e)));
+        next = load(min(r + 1, kReplay - 1));
+        const float key[8] = {s.k.x, s.k.y};
+        ((S[32 * B + I] = fma_element<I>(key, s.d, S[32 * B + I] * e)), ...);
+    }
+    if (run.write) {
+#pragma unroll
+        for (int i = 32 * B; i < 32 * B + 32; i += 4) *reinterpret_cast<float4 PK_AS*>(row + i) = make_float4(S[i], S[i + 1], S[i + 2], S[i + 3]);
+    }
+    ((S[32 * B + I] *= decay, sum = fma_element<32 * B + I>(k, S[32 * B + I], sum)), ...);
+}
+
+// A token over a row: S += delta k^T and the output S q; with MORE also the decay of the token after it and that one's S k. Both sums in one sweep, because the additions of a sum depend on each other
+// and one of them alone waits most of the time. The second runs a pair of elements behind the first: its operands are ready by then. The first elements of S are updated while q and k1 arrive.
+template <bool MORE>
+struct RowSweep {
+    static constexpr int AHEAD = 32;
+    float (&S)[kGH];
+    const float (&k)[8], (&q)[8], (&k1)[8];
+    const float delta, decay;
+    float out = 0.f, sum = 0.f;
+    template <int I> __device__ __forceinline__ void update() { if constexpr (I < kGH) S[I] = fma_element<I>(k, delta, S[I]); }
+    template <int I> __device__ __forceinline__ void output() { if constexpr (I < kGH) out = fma_element<I>(q, S[I], out); }
+    template <int I> __device__ __forceinline__ void next() { if constexpr (MORE && I >= 0) sum = fma_element<I>(k1, S[I], sum); }
+    template <int I> __device__ __forceinline__ void pair() {
+        output<I>();
+        next<I - 2>();
+        update<I + AHEAD>();
+        output<I + 1>();
+        next<I - 1>();
+        update<I + 1 + AHEAD>();
+        if constexpr (MORE && I < kGH) { S[I] *= decay; S[I + 1] *= decay; }
+    }
+    template <int... I> __device__ __forceinline__ void first(std::integer_sequence<int, I...>) { (update<I>(), ...); }
+    template <int... P> __device__ __forceinline__ void rest(std::integer_sequence<int, P...>) { (pair<2 * P>(), ...); }
+};
+
+template <int NT>
+__device__ __forceinline__ void gdn_rows(const PGlobalW* G, const PLayer* Ly, int j, const Run& run, const Seq& seq, const Here& me, Gate& gate) {
+#pragma clang fp contract(off)
+    HeadShare<NT>& x = *reinterpret_cast<HeadShare<NT>*>(s_x);
+    const int c = me.t, past = seq.pos - run.base;
+    float PK_AS* const row = seq.st->gdn_S + ((size_t)j * kGH + c) * kGH;
+    float S[kGH];
+#pragma unroll
+    for (int i = 0; i < kGH; i += 4) {
+        const float4 s = *reinterpret_cast<const float4 PK_AS*>(row + i);
+        S[i] = s.x; S[i + 1] = s.y; S[i + 2] = s.z; S[i + 3] = s.w;
+    }
+    const float weight = Ly->ssm_norm[c];
+    issued();
+    gate.pass();
+    float z[NT];
+#pragma unroll
+    for (int n = 0; n < NT; ++n) z[n] = G->z[(size_t)(run.first + (n < run.count ? n : 0)) * kMix + j * kGH + c];
+    issued();
+    lds_sync();   // the factors are there
+
+    float k[8], sum = 0.f, decay = as_f(uniform(as_i(x.decay[0])));
+    load_spread(x.k[0], me.lane, k);
+    constexpr std::make_integer_sequence<int, 32> quarter{};
+    gdn_quarter<0>(x, S, row, run, past, k, decay, sum, me, quarter);
+    gdn_quarter<1>(x, S, row, run, past, k, decay, sum, me, quarter);
+    gdn_quarter<2>(x, S, row, run, past, k, decay, sum, me, quarter);
+    gdn_quarter<3>(x, S, row, run, past, k, decay, sum, me, quarter);
+
+    const float isq = 1.0f / sqrtf((float)kGH);
+    float delta = (x.v[0][c] - sum) * x.beta[0];
+#pragma nounroll
+    for (int n = 0;; ++n) {
+        constexpr bool MORE = NT > 1;
+        const int m = min(n + 1, NT - 1);
+        float q[8], k1[8];
+        load_spread(x.q[n], me.lane, q);
+        load_spread(x.k[m], me.lane, k1);
+        const float v1 = x.v[m][c], beta1 = x.beta[m];
+        issued();
+        seq.st->gdn_F[(size_t)((unsigned)(seq.pos + n) % kFactors) * kFSlot + kFDelta + j * kGH + c] = delta;
+        RowSweep<MORE> w{S, k, q, k1, delta, as_f(uniform(as_i(x.decay[m])))};
+        w.first(std::make_integer_sequence<int, RowSweep<MORE>::AHEAD>{});
+        w.rest(std::make_integer_sequence<int, kGH / 2 + 1>{});
+        x.v[n][c] = w.out * isq;
+        if (n + 1 >= run.count) break;
+        delta = (v1 - w.sum) * beta1;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) k[i] = k1[i];
+    }
+
+    float o[NT], s[NT], v[NT];
 #pragma unroll
     for (int n = 0; n < NT; ++n) {
-        const float PK_AS* u = G->u + (size_t)(nb + (n < count ? n : 0)) * kCD;
-        qv[n] = act ? u[qh * kGH + c] : 0.f;
-        kv[n] = act ? u[2048 + qh * kGH + c] : 0.f;
-        vc[n] = act ? u[4096 + j * kGH + c] : 0.f;
-        sq[2 * n] = qv[n] * qv[n];
-        sq[2 * n + 1] = kv[n] * kv[n];
+        o[n] = x.v[n][c];
+        s[n] = __builtin_fmaf(o[n], o[n], xs(o[n] * o[n], 16));
     }
-    group_sum(me, sq);
-    if (act) {
 #pragma unroll
-        for (int n = 0; n < NT; ++n) {
-            ls[(2 * n) * kGH + c] = qv[n] * (1.0f / sqrtf(sq[2 * n] / (float)kGH + l2eps)) * isq;
-            ls[(2 * n + 1) * kGH + c] = kv[n] * (1.0f / sqrtf(sq[2 * n + 1] / (float)kGH + l2eps)) * isq;
-        }
+    for (int m = 8; m > 0; m >>= 1)
+#pragma unroll
+        for (int n = 0; n < NT; ++n) s[n] += xs(s[n], m);
+    if (me.lane == 0) {
+#pragma unroll
+        for (int n = 0; n < NT; ++n) x.squares[n][me.wave] = s[n];
     }
     lds_sync();
-    float o[NT];
 #pragma unroll
-    for (int n = 0; n < NT; ++n) o[n] = 0.f;
-    if (act) {
-        for (int n = 0; n < count; ++n) {
-            const float PK_AS* ba = G->ba + (size_t)(nb + n) * 2 * kNV;
-            const float beta = sigm(ba[j]);
-            const float alpha = ba[kNV + j] + Ly->dt[j];
-            const float decay = expf((alpha > 20.f ? alpha : log1pf(expf(alpha))) * Ly->A[j]);
-            const float *qs = ls + (2 * n) * kGH, *ks = ls + (2 * n + 1) * kGH;
-            float sum = 0.f;
-            // the scheduling barriers keep the compiler from reading all of LDS ahead (registers)
-#pragma unroll
-            for (int i = 0; i < kGH / 4; ++i) {
-                S[i] = make_float4(S[i].x * decay, S[i].y * decay, S[i].z * decay, S[i].w * decay);
-                sum = __builtin_fmaf(S[i].x, ks[4 * i], sum);
-                sum = __builtin_fmaf(S[i].y, ks[4 * i + 1], sum);
-                sum = __builtin_fmaf(S[i].z, ks[4 * i + 2], sum);
-                sum = __builtin_fmaf(S[i].w, ks[4 * i + 3], sum);
-                if ((i & 3) == 3) __builtin_amdgcn_sched_barrier(0);
-            }
-            const float delta = (vc[n] - sum) * beta;
-            issued();   // k comes from LDS again: beside S it does not fit the registers
-            float out = 0.f;
-            float PK_AS* to = q0.st->gdn_S + (size_t)((q0.pos + n) % q0.ring) * kSSlot + row;
-#pragma unroll
-            for (int i = 0; i < kGH / 4; ++i) {
-                const float r0 = __builtin_fmaf(ks[4 * i], delta, S[i].x);
-                const float r1 = __builtin_fmaf(ks[4 * i + 1], delta, S[i].y);
-                const float r2 = __builtin_fmaf(ks[4 * i + 2], delta, S[i].z);
-                const float r3 = __builtin_fmaf(ks[4 * i + 3], delta, S[i].w);
-                out = __builtin_fmaf(r0, qs[4 * i], out);
-                out = __builtin_fmaf(r1, qs[4 * i + 1], out);
-                out = __builtin_fmaf(r2, qs[4 * i + 2], out);
-                out = __builtin_fmaf(r3, qs[4 * i + 3], out);
-                S[i] = make_float4(r0, r1, r2, r3);
-                *reinterpret_cast<float4 PK_AS*>(to + 4 * i) = S[i];
-                if ((i & 3) == 3) __builtin_amdgcn_sched_barrier(0);
-            }
-            need(out);   // here, not where it is used: S and q would have to stay in registers
-            o[n] = out * isq;
-        }
+    for (int n = 0; n < NT; ++n) {
+        const float (&w)[4] = x.squares[n];
+        const float so = ((w[0] + w[1]) + w[2]) + w[3];
+        v[n] = (o[n] * (1.0f / sqrtf(so / (float)kGH + G->rms_eps)) * weight) * sigm(z[n]);
     }
-    float so[NT];
+    Quant p[NT];
+    quantize(v, p);
 #pragma unroll
-    for (int n = 0; n < NT; ++n) so[n] = o[n] * o[n];
-    group_sum(me, so);
-    if (act) {
-#pragma unroll
-        for (int n = 0; n < NT; ++n) {
-            if (n >= count) continue;
-            const float gate = sigm(G->z[(size_t)(nb + n) * kMix + j * kGH + c]);
-            const float v = (o[n] * (1.0f / sqrtf(so[n] / (float)kGH + eps)) * Ly->ssm_norm[c]) * gate;
-            put_quant(G->xq_b + (size_t)(nb + n) * 2 * kMix, (XMeta*)G->xm_b + (size_t)(nb + n) * 2 * (kMix / 32), kMix, j * 4 + me.wave, quantize(v));
-        }
+    for (int n = 0; n < NT; ++n) {
+        const size_t t = run.first + n;
+        if (n < run.count) put_quant(G->xq_b + t * 2 * kMix, (XMeta*)G->xm_b + t * 2 * (kMix / 32), kMix, j * 4 + me.wave, p[n]);
     }
-    lds_sync();
 }
 template <int NT>
-__device__ __forceinline__ void phase_gdn_step(const PGlobalW* G, const PLayer* Ly, int pos0, const Here& me) {
-    for (int i = me.wg; i < runs() * kNV; i += me.nwg) gdn_head<NT>(G, Ly, i % kNV, run_of<NT>(i / kNV), pos0, me);
+__device__ __forceinline__ void phase_gdn_step(const PGlobalW* G, const PLayer* Ly, int pos0, const Here& me, Gate& gate) {
+    static_assert(sizeof(HeadShare<NT>) <= sizeof s_x);
+    for (int i = me.wg; i < runs() * kNV; i += me.nwg) {
+        const Run run = run_of<NT>(i / kNV);
+        const Seq seq = seq_of(G, Ly, pos0, run.first);
+        if (me.wave < 4) gdn_rows<NT>(G, Ly, i % kNV, run, seq, me, gate);
+        else gdn_factors<NT>(G, Ly, i % kNV, run, seq, me, gate);
+    }
+    gate.pass();
 }
 
 // Output projections of the token mixers: kE rows of kMix columns. Five rows per wave are enough for 52 workgroups, six for 43.

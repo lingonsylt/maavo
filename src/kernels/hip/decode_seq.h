@@ -9,6 +9,9 @@
 #endif
 
 __shared__ PImagePos s_img;      // of the pass
+#if !DRAFT && !MULTI
+__shared__ PFold s_fold;
+#endif
 #if MULTI
 __shared__ PTokMs s_ms;
 #undef KVG                       // the guard knows the limit of one sequence only: the host checks the positions of a mixed pass
@@ -43,8 +46,11 @@ __device__ __forceinline__ Seq seq_of(const PGlobalW* G, const PLayer* Ly, int p
 #endif
 }
 
-// The sequences of a pass of NT tokens: first token and number of tokens of the r-th
-struct Run { int first, count; };
+// The sequences of a pass of NT tokens: first token and number of tokens of the r-th, base of its recurrent state
+struct Run {
+    int first, count, base;
+    bool write;
+};
 __device__ __forceinline__ int runs() {
 #if MULTI
     return uniform(s_ms.nrun);
@@ -55,9 +61,11 @@ __device__ __forceinline__ int runs() {
 template <int NT>
 __device__ __forceinline__ Run run_of(int r) {
 #if MULTI
-    return {uniform(s_ms.run_b[r]), uniform(s_ms.run_w[r])};
+    return {uniform(s_ms.run_b[r]), uniform(s_ms.run_w[r]), uniform(s_ms.fold[r].base), uniform(s_ms.fold[r].write) != 0};
+#elif DRAFT
+    return {0, NT, 0, false};
 #else
-    return {0, NT};
+    return {0, NT, uniform(s_fold.base), uniform(s_fold.write) != 0};
 #endif
 }
 

@@ -108,15 +108,6 @@ std::string filler(int n) {
     return s;
 }
 
-bool same_state(const std::vector<Engine::StateTensor>& a, const std::vector<Engine::StateTensor>& b) {
-    int d = 0;
-    if (a.size() != b.size()) return false;
-    for (std::size_t i = 0; i < a.size(); ++i)
-        if (a[i].name != b[i].name || a[i].layer != b[i].layer || a[i].data.size() != b[i].data.size() || std::memcmp(a[i].data.data(), b[i].data.data(), a[i].data.size() * 4) != 0)
-            if (d++ < 5) std::printf("state differs: %s layer %d\n", a[i].name.c_str(), a[i].layer);
-    return d == 0;
-}
-
 template <class F> bool throws(const char* part, F&& f) {
     try { f(); } catch (const std::exception& e) {
         if (std::strstr(e.what(), part)) return true;
@@ -211,7 +202,7 @@ MAAVO_TEST(image_session_reuse_exact) {
     ask(*be, q, 4, false);
     CHECK(e->unpark(*img, false, io, err));
     img.reset();
-    CHECK(e->sequence_images() == p1.spans() && same_state(s1, e->state_snapshot(true)));
+    CHECK(e->sequence_images() == p1.spans() && gputest::state_diff(s1, e->state_snapshot(true)) == 0);
     r = ask(*be, p2, 40, false);
     CHECK(r.n_prompt_reused >= image_end && out == want);
 
@@ -225,7 +216,7 @@ MAAVO_TEST(image_session_reuse_exact) {
     Engine::ParkedPtr pool_image;
     auto job = e->spill_restore_begin(file, 7, false, err);
     CHECK(job && e->spill_restore_finish(std::move(job), pool_image, so, err));
-    CHECK(e->sequence_images() == p1.spans() && same_state(s1, e->state_snapshot(true)));
+    CHECK(e->sequence_images() == p1.spans() && gputest::state_diff(s1, e->state_snapshot(true)) == 0);
     r = ask(*be, p2, 40, false);
     CHECK(r.n_prompt_reused >= image_end && out == want);
 
@@ -280,7 +271,7 @@ MAAVO_TEST(image_prefill_pieces_and_cancel) {
     std::printf("%d tokens, %d pieces started inside an image\n", n, cuts);
     CHECK(cuts >= 2);
     CHECK_EQ(a, b);
-    CHECK(same_state(s, e->state_snapshot(true)));
+    CHECK(gputest::state_diff(s, e->state_snapshot(true)) == 0);
     CHECK(e->sequence_images() == p.spans());
     e->reset();
 }

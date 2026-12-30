@@ -59,17 +59,6 @@ bool open_env(Env& v) {
     return v.tk != nullptr;
 }
 
-int state_diff(const std::vector<engine::Engine::StateTensor>& a, const std::vector<engine::Engine::StateTensor>& b, const char* what) {
-    if (a.size() != b.size()) { std::printf("       %s: %zu vs %zu state tensors\n", what, a.size(), b.size()); return 1 << 20; }
-    int d = 0;
-    for (std::size_t i = 0; i < a.size(); ++i)
-        if (a[i].name != b[i].name || a[i].layer != b[i].layer || a[i].data.size() != b[i].data.size() ||
-            std::memcmp(a[i].data.data(), b[i].data.data(), a[i].data.size() * 4) != 0) {
-            if (d++ < 5) std::printf("       %s: state differs: %s layer %d\n", what, a[i].name.c_str(), a[i].layer);
-        }
-    return d;
-}
-
 std::string text_of(int seed, int lines) {
     static const char* const words[] = {"alpha", "kernel", "buffer", "token", "session", "window", "page", "ring", "expert", "cache", "draft", "verify", "prefill", "decode"};
     std::string s;
@@ -146,7 +135,7 @@ MAAVO_TEST(sched_prefill_part_exact) {
         }
         const auto s = e.state_snapshot();
         const auto ck = e.prefix_info().positions;
-        const int d = state_diff(s_ref, s, c.what);
+        const int d = gputest::state_diff(s_ref, s, c.what);
         std::printf("       %s: %d pieces, token %d vs %d, checkpoints %zu vs %zu, mtp %d vs %d, %d state tensors differ\n", c.what, pieces, a, a_ref, ck.size(), ck_ref.size(), e.mtp_past(),
                     mtp_ref, d);
         CHECK(a == a_ref);
@@ -247,7 +236,7 @@ MAAVO_TEST(sched_extend_catchup_exact) {
     CHECK(e.mtp_past() == n);
     e.mtp_catchup(rows2.data(), steps);
     const auto s = e.state_snapshot();
-    const int d = state_diff(s_ref, s, "extend + catch-up vs live decode + catch-up");
+    const int d = gputest::state_diff(s_ref, s, "extend + catch-up vs live decode + catch-up");
     std::printf("       extend: %d positions decoded in a secondary, %d state tensors differ, checkpoints %zu (live %zu)\n", steps, d, e.prefix_info().positions.size(), ck_ref.size());
     CHECK(d == 0);
     CHECK(e.prefix_info().positions == ck_ref);
@@ -841,8 +830,8 @@ MAAVO_TEST(r2_stop_in_round_next_request) {
                     if (!mask) { r1 = a; r2 = b; s1 = std::move(sa); s2 = std::move(sb); continue; }
                     ++cases;
                     inside += !boundary;
-                    int d = snap ? state_diff(s1, sa, "after the stop") : 0;
-                    d += state_diff(s2, sb, "after the next request");
+                    int d = snap ? gputest::state_diff(s1, sa, "after the stop") : 0;
+                    d += gputest::state_diff(s2, sb, "after the next request");
                     if (!r2_same(r1, a) || !r2_same(r2, b) || d) {
                         ++bad;
                         std::printf("MISMATCH gate %d stop kind %d n %ld mask %u: turn 1 %s, turn 2 (sampling %d) %s, %d tensors differ; kept %d / %d, n_past %d / %d\n", gate, kind, n, mask,
@@ -928,7 +917,7 @@ MAAVO_TEST(r2_sessions_alternate) {
                     CHECK(out[s].size() == 40);
                     if (!mask) { ref[s] = out[s]; sref[s] = std::move(send[s]); continue; }
                     ++runs;
-                    const int d = state_diff(sref[s], send[s], "end of the session");
+                    const int d = gputest::state_diff(sref[s], send[s], "end of the session");
                     if (out[s] != ref[s] || d) {
                         ++bad;
                         std::size_t i = 0;

@@ -21,8 +21,8 @@ namespace maavo::engine {
 // the window and MTP kernels read, and a policy thread that refills the slots (src/engine/expert_cache.h). Auto: Vram when all experts fit, else Cache in
 // window mode, else HostPinned (everything read zero-copy).
 enum class ExpertMode { Auto, Vram, HostPinned, Cache };
-// How decode runs. Window: a pass of 1..4 consecutive positions is one launch of a persistent kernel (decode_window.hip, all phases over one grid of workgroups); a ring of recurrent-state
-// snapshots lets a speculative window be rolled back. Ops: one kernel launch per operation, one position at a time: slow, the reference the window kernel is tested against.
+// How decode runs. Window: a pass of 1..4 consecutive positions is one launch of a persistent kernel (decode_window.hip, all phases over one grid of workgroups), and the
+// tokens of the last pass can be taken back. Ops: one kernel launch per operation, one position at a time: slow, the reference the window kernel is tested against.
 enum class ExecMode { Ops, Window };
 
 struct EngineOptions {
@@ -361,8 +361,8 @@ public:
     // Debug: called after every layer of every prefill chunk with the residual H [T][8192] (host copy; slow). Needs prefill_chunk > 0.
     void set_prefill_tap(std::function<void(int il, int T, int pos0, const float* H)> f);
     bool prefill_available() const;
-    // M6.2 debug: the recurrent and cached state after n_past() tokens, as host floats: "gdn_S" (32 x 128 x 128) and "gdn_conv" (8192 x 3) of every GDN layer (ring slot of the last
-    // position), "K", "V" ([n_past][512]), "idxraw" ([n_past][128]) and "pooled" ([n_past / 4][128]) of every QSA layer (F16 widened), "ple_hist" (9 x 8192, layer -1). Synchronises the stream.
+    // Debug: the recurrent and cached state after n_past() tokens, as host floats: "gdn_S" (32 x 128 x 128) and "gdn_conv" (8192 x 3) of every GDN layer, "K", "V" ([n_past][512]), "idxraw"
+    // ([n_past][128]) and "pooled" ([n_past / 4][128]) of every QSA layer (F16 widened), "ple_hist" (9 x 8192, layer -1). Synchronises the stream.
     struct StateTensor { std::string name; int layer = -1; std::vector<float> data; };
     std::vector<StateTensor> state_snapshot(bool mtp = false) const;   // mtp: also the K / V / indexer rows of the MTP block, as layer n_layer, [mtp_past()] rows
     // Window mode (ExecMode::Window): evaluates tokens[0..n) at positions start_pos .. start_pos + n - 1 (start_pos must equal n_past(),
@@ -370,24 +370,24 @@ public:
     // position to argmax[0..n) (lower id on ties) and, if logits != nullptr, n_vocab floats per position. Throws on error.
     void eval_window(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax, float* logits = nullptr);
     // Window mode: discards the positions >= to_pos (KV length and the recurrent states are those after position to_pos - 1).
-    // Valid for start of the last window <= to_pos <= n_past(); anything older throws.
+    // Valid for window_start() <= to_pos <= n_past(); anything older throws.
     void rollback(int to_pos);
-    int window_start() const;            // first position of the last window (rollback limit)
+    int window_start() const;            // first position of the last window; n_past() when its tokens cannot be taken back any more (after a prefill, a park, a spill or save_state)
 
     // ---- multi-session window (docs/design/m10_concurrency.md section 2; window mode) ------------------------------------------
     // Session 0 is the live sequence (the primary: its KV stays in the engine's per-layer regions). Sessions 1..S are secondaries: resident copies of a sequence, each with its own
-    // recurrent-state ring of R snapshots and its KV / indexer rows (all QSA layers, the MTP block's included) in pages of kMsPage positions of a page pool, plus its history, its
+    // recurrent state (recurrent.h) and its KV / indexer rows (all QSA layers, the MTP block's included) in pages of kMsPage positions of a page pool, plus its history, its
     // MTP position count and kept MTP hidden state. eval_ms() evaluates tokens of up to four sessions in ONE pass of the decode_window_ms kernels (the window kernel built for several
     // sequences); every token's logits and argmax are bit-identical to that session's own eval_window passes.
-    // ms_configure: allocates the S rings (S x R x 63.1 MiB) and the page pool (pool_bytes, whole pages) from free VRAM with hipMalloc (in cache mode leave room with
-    // cache_reserve_mib or cache_slots: the expert arena takes the free VRAM at open). R = 2..kRing (a secondary takes at most R - 1 tokens per pass). Fails with a reason; repeated
+    // ms_configure: allocates the S recurrent states (71.4 + R x 3.1 MiB each) and the page pool (pool_bytes, whole pages) from free VRAM with hipMalloc (in cache mode leave room with
+    // cache_reserve_mib or cache_slots: the expert arena takes the free VRAM at open). R = 2..kRing: a secondary takes at most R - 1 tokens per pass. Fails with a reason; repeated
     // calls with the same S / R / pool keep everything, other values need every secondary dropped.
     bool ms_configure(int sessions, int ring, std::size_t pool_bytes, std::string& error);
     void ms_release();                                  // drops every secondary and frees the rings, the pool and the module's buffers (ms_configure again to use it)
     struct MsInfo {
         bool on = false;
         int sessions = 0, ring = 0;
-        std::size_t page_bytes = 0, ring_bytes = 0, pool_bytes = 0;   // one page; all rings; the pool
+        std::size_t page_bytes = 0, ring_bytes = 0, pool_bytes = 0;   // one page; the recurrent states; the pool
         int pages = 0, pages_free = 0;
         bool int8 = false;
         std::uint64_t passes = 0;

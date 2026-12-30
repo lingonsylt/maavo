@@ -1,4 +1,4 @@
-// Parameter structs of a speculative round: the draft chain (decode_mtp.hip) and the kernels around the window pass (round_ops.hip). Plain C layout, shared by host and device.
+// Parameter structs of a round: the draft chain (decode_mtp.hip) and the kernels around the window pass (round_ops.hip). Plain C layout, shared by host and device.
 #pragma once
 #include <stdint.h>
 
@@ -68,6 +68,16 @@ struct WindowIn {                 // host inputs of a window pass, all in pinned
     unsigned* sched;
     const unsigned long long* table;   // table changes of the expert cache (table_write.h)
     int sched_words, ntable;      // sched_words 0: the window runs without miss lanes
+};
+
+// The matrices S of the GDN blocks in front of position `to`, from those in front of `from` and the factors of the tokens between (decode_params.h, kFactors)
+struct Fold {
+    const float *S, *F;           // [block][kSSlot], [block][kFactors][kFSlot]
+    float* out_S;                 // [block * out_S_step]; may be S
+    const float* conv;            // [block * conv_step]: snapshots that are copied along,
+    float* out_conv;              // [block * out_conv_step]: to here; null: they are not
+    size_t out_S_step, conv_step, out_conv_step;
+    int from, to;
 };
 
 struct Bar;

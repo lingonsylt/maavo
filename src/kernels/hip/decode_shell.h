@@ -116,6 +116,8 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
 #else
     } else if constexpr (CL == P_GDN_IN) {
         phase_gdn_in<NT, Policy<V>>(G, Ly, pos0, me, gate);
+    } else if constexpr (CL == P_GDN_STEP) {
+        phase_gdn_step<NT>(G, Ly, pos0, me, gate);
     } else if constexpr (CL == P_PLE_KV) {
         phase_ple_kv<NT, V>(G, Ly, me, gate);
     } else if constexpr (CL == P_SCREEN) {
@@ -140,7 +142,6 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
         else if constexpr (CL == P_CAND) phase_draft_cand(G, il, me);
         else phase_draft_last(G, il, me);
 #else
-        else if constexpr (CL == P_GDN_STEP) phase_gdn_step<NT>(G, Ly, pos0, me);
         else if constexpr (CL == P_PLE_ROWS) phase_ple_rows<NT>(G, Ly, me);
         else phase_ple_add<NT>(G, Ly, pos0, job.pend, job.cur, me);
 #endif
@@ -266,6 +267,9 @@ __device__ __forceinline__ void decode_kernel(const PGlobalW* G_, const Token& t
         if (t < kSlots) s_code[t] = g_code[t];
         if (t == 0) {
             s_img = tk.img;
+#if !DRAFT && !MULTI
+            s_fold = tk.fold;
+#endif
 #if DRAFT
             s_draft = tk;
 #endif

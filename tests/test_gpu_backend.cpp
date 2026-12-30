@@ -192,23 +192,10 @@ MAAVO_TEST(backend_session_park_exact) {
         CHECK(eng->mtp_past() == mtp1);
         CHECK(eng->prefix_info().positions == c1);
         const auto s2 = eng->state_snapshot();
-        CHECK(s1.size() == s2.size());
-        int diff = 0;
-        for (std::size_t i = 0; i < s1.size() && i < s2.size(); ++i)
-            if (s1[i].name != s2[i].name || s1[i].layer != s2[i].layer || s1[i].data.size() != s2[i].data.size() ||
-                std::memcmp(s1[i].data.data(), s2[i].data.data(), s1[i].data.size() * 4) != 0) { if (diff++ < 5) std::printf("state differs: %s layer %d\n", s1[i].name.c_str(), s1[i].layer); }
-        CHECK(diff == 0);
+        CHECK(gputest::state_diff(s1, s2) == 0);
 
         // (1b) M10.2b incremental park: unpark with link, extend the sequence (and, second round, roll it back to an earlier checkpoint and rewrite the tail), park into the same image
         // (only the new rows + the fixed state are copied), run another sequence, unpark: the state is byte-identical to the one before the incremental park.
-        auto same_state = [&](const auto& a, const auto& b) {
-            int d = 0;
-            if (a.size() != b.size()) return false;
-            for (std::size_t i = 0; i < a.size(); ++i)
-                if (a[i].name != b[i].name || a[i].layer != b[i].layer || a[i].data.size() != b[i].data.size() ||
-                    std::memcmp(a[i].data.data(), b[i].data.data(), a[i].data.size() * 4) != 0) { if (d++ < 5) std::printf("state differs: %s layer %d\n", a[i].name.c_str(), a[i].layer); }
-            return d == 0;
-        };
         std::string tx;
         for (int i = 0; i < 24; ++i) tx += "Follow-up question number " + std::to_string(i) + ": continue the list of rules.\n";
         const std::vector<std::int32_t> more = toks(tx);
@@ -251,7 +238,7 @@ MAAVO_TEST(backend_session_park_exact) {
             CHECK(eng->mtp_past() == mtpa);
             CHECK(eng->prefix_info().positions == ca);
             const auto sb = eng->state_snapshot();
-            CHECK(same_state(sa, sb));
+            CHECK(gputest::state_diff(sa, sb) == 0);
             // back to a parked image of this state for the next round: park (full: the engine is not linked), keeping nothing else
             im = eng->park(false, 8, io2, err);
             CHECK(im != nullptr && !io2.incremental);
@@ -394,14 +381,6 @@ MAAVO_TEST(backend_session_spill_exact) {
     for (int i = 0; i < 36; ++i) tb += "Lorem ipsum dolor sit amet, item " + std::to_string(i * 7) + " of the inventory list. ";
     for (int i = 0; i < 30; ++i) tc += "Weather report " + std::to_string(i) + ": light wind from the west, " + std::to_string(i % 9 + 3) + " degrees. ";
     const std::vector<std::int32_t> pa = toks(sys + "\nAgent A context:\n" + ta), pb = toks(sys + "\nAgent B context:\n" + tb), pc = toks(sys + "\nAgent C context:\n" + tc);
-    auto same_state = [&](const std::vector<engine::Engine::StateTensor>& a, const std::vector<engine::Engine::StateTensor>& b) {
-        int d = 0;
-        if (a.size() != b.size()) return false;
-        for (std::size_t i = 0; i < a.size(); ++i)
-            if (a[i].name != b[i].name || a[i].layer != b[i].layer || a[i].data.size() != b[i].data.size() ||
-                std::memcmp(a[i].data.data(), b[i].data.data(), a[i].data.size() * 4) != 0) { if (d++ < 5) std::printf("state differs: %s layer %d\n", a[i].name.c_str(), a[i].layer); }
-        return d == 0;
-    };
     const std::string f1 = dir + "/test-live.park", f2 = dir + "/test-image.park";
 
     // (1) engine level
@@ -459,7 +438,7 @@ MAAVO_TEST(backend_session_spill_exact) {
         CHECK(eng->sequence() == h1);
         CHECK(eng->mtp_past() == mtp1);
         CHECK(eng->prefix_info().positions == c1);
-        CHECK(same_state(s1, eng->state_snapshot()));
+        CHECK(gputest::state_diff(s1, eng->state_snapshot()) == 0);
         // (1b) a parked image, from the pool, including the settled checkpoint; restored into the pool
         engine::Engine::ParkIo pio;
         auto im = eng->park(false, 8, pio, err);
@@ -481,7 +460,7 @@ MAAVO_TEST(backend_session_spill_exact) {
         CHECK(eng->sequence() == h1);
         CHECK(eng->mtp_past() == mtp1);
         CHECK(eng->prefix_info().positions == c1);
-        CHECK(same_state(s1, eng->state_snapshot()));
+        CHECK(gputest::state_diff(s1, eng->state_snapshot()) == 0);
         CHECK(img && eng->park_is_incremental(img.get()));   // linked like unpark(.., link = true)
         CHECK(eng->park_pool_info().images == 1);
         img.reset();
