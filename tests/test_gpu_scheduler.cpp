@@ -880,7 +880,8 @@ MAAVO_TEST(r2_sessions_alternate) {
                     const std::uint64_t seed = 700 + s;
                     engine::GenParams gp;
                     gp.max_new = 40;
-                    gp.sampling = r2_params(s == 0 ? 0 : (const int[4]){0, 2, 4, 3}[turn[s] % 4]);
+                    constexpr int kinds[4] = {0, 2, 4, 3};
+                    gp.sampling = r2_params(s == 0 ? 0 : kinds[turn[s] % 4]);
                     gp.seed = seed;
                     gp.ctx_limit = 4096;
                     gp.ctl = &ctl[s];

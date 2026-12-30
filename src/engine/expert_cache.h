@@ -158,8 +158,8 @@ private:
         int first = 0, n = 0;       // its layers
         int spare = 0;              // cells the policy keeps free
         double w = 1.0;             // score of a selection made now; it grows by 2^(1 / halflife) per token instead of every score shrinking
-        std::vector<int> free;      // cells without an expert, taken from the back
-        std::vector<int> fresh;     // the same, but the device table may still point at them: free after the next table update
+        std::vector<int> free{};    // cells without an expert, taken from the back
+        std::vector<int> fresh{};   // the same, but the device table may still point at them: free after the next table update
         int n_free() const { return static_cast<int>(free.size() + fresh.size()); }
     };
     struct Copy { int key, cell; void* ev; };   // refill copy in flight; ev: hipEvent_t

@@ -24,7 +24,7 @@ inline std::vector<int> scale_offsets(WType t) {
         case WType::Q8_0: return {0};
         case WType::Q5_K: case WType::Q4_K: return {0, 2};
         case WType::Q6_K: return {208};
-        case WType::IQ4_XS: case WType::IQ3_XXS: case WType::IQ3_S: case WType::IQ2_XXS: return {0};
+        case WType::IQ4_XS: case WType::IQ3_XXS: case WType::IQ3_S: case WType::IQ2_XXS: case WType::IQ2_XS: case WType::IQ2_S: return {0};
     }
     return {};
 }
