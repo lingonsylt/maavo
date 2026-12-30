@@ -79,6 +79,7 @@ Do not retry these without a new reason.
 | Holding refills after a prefill, permanent scratch rows | help only very short replies | `pi_refill_after_loan.md` |
 | Block verification, engram prestaging, plain launches | below the bar or slower | `round_2026-12.md` |
 | Overlapping the experts' two phases; a longer read-ahead in quiet phases; weights read ahead between the launches of a round | slower, or less than 0.3% | `task_shorter_rounds_report.md` |
+| Missing experts fetched ahead by a forecast of the next block's routes | +0.02 to +0.12 ms per round; a perfect forecast would save 0.28 of 8 ms | `task_expert_forecast_report.md`, branch `parked/expert-forecast` |
 
 Reports are in `docs/reports/`.
 
