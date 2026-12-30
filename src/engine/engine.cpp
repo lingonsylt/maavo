@@ -2436,11 +2436,11 @@ int Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const i
         run(next);
         S.draft_step(j, M.logits, sp, h.data(), static_cast<int>(h.size()), seed, index0 + static_cast<std::uint64_t>(j));
     }
-    const bool last_w = gate && nd == 2 && qmax[1] == 0;   // the caller's maximum was 2: the second draft's own decision is still open
-    if (last_w) S.read_draft_weight(1);
+    const bool open = gate && nd > 1 && qmax[nd - 1] == 0;   // whether the last draft is verified depends on its own weight too
+    if (open) S.read_draft_weight(nd - 1);
     M.chain.read(stream, nd, 0);   // the routes are there already
     MAAVO_HIP(hipStreamSynchronize(stream));
-    if (last_w) qmax[1] = S.draft_max_prob(1);
+    if (open) qmax[nd - 1] = S.draft_max_prob(nd - 1);
     end_chain(M.chain.reply->routes, rows, pg, "mtp_draft_sampled");
     for (int i = 0; i < nd; ++i) {
         drafts[i] = M.chain.reply->tokens[i];
@@ -2702,7 +2702,7 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
                 const unsigned long long w = mail.draft[j].Wq;
                 qmax[j] = w <= 1 ? 1.0 : static_cast<double>(sampling::weight_of(1.f)) / static_cast<double>(w);
                 if (j < k - 1 && last == gate->more(j + 1, qmax)) throw std::logic_error("sampled_round: the kernel's gate decision differs from DraftGate");
-                keep = gate->keep(j + 1, qmax);
+                keep = last ? gate->keep(j + 1, qmax) : j + 1;
             }
             if (last != (j == k - 1) && !(gate && last)) throw std::logic_error("sampled_round: the draft kernel did not end the chain where it should");
             if (last) {

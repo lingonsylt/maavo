@@ -54,7 +54,7 @@ struct DraftSample {
     CandList* cand;               // [draft]
     RoundMail* mail;
     unsigned seq;
-    unsigned gate;                // 1: sampling::DraftGate with the two thresholds below decides after every draw whether the next draft is computed
+    unsigned gate;                // 1: sampling::DraftGate::more with the two thresholds below decides after every draw whether the next draft is computed
     double first, second;
 };
 

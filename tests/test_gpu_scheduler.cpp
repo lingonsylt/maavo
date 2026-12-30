@@ -769,7 +769,7 @@ bool r2_same(const R2Turn& a, const R2Turn& b) {
 engine::SpecConfig r2_spec(bool gate) {
     engine::SpecConfig sc;
     sc.adaptive = sc.static_cost = true;
-    if (gate) sc.gate = {0.5, 0.25};
+    if (gate) sc.gate = {0.5, 0.25, 0.1, 0.2};
     return sc;
 }
 bool r2_open(Env& v) {

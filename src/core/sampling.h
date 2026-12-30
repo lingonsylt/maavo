@@ -51,17 +51,18 @@ struct Params {
     std::string validate() const;
 };
 
-// Confidence gate of a sampled draft chain (V1): how many drafts of a round are computed and verified, decided step by step from the largest probability q_j of every draft
-// distribution (after the filters). Draft 1 is always verified. Draft 2 is computed only when q_1 >= first; it is kept, and draft 3 computed and kept, only when
-// q_1 q_2 >= second. Exactness: whether draft j is kept depends on q_1..q_j as distributions, that is on the drafts before j, never on draft j itself or on anything computed from
-// it. A rule that breaks this biases the output (docs/reports/task_v1_report.md, section 3).
+// Confidence gate of a sampled draft chain: how many drafts of a round are computed and how many of them are verified, decided step by step from the largest probability q_j of every draft
+// distribution (after the filters). Draft 1 is always verified. Draft 2 is computed when q_1 >= first, draft 3 when also q_1 q_2 >= second. The last of two computed drafts is verified when
+// q_1 q_2 >= two, the last of three when q_1 q_2 q_3 >= three; the drafts before it always are.
+// Exactness: whether draft j is verified depends on q_1..q_j as distributions, that is on the drafts before j, never on draft j itself or on anything computed from it, such as q_(j+1).
+// A rule that breaks this biases the output (docs/reports/task_v1_report.md, section 3).
 struct DraftGate {
-    double first = 0, second = 0;
+    double first = 0, second = 0, two = 0, three = 0;
     bool on() const { return first > 0 || second > 0; }
-    // q[0..n): max probabilities of the n drafts computed so far. True: compute draft n + 1 (n = 1 or 2; the caller has its own maximum).
+    // q[0..n): largest probabilities of the n drafts computed so far. True: compute draft n + 1 (n = 1 or 2; the caller has its own maximum).
     bool more(int n, const double* q) const { return n == 1 ? q[0] >= first : q[0] * q[1] >= second; }
-    // Drafts to verify after the chain stopped with n computed (q[0..min(n, 2)) known).
-    int keep(int n, const double* q) const { return n <= 1 ? n : q[0] * q[1] >= second ? n : 1; }
+    // Drafts to verify when the chain has stopped with n computed
+    int keep(int n, const double* q) const { return n < 2 ? n : (n == 2 ? q[0] * q[1] >= two : q[0] * q[1] * q[2] >= three) ? n : n - 1; }
 };
 
 struct Entry { std::int32_t idx; std::int32_t count; };   // penalised logit index and its occurrence count in the window

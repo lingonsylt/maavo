@@ -30,8 +30,8 @@ struct SpecConfig {
                                // deeper), shrunk towards the pooled estimate with this prior weight; 0: one pooled estimate per position
     double ucb = 0.25;         // adaptive (M5.5): optimism bonus on every position's acceptance, a + ucb * sqrt(a (1 - a) / (reach + prior weight)); deeper positions are
                                // observed only in rounds that draft that deep, their reach decays, so the bonus grows back and re-probes them when it could pay off
-    sampling::DraftGate gate;  // V1, sampled rounds of an adaptive configuration: replaces the controller, the confidence of the draft distributions decides per round (up to kmax drafts).
-                               // Off by default; MAAVO_SPEC_GATE=1 (first 0.9, second 0.7) or MAAVO_SPEC_GATE=<first>,<second> turns it on where the configuration leaves it off
+    sampling::DraftGate gate;  // sampled rounds of an adaptive configuration: replaces the controller, the confidence of the draft distributions decides per round (up to kmax drafts).
+                               // Off by default; MAAVO_SPEC_GATE=1 (the usual thresholds) or MAAVO_SPEC_GATE=<first>,<second>,<two>,<three> turns it on where the configuration leaves it off
     int copy_min = 0;          // > 0: when the last copy_min tokens occurred before in the prompt or the output, the round verifies the (up to kmax) tokens that followed them there and the MTP
                                // block drafts nothing. For output that repeats text, such as an edited file. 0: MAAVO_SPEC_COPY decides (off when unset); < 0: off
 };
