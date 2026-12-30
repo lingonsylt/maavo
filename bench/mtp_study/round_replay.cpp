@@ -76,7 +76,7 @@ int main(int argc, char** argv) try {
     o.exec = engine::ExecMode::Window;
     o.mtp = true;
     o.wgs = num("wgs");
-    o.prof = num("prof") != 0;   // with --greedy 1: mean time per phase of the MTP draft calls ("F" lines)
+    o.prof = num("prof") != 0;   // mean time per phase of the window passes ("V" lines); with --greedy 1 also of the MTP draft calls ("F" lines)
     o.mtp_file = a["mtp"];
     o.mtp_vocab_list = "config/draft_vocab_corpus.i32";
     o.experts = engine::ExpertMode::Cache;
@@ -125,10 +125,12 @@ int main(int argc, char** argv) try {
         std::fflush(stdout);
         std::fprintf(stderr, "RUN %d prompt %zu arm %u rep %d\n", run, p, arm, rep);
         std::map<std::pair<int, int>, std::pair<double, long>> phases;   // (step of the call, phase kind)
+        std::map<int, double> window;                                    // phase kind -> sum over the passes
         long calls = 0;
         engine::GenHooks hooks;
-        if (num("prof")) hooks.cancel = [&] {   // polled before every round: the phase times are those of the previous round's draft call
+        if (num("prof")) hooks.cancel = [&] {   // polled before every round: the phase times are those of the previous round
             ++calls;
+            for (const auto& [kind, us] : e->stats().phase_us_last_eval) window[kind] += us;
             int step = -1;
             for (const auto& [kind, us] : e->stats().mtp_phase_us_last) {
                 if (kind == maavo_pk::P_EMB) ++step;   // the first phase of a step
@@ -140,6 +142,7 @@ int main(int argc, char** argv) try {
         };
         const engine::GenOutcome out = engine::decode(*e, pr, first, gp, eog, &cfg, &st, hooks, &got);
         for (const auto& [sk, v] : phases) std::printf("F %d %zu %u step %d kind %d us_per_call %.2f us_per_phase %.2f per_call %.2f\n", run, p, arm, sk.first, sk.second, v.first / calls, v.first / v.second, double(v.second) / calls);
+        for (const auto& [kind, us] : window) std::printf("V %d %zu %u kind %d us_per_pass %.2f\n", run, p, arm, kind, us / calls);
         const engine::ExpertCacheStats c1 = e->cache_stats();
         const engine::EngineStats& e1 = e->stats();
         if (ref[p].empty()) ref[p] = got;
