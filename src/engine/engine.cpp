@@ -300,7 +300,7 @@ struct Engine::Impl {
     void setup_decode();
     maavo_pk::PLayer decode_layer(int il) const;
     void decode_dimensions(maavo_pk::PGlobalW& g) const;
-    int streamers() const { return wgs < 40 ? 0 : opt.streamers; }
+    void set_streamers(const Streamers& s) { trunk.split_grid(wgs, wgs < 40 ? 0 : s.workgroups >= 0 ? s.workgroups : wgs <= 56 ? 2 : 0, s.depth, s.mib); }
     // One launch. Its number tells the records it leaves in the scratch memory from those of the launch before
     template <class Token, class... A>
     void launch(const DecodeObject& k, const DecodeProgram& p, Token& tk, const A&... more) {
@@ -1915,7 +1915,7 @@ void Engine::Impl::setup_decode() {
     trunk_layers.upload(table.data(), trunk_layers.size());
     PGlobalW& g = trunk.g;
     decode_dimensions(g);
-    trunk.split_grid(wgs, streamers(), opt.stream_depth, opt.stream_mib);
+    set_streamers(opt.streamers);
     g.layers = trunk_layers.as<PLayer>();
     g.n_layer = static_cast<int>(cfg.n_layer);
     g.head_hc = table_of(head_hc);
@@ -3029,12 +3029,12 @@ void Engine::debug_set_miss_lanes(int lanes) {
     if (lanes < 0 || lanes > most) throw std::invalid_argument("debug_set_miss_lanes: expected 0 to " + std::to_string(most));
     I.h_sched->lanes = lanes;
 }
-void Engine::debug_set_streamers(int workgroups, int depth, int mib) {
+void Engine::debug_set_streamers(const Streamers& s) {
     Impl& I = *impl_;
     if (I.opt.exec != ExecMode::Window) throw std::runtime_error("debug_set_streamers needs the window exec mode");
-    if (workgroups < 0 || workgroups > 8 || (workgroups > 0 && I.wgs < 40)) throw std::invalid_argument("debug_set_streamers: expected 0 to 8 workgroups, and none on a grid below 40");
+    if (s.workgroups > 8 || (s.workgroups > 0 && I.wgs < 40)) throw std::invalid_argument("debug_set_streamers: expected 0 to 8 workgroups, and none on a grid below 40");
     MAAVO_HIP(hipStreamSynchronize(I.stream));
-    I.trunk.split_grid(I.wgs, workgroups, depth, mib);
+    I.set_streamers(s);
 }
 int Engine::debug_add_kernels(const std::string& dir) {
     Impl& I = *impl_;

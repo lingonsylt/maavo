@@ -352,14 +352,14 @@ static void gate_replays_ungated_case(bool fused) {
         return;
     }
     engine::Engine& e = *f.eng;
-    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); e.debug_set_streamers(0, 8, 16); } } off{e};
+    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); e.debug_set_streamers({}); } } off{e};
     const unsigned mask = fused ? engine::kRoundChain | engine::kRoundCutCatch : 0u;
     const std::uint64_t fused0 = e.stats().round_fused;
     struct Round { int k = 0, steps = 0, m = 0; std::int32_t d[3] = {-1, -1, -1}, token = -1; };
     auto run = [&](const std::vector<std::int32_t>& prompt, const sampling::Params& sp, std::uint64_t seed, int kmax, const sampling::DraftGate* gate, const std::vector<Round>* schedule) {
         std::vector<Round> rs;
         e.debug_set_round_opts(gate ? mask : 0u);
-        e.debug_set_streamers(gate && fused && seed % 2 ? 8 : 0, 8, 16);
+        e.debug_set_streamers({gate && fused && seed % 2 ? 8 : 0});
         e.reset();
         std::vector<std::int32_t> hist = prompt;
         const int n0 = static_cast<int>(prompt.size());

@@ -44,12 +44,12 @@ int main(int argc, char** argv) try {
     if (!file) throw std::runtime_error(err);
     auto tk = tok::Tokenizer::from_gguf(*file, err);
     if (!tk) throw std::runtime_error(err);
-    struct Arm { int opts = 0, lanes = -1, streamers = 0, depth = 8, mib = 16, full = 0; };
+    struct Arm { int opts = 0, lanes = -1, full = 0; engine::Streamers streamers; };
     std::vector<Arm> arm_defs;
     std::vector<unsigned> arms;                 // their numbers
     for (const std::string& s : split(a["arms"])) {
         Arm d;
-        if (std::sscanf(s.c_str(), "%i:%d:%d:%d:%d:%d", &d.opts, &d.lanes, &d.streamers, &d.depth, &d.mib, &d.full) < 1) throw std::runtime_error("--arms: " + s);
+        if (std::sscanf(s.c_str(), "%i:%d:%d:%d:%d:%d", &d.opts, &d.lanes, &d.streamers.workgroups, &d.streamers.depth, &d.streamers.mib, &d.full) < 1) throw std::runtime_error("--arms: " + s);
         arm_defs.push_back(d);
         arms.push_back(static_cast<unsigned>(arms.size()));
         std::printf("A %u round_opts:lanes:streamers:depth:MiB:full_head %s\n", arms.back(), s.c_str());
@@ -99,7 +99,7 @@ int main(int argc, char** argv) try {
         const int n = static_cast<int>(pr.size());
         e->debug_set_round_opts(static_cast<unsigned>(arm_defs[arm].opts));
         if (arm_defs[arm].lanes >= 0) e->debug_set_miss_lanes(arm_defs[arm].lanes);
-        e->debug_set_streamers(arm_defs[arm].streamers, arm_defs[arm].depth, arm_defs[arm].mib);
+        e->debug_set_streamers(arm_defs[arm].streamers);
         e->debug_full_head(arm_defs[arm].full != 0);
         const int kept = e->prefix_restore(pr.data(), n);
         const std::uint64_t seed = std::strtoull(a["seed"].c_str(), nullptr, 0) + p;

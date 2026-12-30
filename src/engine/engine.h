@@ -25,6 +25,13 @@ enum class ExpertMode { Auto, Vram, HostPinned, Cache };
 // tokens of the last pass can be taken back. Ops: one kernel launch per operation, one position at a time: slow, the reference the window kernel is tested against.
 enum class ExecMode { Ops, Window };
 
+// Workgroups of the grid that compute nothing: they read the weights of a window pass into the Infinity Cache ahead of it (decode_stream.h). The results do not depend on them.
+struct Streamers {
+    int workgroups = -1;                // 0 to 8, none on a grid below 40 workgroups. -1: 2, but none on a grid of more than 56, where nobody has measured them
+    int depth = 4;                      // pages of 4 KB a wave of theirs has on their way: 4, 8, 16 or 32
+    int mib = 24;                       // how far they read ahead
+};
+
 struct EngineOptions {
     int max_ctx = 4096;                 // positions of KV / indexer storage per QSA layer
     ExpertMode experts = ExpertMode::Auto;
@@ -33,9 +40,7 @@ struct EngineOptions {
     int wgs = 0;                        // workgroups of the window and draft kernels' grid (0: 60, one per compute unit)
     bool prof = false;                  // window mode: record the time of every phase and workgroup of a pass (EngineStats::phase_us_last_eval, wg_timeline_us)
     int miss_lanes = 8;                 // workgroups that serve the missing experts of a window pass (decode_moe.h); 0: off. At most a quarter of the grid, none below 24 workgroups
-    int streamers = 0;                  // workgroups of the grid that read weights ahead of a window pass (decode_stream.h) and compute nothing; none on a grid below 40 workgroups
-    int stream_depth = 8;               // pages of 4 KB a wave of theirs has on their way: 4, 8, 16 or 32
-    int stream_mib = 16;                // how far they read ahead
+    Streamers streamers;
     // M5.2: native MTP draft (window mode only). Loads block 40 (own experts, own KV / indexer cache), the eh_proj / enorm / hnorm / hc_head tensors and a
     // reduced-vocabulary draft head (the mtp_vocab most frequent tokens, gathered rows of the output head, built at load time).
     bool mtp = false;
@@ -212,7 +217,7 @@ public:
     void debug_set_round_opts(unsigned mask);   // task V2: see EngineOptions::round_opts (A/B of both arms on one engine)
     int miss_lanes() const;                      // workgroups that serve missing experts in window passes (EngineOptions::miss_lanes)
     void debug_set_miss_lanes(int lanes);        // A/B on one engine; needs the expert cache
-    void debug_set_streamers(int workgroups, int depth, int mib);   // A/B on one engine: EngineOptions::streamers, stream_depth, stream_mib
+    void debug_set_streamers(const Streamers& s);   // A/B on one engine: EngineOptions::streamers
     // A/B of kernel builds on one engine (maavo-long --mode ab): loads the objects decode_window_n1..n4.co and decode_mtp.co that the directory holds and returns the number of the build
     // (1, 2, ..). debug_select_kernels: passes from now on run that build, and build 0 (the engine's own) for the objects it lacks. The builds must agree on decode_params.h
     int debug_add_kernels(const std::string& dir);
