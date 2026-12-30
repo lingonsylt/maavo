@@ -43,7 +43,7 @@ In principle. The bound is statistical: the error of an estimate is a sum of 204
 - `window_head_sketch` compares the sketch with its definition.
 - `window_ms_exact_quick` draws from passes over four sessions with and without a penalty.
 - The other tests that sample (`spec_`, `specsmp_`, `sched_`, `gated_sessions_`) run on the screened head by default.
-- ctest on the final build: 22 of the 24 entries ran, all passed. `gpu_spec` and `gpu_spec_sampling` have not run yet, because the maintainer stopped GPU work on 2026-12-30 at 00:37. The change stays off `main` until they pass.
+- ctest on the final build: all 24 entries passed. `gpu_spec` (606 s) and `gpu_spec_sampling` (667 s) ran last, on 2026-12-30.
 
 Not run: timing with 60 workgroups, server-level timing with the abliterated model.
 
