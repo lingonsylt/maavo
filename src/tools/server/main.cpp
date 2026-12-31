@@ -58,7 +58,7 @@ struct Args {
     bool spec_set = false, no_spec = false;   // M5.5: speculative decoding is on by default (adaptive k <= 3, --exec window); --spec K sets it explicitly, --no-spec / --spec 0 turn it off
     bool no_mtp_file = false;          // M5.5: do not look for the default updated MTP file
     std::string prefill = "batched";   // M9.2: batched (Engine::prefill) | teacher
-    int prefill_chunk = 4096, prefill_stage = 96, prefill_stage_min = 1;
+    int prefill_chunk = 4096;
     bool no_default_sampling = false;
     bool prefix_reuse = false;
     int prefix_cache_mib = 1536;   // M7.1: host RAM for the engine's prefix-cache checkpoints (--prefix-reuse)
@@ -117,7 +117,7 @@ void usage() {
         "  --no-mtp-file     with --spec and no --mtp-file: do not use ~/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf (the updated MTP block, M5.4) even\n"
         "                    when it exists; by default it is used when it exists and the model's own block 40 is not already Q4_K (logged at start)\n"
         "  --cache-slots N  --cache-reserve MiB  --cache-profile FILE  --cache-halflife X     (expert cache, --experts cache)\n"
-        "  --prefill batched|teacher (batched)  --prefill-chunk N (4096)  --prefill-stage N (96)  --prefill-stage-min N (1)   batched prefill (Engine::prefill) or teacher-forced windows\n"
+        "  --prefill batched|teacher (batched)  --prefill-chunk N (4096)   batched prefill (Engine::prefill) or teacher-forced windows\n"
         "  --no-default-sampling     requests without sampling parameters decode greedily (default: the GGUF's general.sampling.* values)\n"
         "  --prefix-reuse    keep the engine state between requests: the longest common token prefix is reused, recurrent state from host checkpoints (M7.1)\n"
         "  --prefix-cache-mib N  host RAM for the checkpoints (default 1536; one is about 66 MiB); --prefix-interval N positions between grid checkpoints (default 2048)\n"
@@ -182,8 +182,6 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--no-default-sampling") a.no_default_sampling = true;
         else if (s == "--prefill") { if (!next(a.prefill)) return false; }
         else if (s == "--prefill-chunk") { if (!next_int(a.prefill_chunk)) return false; }
-        else if (s == "--prefill-stage") { if (!next_int(a.prefill_stage)) return false; }
-        else if (s == "--prefill-stage-min") { if (!next_int(a.prefill_stage_min) || a.prefill_stage_min < 1) return false; }
         else if (s == "--prefix-reuse") a.prefix_reuse = true;
         else if (s == "--prefix-cache-mib" && i + 1 < argc) a.prefix_cache_mib = std::atoi(argv[++i]);
         else if (s == "--prefix-interval" && i + 1 < argc) a.prefix_interval = std::atoi(argv[++i]);
@@ -308,7 +306,7 @@ int main(int argc, char** argv) {
             eo.mtp_request_rows = a.mtp_request_rows;
             eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file;
         }
-        if (a.prefill == "batched") { eo.prefill_chunk = a.prefill_chunk; eo.prefill_stage_experts = a.prefill_stage; eo.prefill_stage_min = a.prefill_stage_min; }
+        if (a.prefill == "batched") eo.prefill_chunk = a.prefill_chunk;
         else if (a.prefill == "teacher") eo.prefill_chunk = 0;   // M6.2: the engine default is now batched (chunk 4096 since M6.3)
         else if (a.prefill != "teacher") { std::fprintf(stderr, "unknown --prefill %s (batched or teacher)\n", a.prefill.c_str()); return 2; }
         if (!a.mmproj.empty() && a.concurrent > 1) { std::fprintf(stderr, "--mmproj does not work with --concurrent: the concurrent scheduler has no images. Leave one of them out\n"); return 2; }

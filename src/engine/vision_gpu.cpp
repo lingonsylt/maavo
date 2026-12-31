@@ -39,24 +39,6 @@ void copy_nt(std::uint8_t* dst, const std::uint8_t* src, std::size_t n) {
     std::memcpy(dst + i, src + i, n - i);
 }
 
-// Pinned host memory with its device-visible address.
-struct Pinned {
-    std::uint8_t *host = nullptr, *dev = nullptr;
-    std::size_t bytes = 0;
-    ~Pinned() { release(); }
-    void release() { if (host) (void)hipHostFree(host); host = dev = nullptr; bytes = 0; }
-    void ensure(std::size_t n) {
-        if (n <= bytes) return;
-        release();
-        void *h = nullptr, *d = nullptr;
-        MAAVO_HIP(hipHostMalloc(&h, n, hipHostMallocDefault));
-        host = static_cast<std::uint8_t*>(h);
-        MAAVO_HIP(hipHostGetDevicePointer(&d, h, 0));
-        dev = static_cast<std::uint8_t*>(d);
-        bytes = n;
-    }
-};
-
 // The weights that one step of the encoder needs, as they lie in a weight buffer: F32 tensors first, then the 16-bit matrices (F16 on the device).
 struct Part {
     const std::uint8_t *src = nullptr, *add = nullptr;   // src null: only reserves the place; add: a second F32 tensor to add (the two patch kernels)
@@ -180,10 +162,10 @@ struct VisionGpu::Plan {
 
 struct VisionGpu::Impl : VisionGpu::Plan {
     ref::ThreadPool pool;
-    gpu::PfLauncher ops{"vision_ops"}, gemm{"prefill_gemm"};
+    gpu::PfLauncher ops{"vision_ops"};
     hipStream_t st = nullptr, cs = nullptr;        // compute, weight copies
     gpu::Event copied[2], used[2];
-    Pinned stage_mem, io;
+    gpu::PinnedBuffer stage_mem, io;
     std::vector<std::unique_ptr<gpu::Event>> events;
     std::vector<std::pair<const char*, std::size_t>> marks;   // label, index of its start event
 
@@ -200,9 +182,9 @@ struct VisionGpu::Impl : VisionGpu::Plan {
 
     // ------------------------------------------------------------------------------------------------------------------ launches
     template <class... A>
-    void launch(const gpu::PfLauncher& L, const char* label, const char* kernel, dim3 grid, hipStream_t s, A... a) {
+    void launch(const char* label, const char* kernel, dim3 grid, hipStream_t s, A... a) {
         if (opt.profile) { marks.push_back({label, next_event}); event().record(s); }
-        L.launch(kernel, grid, 256, s, a...);
+        ops.launch(kernel, grid, 256, s, a...);
         if (opt.profile) event().record(s);
     }
     std::size_t next_event = 0;
@@ -211,12 +193,12 @@ struct VisionGpu::Impl : VisionGpu::Plan {
         return *events[next_event++];
     }
     void copy(const char* label, const char* kernel, void* dst, const void* src, std::size_t n, hipStream_t s) {
-        launch(ops, label, kernel, dim3(static_cast<unsigned>(std::clamp<std::size_t>((n + 4095) / 4096, 1, s == cs ? kCopyBlocks : 64))), s, dst, src, static_cast<unsigned long long>((n + 15) / 16));
+        launch(label, kernel, dim3(static_cast<unsigned>(std::clamp<std::size_t>((n + 4095) / 4096, 1, s == cs ? kCopyBlocks : 64))), s, dst, src, static_cast<unsigned long long>((n + 15) / 16));
     }
     static dim3 tiles(int m, int n) { return dim3(static_cast<unsigned>((m + 127) / 128), static_cast<unsigned>((n + 127) / 128)); }
     template <class Out>
     void product(const char* label, const char* kernel, const half* A, int lda, const std::uint8_t* slot, std::size_t w, std::size_t bias, int M, int N, int K, Out* C, int ldc) {
-        launch(ops, label, kernel, tiles(M, N), st, A, lda, reinterpret_cast<const half*>(slot + w), reinterpret_cast<const float*>(slot + bias), M, N, K, C, ldc);
+        launch(label, kernel, tiles(M, N), st, A, lda, reinterpret_cast<const half*>(slot + w), reinterpret_cast<const float*>(slot + bias), M, N, K, C, ldc);
     }
 
     // Copies the weights of a stage from the file mapping into a staging buffer (host).
@@ -278,9 +260,9 @@ void VisionGpu::Impl::run(const ref::PreprocessedImage& img, std::uint8_t* mem, 
     // Host side of the image: pixels, patch positions, interpolation taps, rotary table (values of the CPU reference)
     const std::size_t px_bytes = img.pixels.size() * 4, meta_b = meta_bytes(T, gw, gh), out_bytes = static_cast<std::size_t>(T) * static_cast<std::size_t>(c.n_out) * 4;
     io.ensure(std::max(up(px_bytes) + meta_b, out_bytes));
-    std::memcpy(io.host, img.pixels.data(), px_bytes);
+    std::memcpy(io.host(), img.pixels.data(), px_bytes);
     const std::size_t side = static_cast<std::size_t>(std::max(gw, gh)), m_tx = up(Ns * 8), m_ty = m_tx + up(side * sizeof(ref::PosTap)), m_rope = m_ty + up(side * sizeof(ref::PosTap));
-    std::uint8_t* mh = io.host + up(px_bytes);
+    std::uint8_t* mh = io.host() + up(px_bytes);
     static_assert(sizeof(ref::PatchPos) == 8 && sizeof(ref::PosTap) == 12, "layouts shared with vision_ops.hip");
     const auto pos = ref::patch_order(gw, gh, 2);
     std::memcpy(mh, pos.data(), Ns * 8);
@@ -299,9 +281,9 @@ void VisionGpu::Impl::run(const ref::PreprocessedImage& img, std::uint8_t* mem, 
     float* h = reinterpret_cast<float*>(mem + lay.h);
     half* x16 = reinterpret_cast<half*>(mem + lay.x16);
     const std::uint8_t *d_pos = meta, *d_tx = meta + m_tx, *d_ty = meta + m_ty, *d_rope = meta + m_rope;
-    copy("input", "vi_copy", meta, io.dev + up(px_bytes), meta_b, st);
+    copy("input", "vi_copy", meta, io.dev() + up(px_bytes), meta_b, st);
     float *px = reinterpret_cast<float*>(scratch), *patches = reinterpret_cast<float*>(scratch + up(Ns * static_cast<std::size_t>(pd) * 4));
-    copy("input", "vi_copy", px, io.dev, px_bytes, st);
+    copy("input", "vi_copy", px, io.dev(), px_bytes, st);
 
     std::vector<float> hh;
     auto do_tap = [&](int layer) {
@@ -312,7 +294,7 @@ void VisionGpu::Impl::run(const ref::PreprocessedImage& img, std::uint8_t* mem, 
         tap(layer, hh.data(), N, E);
     };
     auto norm = [&](const std::uint8_t* w, std::size_t ow, std::size_t ob) {
-        launch(ops, "norm", "vi_norm", dim3(static_cast<unsigned>((N + 7) / 8)), st, static_cast<const float*>(h), reinterpret_cast<const float*>(w + ow), reinterpret_cast<const float*>(w + ob), x16, N, E, c.eps);
+        launch("norm", "vi_norm", dim3(static_cast<unsigned>((N + 7) / 8)), st, static_cast<const float*>(h), reinterpret_cast<const float*>(w + ow), reinterpret_cast<const float*>(w + ob), x16, N, E, c.eps);
     };
     half* merged = reinterpret_cast<half*>(scratch);
     float* out = reinterpret_cast<float*>(scratch + up(Ns * Es * 2 + kTail));
@@ -326,12 +308,12 @@ void VisionGpu::Impl::run(const ref::PreprocessedImage& img, std::uint8_t* mem, 
         const double t0 = now_ms();
         if (pending[b]) copied[b].sync();   // the staging buffer is free once its last copy is done
         const double t1 = now_ms();
-        fill(g, stage_mem.host + static_cast<std::size_t>(b) * slot_bytes);
+        fill(g, stage_mem.host() + static_cast<std::size_t>(b) * slot_bytes);
         s.ms_wait += t1 - t0;
         s.ms_stage += now_ms() - t1;
         for (const Part& p : g.parts) if (p.src) s.weight_bytes += p.bytes;
         if (pending[b]) MAAVO_HIP(hipStreamWaitEvent(cs, used[b].get(), 0));   // the weight buffer is free once its last stage has run
-        const std::uint8_t* src = stage_mem.dev + static_cast<std::size_t>(b) * slot_bytes;
+        const std::uint8_t* src = stage_mem.dev() + static_cast<std::size_t>(b) * slot_bytes;
         copy("copy", "vi_copy", w, src, g.f32_bytes, cs);
         if (g.bytes > g.f32_bytes) copy("copy", bf16 ? "vi_copy_bf16" : "vi_copy", w + g.f32_bytes, src + g.f32_bytes, g.bytes - g.f32_bytes, cs);
         copied[b].record(cs);
@@ -339,17 +321,17 @@ void VisionGpu::Impl::run(const ref::PreprocessedImage& img, std::uint8_t* mem, 
         pending[b] = true;
 
         if (k == 0) {
-            launch(ops, "embed", "vi_patches", dim3(static_cast<unsigned>(N)), st, static_cast<const float*>(px), d_pos, patches, P, img.size.w);
-            launch(gemm, "embed", "pf_sgemm_f32v", dim3(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((E + 63) / 64)), st, static_cast<const float*>(patches), reinterpret_cast<const float*>(w + e_w), N, E, pd, h, E);
-            launch(ops, "embed", "vi_positions", dim3(static_cast<unsigned>(N)), st, h, reinterpret_cast<const float*>(w + e_b), reinterpret_cast<const float*>(w + e_table), d_tx, d_ty, d_pos, c.pos_side, E);
+            launch("embed", "vi_patches", dim3(static_cast<unsigned>(N)), st, static_cast<const float*>(px), d_pos, patches, P, img.size.w);
+            launch("embed", "vi_gemm_f32", dim3(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((E + 63) / 64)), st, static_cast<const float*>(patches), reinterpret_cast<const float*>(w + e_w), N, E, pd, h, E);
+            launch("embed", "vi_positions", dim3(static_cast<unsigned>(N)), st, h, reinterpret_cast<const float*>(w + e_b), reinterpret_cast<const float*>(w + e_table), d_tx, d_ty, d_pos, c.pos_side, E);
             do_tap(-1);
         } else if (k <= c.n_layer) {
             const std::size_t part = up(static_cast<std::size_t>(N16) * Es * 2);
             half *q = reinterpret_cast<half*>(scratch), *kk = reinterpret_cast<half*>(scratch + part), *v = reinterpret_cast<half*>(scratch + 2 * part);
             norm(w, bo.ln1w, bo.ln1b);
-            launch(ops, "qkv", "vi_qkv", dim3(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>((3 * ((E + 31) / 32) + 3) / 4)), st, static_cast<const half*>(x16), reinterpret_cast<const half*>(w + bo.qkv),
+            launch("qkv", "vi_qkv", dim3(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>((3 * ((E + 31) / 32) + 3) / 4)), st, static_cast<const half*>(x16), reinterpret_cast<const half*>(w + bo.qkv),
                    reinterpret_cast<const float*>(w + bo.qkvb), d_rope, d_pos, q, kk, v, N, N16, E);
-            launch(ops, "attention", "vi_attn", dim3(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>(H)), st, static_cast<const half*>(q), static_cast<const half*>(kk), static_cast<const half*>(v), x16, N, N16, E);
+            launch("attention", "vi_attn", dim3(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>(H)), st, static_cast<const half*>(q), static_cast<const half*>(kk), static_cast<const half*>(v), x16, N, N16, E);
             product("attn_out", "vi_gemm_add", x16, E, w, bo.out, bo.outb, N, E, E, h, E);
             norm(w, bo.ln2w, bo.ln2b);
             half* u = reinterpret_cast<half*>(scratch);
@@ -365,7 +347,7 @@ void VisionGpu::Impl::run(const ref::PreprocessedImage& img, std::uint8_t* mem, 
         }
         used[b].record(st);
     }
-    copy("output", "vi_copy", io.dev, out, out_bytes, st);
+    copy("output", "vi_copy", io.dev(), out, out_bytes, st);
     MAAVO_HIP(hipStreamSynchronize(st));
 }
 
@@ -381,7 +363,7 @@ const float* VisionGpu::encode(const ref::PreprocessedImage& img, void* mem, std
     const double t0 = now_ms();
     if (!p_) p_ = std::make_unique<Impl>(*plan_);
     Impl& I = *p_;
-    const std::uint64_t l0 = I.ops.launches + I.gemm.launches;
+    const std::uint64_t l0 = I.ops.launches;
     I.stage_mem.ensure(2 * I.slot_bytes);
     I.marks.clear();
     I.next_event = 0;
@@ -393,7 +375,7 @@ const float* VisionGpu::encode(const ref::PreprocessedImage& img, void* mem, std
         throw;
     }
     s.ms_total = now_ms() - t0;
-    s.launches = I.ops.launches + I.gemm.launches - l0;
+    s.launches = I.ops.launches - l0;
     if (I.opt.profile) {
         MAAVO_HIP(hipStreamSynchronize(I.cs));
         std::map<std::string, std::size_t> at;
@@ -404,7 +386,7 @@ const float* VisionGpu::encode(const ref::PreprocessedImage& img, void* mem, std
         }
     }
     if (stats) *stats = std::move(s);
-    return reinterpret_cast<const float*>(I.io.host);
+    return I.io.host<float>();
 }
 
 } // namespace maavo::engine

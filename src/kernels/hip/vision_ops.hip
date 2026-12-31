@@ -350,7 +350,7 @@ VI_KERNEL void vi_norm(const float* x, const float* w, const float* b, f16* y, i
 }
 
 // ---- patch embedding ------------------------------------------------------------------------------------------------------------------------------------------
-// a[m][c][y][x]: the pixels of patch m from the interleaved RGB raster (width W); the product with the kernel is pf_sgemm_f32v. grid = N
+// a[m][c][y][x]: the pixels of patch m from the interleaved RGB raster (width W); the product with the kernel is vi_gemm_f32. grid = N
 VI_KERNEL void vi_patches(const float* px, const int2* pos, float* a, int P, int W) {
     const int2 p = pos[blockIdx.x];
     for (int i = threadIdx.x; i < 3 * P * P; i += 256) {
@@ -359,6 +359,57 @@ VI_KERNEL void vi_patches(const float* px, const int2* pos, float* a, int P, int
     }
 }
 struct Tap { int i0, i1; float d; };   // cpu::ref::PosTap
+// C[m][n] = sum_k A[m][k] W[n][k] in F32, one chain of fused multiply-adds in the order of k. Both operands go through LDS with k as the row, so that a thread reads its 4 values of A and of W at once. K: a
+// multiple of 32. grid = (ceil(M / 64), ceil(N / 64))
+extern "C" __global__ __launch_bounds__(256) void vi_gemm_f32(const float* A, const float* W, int M, int N, int K, float* C, int ldc) {
+    constexpr int P = 68;   // row pitch (floats): 16-byte aligned rows
+    __shared__ __attribute__((aligned(16))) float As[32 * P];
+    __shared__ __attribute__((aligned(16))) float Ws[32 * P];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int m0 = blockIdx.x * 64, n0 = blockIdx.y * 64;
+    float acc[4][4] = {};
+    float4 ra[2], rw[2];   // the next K tile, loaded before the FMAs of the current one
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int v = tid + 256 * r, row = v >> 3, kc = (v & 7) * 4;
+            ra[r] = (m0 + row < M) ? *reinterpret_cast<const float4*>(A + (size_t)(m0 + row) * K + k0 + kc) : make_float4(0.f, 0.f, 0.f, 0.f);
+            rw[r] = (n0 + row < N) ? *reinterpret_cast<const float4*>(W + (size_t)(n0 + row) * K + k0 + kc) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    fetch(0);
+    for (int k0 = 0; k0 < K; k0 += 32) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int v = tid + 256 * r, row = v >> 3, kc = (v & 7) * 4;
+            const float4 a = ra[r], w = rw[r];
+            As[(kc + 0) * P + row] = a.x; As[(kc + 1) * P + row] = a.y; As[(kc + 2) * P + row] = a.z; As[(kc + 3) * P + row] = a.w;
+            Ws[(kc + 0) * P + row] = w.x; Ws[(kc + 1) * P + row] = w.y; Ws[(kc + 2) * P + row] = w.z; Ws[(kc + 3) * P + row] = w.w;
+        }
+        __syncthreads();
+        if (k0 + 32 < K) fetch(k0 + 32);
+#pragma unroll 8
+        for (int k = 0; k < 32; ++k) {
+            const float4 a = *reinterpret_cast<const float4*>(As + k * P + ty * 4), b = *reinterpret_cast<const float4*>(Ws + k * P + tx * 4);
+            const float av[4] = {a.x, a.y, a.z, a.w}, bv[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int m = m0 + ty * 4 + i;
+        if (m >= M) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int n = n0 + tx * 4 + j;
+            if (n < N) C[(size_t)m * ldc + n] = acc[i][j];
+        }
+    }
+}
 // h += bias + the position table (side x side rows of E) interpolated at the patch. grid = N
 VI_KERNEL void vi_positions(float* h, const float* bias, const float* table, const Tap* tx, const Tap* ty, const int2* pos, int side, int E) {
     const int2 p = pos[blockIdx.x];

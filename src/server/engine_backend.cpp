@@ -608,14 +608,13 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
             T("pf_engine_ms", pf.ms);
             T("pf_chunks", pf.chunks);
             T("pf_scratch_bytes", static_cast<double>(pf.scratch_bytes));
-            T("pf_staged", static_cast<double>(pf.staged_experts));
-            T("pf_zero_copy", static_cast<double>(pf.zero_copy_experts));
+            T("pf_experts_missing", static_cast<double>(pf.experts_missing));
+            T("pf_experts_copied", static_cast<double>(pf.experts_copied));
+            T("pf_experts_direct", static_cast<double>(pf.experts_direct));
             T("pf_resume_inexact", pf.resume_inexact ? 1 : 0);
             T("pf_lend_ms", pf.lend_ms);
-            T("pf_zero_ms", pf.zero_ms);
             T("pf_prep_ms", pf.prep_ms);
             T("pf_enqueue_ms", pf.enqueue_ms);
-            T("pf_touch_ms", pf.touch_ms);
             T("pf_head_ms", pf.head_ms);
             T("pf_sync_ms", pf.sync_ms);
             T("pf_hook_ms", pf.hook_ms);
@@ -624,8 +623,7 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
             T("pf_ckpt_taken", static_cast<double>(px1.taken - px0.taken));
             T("pf_ckpt_take_ms", px1.take_ms_total - px0.take_ms_total);
             T("pf_ckpt_alloc_ms", px1.alloc_ms_total - px0.alloc_ms_total);
-            T("pf_prep_majflt", static_cast<double>(pf.prep_major));
-            T("pf_touch_majflt", static_cast<double>(pf.touch_major));
+            T("pf_prep_majflt", static_cast<double>(pf.major_faults));
             if (!opt.images.empty()) {   // M11.3b: of this request, without the images that were known already
                 T("pf_encode_ms", pf.encode_ms);
                 T("pf_images_encoded", pf.images_encoded);

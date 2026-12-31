@@ -1,0 +1,34 @@
+#pragma once
+// What the host and the kernels of the batched prefill share (prefill_gemm.hip, prefill_ops.hip, src/engine/prefill.cpp).
+#include <stdint.h>
+
+namespace maavo_pf {
+
+// The routed experts of a layer. Its (token, choice) pairs are sorted by expert and cut into tiles, up to 128 pairs of one expert each.
+struct Tile { int expert, first, rows, pad; };
+
+// Which tiles a kernel works on: [first, end) of the tile list. pf_moe_plan writes three of them per layer.
+struct TileRange { int first, end; };
+struct TileRanges {
+    TileRange here, away, all;   // tiles whose expert is in the cache; tiles whose expert the feed brings; both
+};
+
+// The experts of a layer that are not in the cache: a bit each
+struct Away { unsigned bits[8]; };
+
+// One launch of pf_feed: brings the experts of a layer that are not in the cache.
+struct Feed {
+    const uint8_t* store;        // the layer's experts in the pinned store [256][stride], as the device sees it
+    uint8_t* stage;              // staging memory [cap][stride]
+    const uint8_t* order;        // pinned [n]: the experts that are not in the cache, those most likely needed first
+    const unsigned* known;       // == epoch as soon as the routes of the layer are in pairs
+    const int* pairs;            // [256] pairs of every expert
+    unsigned long long* where;   // [256][3] addresses of the gate, up and down matrix: written for the n experts
+    int* place;                  // [256] place in the staging memory, -1 for the rest of the n experts (they are read from the store)
+    unsigned long long stride;
+    unsigned off[3], bytes;      // of the three matrices in an expert; bytes of all three together
+    unsigned epoch;
+    int n, cap;
+};
+
+} // namespace maavo_pf

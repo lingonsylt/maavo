@@ -420,6 +420,15 @@ void ExpertCache::weakest(const Pool& P, int n) {
     weak_.resize(k);
 }
 
+int ExpertCache::away(int il, std::uint8_t* out) const {
+    const double* const score = score_.data() + static_cast<std::size_t>(il) * kE;
+    int n = 0;
+    for (int e = 0; e < kE; ++e)
+        if (!resident(il, e)) out[n++] = static_cast<std::uint8_t>(e);
+    std::sort(out, out + n, [&](int a, int b) { return score[a] != score[b] ? score[a] > score[b] : a < b; });
+    return n;
+}
+
 void ExpertCache::finish_copies(bool wait) {
     if (copies_.empty()) return;
     if (wait) MAAVO_HIP(hipStreamSynchronize(static_cast<hipStream_t>(stream_)));

@@ -450,10 +450,7 @@ void ConcurrentBackend::prefill_piece(Job& j, int max_tokens, bool pause_on_arri
     const std::vector<std::int32_t>& prompt = *j.prompt;
     const int pos = e_.n_past();
     const int rem = j.n_prompt - pos;
-    int n = std::min(rem, max_tokens);
-    if (n < rem && ((pos + n - j.run.pos0) & 1) != 0) --n;   // pieces end an even number of positions after the run start (paired attention)
-    if (n < 1) n = std::min(rem, 2);
-    n = e_.prefill_piece_len(pos, n, rem, j.run.pos0);   // M6.6c: a non-final piece ends on a multiple of 64 with the chunked GDN scan
+    const int n = e_.prefill_piece_len(pos, std::min(rem, std::max(max_tokens, 1)), rem, j.run.pos0);
     const bool final_piece = pos + n == j.n_prompt;
     const bool sampled = j.opt.sampling.needs_sampler();
     bool client = false;

@@ -143,6 +143,8 @@ public:
 
     // In VRAM according to the device table of the running (or the last) pass
     bool resident(int il, int expert) const { return (bits_[static_cast<std::size_t>(il) * 4 + (expert >> 6)] >> (expert & 63)) & 1; }
+    // The experts of a layer that are not, the one with the highest score first. Returns their number (out: up to 256 ids)
+    int away(int il, std::uint8_t* out) const;
 
     void check() const;                             // throws when the cache is poisoned
     void poison(const std::string& why) noexcept;   // the first reason is kept

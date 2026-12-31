@@ -83,8 +83,8 @@ MAAVO_TEST(variant_engram_kernels_vs_cpu) {
 }
 
 // Batched prefill of the AD-IQ4_XS file, one completely filled chunk (the scratch of the engram rows was once sized for 72-byte rows: only the last tenth of a chunk
-// was wrong, so a short prompt never showed it): finite logits, the three staging paths (route-aware, one layer ahead, zero-copy) bit-identical although
-// the expert record size differs between layers, and agreement with the token-by-token window decode.
+// was wrong, so a short prompt never showed it): finite logits, the same bits wherever the missing experts are read from although the size of an expert differs
+// between layers, and agreement with the token-by-token window decode.
 MAAVO_TEST(variant_prefill_full_chunk_ad) {
     std::string path;
     if (const char* e = std::getenv("MAAVO_AD_MODEL")) path = e;
@@ -103,47 +103,36 @@ MAAVO_TEST(variant_prefill_full_chunk_ad) {
     std::vector<std::int32_t> ids = tk->encode(text, false, false);
     CHECK(ids.size() >= std::size_t(T));
     ids.resize(T);
-    std::vector<float> first, teacher;
-    std::size_t V = 0;
-    for (int arm = 0; arm < 3; ++arm) {   // 0: route-aware staging, 1: staging one layer ahead, 2: zero-copy
-        setenv("MAAVO_PF_RSTAGE", arm == 1 ? "0" : "1", 1);
-        engine::EngineOptions eo;
-        eo.max_ctx = 4096;
-        eo.verbose = false;
-        eo.exec = engine::ExecMode::Window;
-        eo.experts = engine::ExpertMode::Cache;
-        eo.cache_slots = 64;
-        eo.prefill_chunk = T;
-        eo.prefill_stage_min = arm == 2 ? 100000 : 1;
-        auto e = gputest::open_engine(*file, eo, err);
-        if (!e) std::printf("failed: %s\n", err.c_str());
-        CHECK(e != nullptr);
-        V = e->config().n_vocab;
+    engine::EngineOptions eo;
+    eo.max_ctx = 4096;
+    eo.verbose = false;
+    eo.exec = engine::ExecMode::Window;
+    eo.experts = engine::ExpertMode::Cache;
+    eo.cache_slots = 64;
+    eo.prefill_chunk = T;
+    auto e = gputest::open_engine(*file, eo, err);
+    if (!e) std::printf("failed: %s\n", err.c_str());
+    CHECK(e != nullptr);
+    const std::size_t V = e->config().n_vocab;
+    std::vector<float> first, teacher(std::size_t(S) * V);
+    for (const int limit : {-1, 16, 0}) {   // staging memory for as many of the missing experts as there is room for, for 16, for none
+        e->reset();
+        e->debug_limit_prefill_staging(limit);
         std::vector<float> got(std::size_t(S) * V);
-        engine::Engine::PrefillLogits w;
-        w.lo = T - S;
-        w.hi = T;
-        w.fn = [&](int pos, const float* l) { std::memcpy(&got[std::size_t(pos - (T - S)) * V], l, V * 4); };
-        CHECK(e->prefill(ids.data(), T, nullptr, &w) == T);   // reads MAAVO_PF_RSTAGE
-        unsetenv("MAAVO_PF_RSTAGE");
-        std::size_t bad = 0;
-        for (float v : got) bad += !std::isfinite(v);
-        std::printf("  arm %d: %llu staged, %llu zero-copy expert records, %zu non-finite logits of %zu\n", arm, (unsigned long long)e->prefill_info().staged_experts,
-                    (unsigned long long)e->prefill_info().zero_copy_experts, bad, got.size());
-        CHECK(bad == 0);
-        CHECK((e->prefill_info().staged_experts > 0) == (arm != 2));
-        if (arm == 0) {
-            first = std::move(got);
-            e->reset();
-            teacher.resize(first.size());
-            for (int i = 0; i < T; ++i) e->eval(ids[i], i, i >= T - S ? &teacher[std::size_t(i - (T - S)) * V] : nullptr);
-        } else {
-            std::size_t d = 0;
-            for (std::size_t i = 0; i < got.size(); ++i) d += std::memcmp(&got[i], &first[i], 4) != 0;
-            std::printf("  arm %d vs arm 0: %zu logits differ\n", arm, d);
-            CHECK(d == 0);
-        }
+        const engine::PrefillLogits last{T - S, T, [&](int pos, const float* l) { std::memcpy(&got[std::size_t(pos - (T - S)) * V], l, V * 4); }};
+        CHECK(e->prefill(ids.data(), T, nullptr, &last) == T);
+        const auto& i = e->prefill_info();
+        const auto bad = std::count_if(got.begin(), got.end(), [](float v) { return !std::isfinite(v); });
+        if (limit < 0) first = got;
+        std::size_t d = 0;
+        for (std::size_t k = 0; k < got.size(); ++k) d += std::memcmp(&got[k], &first[k], 4) != 0;
+        std::printf("  staging memory for %d: %llu experts missing, %llu copied, %llu read from host memory; %td of %zu logits are not finite, %zu differ\n", limit, (unsigned long long)i.experts_missing,
+                    (unsigned long long)i.experts_copied, (unsigned long long)i.experts_direct, bad, got.size(), d);
+        CHECK(bad == 0 && d == 0);
+        CHECK((i.experts_copied > 0) == (limit != 0));
     }
+    e->reset();
+    for (int i = 0; i < T; ++i) e->eval(ids[i], i, i >= T - S ? &teacher[std::size_t(i - (T - S)) * V] : nullptr);
     // The two paths round differently (int8 activations / F16), so they are compared as the project compares an engine path with the reference: mean KLD and top-1, with the
     // limits of the KL gate (docs/RUNBOOK_tests.md; measured there against the CPU reference).
     double kld = 0;

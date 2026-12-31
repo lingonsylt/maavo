@@ -38,11 +38,12 @@ namespace {
 
 void print_prefill_info(const engine::Engine& e) {
     const auto& pi = e.prefill_info();
-    std::printf("prefill: %d chunk(s), %.1f ms, %llu launches, scratch %.0f MiB", pi.chunks, pi.ms, static_cast<unsigned long long>(pi.launches), pi.scratch_bytes / 1048576.0);
-    if (pi.staged_experts || pi.zero_copy_experts)
-        std::printf(", experts staged %llu, left zero-copy %llu (per layer and chunk)", static_cast<unsigned long long>(pi.staged_experts), static_cast<unsigned long long>(pi.zero_copy_experts));
-    if (pi.lend_ms || pi.unlend_ms || pi.zero_ms) std::printf(", lend %.2f ms, scratch zero %.2f ms, unlend %.2f ms", pi.lend_ms, pi.zero_ms, pi.unlend_ms);
-    std::printf("\n");
+    std::printf("prefill: %d chunk(s), %.1f ms, %llu launches, scratch %.0f MiB", pi.chunks, pi.ms, static_cast<unsigned long long>(pi.launches), static_cast<double>(pi.scratch_bytes) / 1048576.0);
+    if (pi.experts_copied || pi.experts_missing)
+        std::printf(", experts: %llu needed and not in the cache, %llu copied, %llu read from host memory", static_cast<unsigned long long>(pi.experts_missing), static_cast<unsigned long long>(pi.experts_copied),
+                    static_cast<unsigned long long>(pi.experts_direct));
+    std::printf("\nhost: lend %.2f, gathers %.1f (%llu major faults), launches %.1f, logits %.1f, wait %.1f, checkpoints %.1f, unlend %.2f ms\n", pi.lend_ms, pi.prep_ms, pi.major_faults, pi.enqueue_ms,
+                pi.head_ms, pi.sync_ms, pi.hook_ms, pi.unlend_ms);
     double sum = 0;
     for (const auto& p : pi.phase_ms) sum += p.second;
     for (const auto& p : pi.phase_ms) std::printf("  %-22s %10.1f ms  %5.1f%%\n", p.first.c_str(), p.second, sum > 0 ? 100.0 * p.second / sum : 0.0);
@@ -58,17 +59,14 @@ struct Args {
     std::string prefill = "batched";   // M6.2: batched (Engine::prefill, the default) | teacher (one token at a time through the decode kernel)
     int kv_int8 = -1;   // M7.2: 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
     int kl_window = 1;                 // KL mode with --prefill teacher: tokens per decode pass (1..4)
-    int prefill_lend = 1;              // M6.2: cache mode: lend cache slots for the prefill scratch (0: allocate it separately, costing slots for good)
     int prefill_chunk = 4096;
-    int prefill_stage = 96;            // M6.1: experts per staging buffer in cache mode (0: zero-copy misses)
     bool cmp_state = false;            // M6.2: final state after the prompt, batched vs teacher-forced prefill, per layer; then --n greedy tokens from both with the top-2 logit gaps
     int cmp_prefill = 0;               // M6.1 debug: compare the residual after every layer of N corpus tokens, teacher-forced vs batched (ops exec)
     bool prefill_prof = false;
-    std::string prefill_bench;         // M6.1: comma list of prompt lengths: batched prefill tok/s on that many corpus tokens (--tokens FILE, int32), no generation
-    int prefill_incr = 0;              // M6.4: prefix length P: every timed run restores a prefilled P-token state (--incr-state FILE) and prefills the next N tokens (N from --prefill-bench)
-    std::string incr_state;            // M6.4: state file of the P-token prefix (written if absent or for a different prefix)
-    std::string prefill_ab;            // M6.4: VAR:A:B: paired in-process A/B, the environment variable VAR is set to A / B for alternating runs (order ABBA...), paired differences with a 95% CI
-    std::string bench_text;            // M6.4: corpus text of --prefill-bench (default bench/corpus/parity_all.txt)
+    std::string prefill_bench;         // comma list of prompt lengths: speed of the batched prefill (prefill_bench())
+    int prefill_incr = 0;              // the prompts follow a prefix of so many tokens, whose state is restored before every run
+    std::string incr_state = "incr_prefix.state";   // file with that state; written when it is missing or belongs to another prefix
+    std::string bench_text = "bench/corpus/parity_all.txt";   // the prompts, unless --tokens gives them
     int study_from = 0;
     int mtp_vocab = 32768, mtp_request_rows = 0, runs = 3;
     int bench_window = 0, bench_pre = 3;
@@ -93,7 +91,8 @@ void usage() {
                  "                 [--spec 1,2,3,a] [--mtp-vocab V] [--mtp-request-rows N] [--mtp-list FILE] [--mtp-file GGUF] [--runs N]   (window mode: plain vs speculative with the MTP draft, exactness check, tok/s)\n"
                  "                 [--temp T --top-p P --top-k K --min-p P --presence X --frequency X --repeat X --repeat-last-n N --seed S]   (with --spec: sampled plain vs\n"
                  "                 sampled speculative, tok/s and acceptance; no exactness comparison, the outputs differ by design)\n"
-                 "                 [--prefill teacher|batched] [--prefill-chunk N] [--prefill-prof] [--prefill-bench N1,N2,..] [--cmp-prefill N]   (M6.1 batched prefill)\n"
+                 "                 [--prefill teacher|batched] [--prefill-chunk N] [--prefill-prof] [--cmp-prefill N]\n"
+                 "                 [--prefill-bench N1,N2,.. [--runs N] [--bench-text FILE] [--prefill-incr P [--incr-state FILE]]]   (speed of the batched prefill)\n"
                  "                 [--bench-window N]   (window mode: after the generation, replay it in windows of N tokens: exactness check + time per pass)\n");
 }
 
@@ -116,14 +115,11 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--prefill-chunk") { if (!next_int(a.prefill_chunk)) return false; }
         else if (s == "--prefill-prof") a.prefill_prof = true;
         else if (s == "--kv-int8") { if (!next_int(a.kv_int8)) return false; }
-        else if (s == "--prefill-lend") { if (!next_int(a.prefill_lend)) return false; }
-        else if (s == "--prefill-stage") { if (!next_int(a.prefill_stage)) return false; }
         else if (s == "--cmp-state") a.cmp_state = true;
         else if (s == "--cmp-prefill") { if (!next_int(a.cmp_prefill)) return false; }
         else if (s == "--prefill-bench") { if (!next(a.prefill_bench)) return false; }
         else if (s == "--prefill-incr") { if (!next_int(a.prefill_incr)) return false; }
         else if (s == "--incr-state") { if (!next(a.incr_state)) return false; }
-        else if (s == "--prefill-ab") { if (!next(a.prefill_ab)) return false; }
         else if (s == "--bench-text") { if (!next(a.bench_text)) return false; }
         else if (s == "--wgs") { if (!next_int(a.wgs)) return false; }
         else if (s == "--cache-slots") { if (!next_int(a.cache_slots)) return false; }       // M4.1: expert cache slots per layer (0: from the free VRAM)
@@ -228,6 +224,61 @@ static void parse_adaptive_item(const std::string& item, maavo::engine::SpecConf
     if (f.size() > 5) sc.mode_w = std::atof(f[5].c_str());
 }
 
+// Times prefills of the lengths in --prefill-bench, each --runs times, from an empty sequence or behind a prefix of --prefill-incr tokens
+static int prefill_bench(const Args& a, engine::EngineOptions eo, const gguf::GgufFile& file, const tok::Tokenizer& tk) {
+    std::string err;
+    std::vector<int> lens;
+    std::stringstream list(a.prefill_bench);
+    for (std::string x; std::getline(list, x, ',');) lens.push_back(std::atoi(x.c_str()));
+    if (lens.empty() || *std::min_element(lens.begin(), lens.end()) < 1) { std::fprintf(stderr, "--prefill-bench needs lengths above 0\n"); return 2; }
+    const int prefix = std::max(0, a.prefill_incr), longest = *std::max_element(lens.begin(), lens.end());
+    std::vector<std::int32_t> text;
+    if (!a.tokens.empty()) {
+        if (!read_tokens(a.tokens, text, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    } else {
+        std::ifstream f(a.bench_text);
+        if (!f) { std::fprintf(stderr, "%s not found (run from the repository root or pass --bench-text or --tokens)\n", a.bench_text.c_str()); return 1; }
+        text = tk.encode(std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()), true, false);
+    }
+    const std::size_t given = text.size(), needed = static_cast<std::size_t>(prefix) + static_cast<std::size_t>(longest);
+    if (given == 0) { std::fprintf(stderr, "no tokens\n"); return 1; }
+    if (given < needed) std::printf("note: the text has %zu tokens and is repeated up to %zu\n", given, needed);
+    while (text.size() < needed) text.push_back(text[text.size() - given]);
+    eo.max_ctx = std::max(eo.max_ctx, static_cast<int>(needed) + 8);
+    auto eng = engine::Engine::open(file, eo, err);
+    if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
+    eng->reset();
+    eng->prefill(text.data(), std::min(512, longest));   // loads the kernels
+    std::vector<std::int32_t> note;
+    if (prefix > 0) {
+        const std::vector<std::int32_t> want(text.begin(), text.begin() + prefix);
+        if (!std::ifstream(a.incr_state) || !eng->load_state(a.incr_state, note, err) || eng->sequence() != want) {
+            eng->reset();
+            eng->prefill(text.data(), prefix);
+            if (!eng->save_state(a.incr_state, {}, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+            std::printf("wrote the state behind the prefix to %s\n", a.incr_state.c_str());
+        }
+    }
+    for (const int n : lens) {
+        std::vector<double> ms;
+        for (int r = 0; r < std::max(1, a.runs); ++r) {
+            if (prefix == 0) eng->reset();
+            else if (!eng->load_state(a.incr_state, note, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+            std::int32_t next = -1;
+            const double t0 = now_s();
+            eng->prefill(text.data() + prefix, n, &next);
+            ms.push_back((now_s() - t0) * 1000.0);
+            std::printf("  run %d: %d tokens at %d, %.1f ms, next token %d\n", r + 1, n, prefix, ms.back(), next);
+        }
+        print_prefill_info(*eng);
+        std::sort(ms.begin(), ms.end());
+        const double median = 0.5 * (ms[(ms.size() - 1) / 2] + ms[ms.size() / 2]);
+        std::printf("%6d tokens at %d: median %.1f ms = %.1f tok/s (min %.1f, max %.1f ms, %zu runs)\n", n, prefix, median, n / median * 1000.0, ms.front(), ms.back(), ms.size());
+    }
+    print_cache_stats(*eng, "prefill-bench");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     Args a;
     if (!parse(argc, argv, a)) { usage(); return 2; }
@@ -251,7 +302,7 @@ int main(int argc, char** argv) {
     eo.cache_halflife = a.cache_halflife;
     eo.cache_profile = a.cache_profile;
     eo.cache_audit = a.cache_audit;
-    if (a.prefill == "batched") { eo.prefill_chunk = a.prefill_chunk; eo.prefill_prof = a.prefill_prof; eo.prefill_stage_experts = a.prefill_stage; eo.prefill_lend = a.prefill_lend != 0; }
+    if (a.prefill == "batched") { eo.prefill_chunk = a.prefill_chunk; eo.prefill_prof = a.prefill_prof; }
     else if (a.prefill == "teacher") eo.prefill_chunk = 0;
     else { std::fprintf(stderr, "unknown --prefill %s (teacher or batched)\n", a.prefill.c_str()); return 2; }
     const bool batched = a.prefill == "batched";
@@ -360,171 +411,9 @@ int main(int argc, char** argv) {
     auto tk = tok::Tokenizer::from_gguf(*file, err);
     if (!tk) { std::fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
 
-    // ---- batched prefill speed (M6.1): --prefill batched --prefill-bench 512,4096,16384,32768 [--tokens FILE | default: bench/corpus/parity_all.txt] [--runs N] ----------------------
     if (!a.prefill_bench.empty()) {
         if (!batched) { std::fprintf(stderr, "--prefill-bench needs --prefill batched\n"); return 2; }
-        std::vector<int> lens;
-        for (std::size_t p0 = 0; p0 < a.prefill_bench.size();) {
-            const std::size_t p1 = a.prefill_bench.find(',', p0);
-            lens.push_back(std::atoi(a.prefill_bench.substr(p0, p1 == std::string::npos ? std::string::npos : p1 - p0).c_str()));
-            p0 = p1 == std::string::npos ? a.prefill_bench.size() : p1 + 1;
-        }
-        std::vector<std::int32_t> corpus;
-        if (!a.tokens.empty()) {
-            if (!read_tokens(a.tokens, corpus, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
-        } else {
-            const std::string tp = a.bench_text.empty() ? std::string("bench/corpus/parity_all.txt") : a.bench_text;
-            std::ifstream f(tp);
-            if (!f) { std::fprintf(stderr, "%s not found (run from the repository root or pass --tokens)\n", tp.c_str()); return 1; }
-            std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-            corpus = tk->encode(text, true, false);
-        }
-        int maxlen = 0;
-        for (int l : lens) maxlen = std::max(maxlen, l);
-        const int P = std::max(0, a.prefill_incr);
-        if (static_cast<int>(corpus.size()) < P + maxlen) {   // M6.2: longer prompts than the corpus (64K, 128K): the corpus is repeated (speed only; the text is not natural)
-            const std::size_t n0 = corpus.size();
-            std::printf("note: the corpus has %zu tokens, repeated cyclically up to %d\n", n0, P + maxlen);
-            for (std::size_t i = n0; static_cast<int>(corpus.size()) < P + maxlen; ++i) corpus.push_back(corpus[i % n0]);
-        }
-        eo.max_ctx = std::max(eo.max_ctx, P + maxlen + 8);
-        // M6.4 paired A/B: VAR:A:B
-        std::string ab_var, ab_val[2];
-        if (!a.prefill_ab.empty()) {
-            const std::size_t c1 = a.prefill_ab.find(':'), c2 = c1 == std::string::npos ? std::string::npos : a.prefill_ab.find(':', c1 + 1);
-            if (c2 == std::string::npos) { std::fprintf(stderr, "--prefill-ab needs VAR:A:B\n"); return 2; }
-            ab_var = a.prefill_ab.substr(0, c1);
-            ab_val[0] = a.prefill_ab.substr(c1 + 1, c2 - c1 - 1);
-            ab_val[1] = a.prefill_ab.substr(c2 + 1);
-        }
-        auto eng = engine::Engine::open(*file, eo, err);
-        if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
-        std::printf("prefill bench: chunk %d, experts %s, %zu corpus tokens%s\n", a.prefill_chunk,
-                    eng->expert_mode() == engine::ExpertMode::Vram ? "VRAM" : eng->expert_mode() == engine::ExpertMode::Cache ? "cache" : "host-pinned", corpus.size(),
-                    P > 0 ? (", incremental on a prefix of " + std::to_string(P) + " tokens").c_str() : "");
-        if (!ab_var.empty()) std::printf("paired A/B: %s = '%s' (A) vs '%s' (B), order ABBA..., diff = B - A\n", ab_var.c_str(), ab_val[0].c_str(), ab_val[1].c_str());
-        if (const char* dp = std::getenv("MAAVO_BENCH_DUMP")) {   // M6.2 debug: the corpus as whitespace separated token ids (for --tokens)
-            std::ofstream df(dp);
-            for (int i = 0; i < maxlen && i < static_cast<int>(corpus.size()); ++i) df << corpus[i] << (i + 1 < maxlen ? ' ' : '\n');
-        }
-        eng->reset();
-        const bool nowarm = std::getenv("MAAVO_BENCH_NOWARM") != nullptr;   // M6.2: measure the cold first call
-        if (!nowarm) eng->prefill(corpus.data(), std::min(512, maxlen), nullptr);   // warm-up: module load, code cache
-        if (const char* cc = std::getenv("MAAVO_BENCH_CANCEL_CHUNKS")) {   // M6.2: cancellation check between chunks: stop after K chunks of the first length, then a full run must still work
-            const int k = std::atoi(cc);
-            int calls = 0;
-            eng->set_prefill_cancel([&] { return ++calls > k; });
-            eng->reset();
-            std::int32_t am = -1;
-            const double t0 = now_s();
-            const int done = eng->prefill(corpus.data(), lens.front(), &am);
-            const auto& pi = eng->prefill_info();
-            std::printf("cancel test: asked %d tokens, cancel after %d chunk(s): prefill returned %d tokens in %.1f ms, n_past %d, cancelled %d, chunks %d\n", lens.front(), k, done, (now_s() - t0) * 1000.0, eng->n_past(), pi.cancelled ? 1 : 0, pi.chunks);
-            eng->set_prefill_cancel(nullptr);
-        }
-        if (P > 0) {   // M6.4: the prefix state, prefilled once (untimed for the table) and restored before every timed run
-            const std::string sp = a.incr_state.empty() ? std::string("incr_prefix.state") : a.incr_state;
-            bool have = false;
-            {
-                std::vector<std::int32_t> note;
-                std::string e2;
-                if (std::ifstream(sp).good() && eng->load_state(sp, note, e2)) {
-                    const std::vector<std::int32_t> sq = eng->sequence();
-                    have = static_cast<int>(sq.size()) == P && std::equal(sq.begin(), sq.end(), corpus.begin());
-                }
-            }
-            if (!have) {
-                eng->reset();
-                const double t0 = now_s();
-                eng->prefill(corpus.data(), P, nullptr);
-                std::printf("prefix: %d tokens prefilled in %.1f ms (cold run, not part of the table)\n", P, (now_s() - t0) * 1000.0);
-                std::string e2;
-                if (!eng->save_state(sp, {0}, e2)) { std::fprintf(stderr, "save-state: %s\n", e2.c_str()); return 1; }
-                std::printf("prefix state saved to %s\n", sp.c_str());
-            } else {
-                std::printf("prefix state loaded from %s (%d tokens)\n", sp.c_str(), P);
-            }
-            a.incr_state = sp;
-        }
-        auto prepare = [&](void) {
-            if (P > 0) {
-                std::vector<std::int32_t> note;
-                std::string e2;
-                if (!eng->load_state(a.incr_state, note, e2)) throw std::runtime_error("load-state: " + e2);
-            } else {
-                eng->reset();
-            }
-        };
-        auto t95 = [](int df) {   // two-sided 95% quantile of Student's t
-            static const double tq[] = {0, 12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
-                                        2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042};
-            return df < 1 ? 0.0 : df <= 30 ? tq[df] : 1.96;
-        };
-        for (int len : lens) {
-            const int nvar = ab_var.empty() ? 1 : 2;
-            std::vector<double> ms[2];
-            std::vector<std::pair<std::string, double>> last_phase[2];
-            double last_prep[2] = {0, 0};
-            const int runs = std::max(1, a.runs);
-            if (nvar == 2) {   // one untimed warm-up run per variant: the first run of a process is slower (page-in, first launches) and would sit in pair 1
-                for (int v = 0; v < 2; ++v) {
-                    setenv(ab_var.c_str(), ab_val[v].c_str(), 1);
-                    prepare();
-                    std::int32_t am = -1;
-                    const double t0 = now_s();
-                    eng->prefill(corpus.data() + P, len, &am);
-                    std::printf("  warm-up %s: %d tokens at %d, %.1f ms (not counted), next token %d\n", v == 0 ? "A" : "B", len, P, (now_s() - t0) * 1000.0, am);
-                }
-            }
-            for (int r = 0; r < runs; ++r) {
-                for (int k = 0; k < nvar; ++k) {
-                    const int v = nvar == 1 ? 0 : ((r & 1) ? 1 - k : k);   // ABBA ordering
-                    if (nvar == 2) setenv(ab_var.c_str(), ab_val[v].c_str(), 1);
-                    prepare();
-                    std::int32_t am = -1;
-                    const double t0 = now_s();
-                    eng->prefill(corpus.data() + P, len, &am);
-                    ms[v].push_back((now_s() - t0) * 1000.0);
-                    const auto& pi = eng->prefill_info();
-                    std::printf("  run %d%s: %d tokens at %d, %.1f ms, next token %d (lend %.2f, scratch zero %.2f, unlend %.2f, host embed/engram gathers %.1f ms, next-chunk page-in %.1f ms)\n", r + 1,
-                                nvar == 2 ? (v == 0 ? " A" : " B") : "", len, P, ms[v].back(), am, pi.lend_ms, pi.zero_ms, pi.unlend_ms, pi.prep_ms, pi.touch_ms);
-                    last_phase[v] = pi.phase_ms;
-                    last_prep[v] = pi.prep_ms;
-                    if (r + 1 == runs && a.prefill_prof) {
-                        if (nvar == 2) std::printf("phases of the last %s run:\n", v == 0 ? "A" : "B");
-                        print_prefill_info(*eng);
-                    }
-                }
-            }
-            for (int v = 0; v < nvar; ++v) {
-                std::vector<double> s = ms[v];
-                if (s.empty()) { std::fprintf(stderr, "unavailable: no runs\n"); return 1; }
-                std::sort(s.begin(), s.end());
-                std::printf("%6d tokens%s%s: median %.1f ms = %.1f tok/s (min %.1f ms = %.1f tok/s, max %.1f ms, %d runs)\n", len, P > 0 ? (" at " + std::to_string(P)).c_str() : "",
-                            nvar == 2 ? (v == 0 ? " [A]" : " [B]") : "", s[s.size() / 2], len / (s[s.size() / 2] / 1000.0), s.front(), len / (s.front() / 1000.0), s.back(), static_cast<int>(s.size()));
-            }
-            std::printf("median convention: upper middle for even counts\n");
-            (void)last_prep;
-            if (nvar == 2) {
-                const int n = static_cast<int>(ms[0].size());
-                if (n < 2) {
-                    std::printf("AB %d tokens: unavailable: paired CI and verdict require at least 2 pairs (got %d)\n", len, n);
-                    continue;
-                }
-                double mean = 0, m2 = 0;
-                for (int i = 0; i < n; ++i) mean += ms[1][i] - ms[0][i];
-                mean /= n;
-                for (int i = 0; i < n; ++i) { const double d = ms[1][i] - ms[0][i] - mean; m2 += d * d; }
-                const double sd = n > 1 ? std::sqrt(m2 / (n - 1)) : 0.0, hw = n > 1 ? t95(n - 1) * sd / std::sqrt(double(n)) : 0.0;
-                double ma = 0;
-                for (double x : ms[0]) ma += x;
-                ma /= n;
-                std::printf("AB %6d tokens%s: mean B - A = %.2f ms (%.3f%% of mean A %.1f ms), 95%% CI [%.2f, %.2f] ms, sd %.2f, n %d pairs%s\n", len, P > 0 ? (" at " + std::to_string(P)).c_str() : "", mean,
-                            100.0 * mean / ma, ma, mean - hw, mean + hw, sd, n, (mean + hw < 0 || mean - hw > 0) ? " (CI excludes 0)" : " (CI includes 0)");
-            }
-        }
-        print_cache_stats(*eng, "prefill-bench");
-        return 0;
+        return prefill_bench(a, eo, *file, *tk);
     }
 
     // ---- teacher-forced vs batched prefill: residual after every layer, then the logits and a few greedy tokens after the prompt (M6.1 debug) ----------------------------------
@@ -542,8 +431,6 @@ int main(int argc, char** argv) {
         if (static_cast<int>(corpus.size()) < N) { std::fprintf(stderr, "the corpus has %zu tokens\n", corpus.size()); return 1; }
         eo.max_ctx = std::max(eo.max_ctx, N + 64);
         eo.prefill_chunk = a.prefill_chunk;
-        eo.prefill_stage_experts = a.prefill_stage;
-        eo.prefill_lend = a.prefill_lend != 0;
         if (!a.spec.empty()) { eo.mtp = true; eo.mtp_vocab = a.mtp_vocab; eo.mtp_request_rows = a.mtp_request_rows; eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file; }
         auto eng = engine::Engine::open(*file, eo, err);
         if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }

@@ -34,13 +34,15 @@ void vram_info(std::size_t& free_bytes, std::size_t& total_bytes);
 
 class Event {
 public:
-    Event() { MAAVO_HIP(hipEventCreate(&e_)); }
+    explicit Event(unsigned flags = hipEventDefault) { MAAVO_HIP(hipEventCreateWithFlags(&e_, flags)); }
     ~Event() { if (e_) (void)hipEventDestroy(e_); }
     Event(const Event&) = delete;
     Event& operator=(const Event&) = delete;
     hipEvent_t get() const { return e_; }
     void record(hipStream_t s = nullptr) { MAAVO_HIP(hipEventRecord(e_, s)); }
     void sync() { MAAVO_HIP(hipEventSynchronize(e_)); }
+    // What is launched on s from now on starts after the last record() of the event
+    void hold(hipStream_t s) const { MAAVO_HIP(hipStreamWaitEvent(s, e_, 0)); }
     // milliseconds from `start` to this event (both recorded and this one synchronised)
     float since(const Event& start) const {
         float ms = 0;
@@ -83,6 +85,30 @@ public:
     void zero() { MAAVO_HIP(hipMemset(p_, 0, n_)); }
 private:
     void* p_ = nullptr;
+    std::size_t n_ = 0;
+};
+
+// Owning pinned host allocation (hipHostMalloc), which kernels can read and write under its device address.
+class PinnedBuffer {
+public:
+    PinnedBuffer() = default;
+    explicit PinnedBuffer(std::size_t bytes) { ensure(bytes); }
+    ~PinnedBuffer() { release(); }
+    PinnedBuffer(const PinnedBuffer&) = delete;
+    PinnedBuffer& operator=(const PinnedBuffer&) = delete;
+    void ensure(std::size_t bytes) {   // at least so many bytes; growing loses the content
+        if (bytes <= n_) return;
+        release();
+        MAAVO_HIP(hipHostMalloc(&host_, bytes, hipHostMallocDefault));
+        MAAVO_HIP(hipHostGetDevicePointer(&dev_, host_, 0));
+        n_ = bytes;
+    }
+    void release() { if (host_) (void)hipHostFree(host_); host_ = dev_ = nullptr; n_ = 0; }
+    template <class T = std::uint8_t> T* host() const { return static_cast<T*>(host_); }
+    template <class T = std::uint8_t> T* dev() const { return static_cast<T*>(dev_); }
+    std::size_t size() const { return n_; }
+private:
+    void *host_ = nullptr, *dev_ = nullptr;
     std::size_t n_ = 0;
 };
 

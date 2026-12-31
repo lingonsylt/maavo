@@ -518,7 +518,6 @@ MAAVO_TEST(backend_session_spill_exact) {
         platform::spill_remove(f2, err);
 
         // Independent source turns. The live arm supplies the exact continuation oracle.
-        CHECK(eng->prefill_cut_grid() > 0);
         for (bool pf_only : {false, true}) for (int odd : {0, 1}) for (bool edit : {false, true}) {
             const int prompt_n = pf_only ? 130 + odd : 128;
             const int end = (pf_only ? 130 : 132) + odd;

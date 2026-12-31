@@ -12,6 +12,7 @@
 #include "core/model/config.h"
 #include "core/sampling.h"
 #include "engine/expert_cache.h"
+#include "engine/prefill_types.h"
 
 namespace maavo::cpu::ref { struct PreprocessedImage; struct VisionConfig; }
 
@@ -59,14 +60,10 @@ struct EngineOptions {
     std::string cache_profile;          // expert usage profile (config/expert_profile_iq4xs.bin); empty: slots fill on demand
     double cache_admit_margin = 1.0;    // ExpertCacheCfg::admit_margin
     bool cache_audit = false;           // debug: compare the device tables with the policy's view after every pass (slow; off by default)
-    // M6.1 / M6.2 batched prefill (Engine::prefill): prompt tokens per chunk (default 4096 since M6.3; 0: no prefill scratch, prefill() throws and the caller evaluates teacher-forced). The scratch
-    // is about 450 MiB at 2048 tokens plus the expert staging area. In cache mode (prefill_lend) both live in the top slots of the expert cache, lent for the duration of a prefill()
-    // call and returned afterwards (ExpertCache::lend / unlend), so decode keeps every slot; otherwise they are allocated in open() before the cache arena is sized.
+    // Batched prefill (Engine::prefill): the most tokens of a chunk; 0: none, prefill() throws. Its scratch memory, up to about 1.1 GB, is borrowed from the expert cache for the time of a call
+    // (ExpertCache::lend); without the cache it is allocated at open.
     int prefill_chunk = 4096;
-    bool prefill_lend = true;           // cache mode: lend cache slots for the scratch (false: allocate it separately, costing slots for good: A/B)
-    int prefill_stage_min = 1;          // M9.17 (48 before), M9.3: smallest batched-prefill chunk (tokens) that stages its non-resident experts; smaller chunks read them zero-copy (was fixed at 128; 55..131-token chunks measured about 2x faster staged, below 55 not measured)
-    int prefill_stage_experts = 96;     // cache mode: half the size, in experts, of the VRAM staging area that batched prefill copies the non-resident experts of a layer into. M6.13b: the route-aware path uses both halves as one buffer (192 experts); 0: read misses zero-copy over PCIe
-    bool prefill_prof = false;          // GPU time per phase (hipEvents between the phases; adds a few hundred events per chunk)
+    bool prefill_prof = false;          // measure the GPU time of its phases (PrefillInfo::phase_ms)
     // M7.1
     int kv_int8 = -1;                   // M7.2: K / V caches as int8 with one F16 scale per row (window exec mode only): 1 on, 0 F16, -1 auto = on iff max_ctx > kv_int8_auto_ctx (logged at open)
     int kv_int8_auto_ctx = 65536;
@@ -192,18 +189,12 @@ public:
     void eval(std::int32_t token, int pos, float* host_logits = nullptr, std::int32_t* argmax = nullptr);
 
     ExecMode exec_mode() const;
-    // ---- batched prefill (M6.1, docs/spec/prefill_design.md) ------------------------------------------------------------------------------------
-    // Evaluates tokens[0..n) at positions n_past() .. n_past() + n - 1 in chunks of EngineOptions::prefill_chunk with batched GEMM kernels. Afterwards the engine
-    // state (recurrent states, KV, indexer, pooled keys, history, n_past) is that of n teacher-forced eval() calls (up to rounding) and decode continues with
-    // eval() / eval_window(). *argmax_last (if non-null) receives the greedy token after the last position. `want` (if non-null) asks for the logits of the
-    // positions [lo, hi) (absolute, in order, one callback per position). Throws on error; there is no fallback to teacher-forced evaluation.
-    struct PrefillLogits {
-        int lo = 0, hi = 0;
-        std::function<void(int pos, const float* logits)> fn;
-    };
-    // Returns the number of tokens evaluated: n, or fewer when the callback of set_prefill_cancel() returned true before a chunk (checked between chunks only; a chunk of
-    // prefill_chunk tokens takes about 0.8 s at 16K context). After a cancelled call the engine state is that of the returned count of tokens (n_past advanced by it), *argmax_last
-    // and `want` are incomplete, and the caller is expected to discard or rewind the sequence.
+    // ---- batched prefill (docs/spec/prefill_design.md) ---------------------------------------------------------------------------------------------
+    // Evaluates tokens[0..n) at the positions from n_past() on, in chunks of up to EngineOptions::prefill_chunk tokens. Afterwards the sequence is where eval() of one token after the other would have
+    // left it, up to rounding. *argmax_last receives the greedy token behind the last position; `want` asks for the logits of a range of positions. Throws on error.
+    // Returns the number of tokens evaluated: n, or fewer when the callback of set_prefill_cancel() returned true. It is asked before the call begins and between two chunks. *argmax_last and `want` are
+    // incomplete then.
+    using PrefillLogits = engine::PrefillLogits;
     // M11.3b: `images` (EngineOptions::mmproj) are the images of the whole prompt, by position. The tokens of an image have the ids image_token_id(hash, i) (core/image_ids.h) and take their
     // input rows from the encoder, which runs in the prefill's borrowed slots; the rows of recent images are kept in host memory (kImageRowBytes). Images already in the sequence are only
     // compared: an image before n_past() that is not the evaluated one is an error, and so is an image token outside an image. The cancel callback is also asked after every encoded image.
@@ -223,33 +214,19 @@ public:
     // (1, 2, ..). debug_select_kernels: passes from now on run that build, and build 0 (the engine's own) for the objects it lacks. The builds must agree on decode_params.h
     int debug_add_kernels(const std::string& dir);
     void debug_select_kernels(int build);
-    void debug_set_short_lend(bool on);   // test both layouts on one engine without changing the process environment
-    void debug_fail_prefill_gather();
+    void debug_limit_prefill_staging(int experts);   // tests: Prefiller::debug_limit_staging
+    void debug_fail_prefill_feed();                  // tests: Prefiller::debug_fail_feed
     // test: after `skip` passes of the same place, a fused round fails there once, after its kernels have ended: 1 the host's gather, 2 the wait for a draft, 3 the wait for the window
     // 4: any window pass, fused or not, starts with its abort flag set, as if a grid barrier had timed out
     void debug_fail_round(int where, int skip);
     void set_prefill_cancel(std::function<bool()> f);
-    // M13.1: f(position after the chunk) after every finished prefill chunk, on the calling thread. Empty: off.
+    // Called behind every chunk with the position it has reached. For display.
     void set_prefill_progress(std::function<void(int)> f);
-    struct PrefillInfo {
-        int chunks = 0;
-        double ms = 0;                                   // host wall time of the last prefill() call
-        std::size_t scratch_bytes = 0;
-        std::uint64_t launches = 0;
-        std::vector<std::pair<std::string, double>> phase_ms;   // GPU ms per phase (EngineOptions::prefill_prof)
-        std::uint64_t staged_experts = 0, zero_copy_experts = 0;   // cache mode: expert records staged / left to zero-copy (per layer and chunk)
-        double lend_ms = 0, unlend_ms = 0, zero_ms = 0;            // cache mode: host wall time of lending the slots, returning them and zeroing the scratch
-        double touch_ms = 0;
-        double prep_ms = 0;                                        // host time of the embedding / engram row gathers (all chunks)
-        int tokens_done = 0;
-        bool cancelled = false;
-        int rerun_tokens = 0;                                      // M6.6c: tokens re-evaluated from the aligned checkpoint before the call's own (rollback of an unaligned prefill tail)
-        bool resume_inexact = false;                               // M6.6c: the call resumed from an unaligned prefill tail without an aligned checkpoint to roll back to (rounding differs from one uninterrupted run)
-        // M9.3: see PrefillStats (prefill.h)
-        double enqueue_ms = 0, sync_ms = 0, head_ms = 0, hook_ms = 0;
-        unsigned long long prep_major = 0, prep_minor = 0, touch_major = 0, touch_minor = 0;
-        double end_ckpt_ms = 0;   // the end-of-prompt checkpoint taken after the last chunk (inside prefill())
-        double encode_ms = 0;                     // M11.3b: vision encoder (in ms); the first image includes loading its kernels
+    struct PrefillInfo : PrefillStats {   // of the last prefill() or prefill_part()
+        int rerun_tokens = 0;             // tokens in front of the call that it evaluated again, because the sequence ended at a position where a run cannot go on (prefix cache, below)
+        bool resume_inexact = false;      // it went on there all the same, for want of a checkpoint: the rounding is not that of one uninterrupted run
+        double end_ckpt_ms = 0;           // the checkpoint behind the last chunk
+        double encode_ms = 0;             // the vision encoder; with the first image also the loading of its kernels
         int images_encoded = 0, image_tokens_encoded = 0;
     };
     const PrefillInfo& prefill_info() const;
@@ -264,14 +241,9 @@ public:
     // checkpoint at a position <= the common prefix is loaded. Returns kept; 0 means nothing was reusable and the engine has been reset(). Call prefill() with tokens + kept.
     bool prefix_cache_enabled() const;
     void limit_session_checkpoints(int keep);  // same resume candidates for live, park and spill
-    // M6.6c: grid of the chunk ends of the chunked GDN prefill scan (a multiple of 64; 0 when the per-token scan is selected). With it, every chunk end is a multiple of the grid, a
-    // run ends with a tail chunk starting at the last multiple of 64, checkpoints sit only at multiples of 64, and a prefill() that starts at the (unaligned) end of a previous
-    // prefill() rolls back to the checkpoint at the last multiple of 64 (prefix cache on) and re-evaluates up to 63 tokens.
-    // M9.17: the grid is counted from the start of the run, rounded down to 64, not from position 0: a follow-up of at most one chunk is one chunk. (A follow-up that starts on an odd
-    // position therefore pairs its tokens from there to its first chunk end; cuts at even multiples of 64 stay bit-identical.)
-    int prefill_cut_grid() const;
-    // M6.6c: length of a non-final piece of a run (prefill_part) starting at position pos with `rem` positions left in the run: n, shortened or extended (at most to the next multiple of 64) so
-    // that the piece ends on a multiple of 64 when the chunked scan is on (a run that starts on an odd position, run_pos0, is not split inside its first chunk); n unchanged otherwise.
+    // The chunks of a prefill run end at multiples of 64 (PrefillCuts), and only there the state can be saved. A run that ends elsewhere leaves a checkpoint at the last multiple of 64 on its way; a
+    // prefill() that goes on from its end goes back to that checkpoint and evaluates the up to 63 tokens behind it again.
+    // Length of the next piece (prefill_part) of a run that began at run_pos0: about n of the `rem` tokens that are left at pos, so that the piece ends where the run can be cut.
     int prefill_piece_len(int pos, int n, int rem, int run_pos0) const;
     int prefix_restore(const std::int32_t* tokens, int n);
     // Snapshot of the state now (end of a turn). False when it cannot be taken: nothing evaluated, no cache, or the MTP cache is not in step with n_past (speculative decoding
@@ -434,10 +406,8 @@ public:
     void ms_rollback(int sid, int to_pos);
 
     // ---- M10.4 scheduler support (docs/reports/task_m10.4_report.md) -----------------------------------------------------------------------------------------------
-    // prefill_part: evaluates tokens[0..n) at n_past() .. as ONE PIECE of the prefill run [run.pos0, run.end) (run.pos0 <= n_past(), n_past() + n <= run.end). Pieces that
-    // follow each other give the state, logits and prefix checkpoints of one uninterrupted prefill() of the run, provided every piece boundary is an even number of positions
-    // after run.pos0 (the paired attention of M6.3): checkpoints are taken only where the uninterrupted call takes them, and the odd-end rule (a lone last token) applies only
-    // to the piece that ends the run. A piece cut short by the prefill cancel callback is a piece too (it ends at a chunk boundary of the call). Same return value as prefill().
+    // prefill_part: evaluates tokens[0..n) from n_past() on as one piece of the prefill run [run.pos0, run.end). Pieces that follow each other give the state, the logits and the checkpoints of one
+    // prefill() of the whole run, if their lengths come from prefill_piece_len(). A piece that is cancelled is a shorter piece. Returns what prefill() returns.
     struct PrefillRun { int pos0 = 0, end = 0; };
     int prefill_part(const std::int32_t* tokens, int n, const PrefillRun& run, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr,
                      const std::vector<ImageInput>* images = nullptr);

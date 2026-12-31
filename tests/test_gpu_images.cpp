@@ -159,8 +159,7 @@ MAAVO_TEST(image_session_reuse_exact) {
     CHECK(out == first);                                  // speculation changes nothing
     CHECK(e->prefill_info().images_encoded == 0);         // its rows are still in host memory
 
-    // With cached rows the same prompt fits the small layout, even with image positions.
-    if (!std::getenv("MAAVO_PF_SHORT_LEND")) CHECK(e->prefill_info().scratch_bytes < encoder_scratch);
+    CHECK(e->prefill_info().scratch_bytes < encoder_scratch);   // and without the encoder the run borrows only what its tokens need
 
     Prompt p2 = p1;
     p2.ids.insert(p2.ids.end(), first.begin(), first.end());
