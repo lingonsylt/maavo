@@ -32,8 +32,9 @@ public:
     DecodeProgram(const DecodeProgram&) = delete;
     DecodeProgram& operator=(const DecodeProgram&) = delete;
 
-    // Divides a grid of `wgs` workgroups between workers and streamers (kernels/hip/decode_stream.h): `streamers` of them, fewer when too few have a WGP to themselves. depth: pages a wave of
-    // theirs has on their way (4 or 8), mib: how far they read ahead. Before open(), or later while no launch runs. The results do not depend on it.
+    // Divides a grid of `wgs` workgroups between workers and streamers (kernels/hip/decode_stream.h): `streamers` of them, fewer when too few have a WGP to themselves. Without any, a launch has
+    // one workgroup more, the watch. depth: pages a wave of theirs has on their way (4 or 8), mib: how far they read ahead. Before open(), or later while no launch runs. The results do not
+    // depend on it.
     void split_grid(int wgs, int streamers, int depth, int mib);
     // The caller has put the model and the dimensions into g (the fields up to engram_type). layers and mtp are the host's copies of what g.layers and g.mtp point to; mtp null: the trunk.
     // Chooses the function of every phase, allocates the memory and uploads the table. Throws `unsupported: ..` when blocks differ in the type of a matrix that must be the same in all of them.
@@ -65,10 +66,10 @@ public:
     // Loads the embedded code object `name`, or the one in `file`, and tells its kernel where the functions are that a pass of the program calls. Throws `unsupported: ..` when one is missing.
     DecodeObject(const std::string& name, const char* kernel, const maavo_pk::PGlobalW& g, const std::string& file = "");
     const gpu::Module& module() const { return *mod_; }
-    // One cooperative launch: every workgroup is on the GPU for as long as the pass takes
+    // One launch: every workgroup is on the GPU for as long as the pass takes
     template <class... A>
     void launch(hipStream_t stream, const DecodeProgram& p, A... args) const {
-        kernel_.launch_cooperative(static_cast<unsigned>(p.g.n_wg + p.g.streamers), 256, stream, p.table(), args...);
+        kernel_.launch(static_cast<unsigned>(p.g.grid), 256, stream, p.table(), args...);
     }
 
 private:

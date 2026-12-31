@@ -54,7 +54,7 @@ target_sources(maavo_tests PRIVATE
 target_link_libraries(maavo_tests PRIVATE maavo_qwen4_chat)
 
 if(MAAVO_GPU)
-    set(MAAVO_QWEN4_KERNELS decode_mtp moe_gemv cache_ops ops engram_var prefill_gemm prefill_ops round_ops draft_rows vision_ops prefill_image)
+    set(MAAVO_QWEN4_KERNELS decode_mtp moe_gemv cache_ops ops engram_var prefill_gemm prefill_ops gdn_fold draft_rows vision_ops prefill_image)
     # The compiler puts instructions around loops that shorten the wave's instruction prefetch, and the longer default never comes back. A decode pass is mostly code that runs once, and all of it behind
     # the first such loop got slower (docs/reports/task_cache_policy_report.md). The other kernels keep them: prefill shows no difference.
     set(_decode_flags -mllvm -amdgpu-disable-loop-alignment)

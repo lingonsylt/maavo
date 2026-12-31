@@ -41,8 +41,8 @@ PFold Recurrent::pass(int pos, int n) const {
     return {pos - past, past + n > kReplay};   // the next pass finds at most kReplay tokens behind it
 }
 
-maavo_rnd::Fold Recurrent::fold(int pos) const {
-    maavo_rnd::Fold f{};
+maavo_pk::PFoldJob Recurrent::fold(int pos) const {
+    maavo_pk::PFoldJob f{};
     f.S = f.out_S = S_;
     f.out_S_step = kSSlot;
     f.F = factors_;
@@ -50,8 +50,8 @@ maavo_rnd::Fold Recurrent::fold(int pos) const {
     f.to = pos;
     return f;
 }
-maavo_rnd::Fold Recurrent::fold(int pos, const Recurrent& to) const {
-    maavo_rnd::Fold f = fold(pos);
+maavo_pk::PFoldJob Recurrent::fold(int pos, const Recurrent& to) const {
+    maavo_pk::PFoldJob f = fold(pos);
     f.out_S = to.S_;
     f.conv = conv(0, slot(pos - 1));
     f.conv_step = std::size_t(ring_) * kCSlot;
@@ -59,8 +59,8 @@ maavo_rnd::Fold Recurrent::fold(int pos, const Recurrent& to) const {
     f.out_conv_step = std::size_t(to.ring_) * kCSlot;
     return f;
 }
-maavo_rnd::Fold Recurrent::fold(int pos, float* image) const {
-    maavo_rnd::Fold f = fold(pos);
+maavo_pk::PFoldJob Recurrent::fold(int pos, float* image) const {
+    maavo_pk::PFoldJob f = fold(pos);
     f.out_S = image;
     f.conv = conv(0, slot(pos - 1));
     f.conv_step = std::size_t(ring_) * kCSlot;

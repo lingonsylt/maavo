@@ -100,9 +100,9 @@ struct EngineOptions {
     unsigned round_opts = 0;
 };
 constexpr unsigned kRoundCutCatch = 4;      // MTP catch-up steps before the first head stop once their K / V / indexer rows are stored
-constexpr unsigned kRoundChain = 8;         // sampled drafts are drawn inside one MTP launch and published to the host one by one; the host gathers the window's rows meanwhile; inputs and
-                                            // replies go through pinned memory without the DMA engine; the verification runs behind the window from candidate lists
-                                            // (no penalties, 1 <= top_k <= grid; other requests use the ordinary path)
+constexpr unsigned kRoundChain = 8;         // fused rounds: the drafts are drawn inside one MTP launch and published to the host one by one, which gathers the window's rows meanwhile; the window
+                                            // pass verifies them itself, from candidate lists (no penalties, 1 <= top_k <= grid; other requests use the ordinary path), and its reply goes
+                                            // through pinned memory without the DMA engine
 constexpr unsigned kRoundDbgOverflow = 1024; // test: every fifth fused round behaves as if the draft's candidate list had overflowed, the next one as if the verification's had
 
 struct EngineStats {
@@ -145,10 +145,9 @@ struct EngineStats {
     std::vector<std::pair<std::string, double>> open_phases_ms;
     double open_total_ms = 0;
     bool shared_store_reused = false;   // M7.5: the pinned expert store (cache mode) came from another engine of this process (Engine::expert_store_handle)
-    // M9.3: window passes (eval_window), cumulative since open. gather: host gathers of the embedding / engram rows on the calling thread (critical path); its page faults are the
-    // calling thread's (getrusage per thread).
-    // wait_ms: launch to the end of the final stream synchronize (the GPU time as the host sees it); post_ms: route report after the sync.
-    // task V2: a fused round gathers while its draft runs, so its gather time lies inside the draft time and not inside win_total_ms.
+    // Window passes, cumulative since open. gather: reads of engram rows on the calling thread, and its page faults (getrusage per thread). The pass starts before them, and a fused round reads most
+    // of them while its draft runs, so little of this time is on the critical path. wait_ms: from the moment the host has nothing left to do for the pass to its end; post_ms: route report after that;
+    // total_ms: the whole call
     std::uint64_t win_calls = 0, win_rows = 0;
     // task V2, counted while kRoundChain is on: sampled rounds that ran fused; of these, rounds that needed the ordinary path after all (candidate list overflow); sampled rounds that ran on
     // the ordinary path because the request or the engine does not allow the fused one (Engine::round_blocker; every reason is logged once)
@@ -217,7 +216,8 @@ public:
     void debug_select_kernels(int build);
     void debug_limit_prefill_staging(int experts);   // tests: Prefiller::debug_limit_staging
     void debug_fail_prefill_feed();                  // tests: Prefiller::debug_fail_feed
-    // test: after `skip` passes of the same place, a fused round fails there once, after its kernels have ended: 1 the host's gather, 2 the wait for a draft, 3 the wait for the window
+    // test: after `skip` passes of the same place, the engine fails there once: 1 a read of engram rows, with the kernels still running; in a fused round, 2 the wait for a draft, 3 the wait for the
+    // window
     // 4: any window pass, fused or not, starts with its abort flag set, as if a grid barrier had timed out
     void debug_fail_round(int where, int skip);
     void set_prefill_cancel(std::function<bool()> f);
@@ -496,11 +496,11 @@ public:
     const char* round_blocker(const sampling::Params& sp) const;   // why a sampled round cannot run fused (null: it can, or kRoundChain is off)
     void note_round_ordinary(const char* why);                     // counts such a round; logs each reason once
     RoundResult sampled_round(int cpos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
-                              std::uint64_t index0, std::int32_t pend, int start_pos, std::int32_t* drafts, std::int32_t* argmax, const sampling::DraftGate* gate = nullptr);
+                              std::uint64_t index0, std::int32_t pend, int start_pos, std::int32_t* drafts, const sampling::DraftGate* gate = nullptr);
     // A round whose k (1..3) drafts are given: tokens copied from the text (core/copy_draft.h) instead of drafts of the MTP block, which only catches up. A draft is accepted when it equals the
     // token that plain sampling draws from its row (RNG role 0, index0 + row), so the tokens are those of plain sampling with the same seed. Needs round_ready(sp).
     RoundResult copy_round(int cpos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
-                           std::uint64_t index0, std::int32_t pend, int start_pos, const std::int32_t* drafts, std::int32_t* argmax);
+                           std::uint64_t index0, std::int32_t pend, int start_pos, const std::int32_t* drafts);
     // The same decision for the last eval_window_keep pass (window [pending, drafts[0..k)]), for every sampling setting: one sampler launch per row until a draft is rejected.
     VerifyResult verify_copied(int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0);
     unsigned long long sampler_residual_empty() const;   // rounds whose residual weights summed to 0 (expected 0)

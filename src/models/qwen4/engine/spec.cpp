@@ -253,11 +253,11 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         std::int32_t am[4] = {};
         int steps = copied ? 0 : k;
         if (copied && fused) {
-            rr = e.copy_round(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), pend, P, drafts, am);
+            rr = e.copy_round(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), pend, P, drafts);
         } else if (copied) {
             e.mtp_draft(cpos0, ctoks, hsel, nc, 0, nullptr);
         } else if (fused) {
-            rr = e.sampled_round(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), pend, P, drafts, am,
+            rr = e.sampled_round(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), pend, P, drafts,
                                  gate.on() ? &gate : nullptr);
             k = rr.k;
             steps = rr.steps;

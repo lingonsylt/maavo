@@ -3,15 +3,18 @@
 // MULTI 0: the tokens of the pass are consecutive positions of one sequence. 1: they belong to up to kWMax sequences (PTokMs); the tokens of a sequence are neighbours in the pass.
 #pragma once
 #include "decode_base.h"
+#include "round_params.h"
 
 #ifndef MULTI
 #define MULTI 0
 #endif
 
-__shared__ PImagePos s_img;      // of the pass
-#if !DRAFT && !MULTI
-__shared__ PFold s_fold;
+#if DRAFT
+typedef PTokenM Token;
+#else
+typedef PTokenW Token;
 #endif
+__shared__ Token s_tok;          // argument of the launch
 #if MULTI
 __shared__ PTokMs s_ms;
 #undef KVG                       // the guard knows the limit of one sequence only: the host checks the positions of a mixed pass
@@ -65,7 +68,7 @@ __device__ __forceinline__ Run run_of(int r) {
 #elif DRAFT
     return {0, NT, 0, false};
 #else
-    return {0, NT, uniform(s_fold.base), uniform(s_fold.write) != 0};
+    return {0, NT, uniform(s_tok.fold.base), uniform(s_tok.fold.write) != 0};
 #endif
 }
 
@@ -76,4 +79,4 @@ __device__ __forceinline__ int idx_row(const PKv& v, int p) { return paged(v, (u
 __device__ __forceinline__ int block_row(const PKv& v, int b) { return paged(v, (unsigned)b, kMsPage / 4, v.mP); }
 
 // Rotary position of position p, for thread t: an image position has three
-__device__ __forceinline__ int rope_pos(int p, int t) { return p == uniform(s_img.rank) ? s_img.pos[t % 3] : p - uniform(s_img.shift); }
+__device__ __forceinline__ int rope_pos(int p, int t) { return p == uniform(s_tok.img.rank) ? s_tok.img.pos[t % 3] : p - uniform(s_tok.img.shift); }

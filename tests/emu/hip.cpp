@@ -197,7 +197,6 @@ hipError_t hipGetDeviceFlags(unsigned* f) { *f = g_flags; return hipSuccess; }
 hipError_t hipDeviceSynchronize() { device().drain(); return hipSuccess; }
 hipError_t hipDeviceGetStreamPriorityRange(int* least, int* greatest) { *least = 1; *greatest = -1; return hipSuccess; }
 hipError_t hipDeviceGetAttribute(int* v, hipDeviceAttribute_t a, int) {
-    if (a == hipDeviceAttributeCooperativeLaunch) *v = 1;
     if (a == hipDeviceAttributeWallClockRate) *v = 100000;
     else return hipErrorInvalidValue;
     return hipSuccess;
@@ -413,9 +412,6 @@ hipError_t hipModuleLaunchKernel(hipFunction_t f, unsigned gx, unsigned gy, unsi
         emu::launch(k, {gx, gy, gz}, {bx, by, bz}, a->at.data(), gx * gy * gz <= kTogether);
     });
     return hipSuccess;
-}
-hipError_t hipModuleLaunchCooperativeKernel(hipFunction_t f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned flags, hipStream_t s, void** args) {
-    return hipModuleLaunchKernel(f, gx, gy, gz, bx, by, bz, flags, s, args, nullptr);
 }
 
 } // extern "C"

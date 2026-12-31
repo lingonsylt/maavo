@@ -606,13 +606,13 @@ MAAVO_TEST(spec_round_error_recovers) {
     CHECK(b.win_calls - a.win_calls >= static_cast<std::uint64_t>(rounds));   // F2 (prompt windows count too)
     int cases = 0, bad = 0;
     for (int where : {1, 2, 3, 4, 5})   // 5: 4 on the ordinary path
-        for (int skip : {0, 1, 7}) {
+        for (int skip : {0, 1, 2, 7}) {
             const bool fused = where < 5;
             e.debug_set_round_opts(fused ? engine::kRoundChain | engine::kRoundCutCatch : 0);
             e.debug_fail_round(std::min(where, 4), skip);
             std::string what;
             try { go(out); } catch (const std::exception& ex) { what = ex.what(); }
-            const bool hit = what.find(where == 1 ? "injected failure" : where == 2 ? "MTP kernel of a fused round" : where >= 4 ? "a grid barrier of the window kernel timed out" : "window kernel of a fused round") != std::string::npos;
+            const bool hit = what.find(where == 1 ? "injected failure" : where == 2 ? "a grid barrier of the draft kernel timed out" : "a grid barrier of the window kernel timed out") != std::string::npos;
             const bool stopped = out.size() < ref.size() && std::equal(out.begin(), out.end(), ref.begin());
             std::string after;
             std::size_t diff = 0;
@@ -703,7 +703,7 @@ MAAVO_TEST(spec_copied_drafts) {
                     if (wrong < k) d[wrong] = d[wrong] == 1000 ? 1001 : 1000;
                     const int nh = static_cast<int>(hist.size());
                     engine::Engine::VerifyResult v;
-                    if (mask) v = e.copy_round(cpos, ctoks, hsel, nc, k, sps[s], hist.data(), nh, gp.seed, static_cast<std::uint64_t>(g), hist.back(), P, d, am).v;
+                    if (mask) v = e.copy_round(cpos, ctoks, hsel, nc, k, sps[s], hist.data(), nh, gp.seed, static_cast<std::uint64_t>(g), hist.back(), P, d).v;
                     else {
                         std::int32_t win[4] = {hist.back()};
                         std::copy(d, d + k, win + 1);

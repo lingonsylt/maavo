@@ -1,4 +1,4 @@
-// Parameter structs of a round: the draft chain (decode_mtp.hip) and the kernels around the window pass (round_ops.hip). Plain C layout, shared by host and device.
+// Arguments of the launches of a round, the draft chain (decode_mtp.hip) and the window pass (decode_window.hip), and what they leave for the host. Plain C layout, shared by host and device.
 #pragma once
 #include <stdint.h>
 
@@ -40,9 +40,7 @@ struct RoundMail {
     unsigned _p1[12];
     unsigned long long verify_tag;   // written last: sequence number
     unsigned long long _p2[7];
-    maavo_pk::Ctl ctl;            // control block of the window launch
-    int tokens[maavo_pk::kWMax];  // argmax per window position
-    int _p3[60];
+    maavo_pk::Ctl ctl;            // PGlobalW::ctl of the window pass
     int routes[maavo_pk::kWMax * maavo_pk::kLogLayers * 8];
 };
 
@@ -58,60 +56,37 @@ struct DraftSample {
     double first, second;
 };
 
-struct WindowIn {                 // host inputs of a window pass, all in pinned memory
-    const float* h_emb;           // [kWMax][E]
-    const unsigned* h_eng;        // engram rows
-    float* Hb;                    // device [kWMax][HC * E]
-    unsigned* eng;
-    int ntok, eng_words;          // eng_words: engram bytes of the pass / 4
-    const unsigned* h_sched;      // PSched of the pass, copied to PGlobalW::sched
-    unsigned* sched;
-    const unsigned long long* table;   // table changes of the expert cache (table_write.h)
-    int sched_words, ntable;      // sched_words 0: the window runs without miss lanes
-};
-
-// The matrices S of the GDN blocks in front of position `to`, from those in front of `from` and the factors of the tokens between (decode_params.h, kFactors)
-struct Fold {
-    const float *S, *F;           // [block][kSSlot], [block][kFactors][kFSlot]
-    float* out_S;                 // [block * out_S_step]; may be S
-    const float* conv;            // [block * conv_step]: snapshots that are copied along,
-    float* out_conv;              // [block * out_conv_step]: to here; null: they are not
-    size_t out_S_step, conv_step, out_conv_step;
-    int from, to;
-};
-
-struct Bar;
+// The verification at the end of a window pass whose tokens are a pending one and drafts (decode_verify.h): how many drafts are accepted, and the token behind them
 struct RoundVerify {
     maavo_smp::Prm prm;
-    int k, n_vocab;
-    int point, pt[3];             // point = 1: the drafts are the tokens pt[0..k), not draws from a draft distribution (dtok, drow, qst and inv_map are not read)
-    const float* z;               // [k + 1][n_vocab]
-    const float* cand_v;          // [k + 1][parts]: maxima of disjoint parts of every row, one of every workgroup that computed in the window pass (PGlobalW::n_wg)
-    int parts;
+    int point, pt[3];             // point = 1: the drafts are the tokens pt[], not draws from a draft distribution (dtok, drow, qst and inv_map are not read)
     const int* dtok; const int* drow;
     const maavo_smp::State* qst;
     const int* inv_map;
-    CandList* cand;               // [k + 1]
+    CandList* cand;               // [kWMax]
     unsigned long long seed, index0;
-    const maavo_pk::Ctl* ctl;     // of the window launch
-    const int* out_token;
-    const int* route_log;
-    int route_ints;
-    unsigned seq;
-    Bar* bar;
-    RoundMail* mail;
-};
-
-struct Bar {                      // device memory, zero at allocation
-    unsigned cnt; unsigned _p0[63];
-    unsigned exit; unsigned _p1[63];
-    unsigned abort; unsigned _p2[63];
-    int res[4][4];                // [row]: accepted, token if the chain stops at this row, residual empty
+    unsigned seq, _p;
+    RoundMail* mail;              // null: no verification
 };
 
 } // namespace maavo_rnd
 
 namespace maavo_pk {
+
+struct PTokenW {                     // argument of a window pass
+    int pos0;                        // position of the first token (several sequences: PTokMs holds the positions, this is the largest one minus N - 1)
+    int want_head, want_logits;      // run the output head (argmax of every token); store the logits too
+    int prof;                        // stamp the phases
+    int sched;                       // PInputs::sched describes this pass
+    unsigned seq;                    // number of the launch: a different one for at least two launches in a row
+    PImagePos img;
+    PFold fold;
+    int top;                         // > 0: the screened head. Only the `top` best logits of a token are asked for: PGlobalW::logits has them, and lower values in all rows that are not among them
+    int drafts;                      // the last tokens of the pass, so many, are the first drafts of the chain before it (PMtp::d_row): their embeddings are on the device
+    int ntable;                      // table changes of the expert cache (table_write.h), in pinned memory
+    const unsigned long long PK_AS * table;
+    maavo_rnd::RoundVerify verify;
+};
 
 constexpr int kMaxCatch = 8;      // catch-up tokens per launch of the draft chain
 constexpr int kMaxDraft = 4;      // drafts per launch

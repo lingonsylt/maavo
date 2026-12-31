@@ -53,7 +53,7 @@ template <class V, class... Rest>
 __device__ __forceinline__ void need(V& v, Rest&... rest) { need(v); need(rest...); }
 
 // ---------------------------------------------------------------------------------------------
-// LDS. Two workgroups share a WGP, and HIP refuses a cooperative launch of more than 32 KB per workgroup.
+// LDS. Two workgroups share the 128 KB of a WGP, and on one of them the watch is a third (decode_stream.h).
 #if DRAFT
 constexpr int kXBytes = 5 * (2 * kE + kE / 2);      // the activations of a step's input projection: embedding and four streams
 #else

@@ -134,7 +134,7 @@ int main(int argc, char** argv) try {
             for (const auto& [kind, us] : e->stats().phase_us_last_eval) window[kind] += us;
             int step = -1;
             for (const auto& [kind, us] : e->stats().mtp_phase_us_last) {
-                if (kind == maavo_pk::P_EMB) ++step;   // the first phase of a step
+                if (kind == maavo_pk::P_INPUT) ++step;   // the first phase of a step
                 auto& v = phases[{step, kind}];
                 v.first += us;
                 ++v.second;

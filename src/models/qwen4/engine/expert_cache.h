@@ -100,7 +100,7 @@ public:
     // Fills the cells with the profile's most used experts and writes the tables. Synchronous.
     void seed();
 
-    // Table changes for a kernel of the caller (round_ops.hip, window_in): n x {entry address, gate, up, down}, 64-bit words in pinned memory that stay valid until the pass has ended
+    // Table changes for a kernel of the caller (decode_input.h): n x {entry address, gate, up, down}, 64-bit words in pinned memory that stay valid until the pass has ended
     struct Updates { const unsigned long long* list = nullptr; int n = 0; };
     // Routing log of a pass: the 8 experts of token t in layer layer0 + l are ids[(t * stride + l) * 8 ...]
     // missed: how many experts the kernel took for missing, -1 for a pass without lanes. The record must name as many, or an expert would be looked for in the cell of another
@@ -125,7 +125,8 @@ public:
         ExpertCache* c_;
     };
 
-    // The policy's work on the passes that have ended. The next pass would do it: a call while the host waits for the GPU anyway makes that pass start sooner.
+    // The policy's work on the passes that have ended. A pass does what it depends on when it begins: a call while the host waits for the GPU anyway makes that pass start sooner. The refill copies of
+    // the MTP block start only here.
     void poll();
     // Between two passes: finishes the work of poll(), every refill copy and every table change
     void sync();
@@ -165,6 +166,7 @@ private:
         double w = 1.0;             // score of a selection made now; it grows by 2^(1 / halflife) per token instead of every score shrinking
         std::vector<int> free{};    // cells without an expert, taken from the back
         std::vector<int> fresh{};   // the same, but the device table may still point at them: free after the next table update
+        std::vector<std::pair<double, int>> missed{};   // (score, key): candidates for a refill copy
         int n_free() const { return static_cast<int>(free.size() + fresh.size()); }
     };
     struct Copy { int key, cell; void* ev; };   // refill copy in flight; ev: hipEvent_t
@@ -177,6 +179,7 @@ private:
 
     void begin(void* stream, Updates* changes, maavo_pk::PSched* sched);
     void end(const Routes& r);
+    void digest_ended();
     void digest(const Pass& p);
     void refill(Pool& P);
     void weakest(const Pool& P, int n);
@@ -215,7 +218,7 @@ private:
     std::size_t n_todo_ = 0;
     std::vector<int> land_;                // cells given to the running (or last) window pass
     int landing_ = -1;                     // Pass::landing of the running pass
-    std::vector<std::pair<double, int>> missed_, weak_;   // (score, key): candidates for a refill copy; the weakest experts
+    std::vector<std::pair<double, int>> weak_;   // (score, key): the weakest experts
     std::vector<Copy> copies_;
     std::vector<void*> events_;            // idle events
     int retired_ = 0, lent_ = 0;           // rows

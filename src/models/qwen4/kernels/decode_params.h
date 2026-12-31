@@ -63,7 +63,8 @@ constexpr int kScreenTop = 48;       // largest number of best rows the screened
 // ---------------------------------------------------------------------------------------------
 // Phases of the two programs, in the order of a pass. Between two phases stands a grid barrier.
 enum Phase : int {
-    P_EMB, P_EH,                                      // draft step: normalized embedding and hidden state, their projection to the residual
+    P_INPUT,                                          // what the pass begins with; draft step: normalized embedding and hidden state,
+    P_EH,                                             // and their projection to the residual
     P_PLE_ROWS, P_PLE_KV, P_PLE_ADD,                  // engram rows, their key and value projections, their share of the residual
     P_DOWN_A, P_UP_A,                                 // hyper-connection in front of the token mixer: low-rank vector, mixed input
     P_GDN_IN, P_GDN_STEP, P_GDN_OUT,                  // gated delta net
@@ -72,14 +73,14 @@ enum Phase : int {
     P_ROUTE, P_GATE_UP, P_EXPERT_DOWN,                // mixture of experts
     P_DOWN_H, P_UP_H, P_HEAD,                         // hyper-connection in front of the head, output head,
     P_SCREEN, P_EXACT,                                // or its screened form: bounds of all logits, the logits that can be among the best
-    P_CAND, P_DRAW,                                   // draft: candidates of the sampler, the last draw
+    P_CAND, P_DRAW,                                   // sampled round: candidates of the sampler; the last draft, or the verification of the drafts
     P_END
 };
 constexpr int kPhases = P_END;
 inline const char* phase_name(int p) {
-    static const char* n[] = {"draft: embedding + norms", "draft: input projection", "ple: engram rows", "ple: key + value", "ple: add", "hc mixer: down", "hc mixer: up", "gdn: q/k/v/gate",
+    static const char* n[] = {"inputs", "draft: input projection", "ple: engram rows", "ple: key + value", "ple: add", "hc mixer: down", "hc mixer: up", "gdn: q/k/v/gate",
                               "gdn: step", "gdn: out", "qsa: q/k/v + indexer", "qsa: norm + rope", "qsa: attention", "qsa: out", "hc experts: down", "hc experts: up",
-                              "moe: router + shared gate/up", "moe: gate/up", "moe: down", "hc head: down", "hc head: up", "head", "head: bounds", "head: best rows", "draft: candidates", "draft: draw"};
+                              "moe: router + shared gate/up", "moe: gate/up", "moe: down", "hc head: down", "hc head: up", "head", "head: bounds", "head: best rows", "candidates", "draw"};
     static_assert(sizeof n / sizeof *n == kPhases);
     return p >= 0 && p < kPhases ? n[p] : "?";
 }
@@ -160,6 +161,16 @@ struct PFold {
     int write;                       // 1: and those in front of the pass when it has ended
 };
 
+// Argument of gdn_fold (gdn_fold.hip): the matrices S of the GDN blocks in front of position `to`, from those in front of `from` and the factors of the tokens between
+struct PFoldJob {
+    const float *S, *F;              // [block][kSSlot], [block][kFactors][kFSlot]
+    float* out_S;                    // [block * out_S_step]; may be S
+    const float* conv;               // [block * conv_step]: snapshots that are copied along,
+    float* out_conv;                 // [block * out_conv_step]: to here; null: they are not
+    size_t out_S_step, conv_step, out_conv_step;
+    int from, to;
+};
+
 struct PLayer {
     PHc hc_attn, hc_ffn;
     int gdn, has_ple, moe_kind, blk;                                     // blk: number of the block (error reports)
@@ -227,16 +238,30 @@ struct PImagePos {
 };
 constexpr PImagePos kNoImages = {0, -1, {0, 0, 0}};
 
+// What the host gives a window pass, in pinned memory that both see at once. A pass starts without its engram rows: they come from the disk, and it does not need them before the second block.
+constexpr int kEngramBytes = 16 * 80;    // of the rows of a token, one behind the other (IQ4_NL: 72 bytes each, Q4_1: 80)
+constexpr unsigned kNoEngram = ~0u;
+struct PInputs {
+    float emb[kWMax][kE];                // embeddings of the tokens, except of those that are drafts (PTokenW::drafts)
+    unsigned engram[kWMax][kEngramBytes / 4];
+    PSched sched;                        // for PGlobalW::sched
+    unsigned _p0[32];
+    unsigned engram_of;                  // PTokenW::seq of the pass whose engram rows are there; kNoEngram: they will not come
+    unsigned _p1[31];
+};
+
 // Activations (xq_*, xm_*) are vectors in fixed point: two bytes per column, and 16 bytes of scales and sums per 32 columns (decode_types.h). W = kWMax.
 struct PGlobalW {
     const PLayer PK_AS * layers;     // [n_layer]
-    const PMtp PK_AS * mtp;          // draft chain only
+    const PMtp PK_AS * mtp;          // null: no draft chain
     int n_layer, n_wg;               // n_wg: workgroups that compute, the workers
     int stream_from, streamers;      // the others read ahead: they are the ones on the WGPs from stream_from on; their number
     const PStream PK_AS * stream;    // [n_stream] what they read
     int n_stream;
     int stream_ahead, stream_depth;  // pages: most between the pass and what they read; of a wave on their way
-    int pad;
+    int grid;                        // all workgroups of a launch: workers and streamers, or workers and the watch (decode_stream.h)
+    const unsigned PK_AS * bus;      // a word of host memory
+    const PInputs PK_AS * in;        // window passes only
     PHc head_hc;
     PLin output;
     const uint8_t PK_AS * sketch;    // [output.rows / 8][kSketchBlock] of the output matrix; null: no screened head
@@ -246,7 +271,7 @@ struct PGlobalW {
     int engram_row_bytes, engram_type;       // ggml type id: 20 IQ4_NL, 3 Q4_1
     unsigned long long gdn_layers, ple_layers, expert_kind[4];   // bit il: block il is a GDN block, has the PLE phases, bit b of its expert kind
     int variant[kPhases];            // of the function that runs a phase
-    const PSched PK_AS * sched;
+    PSched PK_AS * sched;
     Ctl PK_AS * ctl;
     unsigned long long PK_AS * prof; // [kProfWords]
     int PK_AS * route_log;           // [W][kLogLayers][8] the experts of every block and token (trunk), [step][8] (draft); null: off
@@ -268,24 +293,13 @@ struct PGlobalW {
     int8_t PK_AS * xq_h; void PK_AS * xm_h;  // as activations
     int8_t PK_AS * xq_s; void PK_AS * xm_s;  // [W], of kFF columns: those of the shared expert
     float PK_AS *routed, *shout;     // [W][kE] outputs of the routed experts and of the shared one
-    const uint8_t PK_AS * eng_dev;   // PLE: [W][16] engram rows,
-    float PK_AS *ple_eg, *ple_k, *ple_v;     // [W][kE] their values, [W][kHD] and [W][kE] projections
+    float PK_AS *ple_eg, *ple_k, *ple_v;     // PLE: [W][kE] values of the engram rows, [W][kHD] and [W][kE] their projections
     float PK_AS * ple_hist;          // [kRing][9][kHD]
     float PK_AS * logits;            // [W][n_vocab]
     float PK_AS * cand_v; int PK_AS * cand_i;   // [W][n_wg] best logit of every workgroup and its row; screened head: at least the bound of the pass, and no row (INT_MAX) where the workgroup has none that reaches it
     float PK_AS * lead;              // [W][8 n_wg] screened head: logit of the row with the best estimate of every wave
     int PK_AS * out_token;           // [W]
-};
-
-struct PTokenW {                     // argument of a window pass
-    int pos0;                        // position of the first token (several sequences: PTokMs holds the positions, this is the largest one minus N - 1)
-    int want_head, want_logits;      // run the output head (argmax of every token); store the logits too
-    int prof;                        // stamp the phases
-    int sched;                       // PGlobalW::sched describes this pass
-    unsigned seq;                    // number of the launch: a different one for at least two launches in a row
-    PImagePos img;
-    PFold fold;
-    int top;                         // > 0: the screened head. Only the `top` best logits of a token are asked for: PGlobalW::logits has them, and lower values in all rows that are not among them
+    int PK_AS * verdict;             // [W][4] verification: draft accepted, token if the pass ends here, no mass left for it, too many candidates
 };
 
 // ---- a pass over tokens of several sequences (decode_window_ms*.hip) ------------------------------------------------------------------------------------------------

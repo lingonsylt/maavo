@@ -28,6 +28,7 @@ Since then (the table was not measured again):
 - The output head finds the best rows in a two-bit sketch of its matrix and computes only those: 3.95% less time per round, 207 → 216 tokens/s on the same prompts (`docs/reports/task_screened_head_report.md`).
 - Two workgroups read weights ahead into the Infinity Cache, activations in 16 bits, a recurrent state that takes 229 MiB less: 16.4% less time per token, 220 → 263 tokens/s on the same prompts with two seeds (`docs/reports/task_read_ahead_report.md`).
 - Routers in 16 bits, the sketch also for the draft head, two attention phases that overlap with their neighbours, and a draft gate with four thresholds: 2 to 5% less time per pass, 20% less per chain of three drafts, 264 → 272 tokens/s on the same prompts with one seed (`docs/reports/task_shorter_rounds_report.md`).
+- A round in two launches instead of five. The decode window takes its inputs itself, starts before its engram rows are read, and verifies its drafts: 2.00% less time per round on 4 prompts of 37K to 39K tokens (`docs/reports/task_round_launches_report.md`).
 
 Prompts: a third less time since 2026-12-31. 36,864 tokens take 6.5 s instead of 10.2 s (3622 → 5628 tokens/s), 200 new tokens behind 30,000 take 143 ms instead of 202 ms. A second step on the same day took another 4.1% off long prompts, 5646 → 5889 tokens/s for 36,864 tokens (`docs/reports/task_prefill_speed_report.md`).
 
@@ -82,7 +83,7 @@ Do not retry these without a new reason.
 | Concurrent decode as the default (M10.4) | time-slicing stays the production default | `task_m10.4_report.md` |
 | Sharing the pinned store (`MAAVO_STORE_SHARE`) | hung in the driver | `task_m7.5_report.md` |
 | Holding refills after a prefill, permanent scratch rows | help only very short replies | `pi_refill_after_loan.md` |
-| Block verification, engram prestaging, plain launches | below the bar or slower | `round_2026-12.md` |
+| Block verification, engram prestaging | below the bar | `round_2026-12.md` |
 | Overlapping the experts' two phases; a longer read-ahead in quiet phases; weights read ahead between the launches of a round | slower, or less than 0.3% | `task_shorter_rounds_report.md` |
 | Prefill: products in BF16, the output of a block added inside the second product of the hyper-connection, the residual in blocks | no difference at the card's power limit, or at most 1% in the benchmark | `task_prefill_speed_report.md` |
 | Missing experts fetched ahead by a forecast of the next block's routes | +0.02 to +0.12 ms per round; a perfect forecast would save 0.28 of 8 ms | `task_expert_forecast_report.md`, branch `parked/expert-forecast` |
@@ -93,6 +94,8 @@ Reports are in `docs/reports/`.
 
 - Map all memory when the engine opens. No driver calls while it runs (`task_m7.4c_report.md`).
 - Only shaders write expert-cache slots.
+- The PCIe link goes to sleep after 50 to 100 µs without traffic, and the read that wakes it takes 70 µs. A kernel that needs experts from the host keeps it awake (`task_round_launches_report.md`).
+- A kernel waits for the host only with a way out, and while it waits the host queues nothing that can block.
 - End prefill chunks and place checkpoints at multiples of 64 positions; anywhere else the recurrent scan rounds differently and prefix reuse stops being exact.
 - A persistent kernel does not share the GPU with other work.
 - The logits do not depend on the number of workgroups, on the tokens per pass or on who reads ahead. A reply that changes with one of them is a bug: that is how the last one was found (`task_read_ahead_report.md`).

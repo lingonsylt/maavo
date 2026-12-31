@@ -197,7 +197,7 @@ MAAVO_TEST(window_screened_drafts) {
             e->debug_full_head(h == 0);
             e->mtp_draft(pos, &token, &kept, 1, ND, d[h][0]);
             e->mtp_draft_sampled(pos, &token, &kept, 1, ND, sp, nullptr, 0, 3, index, d[h][1]);
-            (void)e->sampled_round(pos, &token, &kept, 1, ND, sp, nullptr, 0, 3, index, token, pos, d[h][2], am);
+            (void)e->sampled_round(pos, &token, &kept, 1, ND, sp, nullptr, 0, 3, index, token, pos, d[h][2]);
             e->rollback(pos);
         }
         for (int j = 0; j < ND; ++j, ++drafts) {

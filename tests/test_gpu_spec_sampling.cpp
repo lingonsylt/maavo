@@ -373,7 +373,7 @@ static void gate_replays_ungated_case(bool fused) {
             engine::Engine::VerifyResult v;
             const bool whole = gate && fused;
             if (whole) {
-                const auto rr = e.sampled_round(cpos, ctoks, hsel, nc, kmax, sp, hist.data(), nh, seed, index, hist.back(), P, d, am, gate);
+                const auto rr = e.sampled_round(cpos, ctoks, hsel, nc, kmax, sp, hist.data(), nh, seed, index, hist.back(), P, d, gate);
                 r.k = rr.k;
                 r.steps = rr.steps;
                 v = rr.v;

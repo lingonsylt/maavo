@@ -259,9 +259,10 @@ void ExpertCache::seed() {
 
 void ExpertCache::begin(void* stream, Updates* changes, maavo_pk::PSched* sched) {
     if (in_pass_) throw std::logic_error("expert cache: a pass starts while another one is in flight");
-    poll();
     guarded([&] {
         if (stream || changes) {
+            digest_ended();
+            refill(pools_[0]);   // frees the cells that this pass lands experts in; the MTP block's experts can wait for poll()
             const int n = collect_updates();
             if (changes) *changes = {list_[cur_], n};
             else write_table(stream, n);
@@ -305,9 +306,14 @@ void ExpertCache::end(const Routes& r) {
 void ExpertCache::poll() {
     guarded([&] {
         finish_copies(false);
-        for (std::size_t i = 0; i < n_todo_; ++i) digest(todo_[i]);
-        n_todo_ = 0;
+        digest_ended();
+        for (Pool& P : pools_) refill(P);
     });
+}
+
+void ExpertCache::digest_ended() {
+    for (std::size_t i = 0; i < n_todo_; ++i) digest(todo_[i]);
+    n_todo_ = 0;
 }
 
 // Counts the selections of a pass, raises the scores and takes over the experts it landed
@@ -315,7 +321,6 @@ void ExpertCache::digest(const Pass& p) {
     Pool& P = pool_of(p.layer0);
     const double grow = std::exp2(1.0 / cfg_.halflife);
     int m = 0;   // missing experts so far, numbered as the lanes number them: by layer, then by first route (token, rank)
-    missed_.clear();
     double w = P.w;
     for (int l = 0; l < p.nlayer; ++l) {
         const std::size_t il = static_cast<std::size_t>(p.layer0 + l);
@@ -334,7 +339,7 @@ void ExpertCache::digest(const Pass& p) {
                 s |= bit;
                 if (hit) { ++uhits; continue; }
                 ++umiss;
-                if (p.landing < 0) { missed_.emplace_back(0.0, static_cast<int>(key)); continue; }
+                if (p.landing < 0) { P.missed.emplace_back(0.0, static_cast<int>(key)); continue; }
                 if (m < p.landing) {
                     const int cell = land_[static_cast<std::size_t>(m)];
                     if (where_[key] < 0) { place(static_cast<int>(key), cell); ++st_.landed; }
@@ -362,20 +367,20 @@ void ExpertCache::digest(const Pass& p) {
         for (int key = P.first * kE; key < (P.first + P.n) * kE; ++key) score_[static_cast<std::size_t>(key)] *= 1e-30;
         P.w *= 1e-30;
     }
-    refill(P);
 }
 
-// Starts refill copies for the experts in missed_, best score first, and evicts the weakest experts until `spare` cells of the pool are free again
+// Starts refill copies for the experts in Pool::missed, best score first, and evicts the weakest experts until `spare` cells of the pool are free again
 void ExpertCache::refill(Pool& P) {
-    for (auto& [s, key] : missed_) s = -score_[static_cast<std::size_t>(key)];
-    std::sort(missed_.begin(), missed_.end());
-    int need = P.spare - P.n_free();   // experts that must leave; below 0: free cells to spare
-    weakest(P, std::max(need, 0) + std::min(static_cast<int>(missed_.size()), kMaxCopies));
-    for (std::size_t i = 0; i < missed_.size(); ++i) {
-        const auto [s, key] = missed_[i];
+    for (auto& [s, key] : P.missed) s = -score_[static_cast<std::size_t>(key)];
+    std::sort(P.missed.begin(), P.missed.end());
+    const int away = &P == &pools_[0] ? static_cast<int>(land_.size()) : 0;   // free cells that the running pass has
+    int need = P.spare - P.n_free() - away;   // experts that must leave; below 0: free cells to spare
+    weakest(P, std::max(need, 0) + std::min(static_cast<int>(P.missed.size()), kMaxCopies));
+    for (std::size_t i = 0; i < P.missed.size(); ++i) {
+        const auto [s, key] = P.missed[i];
         if (where_[static_cast<std::size_t>(key)] >= 0 || std::any_of(copies_.begin(), copies_.end(), [k = key](const Copy& c) { return c.key == k; })) continue;
-        if (P.free.empty() || static_cast<int>(copies_.size()) >= kMaxCopies) { st_.dropped += missed_.size() - i; break; }
-        if (need >= 0 && (need >= static_cast<int>(weak_.size()) || !(-s > weak_[static_cast<std::size_t>(need)].first + cfg_.admit_margin * P.w))) { st_.rejected += missed_.size() - i; break; }
+        if (P.free.empty() || static_cast<int>(copies_.size()) >= kMaxCopies) { st_.dropped += P.missed.size() - i; break; }
+        if (need >= 0 && (need >= static_cast<int>(weak_.size()) || !(-s > weak_[static_cast<std::size_t>(need)].first + cfg_.admit_margin * P.w))) { st_.rejected += P.missed.size() - i; break; }
         ++need;
         const int cell = P.free.back();
         P.free.pop_back();
@@ -394,6 +399,7 @@ void ExpertCache::refill(Pool& P) {
         st_.refill_bytes += n;
     }
     for (int v = 0; v < need && v < static_cast<int>(weak_.size()); ++v) evict(weak_[static_cast<std::size_t>(v)].second);
+    P.missed.clear();
 }
 
 // weak_: the n experts of the pool with the lowest scores, weakest first

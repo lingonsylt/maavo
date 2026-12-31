@@ -93,7 +93,7 @@ struct GpuSampler::Impl {
         if (count)
             MAAVO_HIP(hipMemcpyAsync(ent_d.as<Ent>() + offset, ent_h + offset, count * sizeof(Ent), hipMemcpyHostToDevice, c.stream));
     }
-    void launch(const SmpArgs& a) { run.launch_cooperative(static_cast<unsigned>(wgs), 256, c.stream, a); }
+    void launch(const SmpArgs& a) { run.launch(static_cast<unsigned>(wgs), 256, c.stream, a); }
     Reply* reply_d() { return &scr.as<Scr>()->reply; }
     void read_reply() {
         MAAVO_HIP(hipMemcpyAsync(reply_h, reply_d(), sizeof(Reply), hipMemcpyDeviceToHost, c.stream));

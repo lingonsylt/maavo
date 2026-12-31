@@ -76,19 +76,14 @@ public:
     Kernel() = default;
     Kernel(const Module& m, const std::string& name);   // throws if the module has no such kernel
 
-    // grid: workgroups; block: threads of a workgroup
+    // grid: workgroups; block: threads of a workgroup.
+    // The workgroups of a launch may wait for each other if all of them fit on the card at once: 30 WGPs take three each of 256 threads with all 256 registers, or four of 32 KB of LDS. A cooperative
+    // launch would check that, but it goes through a queue of its own: 27.5 MiB of VRAM, and 40 to 60 us between two launches.
     template <class... A>
     void launch(dim3 grid, unsigned block, hipStream_t stream, A... args) const {
         void* list[] = {static_cast<void*>(&args)..., nullptr};
         check({sizeof(A)...});
         MAAVO_HIP(hipModuleLaunchKernel(f_, grid.x, grid.y, grid.z, block, 1, 1, 0, stream, list, nullptr));
-    }
-    // All workgroups are on the GPU at the same time and may wait for each other
-    template <class... A>
-    void launch_cooperative(unsigned grid, unsigned block, hipStream_t stream, A... args) const {
-        void* list[] = {static_cast<void*>(&args)..., nullptr};
-        check({sizeof(A)...});
-        MAAVO_HIP(hipModuleLaunchCooperativeKernel(f_, grid, 1, 1, block, 1, 1, 0, stream, list));
     }
     explicit operator bool() const { return f_ != nullptr; }
 

@@ -1,4 +1,4 @@
-// The draft chain of a speculative round: up to kMaxCatch + kMaxDraft - 1 steps of the MTP block in one cooperative launch.
+// The draft chain of a speculative round: up to kMaxCatch + kMaxDraft - 1 steps of the MTP block in one launch.
 #define DRAFT 1
 #define TOKENS 1
 #include "decode_shell.h"

@@ -24,7 +24,7 @@ extern "C" __global__ __launch_bounds__(256) void cache_copy_words(unsigned long
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
 }
 
-// The table changes of the expert cache in front of a pass that has no kernel of its own for them (round_ops.hip, window_in)
+// The table changes of the expert cache in front of a pass that does not make them itself
 extern "C" __global__ __launch_bounds__(256) void cache_write_table(const unsigned long long* list, int n) {
     write_table(list, n, blockIdx.x * 256 + threadIdx.x, gridDim.x * 256);
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");

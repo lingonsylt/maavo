@@ -1,5 +1,5 @@
 // GPU sampler (M5.3): temperature / top-k / top-p / min-p / penalties over a full-vocabulary logits row, seeded sampling, and the exact speculative
-// rejection step. One cooperative launch (all workgroups co-resident, hand-written counter barrier like the window kernel's) evaluates the
+// rejection step. One launch of workgroups that wait for each other (all of them fit on the card; hand-written counter barrier like the window kernel's) evaluates the
 // distribution of up to kMaxRows rows in parallel and then draws a token (mode 0) or runs a verify round (mode 1). The semantics are those of the CPU
 // reference in src/core/sampling.h; every sum is an exact 64-bit integer sum, so the result does not depend on the reduction order.
 //
