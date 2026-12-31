@@ -64,7 +64,7 @@ Keep answers short; do not repeat file contents back. The project documents foll
 FIRST_TASK = ("Task: review how the server handles prefix reuse between requests and where time goes in a request. "
               "Start by reading src/models/qwen4/server/engine_backend.cpp, then follow the calls into the engine. Report findings as you go.")
 
-# archived copies where the live file changed a lot, so that prompts stay comparable with older results
+# Use the same documentation revision for both arms of an experiment.
 DOC_FILES = ["AGENTS.md", "docs/RUNBOOK_server.md", "docs/spec/engine_architecture.md", "docs/spec/qwen4exp_bytes_per_token.md",
              "docs/spec/prefill_design.md", "docs/spec/qwen4exp_model.md", "docs/archive/MASTER_PLAN.md"]
 
@@ -90,11 +90,7 @@ def build_system(sys_tokens):
     for p in DOC_FILES:
         if len(out) >= budget:
             break
-        try:
-            t = read(p)
-        except OSError:
-            continue
-        t = t[: budget - len(out)]
+        t = read(p)[: budget - len(out)]
         out += f"\n\n===== {p} =====\n{t}"
     return out
 
