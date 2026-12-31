@@ -4,6 +4,9 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
+#include <type_traits>
+#include <utility>
+
 #include "iq_tables_dev.h"
 
 namespace pf {
@@ -43,12 +46,54 @@ __device__ __forceinline__ half16 ld_frag(const f16* p) {   // 16 consecutive ha
     return __builtin_bit_cast(half16, v);
 }
 
+// ---- what the compiler does not do by itself ----------------------------------------------------------------------------------------------------------------
+__device__ __forceinline__ void fence() { asm volatile("" ::: "memory"); }   // keeps the compiler from loading operands long before their use, which costs registers
+template <int N, class V> __device__ __forceinline__ void fence(V* v) {   // the same for values: v[0 .. N) are ready here, and what is made of them comes later
+#pragma unroll
+    for (int i = 0; i < N; ++i) asm volatile("" : "+v"(v[i]) :: "memory");
+}
+
+// An address that is the same in the whole wave plus an offset of the lane: one vector register for all the addresses that share the offset; `more` goes into the instruction (up to 4095). The compiler finds
+// this form only if the offset is a 32-bit value of the same basic block, hence here()
+typedef uint8_t __attribute__((address_space(1))) GlobalByte;
+template <class V, class T>
+__device__ __forceinline__ V* at(T* base, uint32_t bytes, int more = 0) {
+    asm("" : "+s"(base));
+    return (V*)((GlobalByte*)(uint8_t*)base + bytes + more);
+}
+__device__ __forceinline__ void here(uint32_t& offset) { asm("" : "+v"(offset)); }
+template <class... O> __device__ __forceinline__ void here(uint32_t& first, O&... rest) { here(first); here(rest...); }
+
+// f(0) .. f(N - 1), with constants for numbers
+template <class F, int... I> __device__ __forceinline__ void each_of(F& f, std::integer_sequence<int, I...>) { (f(std::integral_constant<int, I>{}), ...); }
+template <int N, class F> __device__ __forceinline__ void each(F f) { each_of(f, std::make_integer_sequence<int, N>{}); }
+
+// The value of lane l ^ M (M < 16), l ^ 16
+template <int M, class V> __device__ __forceinline__ V of_lane_xor(V v) { return __builtin_bit_cast(V, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x160 + M, 0xf, 0xf, false)); }
+__device__ __forceinline__ uint32_t of_lane_xor16(uint32_t v) {
+    uint32_t any;   // what lanes without a source would get
+    return __builtin_amdgcn_permlanex16(any, v, 0x76543210u, 0xfedcba98u, false, false);
+}
+
+__device__ __forceinline__ float sum16(float v) {   // over the lanes 0 .. 15 or 16 .. 31
+    v += of_lane_xor<8>(v);
+    v += of_lane_xor<4>(v);
+    v += of_lane_xor<2>(v);
+    return v + of_lane_xor<1>(v);
+}
+
 // ---- dequantisation ----------------------------------------------------------------------------------------------------------------------------------------
 // BE, BB: elements and bytes of a block (src/core/quant/blocks.h). The 32 elements of sub-block sb of the weight row rowp go to o[16], two halves a word, the lower element in the low half.
 // load() issues the global loads and nothing else, conv() does the arithmetic, so that the caller can put work in between. The types whose values come from tables in memory (kDeferred = false) do all
 // of it in load().
 __device__ __forceinline__ uint32_t byte_of(const uint32_t* w, int j) { return (w[j >> 2] >> (8 * (j & 3))) & 0xffu; }
 __device__ __forceinline__ uint32_t half_of(const uint32_t* w, int l) { return (w[l >> 2] >> (8 * (l & 3))) & 0xffffu; }   // l even
+
+// The 16 bytes u as the halves 1024 + u: the half 0x6400 + u is that number. top: the upper bytes of the even and of the odd ones; 0xe4 for 0x64 makes it -1024 - u
+__device__ __forceinline__ void halves_of(u32x4 u, uint32_t* o, uint32_t top = 0x6464u) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { o[2 * i] = __builtin_amdgcn_perm(top, u[i], 0x05010400u); o[2 * i + 1] = __builtin_amdgcn_perm(top, u[i], 0x05030402u); }
+}
 
 struct DQ_Q8_0 {
     static constexpr int BE = 32, BB = 34;

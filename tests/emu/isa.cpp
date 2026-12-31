@@ -1148,7 +1148,7 @@ Inst decode_one(std::string_view text, const Entry& e, const Text& t, u32 next, 
 }
 
 const Entry& find(std::string_view& name) {
-    for (std::string_view tail : {"_e32"sv, "_e64"sv, "_dpp"sv})
+    for (std::string_view tail : {"_dpp"sv, "_e32"sv, "_e64"sv})
         if (name.ends_with(tail)) name.remove_suffix(4);
     const auto e = table().find(name);
     if (e == table().end()) throw std::runtime_error("unknown instruction");

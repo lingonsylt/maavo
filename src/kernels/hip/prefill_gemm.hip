@@ -65,11 +65,6 @@ __device__ __forceinline__ float8 wmma(half16 a, half16 b, float8 c) {
     else return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 }
 
-__device__ __forceinline__ void fence() { asm volatile("" ::: "memory"); }   // keeps the compiler from loading operands long before their use, which costs registers
-template <int N, class V> __device__ __forceinline__ void fence(V* v) {   // the same for values: v[0 .. N) are ready here, and what is made of them comes later
-#pragma unroll
-    for (int i = 0; i < N; ++i) asm volatile("" : "+v"(v[i]) :: "memory");
-}
 // Workgroup barrier for LDS only. In WGP mode the fence of __syncthreads() also waits for every outstanding global load, i.e. for the operands of the next step. The compiler waits for those itself
 // where they are used; the memory clobber keeps LDS accesses on their side of the barrier.
 __device__ __forceinline__ void bar_lds() { asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory"); }
@@ -196,22 +191,6 @@ extern "C" __global__ __launch_bounds__(256) PF_WAVES_64 void pf_gemm_router(con
 // ---- hyper-connections (spec 3.4) ------------------------------------------------------------------------------------------------------------------------------
 // The residual H [T][4 streams][2048] is F32. It is by far the largest thing that a layer reads and writes, so what happens to it between two blocks is one pass over it: hc_in adds the output of the block
 // before, norms the rows and multiplies them with the down projection. pf_hc_lo adds the products of the four streams up, and hc_upmix mixes the input of the next block.
-
-// An address that is the same in the whole wave plus an offset of the lane: one vector register for all the addresses that share the offset. The compiler finds this form only if the offset is a 32-bit
-// value of the same basic block, hence here()
-typedef uint8_t __attribute__((address_space(1))) GlobalByte;
-template <class V, class T>
-__device__ __forceinline__ V* at(T* base, uint32_t bytes) {
-    asm("" : "+s"(base));
-    return (V*)((GlobalByte*)(uint8_t*)base + bytes);
-}
-__device__ __forceinline__ void here(uint32_t& offset) { asm("" : "+v"(offset)); }
-template <class... O> __device__ __forceinline__ void here(uint32_t& first, O&... rest) { here(first); here(rest...); }
-__device__ __forceinline__ uint32_t of_lane_xor16(uint32_t v) {
-    uint32_t any;   // what lanes without a source would get
-    return __builtin_amdgcn_permlanex16(any, v, 0x76543210u, 0xfedcba98u, false, false);
-}
-template <int M> __device__ __forceinline__ float of_lane_xor(float v) { return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x160 + M, 0xf, 0xf, false)); }   // M < 16
 
 // For one stream s of 64 tokens: H[t] += y[t] 2 sigmoid(inj[t][s]) (ADD), rs[t][s] = the scale 1 / rms of H[t], and z[s][t][n] = sum_k H[t][k] rs[t][s] gamma[k] W[n][s * 2048 + k] for the N = 256 columns
 // of the up projection and 4 for the gates of the block's output, if the matrix has them.

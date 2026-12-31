@@ -18,11 +18,6 @@ using maavo_pf::kToken;
 
 constexpr int E = 2048, HD = 8192;
 
-template <int M>
-__device__ __forceinline__ float dpp_xm(float v) {   // the value of lane l ^ M, M < 16
-    return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x160 + M, 0xf, 0xf, false));
-}
-
 // ---- hyper-connections (spec 3.4) --------------------------------------------------------------------------------------------------------------------------
 // The passes over the residual H [T][4 streams][2048] F32 between two blocks are in prefill_gemm.hip.
 
@@ -656,27 +651,17 @@ extern "C" __global__ __launch_bounds__(1024) void pf_qsa_topk(const float* scor
     if (t == 0) nsel_all[tk] = base + min(tie_base, ties_needed);
 }
 
-// 8 int8 values of a row of the KV cache times its scale, in F16
-__device__ __forceinline__ uint4 dq8(uint2 raw, float scale) {
-    const int8_t* q = reinterpret_cast<const int8_t*>(&raw);
-    f16 h[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) h[i] = (f16)((float)q[i] * scale);
-    uint4 r;
-    __builtin_memcpy(&r, h, 16);
-    return r;
-}
-
-// The attention evaluates the tokens 2k and 2k + 1 of the chunk together: they share the loads of K and V. A pair visits the union of the blocks its tokens selected (and of their tail blocks, which are not
+// The attention evaluates the tokens at the positions 2k and 2k + 1 together: they share the loads of K and V. A pair visits the union of the blocks its tokens selected (and of their tail blocks, which are not
 // complete yet), and every token leaves out what it did not select.
 constexpr int QT = 2;
 constexpr int UB_NW = 1056;   // words of the bitmap: block ids up to 33791, positions up to 135167
 
-// Union of the blocks of the pair blockIdx.x in ascending order: block id | (1 << 28 when the first token has it) | (1 << 29 when the second one has it). grid = pairs.
+// Union of the blocks of a pair in ascending order: block id | (1 << 28 when the first token has it) | (1 << 29 when the second one has it). Pair blockIdx.x: the positions 2 (pos0 / 2 + blockIdx.x) + (0, 1),
+// not all of which need to be in the chunk. grid = pairs.
 extern "C" __global__ __launch_bounds__(256) void pf_qsa_union(const int* sel_all, int sel_stride, const int* nsel_all, int T, int pos0, unsigned* ub_all, int ub_stride, int* nub_all) {
     __shared__ unsigned bm[QT][UB_NW];
     __shared__ int csum[256];
-    const int tile = blockIdx.x, t0 = tile * QT, tid = threadIdx.x;
+    const int tile = blockIdx.x, t0 = tile * QT - (pos0 & 1), tid = threadIdx.x;
     const int tlast = min(T, t0 + QT) - 1;
     const int nw = (((pos0 + tlast + 1) >> 2) >> 5) + 1;
     if (nw > UB_NW) __builtin_trap();   // the host has checked the context against it
@@ -685,7 +670,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_union(const int* sel_al
 #pragma unroll
     for (int q = 0; q < QT; ++q) {
         const int t = t0 + q;
-        if (t >= T) continue;
+        if (t < 0 || t >= T) continue;
         const int n = nsel_all[t];
         const int* sel = sel_all + (size_t)t * sel_stride;
         for (int i = tid; i < n; i += 256) { const int b = sel[i]; atomicOr(&bm[q][b >> 5], 1u << (b & 31)); }
@@ -733,199 +718,201 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_union(const int* sel_al
     }
     if (tid == 255) nub_all[tile] = csum[255];
 }
-// Online softmax over tiles of 16 cells, a wave of its own for every eighth tile, merged at the end: 16 rows (2 tokens x 8 heads of KV group blockIdx.y). O16[t][h] = f16(softmax(q k / 16) v sigmoid(gate)).
-// The next fragment of K is loaded in front of the WMMA of the last one; the scheduling barrier keeps the compiler from moving the load back to its use. P and V^T share the LDS of the wave: with 38 KB
-// three workgroups fit into a WGP. LDS operations of a wave take effect in the order of issue; the asm statements keep the compiler from reordering them. grid = (pairs, 2).
+// Softmax over the cells of the union, 16 at a time, a wave of its own for every eighth tile; the waves add their sums up at the end. 16 rows: 2 tokens x the 8 heads of KV group blockIdx.y.
+// O16[t][h] = f16(softmax(q k / 16) v sigmoid(gate)). grid = (pairs, 2).
+// The products take an int8 value q as the half 1152 + q (halves_of). What the 1152 adds to a score, 1152 sum(query), is known and goes off again. The same with the sums over V; but there it would be large
+// against the sum itself, and the products are not exact, so every other cell goes in as q - 1151. The scales of the rows of K and V are applied to the scores and to the weights.
+// The weights p = 2^(score - ref) refer to a score near the highest one so far. They may grow up to 2^14 before all sums move to a new reference, so that happens a few times per wave only.
+// K and V arrive as a stream of vectors that is AHEAD of its use, also across the end of a tile. The LDS operations of a wave take effect in the order of issue; the fences keep the compiler from changing it.
 template <bool KV8>
-struct QsaKRaw { u4x2 v; };   // F16: 16 halves
-template <>
-struct QsaKRaw<true> { uint4 v; };   // int8: 16 bytes
-template <bool KV8>
-__device__ __forceinline__ void qsa_attn(const float* Qn, const float* Qf, const f16* Kc, const f16* Vc, const unsigned* ub_all, int ub_stride, const int* nub_all,
-                                             f16* O16, int T, int pos0, float kq_scale, const f16* Ks, const f16* Vs) {
-    constexpr int QP = 264, VP = 24, PP = 24;
+__device__ __forceinline__ void qsa_attn(const float* Qn, const float* Qf, const f16* Kc, const f16* Vc, const unsigned* ub_all, int ub_stride, const int* nub_all, f16* O16, int T, int pos0, float kq_scale,
+                                         const f16* Ks, const f16* Vs) {
+#pragma clang fp contract(off)
+    constexpr int EB = KV8 ? 1 : 2, NK = 16 * EB, NV = 8 * EB, AHEAD = 6;   // bytes of a value; vectors of 16 bytes that a thread loads of K and of V for a tile
+    constexpr int QP = 264, PP = 24, OWN = 16 * PP * 2 + 64 * 16 * EB;       // pitches of the queries and of the weights; bytes of a wave: the weights and 64 columns of V, transposed
     __shared__ __attribute__((aligned(16))) f16 Qs[16 * QP];
-    __shared__ __attribute__((aligned(16))) f16 Vt[8][64 * VP];   // per wave: P (rows 0..15), then V^T of one 64-d pass; Of[16][256] (F32) in the merge
-    __shared__ float wm_s[8][16], wl_s[8][16];
-    __shared__ unsigned ubs[QT * 513];
-    const int tile = blockIdx.x, g = blockIdx.y, t0 = tile * QT, tid = threadIdx.x, w = tid >> 5, l = tid & 31, lr = l & 15, hi = l >> 4;
-    const int nu = nub_all[tile];
-    const unsigned* ub = ub_all + (size_t)tile * ub_stride;
-    int nvq[QT], posq[QT];
-#pragma unroll
-    for (int q = 0; q < QT; ++q) {
-        posq[q] = pos0 + t0 + q;
-        nvq[q] = (t0 + q < T) ? ((posq[q] + 1) >> 2) : -2;
-    }
+    __shared__ __attribute__((aligned(16))) uint8_t own[8 * OWN > 16384 ? 8 * OWN : 16384];   // at the end: the sums [16][256] in F32
+    __shared__ float ref_s[8][16], sum_s[8][16], bias[16];
+    __shared__ unsigned ubs[2 * 513];
+    const int tile = blockIdx.x, g = blockIdx.y, tid = threadIdx.x, lr = tid & 15, hi = (tid >> 4) & 1, w = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int t0 = tile * 2 - (pos0 & 1), nu = nub_all[tile], ncell = nu * 4, nchunk = (ncell + 15) >> 4;
+    const unsigned* const ub = ub_all + (size_t)tile * ub_stride;
     for (int i = tid; i < nu; i += 256) ubs[i] = ub[i];
-    for (int i = tid; i < 16 * 256; i += 256) {
-        const int row = i >> 8, q = row >> 3, h = row & 7, d = i & 255;
-        Qs[row * QP + d] = (t0 + q < T) ? (f16)Qn[(size_t)(t0 + q) * row32(4096) + (g * 8 + h) * 256 + d] : (f16)0;
+#pragma unroll
+    for (int row = 0; row < 16; ++row) {
+        const int t = t0 + (row >> 3);
+        f16 q = (f16)Qn[(size_t)min(max(t, 0), T - 1) * row32(4096) + (g * 8 + (row & 7)) * 256 + tid];
+        if (t < 0 || t >= T) q = 0;
+        Qs[row * QP + tid] = q;
+        const float s = sum16((float)q);
+        if (lr == 0) (hi ? sum_s : ref_s)[w][row] = s;
     }
     __syncthreads();
-    const int ncell = nu * 4, nchunk = (ncell + 15) >> 4;
-    float8 acc[16];
-#pragma unroll
-    for (int j = 0; j < 16; ++j) acc[j] = float8{0, 0, 0, 0, 0, 0, 0, 0};
-    float mrow[8], lrow[8];   // rows 2 i + hi
-#pragma unroll
-    for (int i = 0; i < 8; ++i) { mrow[i] = -INFINITY; lrow[i] = 0.f; }
-    f16* vt = Vt[w];
-    f16* pw = Vt[w];
-    const int8_t* K8 = reinterpret_cast<const int8_t*>(Kc);
-    const int8_t* V8 = reinterpret_cast<const int8_t*>(Vc);
-    auto kload = [&](int rl, int kk) {
-        QsaKRaw<KV8> k;
-        if constexpr (KV8) k.v = *reinterpret_cast<const uint4*>(K8 + (size_t)rl * 512 + g * 256 + kk * 16);
-        else {
-            k.v.a = *reinterpret_cast<const uint4*>(Kc + (size_t)rl * 512 + g * 256 + kk * 16);
-            k.v.b = *reinterpret_cast<const uint4*>(Kc + (size_t)rl * 512 + g * 256 + kk * 16 + 8);
-        }
-        return k;
-    };
-    auto kfrag = [&](const QsaKRaw<KV8>& k, float ksc) {
-        if constexpr (KV8) {
-            u4x2 v;
-            v.a = dq8(make_uint2(k.v.x, k.v.y), ksc);
-            v.b = dq8(make_uint2(k.v.z, k.v.w), ksc);
-            return __builtin_bit_cast(half16, v);
-        } else {
-            (void)ksc;
-            return __builtin_bit_cast(half16, k.v);
-        }
-    };
-    using VRaw = typename std::conditional<KV8, uint2, uint4>::type;
-    auto vload = [&](int r, int pp, VRaw (&x)[4]) {
-        const int d0 = pp * 64 + hi * 32;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            if constexpr (KV8) x[k] = r < 0 ? make_uint2(0, 0) : *reinterpret_cast<const uint2*>(V8 + (size_t)r * 512 + g * 256 + d0 + k * 8);
-            else x[k] = r < 0 ? make_uint4(0, 0, 0, 0) : *reinterpret_cast<const uint4*>(Vc + (size_t)r * 512 + g * 256 + d0 + k * 8);
-        }
-    };
-    for (int ch = w; ch < nchunk; ch += 8) {
+    if (tid < 16) {
+        float s = 0.f;
+        for (int v = 0; v < 8; ++v) s = s + (ref_s[v][tid] + sum_s[v][tid]);
+        bias[tid] = -1152.f * s;
+    }
+    __syncthreads();
+
+    // The thread's cell in a tile: where its row begins in K, and where the thread's part of the row begins in V; the scales of the rows; the limits of its scores for the two tokens: -inf leaves the cell out
+    struct Cell { uint32_t k, v; f16 ks, vs; float most[2]; };
+    const auto cell = [&](int ch) __attribute__((always_inline)) {
         const int c = ch * 16 + lr;
-        int f = 0, r = -1;
-        if (c < ncell) {
-            const unsigned e = ubs[c >> 2];
-            const int b = (int)(e & 0x0fffffffu), o = c & 3;
+        const unsigned e = ubs[min(c, ncell - 1) >> 2];
+        const int pos = (int)(e & 0x0fffffffu) * 4 + (c & 3);
+        const bool a = c < ncell && (e >> 28 & 1u) && pos <= pos0 + t0, b = c < ncell && (e >> 29 & 1u) && pos <= pos0 + t0 + 1;
+        const uint32_t r = a || b ? pos : 0;   // row 0 is always there
+        Cell x{r * (512 * EB), r * (512 * EB) + hi * (32 * EB), 1, 1, {a ? INFINITY : -INFINITY, b ? INFINITY : -INFINITY}};
+        if constexpr (KV8) { x.ks = Ks[(size_t)r * 2 + g]; x.vs = Vs[(size_t)r * 2 + g]; }
+        return x;
+    };
+    const uint8_t *const Kg = reinterpret_cast<const uint8_t*>(Kc) + g * (256 * EB), *const Vg = reinterpret_cast<const uint8_t*>(Vc) + g * (256 * EB);
+    const auto fetch = [&](auto N, const Cell& x) __attribute__((always_inline)) -> u32x4 {   // vector N of a tile: K, then four times 64 columns of V, of which the thread has 32
+        if constexpr (N < NK) return *at<const u32x4>(Kg, x.k, N * 16);
+        else return *at<const u32x4>(Vg, x.v, (N - NK) / (2 * EB) * (64 * EB) + (N - NK) % (2 * EB) * 16);
+    };
+    f16* const pw = reinterpret_cast<f16*>(own + w * OWN);
+    uint8_t* const vt = own + w * OWN + 16 * PP * 2;
+    const uint32_t halves[2] = {0x05040100u, 0x03020706u}, bytes[2] = {0x06020400u, 0x03070105u};   // a thread and its partner swap halves or bytes: by the bit of the lane in which they differ
+    const uint32_t swap2 = lr & 2 ? halves[1] : halves[0], swap1 = KV8 ? (lr & 1 ? bytes[1] : bytes[0]) : (lr & 1 ? halves[1] : halves[0]);
+
+    const uint32_t flip = lr & 1 ? 0x7f7f7f7fu : 0x80808080u;   // q -> 127 - q or q + 128
+
+    float8 acc[16] = {};
+    float ref[8], sum[8] = {}, psum[8] = {};   // of the rows 2 i + hi: the reference, sum(p), the sum of the weights as they go into the products
 #pragma unroll
-            for (int q = 0; q < QT; ++q)
-                if (((e >> (28 + q)) & 1u) && (b != nvq[q] || o <= posq[q] - 4 * nvq[q])) f |= 1 << q;
-            if (f) r = b * 4 + o;
-        }
-        const int rl = r >= 0 ? r : 0;   // masked cells read row 0 (always present); their scores are discarded
-        float8 s = float8{0, 0, 0, 0, 0, 0, 0, 0};
-        float ksc = 0.f;
-        if (KV8) ksc = (float)Ks[(size_t)rl * 2 + g];
-        QsaKRaw<KV8> kb[2];
-        kb[0] = kload(rl, 0);
+    for (int i = 0; i < 8; ++i) ref[i] = -1e30f;
+    u32x4 win[AHEAD];
+    Cell now, next = cell(w);
+    each<AHEAD>([&](auto N) __attribute__((always_inline)) { win[N] = fetch(N, next); });
+    for (int ch = w; ch < nchunk; ch += 8) {
+        now = next;
+        next = cell(ch + 8);
+        const auto refill = [&](auto N) __attribute__((always_inline)) {   // vector N has been used
+            constexpr int M = N + AHEAD;
+            if constexpr (M < NK + NV) win[N % AHEAD] = fetch(std::integral_constant<int, M>{}, now);
+            else win[N % AHEAD] = fetch(std::integral_constant<int, M - NK - NV>{}, next);
+        };
+        float8 s;
 #pragma unroll
-        for (int kk = 0; kk < 16; ++kk) {
-            if (kk + 1 < 16) kb[(kk + 1) & 1] = kload(rl, kk + 1);
-            __builtin_amdgcn_sched_barrier(0);
-            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ld_frag(Qs + lr * QP + kk * 16), kfrag(kb[kk & 1], ksc), s);
+        for (int i = 0; i < 8; ++i) s[i] = KV8 ? bias[2 * i + hi] : 0.f;
+        each<16>([&](auto I) __attribute__((always_inline)) {
+            uint32_t k[8];
+            if constexpr (KV8) halves_of(win[I % AHEAD] ^ 0x80808080u, k);
+            else each<8>([&](auto J) __attribute__((always_inline)) { k[J] = win[(2 * I + J / 4) % AHEAD][J % 4]; });
+            fence<8>(k);
+            each<EB>([&](auto J) __attribute__((always_inline)) { refill(std::integral_constant<int, I * EB + J>{}); });
+            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ld_frag(Qs + lr * QP + I * 16), __builtin_bit_cast(half16, k), s);
+            fence();
+        });
+
+        const float f = kq_scale * 1.44269504f * (float)now.ks, vs = (float)now.vs;
+        float e[8], most = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { e[i] = fminf(__builtin_fmaf(s[i], f, -ref[i]), now.most[i >> 2]); most = fmaxf(most, e[i]); }
+        if (__any(most > 14.f)) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float m = fminf(s[i] * f, now.most[i >> 2]);
+                m = fmaxf(m, of_lane_xor<8>(m));
+                m = fmaxf(m, of_lane_xor<4>(m));
+                m = fmaxf(m, of_lane_xor<2>(m));
+                m = fmaxf(m, of_lane_xor<1>(m));
+                const float r = m - ref[i] > 14.f ? m - 7.f : ref[i], a = __builtin_amdgcn_exp2f(ref[i] - r);
+                ref[i] = r;
+                sum[i] *= a;
+                psum[i] *= a;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) acc[j][i] *= a;
+                e[i] = fminf(__builtin_fmaf(s[i], f, -r), now.most[i >> 2]);
+            }
         }
-        asm volatile("" ::: "memory");
-        float alpha[8];
-        bool rescale = false;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const bool v = (f >> (i >> 2)) & 1;
-            const float sv = v ? s[i] * kq_scale : -INFINITY;
-            float mx = sv;
-            mx = fmaxf(mx, dpp_xm<8>(mx));
-            mx = fmaxf(mx, dpp_xm<4>(mx));
-            mx = fmaxf(mx, dpp_xm<2>(mx));
-            mx = fmaxf(mx, dpp_xm<1>(mx));
-            const float m_new = fmaxf(mrow[i], mx);
-            const f16 p = v ? (f16)expf(sv - m_new) : (f16)0;
-            float ls = (float)p;
-            ls += dpp_xm<8>(ls);
-            ls += dpp_xm<4>(ls);
-            ls += dpp_xm<2>(ls);
-            ls += dpp_xm<1>(ls);
-            alpha[i] = mrow[i] == -INFINITY ? 0.f : expf(mrow[i] - m_new);
-            rescale |= alpha[i] != 1.f;
-            lrow[i] = lrow[i] * alpha[i] + ls;
-            mrow[i] = m_new;
-            pw[(2 * i + hi) * PP + lr] = p;
+            const float p = __builtin_amdgcn_exp2f(e[i]);
+            const f16 q = (f16)(p * vs);
+            sum[i] += p;
+            psum[i] += (float)q;
+            pw[(2 * i + hi) * PP + lr] = q;
         }
-        if (__any(rescale)) {
-#pragma unroll
-            for (int j = 0; j < 16; ++j)
-#pragma unroll
-                for (int i = 0; i < 8; ++i) acc[j][i] *= alpha[i];
-        }
+        fence();
         const half16 pa = ld_frag(pw + lr * PP);
-        asm volatile("" ::: "memory");
-        float vsc = 0.f;
-        if (KV8 && r >= 0) vsc = (float)Vs[(size_t)r * 2 + g];
+        fence();
+
+        here(now.v, next.k);
+        each<4>([&](auto P) __attribute__((always_inline)) {
+            constexpr int N0 = NK + P * 2 * EB, W = 8 * EB;
+            uint32_t x[W];   // of the thread's cell, the columns 32 hi + 4 i .. + 3 (int8) or 32 hi + 2 i, + 1 (F16) of the 64
+            each<W>([&](auto J) __attribute__((always_inline)) { x[J] = win[(N0 + J / 4) % AHEAD][J % 4]; });
+            fence<W>(x);
+            each<2 * EB>([&](auto J) __attribute__((always_inline)) { refill(std::integral_constant<int, N0 + J>{}); });
+            // Four (two) lanes swap, and a thread has one of these columns for four (two) cells
 #pragma unroll
-        for (int pp = 0; pp < 4; ++pp) {
-            VRaw xv[4];
-            vload(r, pp, xv);
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                uint4 xk;
-                if constexpr (KV8) xk = r < 0 ? make_uint4(0, 0, 0, 0) : dq8(xv[k], vsc);
-                else xk = xv[k];
-                const uint32_t a[4] = {xk.x, xk.y, xk.z, xk.w};
-#pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const unsigned short hv = (unsigned short)((a[e >> 1] >> (16 * (e & 1))) & 0xffffu);
-                    reinterpret_cast<unsigned short*>(vt)[(hi * 32 + k * 8 + e) * VP + lr] = hv;
-                }
+            for (int i = 0; i < W; ++i) {
+                uint32_t v = x[i];
+                if constexpr (KV8) { v ^= flip; v = __builtin_amdgcn_perm(of_lane_xor<2>(v), v, swap2); }
+                v = __builtin_amdgcn_perm(of_lane_xor<1>(v), v, swap1);
+                *reinterpret_cast<uint32_t*>(vt + (hi * 32 + (lr & (4 / EB - 1))) * (16 * EB) + (lr & ~(4 / EB - 1)) * EB + i * 64) = v;
             }
-#pragma unroll
-            for (int jj = 0; jj < 4; ++jj) acc[pp * 4 + jj] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, ld_frag(vt + (jj * 16 + lr) * VP), acc[pp * 4 + jj]);
-        }
-        asm volatile("" ::: "memory");
+            fence();
+            each<4>([&](auto J) __attribute__((always_inline)) {
+                const uint8_t* const col = vt + (J * 16 + lr) * (16 * EB);
+                half16 v;
+                if constexpr (KV8) { uint32_t h[8]; halves_of(*reinterpret_cast<const u32x4*>(col), h, 0xe464u); v = __builtin_bit_cast(half16, h); }
+                else v = ld_frag(reinterpret_cast<const f16*>(col));
+                acc[P * 4 + J] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, v, acc[P * 4 + J]);
+            });
+            fence();
+        });
     }
-    // the partial results of the 8 waves: row maximum, rescale, sum in the order of the waves
-    if (lr == 0) {
+
+    // Every wave has its own references
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { wm_s[w][2 * i + hi] = mrow[i]; wl_s[w][2 * i + hi] = lrow[i]; }
+    for (int i = 0; i < 8; ++i) {
+        psum[i] = KV8 ? sum16(psum[i] * (lr & 1 ? -1151.f : 1152.f)) : 0.f;
+        const float s = sum16(sum[i]);
+        if (lr == 0) { ref_s[w][2 * i + hi] = ref[i]; sum_s[w][2 * i + hi] = s; }
     }
     __syncthreads();
     float fac[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const int row = 2 * i + hi;
-        float M = -INFINITY;
-        for (int v = 0; v < 8; ++v) M = fmaxf(M, wm_s[v][row]);
-        fac[i] = mrow[i] == -INFINITY ? 0.f : expf(mrow[i] - M);
+        float m = -1e30f;
+        for (int v = 0; v < 8; ++v) m = fmaxf(m, ref_s[v][2 * i + hi]);
+        fac[i] = __builtin_amdgcn_exp2f(ref[i] - m);
     }
-    float* Of = reinterpret_cast<float*>(&Vt[0][0]);
-    for (int rr = 0; rr < 8; ++rr) {
-        if (w == rr) {
+    float* const Of = reinterpret_cast<float*>(own);
+    for (int turn = 0; turn < 8; ++turn) {
+        if (w == turn) {
 #pragma unroll
             for (int j = 0; j < 16; ++j)
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    float* dst = Of + (2 * i + hi) * 256 + j * 16 + lr;
-                    const float v = acc[j][i] * fac[i];
-                    *dst = rr == 0 ? v : *dst + v;
+                    float* const o = Of + (2 * i + hi) * 256 + j * 16 + lr;
+                    const float v = acc[j][i] - psum[i];
+                    *o = turn == 0 ? v * fac[i] : __builtin_fmaf(v, fac[i], *o);
                 }
         }
         __syncthreads();
     }
-    for (int i = tid; i < 16 * 256; i += 256) {
-        const int row = i >> 8, q = row >> 3, h = row & 7, d = i & 255, tq = t0 + q;
-        if (tq >= T) continue;
-        float M = -INFINITY, L = 0.f;
-        for (int v = 0; v < 8; ++v) M = fmaxf(M, wm_s[v][row]);
-        for (int v = 0; v < 8; ++v) L += wm_s[v][row] == -INFINITY ? 0.f : wl_s[v][row] * expf(wm_s[v][row] - M);
-        const float gate = Qf[(size_t)tq * row32(8192) + (g * 8 + h) * 256 * 2 + 256 + d];
-        O16[(size_t)tq * row16(4096) + (g * 8 + h) * 256 + d] = (f16)((Of[i] / L) * sigm(gate));
+#pragma unroll
+    for (int row = 0; row < 16; ++row) {
+        const int t = t0 + (row >> 3), h = g * 8 + (row & 7);
+        if (t < 0 || t >= T) continue;
+        float m = -1e30f, s = 0.f;
+        for (int v = 0; v < 8; ++v) m = fmaxf(m, ref_s[v][row]);
+        for (int v = 0; v < 8; ++v) s = __builtin_fmaf(sum_s[v][row], __builtin_amdgcn_exp2f(ref_s[v][row] - m), s);
+        const float gate = Qf[(size_t)t * row32(8192) + h * 512 + 256 + tid];
+        O16[(size_t)t * row16(4096) + h * 256 + tid] = (f16)(Of[row * 256 + tid] / s * sigm(gate));
     }
 }
 
-extern "C" __global__ __launch_bounds__(256) void pf_qsa_attn_f16(const float* Qn, const float* Qf, const f16* Kc, const f16* Vc, const unsigned* ub, int ub_stride, const int* nub, f16* O16, int T,
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void pf_qsa_attn_f16(const float* Qn, const float* Qf, const f16* Kc, const f16* Vc, const unsigned* ub, int ub_stride, const int* nub, f16* O16, int T,
                                                                   int pos0, float kq_scale, const f16* Ks, const f16* Vs) {
     qsa_attn<false>(Qn, Qf, Kc, Vc, ub, ub_stride, nub, O16, T, pos0, kq_scale, Ks, Vs);
 }
-extern "C" __global__ __launch_bounds__(256) void pf_qsa_attn_i8(const float* Qn, const float* Qf, const f16* Kc, const f16* Vc, const unsigned* ub, int ub_stride, const int* nub, f16* O16, int T,
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6))) void pf_qsa_attn_i8(const float* Qn, const float* Qf, const f16* Kc, const f16* Vc, const unsigned* ub, int ub_stride, const int* nub, f16* O16, int T,
                                                                  int pos0, float kq_scale, const f16* Ks, const f16* Vs) {
     qsa_attn<true>(Qn, Qf, Kc, Vc, ub, ub_stride, nub, O16, T, pos0, kq_scale, Ks, Vs);
 }
@@ -933,10 +920,10 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_attn_i8(const float* Qn
 // ---- MoE (spec 3.7) ------------------------------------------------------------------------------------------------------------------------------------------
 __device__ __forceinline__ float xor_f(float v, int m) {
     switch (m) {
-        case 1: return dpp_xm<1>(v);
-        case 2: return dpp_xm<2>(v);
-        case 4: return dpp_xm<4>(v);
-        case 8: return dpp_xm<8>(v);
+        case 1: return of_lane_xor<1>(v);
+        case 2: return of_lane_xor<2>(v);
+        case 4: return of_lane_xor<4>(v);
+        case 8: return of_lane_xor<8>(v);
         default: return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
     }
 }

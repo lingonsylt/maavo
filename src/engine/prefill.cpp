@@ -322,8 +322,8 @@ struct Prefiller::Impl {
         s.qsa.IQn = m.take<float>(T * row32(512));
         s.qsa.sel = m.take<int>(T * kSel);
         s.qsa.nsel = m.take<int>(T);
-        s.qsa.ub = m.take<unsigned>(T / 2 * kUnion);
-        s.qsa.nub = m.take<int>(T / 2);
+        s.qsa.ub = m.take<unsigned>((T / 2 + 1) * kUnion);
+        s.qsa.nub = m.take<int>(T / 2 + 1);
         s.qsa.O = m.take<half>(T * row16(4096));
         s.qsa.scores = m.take<float>(z.blocks <= kTop ? 0 : static_cast<std::size_t>(s.slice) * static_cast<std::size_t>(z.blocks));
         next();
@@ -512,9 +512,10 @@ struct Prefiller::Impl {
             if (blocks > kTop) op("pf_qsa_score", dim3(div_up(blocks, 256), div_up(n, 16)), 256, x.IQn + std::size_t(t) * row32(512), L.pooled, x.scores, s.stride, pos0 + t, kTop, n);
             op("pf_qsa_topk", dim3(n), 1024, x.scores, s.stride, pos0 + t, kTop, x.sel + std::size_t(t) * kSel, kSel, x.nsel + t);
         }
-        op("pf_qsa_union", dim3(div_up(T, 2)), 256, x.sel, kSel, x.nsel, T, pos0, x.ub, kUnion, x.nub);
+        const int pairs = div_up(pos0 + T, 2) - pos0 / 2;   // of the positions 2k and 2k + 1
+        op("pf_qsa_union", dim3(pairs), 256, x.sel, kSel, x.nsel, T, pos0, x.ub, kUnion, x.nub);
         tick("qsa select");
-        op(b.kv_i8 ? "pf_qsa_attn_i8" : "pf_qsa_attn_f16", dim3(div_up(T, 2), 2), 256, x.Qn, x.Q, L.Kc, L.Vc, x.ub, kUnion, x.nub, x.O, T, pos0, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), L.Ks,
+        op(b.kv_i8 ? "pf_qsa_attn_i8" : "pf_qsa_attn_f16", dim3(pairs, 2), 256, x.Qn, x.Q, L.Kc, L.Vc, x.ub, kUnion, x.nub, x.O, T, pos0, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), L.Ks,
            L.Vs);
         tick("qsa attention");
         product(L.o, x.O, row16(4096), T, s.y, row32(E));

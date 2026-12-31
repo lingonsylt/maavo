@@ -488,13 +488,14 @@ MAAVO_TEST(prefill_attention) {
             for (int c = (pos0 + t + 1) / 4 * 4; c <= pos0 + t; ++c) seen[t].push_back(c);   // and the block that is not complete yet
         }
         const auto dq = up_rows(q, 4096), draw = up_rows(raw, HD), dsel = up(sel), dn = up(nsel), out = room<half>(T, 4096);
-        DeviceBuffer ub(std::size_t(div_up(T, 2)) * unions * 4), nub(div_up(T, 2) * 4);
-        O.launch("pf_qsa_union", dim3(div_up(T, 2)), 256, nullptr, dsel.as<int>(), stride, dn.as<int>(), T, pos0, ub.as<unsigned>(), unions, nub.as<int>());
+        const int pairs = div_up(pos0 + T, 2) - pos0 / 2;
+        DeviceBuffer ub(std::size_t(pairs) * unions * 4), nub(pairs * 4);
+        O.launch("pf_qsa_union", dim3(pairs), 256, nullptr, dsel.as<int>(), stride, dn.as<int>(), T, pos0, ub.as<unsigned>(), unions, nub.as<int>());
         for (const bool i8 : {false, true}) {
             const Int8Rows K8(K), V8(V);
             const auto Kv = i8 ? K8.value : floats(halves(K)), Vv = i8 ? V8.value : floats(halves(V));
             const auto dK = i8 ? up(K8.q) : up(halves(K)), dV = i8 ? up(V8.q) : up(halves(V)), dKs = up(K8.scale), dVs = up(V8.scale);
-            O.launch(i8 ? "pf_qsa_attn_i8" : "pf_qsa_attn_f16", dim3(div_up(T, 2), 2), 256, nullptr, dq.as<float>(), draw.as<float>(), dK.as<half>(), dV.as<half>(), ub.as<unsigned>(), unions, nub.as<int>(),
+            O.launch(i8 ? "pf_qsa_attn_i8" : "pf_qsa_attn_f16", dim3(pairs, 2), 256, nullptr, dq.as<float>(), draw.as<float>(), dK.as<half>(), dV.as<half>(), ub.as<unsigned>(), unions, nub.as<int>(),
                      out.as<half>(), T, pos0, 1.0f / 16.0f, dKs.as<half>(), dVs.as<half>());
             std::vector<double> want(std::size_t(T) * 4096);
             pool().parallel_for(T * 16, 1, [&](std::int64_t i, std::int64_t to, int) {
@@ -604,15 +605,15 @@ MAAVO_TEST(prefill_qsa) {
         const auto Qn = room<float>(T, 4096), IQn = room<float>(T, 512), o = room<half>(T, 4096);
         DeviceBuffer scores(std::size_t(T) * stride * 4), sel(std::size_t(T) * SEL * 4), nsel(T * 4), ub(std::size_t(T / 2 + 1) * UB * 4), nub((T / 2 + 1) * 4);
         for (int c = 0; c < 2; ++c) {
-            const int p = c ? T1 : 0, n = c ? T - T1 : T1, first = p / 4, blocks = (p + n) / 4;
+            const int p = c ? T1 : 0, n = c ? T - T1 : T1, first = p / 4, blocks = (p + n) / 4, pairs = div_up(p + n, 2) - p / 2;
             const auto from = [&](const DeviceBuffer& b, int width) { return b.as<float>() + std::size_t(p) * row32(width); };
             O.launch("pf_qsa_prep", dim3(23, n), 256, nullptr, from(Q, HD), from(K, 512), from(V, 512), from(Ik, 128), from(Iq, 512), dqn.as<float>(), dkn.as<float>(), diqn.as<float>(), Qn.as<float>(), IQn.as<float>(),
                      Kc.as<half>(), Vc.as<half>(), rawk.as<half>(), p, theta, 64, cfg.rms_eps, 0, Ks.as<half>(), Vs.as<half>(), i8 ? 1 : 0);
             O.launch("pf_qsa_pool", dim3(blocks - first), 128, nullptr, rawk.as<half>(), pooled.as<half>(), dikn.as<float>(), first, theta, 64, cfg.rms_eps);
             O.launch("pf_qsa_score", dim3(div_up(blocks, 256), div_up(n, 16)), 256, nullptr, IQn.as<float>(), pooled.as<half>(), scores.as<float>(), stride, p, top, n);
             O.launch("pf_qsa_topk", dim3(n), 1024, nullptr, scores.as<float>(), stride, p, top, sel.as<int>(), SEL, nsel.as<int>());
-            O.launch("pf_qsa_union", dim3(div_up(n, 2)), 256, nullptr, sel.as<int>(), SEL, nsel.as<int>(), n, p, ub.as<unsigned>(), UB, nub.as<int>());
-            O.launch(i8 ? "pf_qsa_attn_i8" : "pf_qsa_attn_f16", dim3(div_up(n, 2), 2), 256, nullptr, Qn.as<float>(), from(Q, HD), Kc.as<half>(), Vc.as<half>(), ub.as<unsigned>(), UB, nub.as<int>(),
+            O.launch("pf_qsa_union", dim3(pairs), 256, nullptr, sel.as<int>(), SEL, nsel.as<int>(), n, p, ub.as<unsigned>(), UB, nub.as<int>());
+            O.launch(i8 ? "pf_qsa_attn_i8" : "pf_qsa_attn_f16", dim3(pairs, 2), 256, nullptr, Qn.as<float>(), from(Q, HD), Kc.as<half>(), Vc.as<half>(), ub.as<unsigned>(), UB, nub.as<int>(),
                      o.as<half>() + std::size_t(p) * row16(4096), n, p, 1.0f / 16.0f, Ks.as<half>(), Vs.as<half>());
         }
         const auto got = times(w.o, floats(down_rows<half>(o, T, 4096)), T);
