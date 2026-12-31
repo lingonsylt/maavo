@@ -11,7 +11,7 @@ tmp=$(mktemp -d "$out/stage.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 root=$tmp/$name
 mkdir -p "$root"/{config,scripts}
-for tool in maavo-server maavo-run maavo-inspect maavo-pack maavo-tokenize doctor; do
+for tool in maavo-server maavo-run maavo-inspect maavo-tokenize doctor; do
     install -m755 "$build/$tool" "$root/"
 done
 for tool in maavo-server maavo-run; do

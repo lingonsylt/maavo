@@ -69,11 +69,6 @@ public:
     std::string output_type_name() const;
     std::size_t output_row_bytes() const;
 
-    // Shared pieces for drafters that borrow the target's embeddings and output head.
-    ThreadPool& pool();
-    const Mat& token_embd_mat() const;  // [n_embd -> n_vocab], one row per token
-    const Mat& output_mat() const;      // [n_embd -> n_vocab]
-
 private:
     RefModel();
     struct Impl;

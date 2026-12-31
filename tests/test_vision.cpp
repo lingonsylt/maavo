@@ -1,5 +1,5 @@
 // CPU reference of the vision path: preprocessing, positions, token counts and a tiny synthetic encoder.
-// No model file is needed; the comparison with llama.cpp on the real file is scripts/study/m11_1_parity.sh.
+// No model file is needed; the comparison with llama.cpp on the real file is scripts/vision/encoder_parity.sh.
 #include <cmath>
 #include <cstdint>
 #include <cstring>

@@ -62,6 +62,6 @@ export LD_LIBRARY_PATH="${MAAVO_ROCM:-$HOME/.local/opt/rocm-sdk-7.13}/lib${LD_LI
 ./doctor --dry-run
 ```
 
-The archive also contains maavo-inspect, maavo-pack and maavo-tokenize.
+The archive also contains maavo-inspect and maavo-tokenize.
 BUILD.txt identifies the source commit. THIRD_PARTY.txt contains the
 third-party notices.

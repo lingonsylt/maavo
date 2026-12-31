@@ -10,7 +10,6 @@ target_link_libraries(maavo_qwen4_text PUBLIC maavo_formats maavo_tokenizer)
 add_library(maavo_qwen4_ref STATIC
     src/models/qwen4/ref/layers.cpp
     src/models/qwen4/ref/model.cpp
-    src/models/qwen4/ref/dflash.cpp
     src/models/qwen4/ref/vision.cpp)
 target_link_libraries(maavo_qwen4_ref PUBLIC maavo_ref maavo_qwen4_text)
 
@@ -18,10 +17,8 @@ target_link_libraries(maavo_qwen4_ref PUBLIC maavo_ref maavo_qwen4_text)
 add_library(maavo_qwen4_chat STATIC src/models/qwen4/chat_format.cpp src/models/qwen4/reply_parser.cpp)
 target_link_libraries(maavo_qwen4_chat PUBLIC maavo_server maavo_qwen4_ref maavo_qwen4_text)
 
-add_executable(maavo-ref src/models/qwen4/tools/ref/main.cpp src/models/qwen4/tools/ref/mtp_study.cpp src/models/qwen4/tools/ref/dflash_study.cpp)
+add_executable(maavo-ref src/models/qwen4/tools/ref/main.cpp src/models/qwen4/tools/ref/mtp_study.cpp)
 target_link_libraries(maavo-ref PRIVATE maavo_qwen4_ref)
-add_executable(maavo-headscreen-dump src/models/qwen4/tools/headscreen/dump.cpp)   # what the output head sees, for the study of a screened head
-target_link_libraries(maavo-headscreen-dump PRIVATE maavo_qwen4_ref)
 add_executable(maavo-vision src/models/qwen4/tools/vision/main.cpp)   # CPU reference of the vision encoder
 target_link_libraries(maavo-vision PRIVATE maavo_qwen4_ref)
 

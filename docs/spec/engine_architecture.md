@@ -32,7 +32,7 @@ is right. Note a change of an interface in the change log at the end.
 ## 2. Source layout [DECISION]
 
 ```
-src/core/          platform-independent, no HIP: gguf/, pack/, tokenizer/,
+src/core/          platform-independent, no HIP: gguf/, tokenizer/,
                    quant/ (block structs, CPU dequant), util/ (stats, json, hashing)
 src/cpu/ref/       CPU reference operations and the KL-divergence comparison
 src/gpu/           host-side GPU runtime: device, arena, module loader, launch layer, streams/events
@@ -41,7 +41,7 @@ src/models/<name>/ one engine per model (docs/RUNBOOK_new_model.md): config, tok
                    server program (main.cpp), reference forward pass, tools, engine.cmake
 src/server/        web API, sessions, chat-format interface; depends on no engine
 src/platform/      OS layer (D11) — existing
-src/tools/         doctor, maavo-inspect, maavo-pack, maavo-tokenize, maavo-spillbench
+src/tools/         doctor, maavo-inspect, maavo-tokenize, maavo-spillbench
 tests/             unit tests (existing framework tests/test_framework.h), parity tests, fixtures
 bench/             corpus, prompts, results (results git-ignored except README)
 ```
@@ -69,54 +69,9 @@ Rules:
   `src/core/quant/types.h` that covers every type in plan section 4.4. Any other
   type is "unsupported" and causes an error when someone asks for its data size.
 
-## 4. maavo pack, format v0 [DECISION]
-
-v0 is a **lossless reorganisation**. Block bytes are copied unchanged, so
-dequantized values are bit-identical to the GGUF. Kernel-specific repacking comes
-in v1+ (M3) with a version bump.
-
-File `*.maavo`, little-endian:
-
-```
-[0]      magic "MAAVOPK\0" (8 B), u32 version=0, u32 header_bytes
-[16]     header: UTF-8 JSON (header_bytes long), padded with spaces to a 4096 multiple
-[...]    data section, every region 4096-aligned
-```
-
-The JSON header holds:
-- `model`: arch string, every GGUF KV pair, with long arrays (vocab, merges,
-  scores, token types) stored as separate data regions referenced by
-  `{offset, bytes, dtype, count}` rather than inline.
-- `source`: per-shard path, size and sha256 (sha256 optional at creation,
-  recorded as `"not computed"` otherwise).
-- `tensors`: name, ggml_type, shape, bytes, offset, role (`dense`, `expert_unit`
-  member, `engram`, `token_embd`, `mtp`, `vision`).
-- `experts`: per layer (41 blocks), `unit_bytes` and an array of 256 entries
-  `{expert_id, offset, gate:{offset,bytes,type}, up:{...}, down:{...}}` in
-  **storage order**. Storage order is the expert-id order in v0; a later
-  converter run with a usage profile reorders it hot to cold. Lookup is always by
-  expert_id through this table.
-- `engram`: **not copied.** A reference `{shard_path, offset, bytes, type, shape}`
-  into GGUF shard 2, which is shared by all UD quants (plan 4.2). The engine mmaps
-  it directly.
-
-Layout rules:
-- **Dense tensors:** in execution order (per layer, then the head), each
-  256-byte aligned within a 4096-aligned "dense" region.
-- **Expert unit:** one contiguous block per (layer, expert), holding gate, then
-  up, then down. Each part is 256-byte aligned and the unit is padded to 4096.
-  One DMA moves one expert.
-- **MTP layer (block 40):** its dense tensors go in an "mtp" region and its
-  experts follow the same unit layout.
-- **Vision:** packed from the mmproj into a separate file `*.vision.maavo`
-  (v0 may skip vision).
-
-Verification is mandatory: `maavo-pack --verify` re-reads every tensor from the
-pack and from the GGUF and compares the bytes.
-
 ## 5. Model config of Qwen4 (`src/models/qwen4/config.h`) [DECISION]
 
-- `ModelConfig` is filled from GGUF/pack KV pairs. It holds every hyperparameter
+- `ModelConfig` is filled from GGUF KV pairs. It holds every hyperparameter
   from `docs/spec/qwen4exp_model.md`, and the layer-type pattern is computed from
   KV pairs, never hard-coded.
 - A `validate()` step checks it against the expected Qwen4-35B-A3B values and

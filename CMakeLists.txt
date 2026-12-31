@@ -48,19 +48,14 @@ else()
     target_link_libraries(maavo_platform PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
-# Model formats: quant type tables, GGUF reader, maavo pack. Needs the
+# Model formats: quant type tables and the GGUF reader. Needs the
 # platform layer for file mapping, so it sits above maavo_platform. Never links HIP.
 add_library(maavo_formats STATIC
     src/core/quant/types.cpp
     src/core/quant/dequant.cpp
     src/core/quant/iq_tables.cpp
     src/core/gguf/gguf.cpp
-    src/core/pack/classify.cpp
-    src/core/pack/kv_codec.cpp
-    src/core/pack/layout.cpp
-    src/core/pack/writer.cpp
-    src/core/pack/reader.cpp
-    src/core/pack/verify.cpp
+    src/core/gguf/classify.cpp
 )
 target_include_directories(maavo_formats PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(maavo_formats PUBLIC maavo_platform)
@@ -84,8 +79,6 @@ endif()
 
 add_executable(maavo-inspect src/tools/inspect/main.cpp)
 target_link_libraries(maavo-inspect PRIVATE maavo_formats)
-add_executable(maavo-pack src/tools/pack/main.cpp)
-target_link_libraries(maavo-pack PRIVATE maavo_formats)
 
 # Tokenizer: byte-level BPE identical to llama.cpp, and the chat request that the prompt renderers of the engines read.
 add_library(maavo_tokenizer STATIC
@@ -130,14 +123,13 @@ add_executable(maavo_tests
     tests/test_dequant.cpp
     tests/test_ref_kld.cpp
     tests/test_gguf.cpp
-    tests/test_pack.cpp
     tests/test_tokenizer.cpp
 )
 target_link_libraries(maavo_tests PRIVATE maavo_tokenizer)
 add_dependencies(maavo_tests maavo-tokenize)
 target_link_libraries(maavo_tests PRIVATE maavo_formats maavo_ref)
 # The CLI smoke tests run the tool binaries from the build directory.
-add_dependencies(maavo_tests maavo-inspect maavo-pack)
+add_dependencies(maavo_tests maavo-inspect)
 # Absolute path to the fixture directory, baked in for the unit tests.
 string(REPLACE "\\" "/" MAAVO_FIXTURES_DIR_NATIVE
        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
@@ -146,11 +138,11 @@ target_compile_definitions(maavo_tests PRIVATE
     MAAVO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 if(MSVC)
-    foreach(tgt maavo_core maavo_platform maavo_formats maavo_ref maavo-inspect maavo-pack doctor maavo_tests)
+    foreach(tgt maavo_core maavo_platform maavo_formats maavo_ref maavo-inspect doctor maavo_tests)
         target_compile_options(${tgt} PRIVATE /W4 /utf-8 /Zc:__cplusplus /EHsc)
     endforeach()
 else()
-    foreach(tgt maavo_core maavo_platform maavo_formats maavo_ref maavo-inspect maavo-pack doctor maavo_tests)
+    foreach(tgt maavo_core maavo_platform maavo_formats maavo_ref maavo-inspect doctor maavo_tests)
         target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wpedantic)
     endforeach()
 endif()

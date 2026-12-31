@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Builds llama.cpp's vision encoder for the CPU from a private copy of the reference source (the reference tree itself is only read).
+#   scripts/vision/build_llama_encoder.sh [LLAMA_SOURCE]     default: ref/llama.cpp of the main checkout
+# Results in build/llama_encoder/out: mtmd_dump and image_logits
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+src=${1:-$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")/ref/llama.cpp}
+[ -f "$src/tools/mtmd/models/qwen3vl.cpp" ] || { echo "unavailable: $src is not the llama.cpp reference source" >&2; exit 1; }
+work=$root/build/llama_encoder
+mkdir -p "$work/src"
+rsync -a --delete --exclude '/build*' "$src/" "$work/src/"
+cmake -S "$root/scripts/vision/llama_encoder" -B "$work/out" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_SRC="$work/src"
+nice -n 19 ionice -c 3 cmake --build "$work/out" --target mtmd_dump image_logits -j4

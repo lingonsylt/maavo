@@ -63,7 +63,7 @@ jobs:
         run: |
           cmake -S . -B build/gpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAAVO_GPU=ON -DMAAVO_REF_MARCH=znver4
           nice -n 19 ionice -c 3 scripts/bench/build_guard.sh cmake --build build/gpu -j2 \
-            --target maavo-server maavo-run maavo-inspect maavo-pack maavo-tokenize doctor
+            --target maavo-server maavo-run maavo-inspect maavo-tokenize doctor
 
       - name: Package and check the extracted download
         run: |

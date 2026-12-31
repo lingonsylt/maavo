@@ -126,7 +126,6 @@ struct RefModel::Impl {
         if (in.rows && in.rows[t]) std::memcpy(x, in.rows[t], sizeof(float) * cfg.n_embd);
         else token_embd.deq(token_embd.data + static_cast<std::size_t>(tokens[t]) * token_embd.row_bytes, x, cfg.n_embd);
     }
-    void predict_next(Ctx& c, int layer, int variant, int pos0, int n, const float* H);
     void compute_logits(Ctx& c, const HcWeights& hw, const float* H, int n, const std::uint8_t* want,
                         std::vector<float>* logits_out);
 };
@@ -295,9 +294,6 @@ void RefModel::truncate_mtp(int n) {
 
 std::string RefModel::output_type_name() const { return quant::type_name(impl_->output.type); }
 std::size_t RefModel::output_row_bytes() const { return impl_->output.row_bytes; }
-ThreadPool& RefModel::pool() { return *impl_->pool; }
-const Mat& RefModel::token_embd_mat() const { return impl_->token_embd; }
-const Mat& RefModel::output_mat() const { return impl_->output; }
 
 // One block (mixer + MoE) with the hyper-connection residual, in place on H [n][hc*n_embd].
 void RefModel::Impl::run_block(Ctx& c, int il, int pos0, int n, float* H, bool trunk, const RopePos* rope) {
@@ -320,31 +316,6 @@ void RefModel::Impl::run_block(Ctx& c, int il, int pos0, int n, float* H, bool t
     moe_forward(c, L.moe, il, pos0, a.data(), n, y.data());
     if (trunk) tap("ffn_out", il, pos0, n, E, y.data());
     hc_combine(c, H, y.data(), inj.data(), n);
-}
-
-// Router-prediction experiment (see PredictTap in layers.h).
-void RefModel::Impl::predict_next(Ctx& c, int layer, int variant, int pos0, int n, const float* H) {
-    const int target = layer + 1;
-    const int E = static_cast<int>(cfg.n_embd);
-    const int NE = static_cast<int>(cfg.n_expert);
-    LayerW& T = layers[static_cast<std::size_t>(target)];
-    std::vector<float> a(static_cast<std::size_t>(n) * E), logits(static_cast<std::size_t>(n) * NE);
-    hc_mix(c, T.hc_ffn, H, n, a.data(), nullptr);
-    matmul(c.pool, T.moe.router, a.data(), E, nullptr, n, logits.data(), NE);
-    std::vector<std::uint8_t> ids(static_cast<std::size_t>(n) * PredictTap::kMax);
-    c.pool.parallel_for(n, 1, [&](std::int64_t b, std::int64_t e, int) {
-        std::vector<std::int32_t> idx(static_cast<std::size_t>(NE));
-        for (std::int64_t t = b; t < e; ++t) {
-            const float* l = logits.data() + t * NE;
-            std::iota(idx.begin(), idx.end(), 0);
-            std::partial_sort(idx.begin(), idx.begin() + PredictTap::kMax, idx.end(),
-                              [&](std::int32_t x, std::int32_t y) { return l[x] > l[y] || (l[x] == l[y] && x < y); });
-            for (int i = 0; i < PredictTap::kMax; ++i) ids[static_cast<std::size_t>(t) * PredictTap::kMax + i] = static_cast<std::uint8_t>(idx[i]);
-        }
-    });
-    PredictTap tap;
-    tap.layer = layer; tap.target = target; tap.variant = variant; tap.pos0 = pos0; tap.n = n; tap.ids = ids.data();
-    hooks.predict(tap);
 }
 
 void RefModel::Impl::compute_logits(Ctx& c, const HcWeights& hw, const float* H, int n,
@@ -397,9 +368,7 @@ void RefModel::eval(const std::int32_t* tokens, const std::int32_t* positions, i
     });
     I.tap("inp_hc", -1, pos0, n, hd, H.data());
 
-    const bool predict = static_cast<bool>(I.hooks.predict);
     for (int il = 0; il < static_cast<int>(cfg.n_layer); ++il) {
-        if (predict && il + 1 < static_cast<int>(cfg.n_layer)) I.predict_next(c, il, 1, pos0, n, H.data());
         if (I.layers[static_cast<std::size_t>(il)].has_ple) {
             // engram vectors: head-major concat of the ple_n_heads rows (dequantized from IQ4_NL)
             const int nh = static_cast<int>(cfg.ple_n_heads());
@@ -421,7 +390,6 @@ void RefModel::eval(const std::int32_t* tokens, const std::int32_t* positions, i
         }
         I.run_block(c, il, pos0, n, H.data(), true, in.rope);
         I.tap("l_last", il, pos0, n, hd, H.data());
-        if (predict && il + 1 < static_cast<int>(cfg.n_layer)) I.predict_next(c, il, 0, pos0, n, H.data());
     }
     I.n_past += n;
     if (h_nextn_out) h_nextn_out->assign(H.begin(), H.end());

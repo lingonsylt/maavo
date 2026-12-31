@@ -112,3 +112,4 @@ Reports are in `docs/reports/`.
 - 120 one-off bench scripts of finished tasks: `git show 6bba657:scripts/bench/<name>`.
 - 74 more of them, the sources in `bench/spikes/` and `bench/sdma_litmus/`, the isolated-phase benchmark (`phase_bench.hip`) and the switched-off experiments of the window kernel: `git show c02fbea:<path>`.
 - The decode kernels before there was one set of them, `--exec persistent`, engram prestaging, `bench/kernels/`: `git show c02fbea:<path>`.
+- The programs of finished studies (`scripts/study/`, the dump tool of the head study, router prediction in `maavo-ref`), the CPU reference of the DFlash2 drafter (also in its parked branch), and the `.maavo` pack format with `maavo-pack`, which no engine ever read: `git show 18e83d0:<path>`.
