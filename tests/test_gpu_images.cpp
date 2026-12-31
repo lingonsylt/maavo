@@ -333,8 +333,7 @@ MAAVO_TEST(image_keys_match_reference) {
     }
     const auto state = e->state_snapshot(true);
     const std::string model = gputest::find_iq4xs_model(), mmproj = find_mmproj(model);
-    gputest::pool_close();
-    gputest::pool_release_store();   // the reference needs the host memory
+    gputest::pool_close();   // the reference needs the host memory
 
     const auto vf = gguf::GgufFile::open(mmproj, err);
     const auto enc = vf ? cpu::ref::VisionEncoder::open(*vf, {}, err) : nullptr;

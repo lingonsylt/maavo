@@ -134,7 +134,6 @@ struct EngineStats {
     // Wall time of the phases of Engine::open (name, ms), in order
     std::vector<std::pair<std::string, double>> open_phases_ms;
     double open_total_ms = 0;
-    bool shared_store_reused = false;   // the pinned expert store (cache mode) came from another engine of this process (Engine::expert_store_handle)
     // Window passes, cumulative since open. gather: reads of engram rows on the calling thread, and its page faults (getrusage per thread). The pass starts before them, and a fused round reads most
     // of them while its draft runs, so little of this time is on the critical path. wait_ms: from the moment the host has nothing left to do for the pass to its end; post_ms: route report after that;
     // total_ms: the whole call
@@ -156,11 +155,6 @@ public:
     const model::ModelConfig& config() const;
     ExpertMode expert_mode() const;      // the mode in use (never Auto)
     const EngineStats& stats() const;
-    // Cache mode: the pinned expert store (17 GB for UD-IQ4_XS), shared by every engine of this process that runs the same model files. The store lives as long as any engine or any copy of
-    // this handle does, so a program (or the test pool) that closes an engine and opens the next one for the same model keeps the handle in between and skips the 9 to 15 s of pinning.
-    // nullptr in the other expert modes. Hold at most one at a time: two models do not fit the host memory.
-    std::shared_ptr<void> expert_store_handle() const;
-
     // Between two passes: the expert cache answers to what other programs do with the VRAM (EngineOptions::vram_room_mib). Looks at the counter every 50 ms at most. prefill() calls it at its start,
     // the decode loop before every round; an engine that waits needs a caller too, or it holds on to what a program that starts meanwhile would need.
     void follow_vram();

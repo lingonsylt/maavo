@@ -81,7 +81,6 @@ The `full` ctest entry `gpu_spec_sampling` sets the production values, N 1000 an
 
 Subtests get an engine from a one-slot pool keyed by the options. A request with the same options returns the open engine after `Engine::reset()` (exact since M7.4c); other options close it first.
 Two engines never coexist (VRAM, and RAM: a pinned expert store is 13 to 17 GB on a 30 GB machine). Subtests that test open/close or VMM cycles open their own engines through `gputest::open_engine`.
-Sharing the pinned store between engines (`MAAVO_STORE_SHARE=1`) is off: it hung in the kernel's KFD map step (see the report). Do not enable it.
 
 ## Benchmark inputs
 

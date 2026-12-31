@@ -82,8 +82,6 @@ struct Pool {
     std::unique_ptr<maavo::tok::Tokenizer> tk;
     std::unique_ptr<maavo::engine::Engine> eng;
     int opens = 0, reuses = 0;
-    std::shared_ptr<void> store;    // the pinned expert store (cache mode) of the last engine: kept across engine lifetimes so that the next engine of the same model skips the 9 to 15 s of pinning
-    std::string store_model;        // model (first shard path) the store belongs to; a store of another model is released before the next one is pinned (two do not fit the host memory)
 };
 inline Pool& pool() { static Pool p; return p; }
 
@@ -97,14 +95,7 @@ inline std::string options_key(const maavo::engine::EngineOptions& o) {
     return s.str();
 }
 
-// Drops the held pinned expert store (frees the pinned host memory once no engine uses it). Called at the end of main, and by tests that need the host memory (the CPU reference model).
-inline void pool_release_store() {
-    Pool& p = pool();
-    p.store.reset();
-    p.store_model.clear();
-}
-
-// Closes the pooled engine, its tokenizer and the model file (call before a test opens an engine of its own, and at the end of main). The pinned store stays (pool_release_store).
+// Closes the pooled engine, its tokenizer and the model file (call before a test opens an engine of its own, and at the end of main).
 inline void pool_close() {
     Pool& p = pool();
     p.eng.reset();
@@ -126,20 +117,13 @@ inline maavo::gguf::GgufFile* pool_file(const std::string& path, std::string& er
     return p.file.get();
 }
 
-// Opens an engine on `file` for a test that manages its own engine (open / close behaviour, several options in a row). Closes the pooled engine first (two engines never coexist), and takes part in the
-// sharing of the pinned expert store: an engine of the same model as the previous one reuses its store (EngineStats::shared_store_reused), another model releases it first.
+// Opens an engine on `file` for a test that manages its own engine (open / close behaviour, several options in a row). Closes the pooled engine first (two engines never coexist).
 inline std::unique_ptr<maavo::engine::Engine> open_engine(const maavo::gguf::GgufFile& file, maavo::engine::EngineOptions eo, std::string& err) {
     eo.cache_reserve_mib = std::max(eo.cache_reserve_mib, reserve_mib());
     if (eo.wgs == 0) eo.wgs = workgroups();
-    Pool& p = pool();
-    const std::string model = file.shards().front().path;
-    if (p.eng) { p.eng.reset(); p.key.clear(); }
-    const char* sh = std::getenv("MAAVO_STORE_SHARE");   // store sharing is opt-in (engine.cpp, find_pinned_store): without it two stores would coexist (2 x 17 GB on a 30 GB machine)
-    const bool share = sh && *sh && *sh != '0';
-    if (!share || p.store_model != model) { p.store.reset(); p.store_model = model; }
-    auto e = maavo::engine::Engine::open(file, eo, err);
-    if (e) { auto h = e->expert_store_handle(); if (h) p.store = h; }
-    return e;
+    pool().eng.reset();
+    pool().key.clear();
+    return maavo::engine::Engine::open(file, eo, err);
 }
 
 // An open engine for (path, options), reset to the start of a sequence. nullptr and err when the engine does not open (the caller reports it, as before).

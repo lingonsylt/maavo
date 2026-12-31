@@ -39,8 +39,7 @@ std::string find_ad_model() {
 }
 
 void forward_vs_ref(const std::string& path) {
-    gputest::pool_close();   // this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
-    gputest::pool_release_store();   // the CPU reference model and this test's host-pinned engine need the host memory that a store of an earlier subtest holds
+    gputest::pool_close();   // this test opens engines of its own, and the CPU reference model needs the host memory
     std::string err;
     auto file = gguf::GgufFile::open(path, err);
     CHECK(file != nullptr);

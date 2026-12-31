@@ -22,6 +22,7 @@
 
 #include "core/clock.h"
 #include "core/quant/dequant.h"
+#include "core/threads.h"
 #include "models/qwen4/ref/layers.h"
 #include "models/qwen4/engine/decode_program.h"
 #include "models/qwen4/engine/file_variant.h"
@@ -137,7 +138,6 @@ struct PrefixInfoState {
 };
 
 struct SpillStaging;  // pinned staging slots of the park spill tier (defined with Engine::spill_write)
-struct PinnedStore;   // the pinned expert store of the cache mode, shared by the engines of one process that run the same model (defined below Impl)
 
 struct Engine::Impl {
     std::function<void(const char*)> ph_cb;   // open-phase timer, set only during Engine::open
@@ -168,11 +168,10 @@ struct Engine::Impl {
     bool ple_quant = false;     // the PLE projections are quantized (AD-IQ4_XS), not BF16
     std::unique_ptr<gpu::Launcher> evar;   // engram_var.co: the op of ExecMode::Ops that reads a Q4_1 engram table
     DeviceBuffer dense_arena, expert_vram, state, scratch, expert_tables;
-    std::vector<void*> pinned;           // hipHostMalloc'd expert buffers (host-pinned mode; the cache mode's store is `store`)
-    std::shared_ptr<PinnedStore> store;  // cache mode: the pinned store, shared with other engines of this process that run the same model
+    std::vector<gpu::Pinned<std::uint8_t>> pinned;   // the experts of every block, unless they are in VRAM, and behind them the output matrix if that is in host memory too (head_far)
+    struct ExpertStore { ExpertGeom g; const std::uint8_t* at = nullptr; };
+    std::vector<ExpertStore> experts;   // of every block: where its 256 records are, in pinned memory or VRAM, and their layout
     // Expert cache (ExpertMode::Cache)
-    struct CacheGeom { ExpertGeom g; void* host_cpu = nullptr; const std::uint8_t* host_dev = nullptr; };
-    std::vector<CacheGeom> cgeom;        // per bound block: layout of the pinned expert-major store (one record per expert: gate | up | down)
     gpu::VmmRegion slot_vmm;            // the slot-major arena (2 MiB chunks, all mapped at open); its top chunks are also mapped into KV ranges
     std::size_t cache_pitch = 0;        // bytes of one slot row
     std::size_t cache_head = 0;         // bytes of the MTP block's cells, in front of the rows
@@ -228,7 +227,7 @@ struct Engine::Impl {
     std::vector<std::vector<float>> converted;
     std::vector<std::vector<std::uint16_t>> routers;
     Recurrent rec;                      // of the live sequence, in `state`
-    float* h_image = nullptr;           // pinned [fixed_bytes()]: a state image on its way to a checkpoint (image_buffer())
+    gpu::Pinned<float> h_image;         // [fixed_bytes()]: a state image on its way to a checkpoint (image_buffer())
     // Batched prefill
     std::unique_ptr<Prefiller> pf;
     Engine::PrefillInfo pf_info;
@@ -243,8 +242,8 @@ struct Engine::Impl {
     void* xm;
     std::uint8_t* eng_dev;
     // pinned host staging
-    float* h_H = nullptr;
-    std::uint8_t* h_eng = nullptr;
+    gpu::Pinned<float> h_H;
+    gpu::Pinned<std::uint8_t> h_eng;
 
     std::vector<std::int32_t> history;
     int n_past = 0;
@@ -278,7 +277,7 @@ struct Engine::Impl {
     std::size_t kernels_used = 0;                  // Engine::debug_select_kernels
     const DecodeObject& window_kernel(int n) const { const auto& k = kernels[kernels_used].window[n - 1]; return k ? *k : *kernels[0].window[n - 1]; }
     const DecodeObject& draft_kernel() const { const auto& k = kernels[kernels_used].draft; return k ? *k : *kernels[0].draft; }
-    maavo_pk::PInputs* in = nullptr;               // pinned: what the host gives a window pass
+    gpu::Pinned<maavo_pk::PInputs> in;             // what the host gives a window pass
     maavo_pk::PSched* h_sched = nullptr;           // in->sched: the expert cache as a pass finds it, and the miss lanes; null without the cache
     std::unique_ptr<gpu::Module> fold_mod;         // gdn_fold
     gpu::Kernel f_fold;
@@ -352,9 +351,9 @@ struct Engine::Impl {
         float* hprev = nullptr;                    // [HD]: kept hidden state
         float* logits = nullptr;                   // [rows]: of a draft that the general sampler draws
         int *d_tok = nullptr, *d_row = nullptr;    // [kMaxDraft]: the drafts
-        float* h_emb = nullptr;                    // pinned [kMaxCatch][E]: embeddings of the catch-up tokens
+        gpu::Pinned<float> h_emb;                  // [kMaxCatch][E]: embeddings of the catch-up tokens
         DeviceBuffer head_rows, idmap;             // of every row: the row of the output matrix, as in the file; the token
-        std::uint8_t* emb = nullptr;               // pinned: of every row, the row of token_embd, as in the file
+        gpu::Pinned<std::uint8_t> emb;             // of every row, the row of token_embd, as in the file
         DeviceBuffer sketch;                       // of head_rows (head_sketch.h); empty: the drafts have no screened head
         std::vector<std::int32_t> idmap_h;
         // rows [rows - req_rows, rows) follow the request (Engine::mtp_request_rows)
@@ -366,13 +365,10 @@ struct Engine::Impl {
         std::uint32_t stamp = 0;
         std::unique_ptr<gpu::Module> rows_mod;
         gpu::Kernel rows_fn;
-        int* h_rows = nullptr;                     // pinned: arguments of draft_rows
+        gpu::Pinned<int> h_rows;                   // arguments of draft_rows
         std::uint64_t rows_epoch = 0, draft_epoch = 0;   // spec_verify: the drafts were drawn with the rows the head has now
         int n = 0;                                 // MTP positions evaluated with true hidden states
         std::size_t dense_bytes = 0;
-        ~Mtp() {
-            for (void* p : {static_cast<void*>(h_emb), static_cast<void*>(emb), static_cast<void*>(h_rows)}) if (p) (void)hipHostFree(p);
-        }
     } mtp;
     const std::uint8_t* embedding_row(std::int32_t id) const { return tok_embd->data + static_cast<std::size_t>(id) * embd_row_bytes; }
     void mtp_request_rows(const std::int32_t* prompt, int n);
@@ -383,7 +379,7 @@ struct Engine::Impl {
     struct Round {
         DeviceBuffer lists;                           // [kMaxDraft] of the drafts, [kWMax] of the verification
         maavo_rnd::CandList *cd = nullptr, *cv = nullptr;
-        maavo_rnd::RoundMail* mail = nullptr;         // coherent pinned memory
+        gpu::Pinned<maavo_rnd::RoundMail> mail;       // coherent
         unsigned seq = 0;
         std::vector<const char*> said;                // round_blocker reasons already logged
         double wait_ms[maavo_pk::kWMax + 1] = {};     // per window size: estimate of the time from its launch to the mail (0: none yet), see round_wait
@@ -393,7 +389,6 @@ struct Engine::Impl {
             fail_at = 0;
             return true;
         }
-        ~Round() { if (mail) (void)hipHostFree(mail); }
     } rnd;
     void setup_round();
     maavo_rnd::RoundVerify verification(const sampling::Params& sp, std::uint64_t seed, std::uint64_t index0) const;
@@ -480,10 +475,6 @@ struct Engine::Impl {
         if (stream) (void)hipStreamSynchronize(stream);
         pf.reset();      // these two wait for streams, the prefill for this one as well
         cache.reset();
-        for (void* p : pinned) (void)hipHostFree(p);
-        if (h_H) (void)hipHostFree(h_H);
-        if (h_eng) (void)hipHostFree(h_eng);
-        if (in) (void)hipHostFree(in);
         if (stream) (void)hipStreamDestroy(stream);
     }
 
@@ -501,10 +492,8 @@ struct Engine::Impl {
             throw std::runtime_error("tensor " + t->name + " has an unexpected shape");
     }
     std::vector<Slot> plan;
-    // Pages of a model tensor that has been copied away are dropped from this process's mapping and from the page cache (MAAVO_KEEP_SOURCE_PAGES=1 keeps them, for A/B measurements)
-    static bool keep_source_pages() { static const bool k = [] { const char* e = std::getenv("MAAVO_KEEP_SOURCE_PAGES"); return e && *e && *e != '0'; }(); return k; }
+    // Pages of a model tensor that has been copied away are dropped from this process's mapping and from the page cache
     void evict_range_any(const void* p, std::uint64_t n) const {
-        if (keep_source_pages()) return;
         file->evict_range(p, n);
         if (mtp_gguf) mtp_gguf->evict_range(p, n);
     }
@@ -889,8 +878,7 @@ struct Engine::Impl {
     std::size_t image_bytes() const { return StateImage::size(rec.blocks()) * 4 + (mtp.on ? std::size_t(HD) * 4 : 0); }
     float* image_buffer() {
         if (!h_image) {
-            MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_image), fixed_bytes(), hipHostMallocDefault));
-            pinned.push_back(h_image);
+            h_image.alloc((fixed_bytes() + 3) / 4);
         }
         return h_image;
     }
@@ -1090,7 +1078,7 @@ struct Engine::Impl {
         }
         if (!in_image) write_image(pos);
         if (pos % 4 != 0) {
-            std::uint8_t* to = reinterpret_cast<std::uint8_t*>(h_image) + image_bytes();
+            std::uint8_t* to = reinterpret_cast<std::uint8_t*>(image_buffer()) + image_bytes();
             for (const auto& [dev, n] : raw_ranges(pos, pos)) {
                 MAAVO_HIP(hipMemcpyAsync(to, dev, n, hipMemcpyDeviceToHost, stream));
                 to += n;
@@ -1123,34 +1111,6 @@ struct Engine::Impl {
         rec.rebase(c.pos);
     }
 };
-
-// The pinned expert store of the cache mode. Read-only after it is built (the cache's seed and refills only read from it), so engines of one process that run the same model share one:
-// the registry holds weak references, an engine (or a test that keeps Engine::expert_store_handle()) keeps it alive. A store of another model is not found, a stale one is never returned.
-struct PinnedStore {
-    std::vector<void*> bufs;         // one per block, and the output matrix if that is here too
-    std::vector<ExpertGeom> geom;
-    std::vector<void*> host_cpu;
-    std::vector<const std::uint8_t*> host_dev;
-    const std::uint8_t* matrix = nullptr;
-    ~PinnedStore() { for (void* p : bufs) if (p) (void)hipHostFree(p); }
-};
-namespace {
-std::mutex g_store_mu;
-std::map<std::string, std::weak_ptr<PinnedStore>> g_stores;
-}
-std::shared_ptr<PinnedStore> find_pinned_store(const std::string& key) {
-    // Sharing a pinned store between live engines hung in the KFD map step (reproduced with
-    // cache_miss_lane_bit_exact: third engine reuses the store, then amdgpu_amdkfd_gpuvm_map_memory_to_gpu
-    // blocks forever). Opt-in only until understood.
-    { const char* e = std::getenv("MAAVO_STORE_SHARE"); if (!(e && *e && *e != '0')) return nullptr; }
-    std::lock_guard<std::mutex> lk(g_store_mu);
-    const auto it = g_stores.find(key);
-    return it == g_stores.end() ? nullptr : it->second.lock();
-}
-void register_pinned_store(const std::string& key, const std::shared_ptr<PinnedStore>& s) {
-    std::lock_guard<std::mutex> lk(g_store_mu);
-    g_stores[key] = s;
-}
 
 Engine::Engine() = default;
 Engine::~Engine() = default;
@@ -1395,9 +1355,18 @@ void Engine::Impl::allocate(std::string&) {
     const std::size_t sketch_b = no_sketch ? 0 : sketch_bytes(cfg.n_vocab), fine_b = no_sketch ? 0 : fine_bytes(cfg.n_vocab);   // behind the weights
     if (no_sketch && opt.exec == ExecMode::Window) std::fprintf(stderr, "engine: screened output head %s%s; every pass computes all logits\n", opt.screened_head ? "unavailable: " : "", no_sketch);
     dense += align_up(sketch_b, 256) + align_up(fine_b, 256);
-    // experts
+    // The experts, as one record each: gate | up | down, so that one expert is one contiguous copy
     std::size_t exp_bytes = 0;
-    for (const ExpertSrc& e : expert_src) exp_bytes += e.g->n_bytes + e.u->n_bytes + e.d->n_bytes;
+    experts.clear();
+    for (const ExpertSrc& e : expert_src) {
+        ExpertGeom g;
+        g.len[0] = e.g->n_bytes / 256; g.len[1] = e.u->n_bytes / 256; g.len[2] = e.d->n_bytes / 256;
+        g.off[1] = align_up(g.len[0], 256);
+        g.off[2] = align_up(g.off[1] + g.len[1], 256);
+        g.stride = align_up(g.off[2] + g.len[2], 256);
+        experts.push_back({g});
+        exp_bytes += 256 * g.stride;
+    }
     // state
     const int ring = static_cast<int>(ring_n());
     const std::size_t state_b = Recurrent::bytes(n_gdn, ring, use_ring());   // the KV / indexer storage is separate (VMM regions)
@@ -1426,104 +1395,43 @@ void Engine::Impl::allocate(std::string&) {
     if (mode == ExpertMode::Vram && other + exp_bytes + head_room > free_b)
         throw std::runtime_error("unavailable: experts do not fit in VRAM (" + std::to_string((other + exp_bytes) >> 20) + " MiB needed, " +
                                  std::to_string(free_b >> 20) + " MiB free)");
-    // An engine of this process that runs the same model and holds the (read-only) pinned store of the cache mode shares it: no allocation, no copy (9 to 15 s of pinning per open otherwise)
-    std::string store_key;
-    std::shared_ptr<PinnedStore> reuse;
-    if (mode == ExpertMode::Cache) {
-        auto add = [&](const gguf::GgufFile& f) { for (const gguf::ShardInfo& sh : f.shards()) store_key += sh.path + ":" + std::to_string(sh.file_size) + ";"; };
-        add(*file);
-        if (mtp_gguf) { store_key += "mtp="; add(*mtp_gguf); }
-        store_key += "blocks=" + std::to_string(n_bind) + (head_far ? "+matrix" : "");
-        reuse = find_pinned_store(store_key);
-    }
-    if ((mode == ExpertMode::HostPinned || mode == ExpertMode::Cache)) {
+    if (mode != ExpertMode::Vram) {
         if (other + head_room > free_b) throw std::runtime_error("unavailable: dense weights and state do not fit in VRAM");
         const std::size_t avail = mem_available_kb() * 1024;
-        if (!reuse && avail < pin_bytes + (4ull << 30))
+        if (avail < pin_bytes + (4ull << 30))
             throw std::runtime_error("unavailable: pinning " + std::to_string(pin_bytes >> 20) + " MiB of weights would leave less than 4 GiB of RAM (MemAvailable " +
                                      std::to_string(avail >> 20) + " MiB)");
         // Between the refusal above and this level the engine opens, but the kernel has to push other processes' pages to swap while the store is pinned and the rest of the run has
         // little page cache to work with (see docs/reports/task_m7.11_report.md; the same figure is used by scripts/memcheck.sh).
-        if (!reuse && avail < pin_bytes + kOpenWarnHeadroom)
+        if (avail < pin_bytes + kOpenWarnHeadroom)
             std::fprintf(stderr, "engine: warning: MemAvailable is %zu MiB, below the %zu MiB this open wants (%zu MiB of pinned weights + %zu MiB headroom): expect swapping while they are pinned; "
                                  "close other programs for steady timings\n", std::size_t(avail >> 20), std::size_t((pin_bytes + kOpenWarnHeadroom) >> 20), std::size_t(pin_bytes >> 20), std::size_t(kOpenWarnHeadroom >> 20));
-        else if (!reuse && opt.verbose)
+        else if (opt.verbose)
             std::fprintf(stderr, "engine: MemAvailable %zu MiB before pinning %zu MiB of weights\n", std::size_t(avail >> 20), std::size_t(pin_bytes >> 20));
-    }
-
-    double pin_ms = 0;
-    // expert-major pinned store geometry of a layer: record x = gate_x | up_x | down_x (each part 256-byte aligned), so that one expert is one contiguous copy
-    auto store_geom = [&](int il) {
-        const ExpertSrc& e = expert_src[il];
-        CacheGeom cg;
-        cg.g.len[0] = e.g->n_bytes / 256; cg.g.len[1] = e.u->n_bytes / 256; cg.g.len[2] = e.d->n_bytes / 256;
-        cg.g.off[0] = 0;
-        cg.g.off[1] = align_up(cg.g.len[0], 256);
-        cg.g.off[2] = align_up(cg.g.off[1] + cg.g.len[1], 256);
-        cg.g.stride = align_up(cg.g.off[2] + cg.g.len[2], 256);
-        return cg;
-    };
-    // In cache mode EVERY pinned buffer is allocated before the first byte of the model is read. hipHostMalloc gets slow (350 MB/s instead of 17 GB/s, measured)
-    // once the page cache of the model file competes for the memory, which it does when the allocation of layer i follows the reads of layer i - 1.
-    std::vector<void*> pre_pin;
-    // Whatever touched the model before (a reference run, an earlier engine, an earlier process) leaves page-table entries and clean page cache that make the reclaim for the allocation below slow
-    // (pinning took 28 to 37 s instead of 9 to 15 s); the pinned copy replaces the page cache copy anyway, so both go.
-    if (!reuse && (mode == ExpertMode::Cache || mode == ExpertMode::HostPinned)) {
+        // Whatever touched the model before leaves page-table entries and clean page cache, which make the reclaim for the allocation below slow (28 to 37 s instead of 9 to 15 s). The pinned copy
+        // replaces them anyway. Every buffer is allocated before the first byte of the model is read, for the same reason (350 MB/s instead of 17 GB/s, measured).
         file->evict_cache();
         if (mtp_gguf) mtp_gguf->evict_cache();
-    }
-    const int n_pin = n_bind + head_far;   // the output matrix is the last
-    auto store_bytes = [&](int il) {
-        if (il == n_bind) return static_cast<std::size_t>(matrix->n_bytes);
-        return mode == ExpertMode::Cache ? 256 * store_geom(il).g.stride : expert_src[il].g->n_bytes + expert_src[il].u->n_bytes + expert_src[il].d->n_bytes;
-    };
-    if (reuse) {
-        store = reuse;
-        st.shared_store_reused = true;
-        ph("allocate: expert store shared with an open engine (no pinning, no copy)");
-    } else if (mode == ExpertMode::Cache || mode == ExpertMode::HostPinned) {
-        pre_pin.assign(n_pin, nullptr);
-        const auto tp0 = std::chrono::steady_clock::now();
-        // 4 threads: measured 8.5 s against 12.8 s for 17 GB with one
-        std::vector<hipError_t> perr(4, hipSuccess);
-        {
-            std::vector<std::thread> th;
-            for (int t = 0; t < 4; ++t)
-                th.emplace_back([&, t] {
-                    for (int il = t; il < n_pin && perr[t] == hipSuccess; il += 4) perr[t] = hipHostMalloc(&pre_pin[il], store_bytes(il), hipHostMallocDefault);
-                });
-            for (auto& t : th) t.join();
+        pinned.resize(static_cast<std::size_t>(n_bind) + head_far);
+        try {
+            on_threads(4, [&](int t) {   // 4 threads: 8.5 s against 12.8 s for 17 GB with one
+                for (std::size_t i = static_cast<std::size_t>(t); i < pinned.size(); i += 4) pinned[i].alloc(i < experts.size() ? 256 * experts[i].g.stride : matrix->n_bytes);
+            });
+        } catch (const std::exception& e) {
+            throw std::runtime_error(std::string("unavailable: no pinned memory for the weights: ") + e.what());
         }
-        if (mode == ExpertMode::Cache) {   // owned by the store object (freed with it, even if a later layer failed)
-            store = std::make_shared<PinnedStore>();
-            store->bufs = pre_pin;
-        } else {
-            for (void* p : pre_pin) if (p) pinned.push_back(p);
-        }
-        for (hipError_t e : perr) if (e != hipSuccess) throw std::runtime_error(std::string("unavailable: hipHostMalloc of the expert store failed: ") + hipGetErrorString(e));
-        pin_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
-        ph("allocate: expert store, hipHostMalloc of every layer (pinning)");
+        st.host_pinned_bytes += pin_bytes;
+        ph("allocate: pinned memory for the weights");
     }
     output_host = matrix->data;
     if (head_far) {
-        if (!reuse) {
-            constexpr std::size_t kPiece = std::size_t(8) << 20;
-            std::atomic<std::size_t> next{0};
-            std::vector<std::thread> th;
-            for (int t = 0; t < 8; ++t)
-                th.emplace_back([&] {
-                    for (std::size_t o; (o = next.fetch_add(kPiece)) < matrix->n_bytes;)
-                        std::memcpy(static_cast<std::uint8_t*>(pre_pin[n_bind]) + o, matrix->data + o, std::min(kPiece, static_cast<std::size_t>(matrix->n_bytes) - o));
-                });
-            for (auto& t : th) t.join();
-            store->matrix = static_cast<const std::uint8_t*>(pre_pin[n_bind]);
-            evict_source(matrix);
-        }
-        output_host = store->matrix;
-        void* dp = nullptr;
-        MAAVO_HIP(hipHostGetDevicePointer(&dp, const_cast<std::uint8_t*>(output_host), 0));
-        output.w = dp;
-        st.host_pinned_bytes += matrix->n_bytes;
+        std::uint8_t* const to = pinned.back();
+        on_threads(8, [&](int t) {
+            const std::size_t from = matrix->n_bytes * static_cast<std::size_t>(t) / 8, end = matrix->n_bytes * static_cast<std::size_t>(t + 1) / 8;
+            std::memcpy(to + from, matrix->data + from, end - from);
+        });
+        evict_source(matrix);
+        output.w = output_host = to;
     }
     // dense weights
     ph("allocate: checks, output matrix");
@@ -1533,8 +1441,7 @@ void Engine::Impl::allocate(std::string&) {
         // GPU (a userptr registration that outlives the copy): the 2 GB of dense tensors in the model file then stayed resident in this process, and the driver faulted them back in
         // within 0.5 s whenever they were dropped (measured: RssFile 344 MiB right after madvise, 2272 MiB 0.5 s later, docs/reports/task_m7.11_report.md). The bytes are the same.
         constexpr std::size_t kStage = std::size_t(32) << 20;
-        void* stg = nullptr;
-        MAAVO_HIP(hipHostMalloc(&stg, kStage, hipHostMallocDefault));
+        const gpu::Pinned<std::uint8_t> stg(kStage);
         std::size_t off = 0;
         const auto upload = [&](const void* src, std::size_t bytes) {
             std::uint8_t* const at = dense_arena.as<std::uint8_t>() + off;
@@ -1546,111 +1453,58 @@ void Engine::Impl::allocate(std::string&) {
             off += align_up(bytes, 256);
             return at;
         };
-        try {
-            for (const Slot& s : plan) *s.dst = upload(s.src, s.bytes);
-            if (sketch_b) {
-                const auto t0 = std::chrono::steady_clock::now();
-                const std::unique_ptr<std::uint8_t[]> fine(new std::uint8_t[fine_b]);
-                head_sketch = upload(sketch_matrix(output_host, matrix->n_bytes / cfg.n_vocab, cfg.n_vocab, quant::dequant_fn(matrix->type_id), fine.get()).get(), sketch_b);
-                head_fine = upload(fine.get(), fine_b);
-                if (opt.verbose)
-                    std::fprintf(stderr, "engine: sketch of the output matrix: %.0f MiB, made in %.0f ms; the matrix (%.0f MiB) is in %s\n", (sketch_b + fine_b) / 1048576.0,
-                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), matrix->n_bytes / 1048576.0, head_far ? "host memory" : "VRAM");
-            }
-        } catch (...) { (void)hipHostFree(stg); throw; }
-        MAAVO_HIP(hipHostFree(stg));
+        for (const Slot& s : plan) *s.dst = upload(s.src, s.bytes);
+        if (sketch_b) {
+            const double t0 = now_ms();
+            const std::unique_ptr<std::uint8_t[]> fine(new std::uint8_t[fine_b]);
+            head_sketch = upload(sketch_matrix(output_host, matrix->n_bytes / cfg.n_vocab, cfg.n_vocab, quant::dequant_fn(matrix->type_id), fine.get()).get(), sketch_b);
+            head_fine = upload(fine.get(), fine_b);
+            if (opt.verbose)
+                std::fprintf(stderr, "engine: sketch of the output matrix: %.0f MiB, made in %.0f ms; the matrix (%.0f MiB) is in %s\n", (sketch_b + fine_b) / 1048576.0, now_ms() - t0,
+                             matrix->n_bytes / 1048576.0, head_far ? "host memory" : "VRAM");
+        }
     }
-    // The Lin.w pointers were stored through the slots (dst points into LayerW / HcW / Lin members).
-
     ph("allocate: dense weights upload (page-in of the dense tensors)");
     // experts
     expert_tables.alloc(std::size_t(n_bind) * 256 * sizeof(ExpertPtrsHost));
     if (mode == ExpertMode::Cache) cache_rng.alloc(std::size_t(n_bind) * sizeof(maavo_pk::PCacheRng));
     if (mode == ExpertMode::Vram) expert_vram.alloc(exp_bytes);
+    gpu::Pinned<std::uint8_t> block;   // of the experts that go to VRAM
     std::size_t voff = 0;
     for (int il = 0; il < n_bind; ++il) {
         const ExpertSrc& e = expert_src[il];
-        const std::size_t sz[3] = {e.g->n_bytes, e.u->n_bytes, e.d->n_bytes};
-        const std::uint8_t* src[3] = {e.g->data, e.u->data, e.d->data};
-        std::uint8_t* base;
+        const ExpertGeom& g = experts[il].g;
+        const std::uint8_t* const from[3] = {e.g->data, e.u->data, e.d->data};
+        const std::size_t bytes = 256 * g.stride;
+        if (mode == ExpertMode::Vram && (il == 0 || g.stride > experts[il - 1].g.stride)) block.alloc(bytes);
+        std::uint8_t* const to = mode == ExpertMode::Vram ? block : pinned[il];
+        on_threads(8, [&](int t) {
+            for (std::size_t x = 32 * static_cast<std::size_t>(t); x < 32 * static_cast<std::size_t>(t + 1); ++x)
+                for (int k = 0; k < 3; ++k) std::memcpy(to + x * g.stride + g.off[k], from[k] + x * g.len[k], g.len[k]);
+        });
+        experts[il].at = to;
         if (mode == ExpertMode::Vram) {
-            base = expert_vram.as<std::uint8_t>() + voff;
-            voff += sz[0] + sz[1] + sz[2];
-            std::size_t o = 0;
-            for (int k = 0; k < 3; ++k) {
-                MAAVO_HIP(hipMemcpy(base + o, src[k], sz[k], hipMemcpyHostToDevice));
-                o += sz[k];
-            }
-        } else if (mode == ExpertMode::Cache) {
-            // expert-major pinned store: record x = gate_x | up_x | down_x (each part 256-byte aligned), so that one expert is one contiguous copy
-            CacheGeom cg = store_geom(il);
-            st.host_pinned_bytes += 256 * cg.g.stride;
-            if (reuse) {
-                { CacheGeom c; c.g = store->geom[il]; c.host_cpu = store->host_cpu[il]; c.host_dev = store->host_dev[il]; cgeom.push_back(c); }
-            } else {
-                void* p = pre_pin[il];
-                const unsigned nth = 8;
-                std::vector<std::thread> th;
-                for (unsigned t = 0; t < nth; ++t)
-                    th.emplace_back([&, t] {
-                        for (int x = static_cast<int>(t) * 256 / static_cast<int>(nth); x < static_cast<int>(t + 1) * 256 / static_cast<int>(nth); ++x)
-                            for (int k = 0; k < 3; ++k)
-                                std::memcpy(static_cast<std::uint8_t*>(p) + std::size_t(x) * cg.g.stride + cg.g.off[k], src[k] + std::size_t(x) * cg.g.len[k], cg.g.len[k]);
-                    });
-                for (auto& t : th) t.join();
-                void* dp = nullptr;
-                MAAVO_HIP(hipHostGetDevicePointer(&dp, p, 0));
-                cg.host_cpu = p;
-                cg.host_dev = static_cast<const std::uint8_t*>(dp);
-                cgeom.push_back(cg);
-            }
-            base = nullptr;
-        } else {
-            void* p = pre_pin[il];   // (allocated up front like the cache mode's store)
-            st.host_pinned_bytes += sz[0] + sz[1] + sz[2];
-            std::vector<std::thread> th;
-            const std::size_t off3[3] = {0, sz[0], sz[0] + sz[1]};
-            for (unsigned t = 0; t < 8; ++t)   // 8 threads, each an eighth of the three tensors
-                th.emplace_back([&, t] {
-                    for (int k = 0; k < 3; ++k) {
-                        const std::size_t a = sz[k] / 8 * t, b = t == 7 ? sz[k] : sz[k] / 8 * (t + 1);
-                        std::memcpy(static_cast<std::uint8_t*>(p) + off3[k] + a, src[k] + a, b - a);
-                    }
-                });
-            for (auto& t : th) t.join();
-            void* dp = nullptr;
-            MAAVO_HIP(hipHostGetDevicePointer(&dp, p, 0));
-            base = static_cast<std::uint8_t*>(dp);
+            experts[il].at = expert_vram.as<std::uint8_t>() + voff;
+            expert_vram.upload(to, bytes, voff);
+            voff += bytes;
         }
-        std::vector<ExpertPtrsHost> tab(256);
-        for (int x = 0; x < 256; ++x) {
-            if (mode == ExpertMode::Cache) {
-                const CacheGeom& cg = cgeom.back();
-                const std::uint8_t* r = cg.host_dev + std::size_t(x) * cg.g.stride;
-                tab[x].gate = r + cg.g.off[0];
-                tab[x].up = r + cg.g.off[1];
-                tab[x].down = r + cg.g.off[2];
-                continue;
+        ExpertPtrsHost* const table = expert_tables.as<ExpertPtrsHost>() + std::size_t(il) * 256;
+        layers[il].experts = table;
+        if (mode != ExpertMode::Cache) {   // the cache writes its tables itself, with shader stores
+            std::vector<ExpertPtrsHost> tab(256);
+            for (std::size_t x = 0; x < 256; ++x) {
+                const std::uint8_t* const r = experts[il].at + x * g.stride;
+                tab[x].gate = r + g.off[0];
+                tab[x].up = r + g.off[1];
+                tab[x].down = r + g.off[2];
             }
-            tab[x].gate = base + std::size_t(x) * (sz[0] / 256);
-            tab[x].up = base + sz[0] + std::size_t(x) * (sz[1] / 256);
-            tab[x].down = base + sz[0] + sz[1] + std::size_t(x) * (sz[2] / 256);
+            MAAVO_HIP(hipMemcpy(table, tab.data(), 256 * sizeof(ExpertPtrsHost), hipMemcpyHostToDevice));
         }
-        // Cache mode: the cache controller zeroes and then writes every table with shader stores (ExpertCache ctor / seed); no DMA write to a table.
-        if (mode != ExpertMode::Cache)
-            MAAVO_HIP(hipMemcpy(expert_tables.as<std::uint8_t>() + std::size_t(il) * 256 * sizeof(ExpertPtrsHost), tab.data(),
-                                256 * sizeof(ExpertPtrsHost), hipMemcpyHostToDevice));
-        layers[il].experts = reinterpret_cast<const ExpertPtrsHost*>(expert_tables.as<std::uint8_t>() + std::size_t(il) * 256 * sizeof(ExpertPtrsHost));
-        // The source bytes of this layer's experts are copied (pinned store or VRAM) and never read again: drop their pages now, so the page cache of the model file does not grow to
-        // the size of the experts (17 GB) while the pinned store of the same size is being filled. Not for a shared store (nothing was read).
-        if (!(mode == ExpertMode::Cache && reuse)) evict_source(e.g), evict_source(e.u), evict_source(e.d);
+        // The source is never read again: without this the page cache of the model file grows to the size of the experts (17 GB) while the pinned store of the same size is being filled
+        evict_source(e.g), evict_source(e.u), evict_source(e.d);
     }
     st.vram_expert_bytes = mode == ExpertMode::Vram ? exp_bytes : 0;
-    if (mode == ExpertMode::Cache && !reuse) {
-        for (const CacheGeom& c : cgeom) { store->geom.push_back(c.g); store->host_cpu.push_back(c.host_cpu); store->host_dev.push_back(c.host_dev); }
-        register_pinned_store(store_key, store);
-    }
-    { char b[96]; std::snprintf(b, sizeof b, "allocate: expert store (copy from the model file%s)", mode == ExpertMode::Cache || mode == ExpertMode::HostPinned ? "" : ", no pinned store"); ph(b); (void)pin_ms; }
+    ph("allocate: copy of the experts");
 
     // state
     state.alloc(state_b);
@@ -1700,8 +1554,8 @@ void Engine::Impl::allocate(std::string&) {
         eng_dev = p; p += align_up(16 * engram_row_bytes, 256);
         if (static_cast<std::size_t>(p - scratch.as<std::uint8_t>()) > scratch_b) throw std::logic_error("scratch overflow");
     }
-    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_H), HD * 4, hipHostMallocDefault));
-    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_eng), 16 * engram_row_bytes, hipHostMallocDefault));
+    h_H.alloc(HD);
+    h_eng.alloc(16 * engram_row_bytes);
 }
 
 std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOptions& opt, std::string& error) {
@@ -1969,7 +1823,7 @@ void Engine::Impl::setup_decode() {
     g.engram_type = static_cast<int>(engram->type_id);
     g.ple_hist = rec.history();
     if (16 * engram_row_bytes > static_cast<std::size_t>(kEngramBytes)) throw std::runtime_error("unsupported: engram rows of " + std::to_string(engram_row_bytes) + " bytes");
-    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&in), sizeof(PInputs), hipHostMallocCoherent));
+    in.alloc(1, hipHostMallocCoherent);
     std::memset(static_cast<void*>(in), 0, sizeof(PInputs));
     g.in = in;
     if (mode == ExpertMode::Cache) {
@@ -2030,7 +1884,7 @@ void Engine::Impl::setup_mtp() {
     M.head_row = static_cast<int>((E / ot->type->block_elems) * ot->type->block_bytes);
     const std::size_t head_row = static_cast<std::size_t>(M.head_row);
     std::vector<std::uint8_t> head(ids.size() * head_row);
-    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.emb), ids.size() * embd_row_bytes, hipHostMallocDefault));
+    M.emb.alloc(ids.size() * embd_row_bytes);
     for (std::size_t i = 0; i < ids.size(); ++i) {
         std::memcpy(head.data() + i * head_row, output_host + static_cast<std::size_t>(ids[i]) * head_row, head_row);
         std::memcpy(M.emb + i * embd_row_bytes, embedding_row(ids[i]), embd_row_bytes);
@@ -2050,7 +1904,7 @@ void Engine::Impl::setup_mtp() {
         M.mark.assign(V, 0);
         M.rows_mod = std::make_unique<gpu::Module>("draft_rows");
         M.rows_fn = gpu::Kernel(*M.rows_mod, "draft_rows");
-        MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_rows), std::size_t(M.req_rows) * 3 * sizeof(int), hipHostMallocDefault));
+        M.h_rows.alloc(std::size_t(M.req_rows) * 3);
     }
     // the chain: one block, and a head with the rows of the draft vocabulary
     PMtp t{};
@@ -2087,7 +1941,7 @@ void Engine::Impl::setup_mtp() {
     t.d_tok = M.d_tok = g.out_token;
     t.d_row = M.d_row;
     M.table.upload(&t, sizeof t);
-    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_emb), std::size_t(kMaxCatch) * E * 4, hipHostMallocDefault));
+    M.h_emb.alloc(std::size_t(kMaxCatch) * E);
     kernels[0].draft = std::make_unique<DecodeObject>("decode_mtp", "decode_mtp", g);
     st.vram_mtp_bytes = M.dense_bytes + M.head_rows.size() + M.sketch.size() + M.idmap.size() + M.memory.size() + M.chain.bytes();
     st.host_pinned_bytes += ids.size() * embd_row_bytes;
@@ -2239,8 +2093,8 @@ void Engine::Impl::check_bad_ptr(const maavo_pk::Ctl& c) {
 void Engine::Impl::setup_cache() {
     // a row: one cell per trunk layer. They share their cells, so each of these holds the largest trunk expert.
     std::size_t cell = 0;
-    for (std::size_t il = 0; il < cfg.n_layer; ++il) cell = std::max(cell, cgeom[il].g.stride);
-    const std::size_t pitch = cfg.n_layer * cell, mtp_cell = cgeom.size() > cfg.n_layer ? cgeom[cfg.n_layer].g.stride : 0;
+    for (std::size_t il = 0; il < cfg.n_layer; ++il) cell = std::max(cell, experts[il].g.stride);
+    const std::size_t pitch = cfg.n_layer * cell, mtp_cell = experts.size() > cfg.n_layer ? experts[cfg.n_layer].g.stride : 0;
     std::size_t free_b = 0, total_b = 0;
     gpu::vram_info(free_b, total_b);
     std::size_t reserve = std::size_t(opt.cache_reserve_mib) << 20;
@@ -2285,12 +2139,12 @@ void Engine::Impl::setup_cache() {
     slot_vmm.map_new(0, slot_vmm.chunks());                       // mapped once, here; retire / unretire never touch the driver
     ph("cache: VMM arena create + map");
     std::vector<ExpertCacheLayer> cl;
-    for (std::size_t il = 0; il < cgeom.size(); ++il) {
+    for (std::size_t il = 0; il < experts.size(); ++il) {
         ExpertCacheLayer L;
-        L.host_dev = cgeom[il].host_dev;
+        L.host_dev = experts[il].at;
         L.table = const_cast<ExpertPtrsHost*>(layers[il].experts);
         L.rng_dev = cache_rng.as<std::uint8_t>() + il * sizeof(maavo_pk::PCacheRng);
-        L.geom = cgeom[il].g;
+        L.geom = experts[il].g;
         L.pool = il < cfg.n_layer ? 0 : 1;
         cl.push_back(L);
     }
@@ -2658,7 +2512,7 @@ void Engine::Impl::setup_round() {
     rnd.lists.zero();
     rnd.cd = rnd.lists.as<CandList>();
     rnd.cv = rnd.cd + maavo_pk::kMaxDraft;
-    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&rnd.mail), sizeof(RoundMail), hipHostMallocCoherent));
+    rnd.mail.alloc(1, hipHostMallocCoherent);
     std::memset(static_cast<void*>(rnd.mail), 0, sizeof(RoundMail));
 }
 // Waits until (*tag >> shift) is the current sequence number. The kernels publish it with a system-scope release after everything the host reads. sleep_ms: the first part of a long wait
@@ -3097,7 +2951,7 @@ void Engine::Impl::setup_prefill() {
     }
     b.behind = end_hidden;
     if (mode == ExpertMode::Cache) {
-        for (std::size_t il = 0; il < cfg.n_layer; ++il) b.stores.push_back({cgeom[il].host_dev, cgeom[il].g});
+        for (std::size_t il = 0; il < cfg.n_layer; ++il) b.stores.push_back({experts[il].at, experts[il].g});
         b.ranges = cache_rng.as<maavo_pk::PCacheRng>();
     }
     pf = std::make_unique<Prefiller>(std::move(b), opt.prefill_chunk, opt.prefill_prof);
@@ -3464,8 +3318,6 @@ struct StateHeader {
     std::uint64_t fingerprint;
 };
 }   // namespace
-
-std::shared_ptr<void> Engine::expert_store_handle() const { return impl_->store; }
 
 std::vector<std::int32_t> Engine::sequence() const { return impl_->history; }
 
