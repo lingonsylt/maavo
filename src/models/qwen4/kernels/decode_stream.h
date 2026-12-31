@@ -102,6 +102,7 @@ __device__ __forceinline__ bool read_ahead(const PGlobalW* G, const PTokenW& tk,
     unsigned absent = 0;
     if (!tk.want_head) absent = 1u << P_DOWN_H | 1u << P_UP_H | 1u << P_HEAD | 1u << P_SCREEN;
     else absent = 1u << (tk.top > 0 ? P_HEAD : P_SCREEN);
+    if (tk.behind) absent |= ~(1u << P_DOWN_H | 1u << P_UP_H | 1u << P_HEAD | 1u << P_SCREEN);
 #if MULTI
     absent |= 1u << P_GDN_STEP;          // the list has the state of the primary sequence
 #endif

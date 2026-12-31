@@ -144,7 +144,7 @@ std::vector<PStream> DecodeProgram::matrices(const PLayer* layers) const {
     matrix(g.n_layer, P_DOWN_H, g.head_hc.down);
     matrix(g.n_layer, P_UP_H, g.head_hc.up);
     const int fork = first;              // a pass has one of the two
-    matrix(g.n_layer, P_HEAD, g.output);
+    if (!g.far) matrix(g.n_layer, P_HEAD, g.output);
     first = fork;
     if (g.sketch) memory(g.n_layer, P_SCREEN, g.sketch, std::size_t(g.output.rows) / kSketchRows * kSketchBlock);
     return list;

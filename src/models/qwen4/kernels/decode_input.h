@@ -36,13 +36,19 @@ __device__ __forceinline__ void embedding(int type, const uint8_t PK_AS* row, co
 }
 
 #if !DRAFT
-// The residual streams of every token: its embedding in each of them. The drafts of the chain before the pass are on the device, so the host can launch the pass as soon as it knows their number.
+// The residual streams of every token: its embedding in each of them, or what the host says is behind the last block. The rows of the drafts of the chain before the pass are on the device, so the host
+// can launch the pass as soon as it knows their number.
 // The other workgroups bring the expert tables up to date.
 template <int NT>
 __device__ __forceinline__ void phase_input(const PGlobalW* G, const Here& me) {
     constexpr int kParts = 2, C = kE / (kParts * 256);     // workgroups per token, channels per thread
     static_assert(C == 4 && kParts * kWMax < kMinWg);
     const PInputs PK_AS* const in = G->in;
+    if (const float PK_AS* const h = pin(s_tok.behind)) {
+        const int c = (me.wg * 256 + me.t) * 4;
+        if (c < kHD) *(float4 PK_AS*)(G->Hb + c) = *(const float4 PK_AS*)(h + c);
+        return;
+    }
     if (me.wg < kParts * NT) {
         const int n = me.wg / kParts, d = n - (NT - uniform(s_tok.drafts)), c = (me.wg % kParts * 256 + me.t) * C;
         float v[C];

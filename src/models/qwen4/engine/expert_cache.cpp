@@ -490,6 +490,16 @@ void ExpertCache::unlend() {
     lent_ = 0;
     poll();   // the refill copies for the experts of the prompt can run while the first tokens are sampled and drafted
 }
+const std::uint8_t* ExpertCache::lend_copy(const void* from, std::size_t bytes) {
+    const int rows = static_cast<int>((bytes + pitch() - 1) / pitch());
+    lend(rows);
+    std::uint8_t* const to = row(active_slots() - rows);
+    guarded([&] {
+        copy_dev(to, from, (bytes + 15) / 16 * 16, 64);
+        MAAVO_HIP(hipStreamSynchronize(static_cast<hipStream_t>(stream_)));
+    });
+    return to;
+}
 int ExpertCache::retire(int n) {
     idle("retire()");
     if (n <= 0) return active_slots();

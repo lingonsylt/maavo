@@ -1282,31 +1282,3 @@ extern "C" __global__ __launch_bounds__(256) void pf_copy_rows(uint8_t* dst, con
     const u32x4* const s = reinterpret_cast<const u32x4*>(src + blockIdx.y * src_pitch);
     for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < row_bytes >> 4; i += (size_t)gridDim.x * 256) d[i] = s[i];
 }
-
-// The greedy token of every row, the lower one of equals. grid = rows.
-extern "C" __global__ __launch_bounds__(1024) void pf_argmax_rows(const float* logits, int n, int* out) {
-    __shared__ float sv[32];
-    __shared__ int si[32];
-    const float* lg = logits + (size_t)blockIdx.x * n;
-    float bv = -INFINITY;
-    int bi = 0x7fffffff;
-    for (int i = threadIdx.x; i < n; i += 1024) {
-        const float v = lg[i];
-        if (v > bv) { bv = v; bi = i; }
-    }
-    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    for (int m = 16; m > 0; m >>= 1) {
-        const float ov = __shfl_xor(bv, m);
-        const int oi = __shfl_xor(bi, m);
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-    }
-    if (lane == 0) { sv[w] = bv; si[w] = bi; }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float v = sv[0];
-        int ix = si[0];
-        for (int i = 1; i < 32; ++i)
-            if (sv[i] > v || (sv[i] == v && si[i] < ix)) { v = sv[i]; ix = si[i]; }
-        out[blockIdx.x] = ix;
-    }
-}

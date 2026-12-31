@@ -51,9 +51,9 @@ struct Job {
         return il | (phase << 8) | (cur << 14) | (pend << 15) | ((int)sched << 17) | ((int)prof << 18) | ((int)logits << 19) | (wave << 20) | (top << 23);
     }
     __device__ __forceinline__ static Job of(int d) {
-        return {d & 255, (d >> 8) & 63, (d >> 14) & 1, (d >> 15) & 3, ((d >> 17) & 1) != 0, ((d >> 18) & 1) != 0, ((d >> 19) & 1) != 0, (d >> 23) & 127};
+        return {d & 255, (d >> 8) & 63, (d >> 14) & 1, (d >> 15) & 3, ((d >> 17) & 1) != 0, ((d >> 18) & 1) != 0, ((d >> 19) & 1) != 0, (d >> 23) & 255};
     }
-    static_assert(kScreenTop < 128);
+    static_assert(kScreenTop < 256);
 };
 constexpr int kEnded = 1 << 16;   // result of a phase function: the chain ends here
 
@@ -122,7 +122,7 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
     } else if constexpr (CL == P_EH) {
         if (!phase_draft_in<Policy<V>>(G, il, job.cur, me, gate)) flags = kEnded;
     } else if constexpr (CL == P_HEAD) {
-        phase_head<NT, Policy<V>>(G, draft_logits(G, il), me, gate);
+        phase_head<NT, Policy<V>>(G, (const uint8_t PK_AS*)G->output.w, draft_logits(G, il), me, gate);
     } else if constexpr (CL == P_SCREEN) {
         phase_screen<NT>(G, draft_logits(G, il), me, gate);
     } else if constexpr (CL == P_EXACT) {
@@ -137,7 +137,7 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
     } else if constexpr (CL == P_SCREEN) {
         phase_screen<NT>(G, G->logits, me, gate);
     } else if constexpr (CL == P_HEAD || CL == P_EXACT) {
-        if constexpr (CL == P_HEAD) phase_head<NT, Policy<V>>(G, job.logits ? G->logits : nullptr, me, gate);
+        if constexpr (CL == P_HEAD) phase_head<NT, Policy<V>>(G, s_tok.matrix ? s_tok.matrix : (const uint8_t PK_AS*)G->output.w, job.logits ? G->logits : nullptr, me, gate);
         else phase_exact<NT, Policy<V>>(G, G->logits, job.top, me, gate);
         if (uniform((int)(s_tok.verify.mail != nullptr))) return gate.ok ? gate.inner : -1;
         if (gate.next() && me.wg == 0 && wave < NT) {   // the best row of the grid
@@ -210,9 +210,10 @@ struct Order {
 struct Order {
     unsigned long long gdn, ple;  // bit il: block il is a GDN block, has the PLE phases
     int nl, pos0;
+    int first;                    // block behind the inputs: nl for a pass that is only the head
     bool head, screen, verify;    // screen: the screened head
     __device__ __forceinline__ Order(const PGlobalW* G, const Token& tk)
-        : gdn(G->gdn_layers), ple(G->ple_layers), nl(G->n_layer), pos0(tk.pos0), head(tk.want_head != 0), screen(tk.top > 0), verify(tk.verify.mail != nullptr) {}
+        : gdn(G->gdn_layers), ple(G->ple_layers), nl(G->n_layer), pos0(tk.pos0), first(tk.behind ? G->n_layer : 0), head(tk.want_head != 0), screen(tk.top > 0), verify(tk.verify.mail != nullptr) {}
     __device__ __forceinline__ Step start(int) const { return {0, P_INPUT}; }
     __device__ __forceinline__ Step block(int il) const {
         if (il == nl) return {il, head ? (int)P_DOWN_H : (int)P_END};
@@ -222,7 +223,7 @@ struct Order {
     __device__ __forceinline__ Step after(Step p) const {
         const int il = p.il, k = p.phase + 1;
         switch (k) {
-            case P_EH: return block(0);                 // behind the inputs
+            case P_EH: return block(first);             // behind the inputs
             case P_GDN_IN: return {il, (gdn >> il) & 1 ? P_GDN_IN : P_QSA_IN};
             case P_QSA_IN: return {il, P_DOWN_F};       // P_GDN_OUT was the last phase of the mixer
             case P_DOWN_H: return block(il + 1);

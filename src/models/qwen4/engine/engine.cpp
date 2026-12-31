@@ -249,7 +249,10 @@ struct Engine::Impl {
     unsigned launches = 0;                         // of decode kernels
     DecodeProgram trunk;                           // the window pass
     DeviceBuffer trunk_layers;                     // its PLayer [n_layer]
-    const std::uint8_t* head_sketch = nullptr;     // sketch of the output matrix (head_sketch.h), in the dense arena; null: no screened head
+    // The output matrix on the host: the pinned copy next to the experts, which the kernels read (head_far), or the model file. In VRAM: its sketch, with the bits for the second look (head_sketch.h,
+    // decode_head.h; null: no screened head), and all of it unless head_far
+    const std::uint8_t *output_host = nullptr, *head_sketch = nullptr, *head_fine = nullptr;
+    bool head_far = false;
     struct Kernels { std::unique_ptr<DecodeObject> window[maavo_pk::kWMax], draft; };
     std::vector<Kernels> kernels;                  // [0]: the engine's own; the others: Engine::debug_add_kernels, null for an object that the directory did not have
     std::size_t kernels_used = 0;                  // Engine::debug_select_kernels
@@ -347,26 +350,25 @@ struct Engine::Impl {
         float* logits = nullptr;                   // [rows]: of a draft that the general sampler draws
         int *d_tok = nullptr, *d_row = nullptr;    // [kMaxDraft]: the drafts
         float* h_emb = nullptr;                    // pinned [kMaxCatch][E]: embeddings of the catch-up tokens
-        DeviceBuffer head_rows, emb, idmap;        // of every row: the row of the output head, the row of token_embd (both as in the file), the token id
+        DeviceBuffer head_rows, idmap;             // of every row: the row of the output matrix, as in the file; the token
+        std::uint8_t* emb = nullptr;               // pinned: of every row, the row of token_embd, as in the file
         DeviceBuffer sketch;                       // of head_rows (head_sketch.h); empty: the drafts have no screened head
         std::vector<std::int32_t> idmap_h;
         // rows [rows - req_rows, rows) follow the request (Engine::mtp_request_rows)
         int req_rows = 0;
         int head_row = 0;                          // bytes of a row of head_rows
-        const std::uint8_t* head_src = nullptr;    // the full output head on the device
         std::vector<std::int32_t> fill;            // list entries for request rows the prompt does not need, best first
         std::vector<std::uint8_t> fixed;           // [n_vocab] 1: the token has a permanent row
         std::vector<std::uint32_t> mark;           // [n_vocab] stamp of the last call that saw the token
         std::uint32_t stamp = 0;
         std::unique_ptr<gpu::Module> rows_mod;
         gpu::Kernel rows_fn;
-        std::uint8_t* h_rows = nullptr;            // pinned staging: ids, rows, gone, embedding rows
+        int* h_rows = nullptr;                     // pinned: arguments of draft_rows
         std::uint64_t rows_epoch = 0, draft_epoch = 0;   // spec_verify: the drafts were drawn with the rows the head has now
         int n = 0;                                 // MTP positions evaluated with true hidden states
         std::size_t dense_bytes = 0;
         ~Mtp() {
-            if (h_emb) (void)hipHostFree(h_emb);
-            if (h_rows) (void)hipHostFree(h_rows);
+            for (void* p : {static_cast<void*>(h_emb), static_cast<void*>(emb), static_cast<void*>(h_rows)}) if (p) (void)hipHostFree(p);
         }
     } mtp;
     const std::uint8_t* embedding_row(std::int32_t id) const { return tok_embd->data + static_cast<std::size_t>(id) * embd_row_bytes; }
@@ -395,11 +397,20 @@ struct Engine::Impl {
     bool round_wait(const unsigned long long* tag, int shift, const char* kernel, double sleep_ms);
     // What the last window pass has left in trunk.g.logits: of every row all logits, or as many of the best ones. The others are lower then, but not right: the screened head does not compute them.
     static constexpr int kNoLogits = -1, kAllLogits = 0;
-    int win_logits = kNoLogits;
+    int win_logits = kNoLogits, win_rows = 0;      // win_rows: number of rows
     bool full_head = false;                        // Engine::debug_full_head
+    const std::uint8_t* matrix_copy = nullptr;     // of a matrix in host memory, for passes that compute all logits (place_matrix)
+    float* end_hidden = nullptr;                   // device [HD]: after a prefill the residual streams behind its last position. Mtp::hprev, or without an MTP block
+    DeviceBuffer own_hidden;                       // this
+    bool prefill_end = false;                      // the sequence ends where a prefill has ended: end_hidden is valid
+    void head_pass(std::int32_t* argmax, int keep);
+    void ops_head(float* host_logits, std::int32_t* argmax);
     const char* sketch_blocker(std::size_t rows) const;
+    static int best_needed(const sampling::Params& sp);
     int screened(const std::uint8_t* sketch, int keep) const;
     void head_args(maavo_pk::PTokenW& tk, bool argmax, int keep) const;
+    void place_matrix(maavo_pk::PTokenW& tk);
+    void drop_matrix();
     void check_logits(const char* who, int row, const sampling::Params& sp) const;
     bool win_was_ms = false;                       // M10.3: the last window pass was an eval_ms pass (rows are pass rows of several sessions: spec_verify refuses)
     GpuSampler& sampler();
@@ -849,8 +860,8 @@ struct Engine::Impl {
     // There is no pass any more whose tokens could be taken back or whose rows could be read
     void no_window() {
         win_start = n_past;
-        win_n = 0;
-        win_head_valid = false;
+        win_n = win_rows = 0;
+        win_head_valid = prefill_end = false;
         win_logits = kNoLogits;
     }
     // The sequence ends in front of position pos from now on. The recurrent state stands there already.
@@ -1092,10 +1103,11 @@ struct Engine::Impl {
 // M7.5: the pinned expert store of the cache mode. Read-only after it is built (the cache's seed and refills only read from it), so engines of one process that run the same model share one:
 // the registry holds weak references, an engine (or a test that keeps Engine::expert_store_handle()) keeps it alive. A store of another model is not found, a stale one is never returned.
 struct PinnedStore {
-    std::vector<void*> bufs;
+    std::vector<void*> bufs;         // one per block, and the output matrix if that is here too
     std::vector<ExpertGeom> geom;
     std::vector<void*> host_cpu;
     std::vector<const std::uint8_t*> host_dev;
+    const std::uint8_t* matrix = nullptr;
     ~PinnedStore() { for (void* p : bufs) if (p) (void)hipHostFree(p); }
 };
 namespace {
@@ -1302,6 +1314,7 @@ void Engine::Impl::kv_grow_to(int target) {
     const int rows = kv_rows_for(kv_alias_count(target));
     if (rows > cache->retired_slots()) {
         MAAVO_HIP(hipStreamSynchronize(stream));
+        drop_matrix();
         const int act = cache->retire(rows - cache->retired_slots());   // logical: drain, demote, range-check records. Throws "unavailable" when too few slots would remain
         st.cache_slots = act;
         st.cache_slots_retired = st.cache_slots_initial - act;
@@ -1330,6 +1343,7 @@ void Engine::Impl::kv_shrink() {
         kvg_push();
     }
     if (retired > 0) {
+        drop_matrix();
         const int s0 = cache->active_slots();
         dev_zero(cache->row(s0), std::size_t(retired) * cache_pitch);   // the rows held KV: zeroed before the cache refills them
         MAAVO_HIP(hipStreamSynchronize(stream));
@@ -1349,29 +1363,37 @@ void Engine::Impl::allocate(std::string&) {
     std::size_t dense = 0;
     for (const Slot& s : plan) dense += align_up(s.bytes, 256);
     const char* const no_sketch = opt.screened_head ? sketch_blocker(cfg.n_vocab) : "switched off";
-    const std::size_t sketch_b = no_sketch ? 0 : sketch_bytes(cfg.n_vocab);   // behind the weights
+    const std::size_t sketch_b = no_sketch ? 0 : sketch_bytes(cfg.n_vocab), fine_b = no_sketch ? 0 : fine_bytes(cfg.n_vocab);   // behind the weights
     if (no_sketch && opt.exec == ExecMode::Window) std::fprintf(stderr, "engine: screened output head %s%s; every pass computes all logits\n", opt.screened_head ? "unavailable: " : "", no_sketch);
-    dense += sketch_b;
+    dense += align_up(sketch_b, 256) + align_up(fine_b, 256);
     // experts
     std::size_t exp_bytes = 0;
     for (const ExpertSrc& e : expert_src) exp_bytes += e.g->n_bytes + e.u->n_bytes + e.d->n_bytes;
     // state
     const int ring = static_cast<int>(ring_n());
     const std::size_t state_b = Recurrent::bytes(n_gdn, ring, use_ring());   // the KV / indexer storage is separate (M7.2: VMM regions)
-    st.vram_dense_bytes = dense;
     st.vram_state_bytes = state_b;   // + the mapped KV (EngineStats::kv_mapped_bytes)
 
     std::size_t free_b = 0, total_b = 0;
     gpu::vram_info(free_b, total_b);
     const std::size_t kv_full = kv_bytes_for(opt.max_ctx), kv_init = kv_bytes_for(std::min(opt.max_ctx, std::max(opt.kv_initial_positions, 1)));
-    const std::size_t other_nokv = dense + state_b + (96ull << 20);   // + scratch, logits, modules
+    const auto other_nokv = [&] { return dense + state_b + (96ull << 20); };   // + scratch, logits, modules
     const std::size_t head_room = 768ull << 20;
     if (mode == ExpertMode::Auto) {
-        mode = (other_nokv + kv_full + exp_bytes + head_room <= free_b) ? ExpertMode::Vram : (opt.exec == ExecMode::Window ? ExpertMode::Cache : ExpertMode::HostPinned);
+        mode = (other_nokv() + kv_full + exp_bytes + head_room <= free_b) ? ExpertMode::Vram : (opt.exec == ExecMode::Window ? ExpertMode::Cache : ExpertMode::HostPinned);
     }
-    kv_grow = mode == ExpertMode::Cache;   // only the cache can give memory back: the other modes map the whole max_ctx now
-    const std::size_t other = other_nokv + (kv_grow ? kv_init : kv_full);
     if (mode == ExpertMode::Cache && opt.exec != ExecMode::Window) throw std::runtime_error("unsupported: the expert cache needs the window exec mode");
+    // The screened head reads so few rows of the output matrix that they can come over PCIe. With an expert cache its place in VRAM is worth more to the experts
+    const gguf::TensorInfo* const matrix = find("output.weight");
+    st.head_on_host = head_far = mode == ExpertMode::Cache && sketch_b > 0;
+    if (head_far) {
+        std::erase_if(plan, [&](const Slot& s) { return s.dst == &output.w; });
+        dense -= align_up(matrix->n_bytes, 256);
+    }
+    st.vram_dense_bytes = dense;
+    kv_grow = mode == ExpertMode::Cache;   // only the cache can give memory back: the other modes map the whole max_ctx now
+    const std::size_t other = other_nokv() + (kv_grow ? kv_init : kv_full);
+    const std::size_t pin_bytes = exp_bytes + (head_far ? matrix->n_bytes : 0);
     if (mode == ExpertMode::Vram && other + exp_bytes + head_room > free_b)
         throw std::runtime_error("unavailable: experts do not fit in VRAM (" + std::to_string((other + exp_bytes) >> 20) + " MiB needed, " +
                                  std::to_string(free_b >> 20) + " MiB free)");
@@ -1382,22 +1404,22 @@ void Engine::Impl::allocate(std::string&) {
         auto add = [&](const gguf::GgufFile& f) { for (const gguf::ShardInfo& sh : f.shards()) store_key += sh.path + ":" + std::to_string(sh.file_size) + ";"; };
         add(*file);
         if (mtp_gguf) { store_key += "mtp="; add(*mtp_gguf); }
-        store_key += "blocks=" + std::to_string(n_bind);
+        store_key += "blocks=" + std::to_string(n_bind) + (head_far ? "+matrix" : "");
         reuse = find_pinned_store(store_key);
     }
     if ((mode == ExpertMode::HostPinned || mode == ExpertMode::Cache)) {
         if (other + head_room > free_b) throw std::runtime_error("unavailable: dense weights and state do not fit in VRAM");
         const std::size_t avail = mem_available_kb() * 1024;
-        if (!reuse && avail < exp_bytes + (4ull << 30))
-            throw std::runtime_error("unavailable: pinning " + std::to_string(exp_bytes >> 20) + " MiB of experts would leave less than 4 GiB of RAM (MemAvailable " +
+        if (!reuse && avail < pin_bytes + (4ull << 30))
+            throw std::runtime_error("unavailable: pinning " + std::to_string(pin_bytes >> 20) + " MiB of weights would leave less than 4 GiB of RAM (MemAvailable " +
                                      std::to_string(avail >> 20) + " MiB)");
         // M7.11: between the refusal above and this level the engine opens, but the kernel has to push other processes' pages to swap while the store is pinned and the rest of the run has
         // little page cache to work with (see docs/reports/task_m7.11_report.md; the same figure is used by scripts/memcheck.sh).
-        if (!reuse && avail < exp_bytes + kOpenWarnHeadroom)
-            std::fprintf(stderr, "engine: warning: MemAvailable is %zu MiB, below the %zu MiB this open wants (%zu MiB pinned expert store + %zu MiB headroom): expect swapping while the store is pinned; "
-                                 "close other programs for steady timings\n", std::size_t(avail >> 20), std::size_t((exp_bytes + kOpenWarnHeadroom) >> 20), std::size_t(exp_bytes >> 20), std::size_t(kOpenWarnHeadroom >> 20));
+        if (!reuse && avail < pin_bytes + kOpenWarnHeadroom)
+            std::fprintf(stderr, "engine: warning: MemAvailable is %zu MiB, below the %zu MiB this open wants (%zu MiB of pinned weights + %zu MiB headroom): expect swapping while they are pinned; "
+                                 "close other programs for steady timings\n", std::size_t(avail >> 20), std::size_t((pin_bytes + kOpenWarnHeadroom) >> 20), std::size_t(pin_bytes >> 20), std::size_t(kOpenWarnHeadroom >> 20));
         else if (!reuse && opt.verbose)
-            std::fprintf(stderr, "engine: MemAvailable %zu MiB before pinning %zu MiB of experts\n", std::size_t(avail >> 20), std::size_t(exp_bytes >> 20));
+            std::fprintf(stderr, "engine: MemAvailable %zu MiB before pinning %zu MiB of weights\n", std::size_t(avail >> 20), std::size_t(pin_bytes >> 20));
     }
 
     double pin_ms = 0;
@@ -1431,13 +1453,17 @@ void Engine::Impl::allocate(std::string&) {
         } else file->evict_cache_except(engram->shard);
         if (mtp_gguf) mtp_gguf->evict_cache();
     }
-    auto store_bytes = [&](int il) { return mode == ExpertMode::Cache ? 256 * store_geom(il).g.stride : expert_src[il].g->n_bytes + expert_src[il].u->n_bytes + expert_src[il].d->n_bytes; };
+    const int n_pin = n_bind + head_far;   // the output matrix is the last
+    auto store_bytes = [&](int il) {
+        if (il == n_bind) return static_cast<std::size_t>(matrix->n_bytes);
+        return mode == ExpertMode::Cache ? 256 * store_geom(il).g.stride : expert_src[il].g->n_bytes + expert_src[il].u->n_bytes + expert_src[il].d->n_bytes;
+    };
     if (reuse) {
         store = reuse;
         st.shared_store_reused = true;
         ph("allocate: expert store shared with an open engine (no pinning, no copy)");
     } else if (mode == ExpertMode::Cache || mode == ExpertMode::HostPinned) {
-        pre_pin.assign(n_bind, nullptr);
+        pre_pin.assign(n_pin, nullptr);
         const auto tp0 = std::chrono::steady_clock::now();
         // 4 threads: measured 8.5 s against 12.8 s for 17 GB with one
         std::vector<hipError_t> perr(4, hipSuccess);
@@ -1445,7 +1471,7 @@ void Engine::Impl::allocate(std::string&) {
             std::vector<std::thread> th;
             for (int t = 0; t < 4; ++t)
                 th.emplace_back([&, t] {
-                    for (int il = t; il < n_bind && perr[t] == hipSuccess; il += 4) perr[t] = hipHostMalloc(&pre_pin[il], store_bytes(il), hipHostMallocDefault);
+                    for (int il = t; il < n_pin && perr[t] == hipSuccess; il += 4) perr[t] = hipHostMalloc(&pre_pin[il], store_bytes(il), hipHostMallocDefault);
                 });
             for (auto& t : th) t.join();
         }
@@ -1453,14 +1479,35 @@ void Engine::Impl::allocate(std::string&) {
             store = std::make_shared<PinnedStore>();
             store->bufs = pre_pin;
         } else {
-            for (int il = 0; il < n_bind; ++il) if (pre_pin[il]) pinned.push_back(pre_pin[il]);
+            for (void* p : pre_pin) if (p) pinned.push_back(p);
         }
         for (hipError_t e : perr) if (e != hipSuccess) throw std::runtime_error(std::string("unavailable: hipHostMalloc of the expert store failed: ") + hipGetErrorString(e));
         pin_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
         ph("allocate: expert store, hipHostMalloc of every layer (pinning)");
     }
+    output_host = matrix->data;
+    if (head_far) {
+        if (!reuse) {
+            constexpr std::size_t kPiece = std::size_t(8) << 20;
+            std::atomic<std::size_t> next{0};
+            std::vector<std::thread> th;
+            for (int t = 0; t < 8; ++t)
+                th.emplace_back([&] {
+                    for (std::size_t o; (o = next.fetch_add(kPiece)) < matrix->n_bytes;)
+                        std::memcpy(static_cast<std::uint8_t*>(pre_pin[n_bind]) + o, matrix->data + o, std::min(kPiece, static_cast<std::size_t>(matrix->n_bytes) - o));
+                });
+            for (auto& t : th) t.join();
+            store->matrix = static_cast<const std::uint8_t*>(pre_pin[n_bind]);
+            evict_source(matrix);
+        }
+        output_host = store->matrix;
+        void* dp = nullptr;
+        MAAVO_HIP(hipHostGetDevicePointer(&dp, const_cast<std::uint8_t*>(output_host), 0));
+        output.w = dp;
+        st.host_pinned_bytes += matrix->n_bytes;
+    }
     // dense weights
-    ph("allocate: checks");
+    ph("allocate: checks, output matrix");
     dense_arena.alloc(dense + 4096);
     {
         // M7.11: through a small pinned staging buffer, not hipMemcpy straight from the mapped model file. A hipMemcpy from pageable memory makes the HIP runtime pin the source pages for the
@@ -1484,11 +1531,12 @@ void Engine::Impl::allocate(std::string&) {
             for (const Slot& s : plan) *s.dst = upload(s.src, s.bytes);
             if (sketch_b) {
                 const auto t0 = std::chrono::steady_clock::now();
-                const gguf::TensorInfo* t = find("output.weight");
-                head_sketch = upload(sketch_matrix(t->data, t->n_bytes / cfg.n_vocab, cfg.n_vocab, quant::dequant_fn(t->type_id)).get(), sketch_b);
+                const std::unique_ptr<std::uint8_t[]> fine(new std::uint8_t[fine_b]);
+                head_sketch = upload(sketch_matrix(output_host, matrix->n_bytes / cfg.n_vocab, cfg.n_vocab, quant::dequant_fn(matrix->type_id), fine.get()).get(), sketch_b);
+                head_fine = upload(fine.get(), fine_b);
                 if (opt.verbose)
-                    std::fprintf(stderr, "engine: sketch of the output matrix: %.0f MiB, made in %.0f ms\n", sketch_b / 1048576.0,
-                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                    std::fprintf(stderr, "engine: sketch of the output matrix: %.0f MiB, made in %.0f ms; the matrix (%.0f MiB) is in %s\n", (sketch_b + fine_b) / 1048576.0,
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), matrix->n_bytes / 1048576.0, head_far ? "host memory" : "VRAM");
             }
         } catch (...) { (void)hipHostFree(stg); throw; }
         MAAVO_HIP(hipHostFree(stg));
@@ -1839,18 +1887,21 @@ void Engine::eval(std::int32_t token, int pos, float* host_logits, std::int32_t*
     I.note_write(pos);
     I.n_past = pos + 1;
 
-    if (host_logits || argmax) {
-        I.hc_mix(I.H, I.head_hc, I.a, I.inj);
-        I.tap("result_norm", -1, I.a, E);
-        I.quantize(I.a, E);
-        I.lin(I.output, I.a, I.logits);
-        if (argmax) I.L("argmax_k", 1, 1024, static_cast<const float*>(I.logits), static_cast<int>(cfg.n_vocab), I.amax);
-        if (host_logits) MAAVO_HIP(hipMemcpyAsync(host_logits, I.logits, std::size_t(cfg.n_vocab) * 4, hipMemcpyDeviceToHost, I.stream));
-        if (argmax) MAAVO_HIP(hipMemcpyAsync(argmax, I.amax, 4, hipMemcpyDeviceToHost, I.stream));
-    }
+    if (host_logits || argmax) I.ops_head(host_logits, argmax);
     MAAVO_HIP(hipStreamSynchronize(I.stream));
     I.st.launches_last_eval = I.nl + I.ops->launches - l0;
     I.st.ms_last_eval = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// The logits behind the residual streams in H, and the best token (async)
+void Engine::Impl::ops_head(float* host_logits, std::int32_t* argmax) {
+    hc_mix(H, head_hc, a, inj);
+    tap("result_norm", -1, a, E);
+    quantize(a, E);
+    lin(output, a, logits);
+    if (argmax) L("argmax_k", 1, 1024, static_cast<const float*>(logits), static_cast<int>(cfg.n_vocab), amax);
+    if (host_logits) MAAVO_HIP(hipMemcpyAsync(host_logits, logits, std::size_t(cfg.n_vocab) * 4, hipMemcpyDeviceToHost, stream));
+    if (argmax) MAAVO_HIP(hipMemcpyAsync(argmax, amax, 4, hipMemcpyDeviceToHost, stream));
 }
 
 // ---- decode kernels -----------------------------------------------------------------------------------------------------------------------------
@@ -1940,6 +1991,7 @@ void Engine::Impl::setup_decode() {
     g.head_hc = table_of(head_hc);
     g.output = table_of(output);
     g.sketch = head_sketch;
+    g.fine = head_fine;
     g.n_vocab = static_cast<int>(cfg.n_vocab);
     g.engram_row_bytes = static_cast<int>(engram_row_bytes);
     g.engram_type = static_cast<int>(engram->type_id);
@@ -1952,25 +2004,24 @@ void Engine::Impl::setup_decode() {
         h_sched = &in->sched;
         h_sched->lanes = g.n_wg < kLaneMinWg ? 0 : std::clamp(opt.miss_lanes, 0, g.n_wg / 4);
     }
-    if (opt.mtp) {   // setup_mtp fills it in: a pass takes the embeddings of its drafts from there
-        mtp.table.alloc(sizeof(PMtp));
-        g.mtp = mtp.table.as<PMtp>();
-    }
-    trunk.open(table.data(), nullptr, mode == ExpertMode::Cache, opt.prof);
     kernels.emplace_back();
-    for (int n = 1; n <= kWMax; ++n) kernels[0].window[n - 1] = std::make_unique<DecodeObject>("decode_window_n" + std::to_string(n), "decode_window", g);
     if (opt.mtp) {
         setup_mtp();
-        if (round_opts & kRoundChain) setup_round();
+        g.mtp = mtp.table.as<PMtp>();   // a pass takes the embeddings of its drafts from there
     }
+    if (head_far) {
+        g.far = 1;
+        g.held = mtp.on ? mtp.head_rows.as<std::uint8_t>() : head_sketch;   // without held rows any place will do
+        g.held_at = mtp.on ? sampler().draft_buffers().inv : nullptr;
+    }
+    trunk.open(table.data(), nullptr, mode == ExpertMode::Cache, opt.prof);
+    for (int n = 1; n <= kWMax; ++n) kernels[0].window[n - 1] = std::make_unique<DecodeObject>("decode_window_n" + std::to_string(n), "decode_window", g);
+    if (mtp.on && (round_opts & kRoundChain)) setup_round();
     st.wgs = wgs;
     st.stream_pages_pass = trunk.static_pages();
     if (opt.verbose)
         std::fprintf(stderr, "engine: decode kernels for 1..%d tokens per pass, %d workgroups, %d of them read weights ahead, %.1f MiB of working memory\n", kWMax, wgs, g.streamers, trunk.bytes() / 1048576.0);
 }
-
-// How many of the best logits of a row a draw with these parameters depends on; Impl::kAllLogits: on all of them
-static int best_needed(const sampling::Params& sp) { return sp.has_penalties() ? 0 : sp.greedy() ? 1 : std::max(sp.top_k, 0); }
 
 // ---- MTP draft ---------------------------------------------------------------------------------------------------------------------------------
 void Engine::Impl::setup_mtp() {
@@ -2005,38 +2056,38 @@ void Engine::Impl::setup_mtp() {
     std::sort(ids.end() - M.req_rows, ids.end());
     const gguf::TensorInfo* ot = find("output.weight");
     M.head_row = static_cast<int>((E / ot->type->block_elems) * ot->type->block_bytes);
-    M.head_src = static_cast<const std::uint8_t*>(output.w);
-    const auto rows_of = [&](DeviceBuffer& buf, std::size_t row, auto source) {
-        std::vector<std::uint8_t> r(ids.size() * row);
-        for (std::size_t i = 0; i < ids.size(); ++i) std::memcpy(r.data() + i * row, source(ids[i]), row);
-        buf.alloc(r.size());
-        buf.upload(r.data(), r.size());
-        return r;
-    };
-    const std::vector<std::uint8_t> head = rows_of(M.head_rows, static_cast<std::size_t>(M.head_row), [&](std::int32_t t) { return ot->data + static_cast<std::size_t>(t) * M.head_row; });
+    const std::size_t head_row = static_cast<std::size_t>(M.head_row);
+    std::vector<std::uint8_t> head(ids.size() * head_row);
+    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.emb), ids.size() * embd_row_bytes, hipHostMallocDefault));
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        std::memcpy(head.data() + i * head_row, output_host + static_cast<std::size_t>(ids[i]) * head_row, head_row);
+        std::memcpy(M.emb + i * embd_row_bytes, embedding_row(ids[i]), embd_row_bytes);
+    }
+    M.head_rows.alloc(head.size());
+    M.head_rows.upload(head.data(), head.size());
     if (const char* const no_sketch = head_sketch ? sketch_blocker(ids.size()) : nullptr) std::fprintf(stderr, "engine: screened draft head unavailable: %s\n", no_sketch);
     else if (head_sketch) {
         M.sketch.alloc(sketch_bytes(ids.size()));
-        M.sketch.upload(sketch_matrix(head.data(), static_cast<std::size_t>(M.head_row), ids.size(), quant::dequant_fn(ot->type_id)).get(), M.sketch.size());
+        M.sketch.upload(sketch_matrix(head.data(), head_row, ids.size(), quant::dequant_fn(ot->type_id)).get(), M.sketch.size());
     }
-    rows_of(M.emb, embd_row_bytes, [&](std::int32_t t) { return embedding_row(t); });
     M.idmap.alloc(ids.size() * 4);
     M.idmap.upload(ids.data(), ids.size() * 4);
     M.idmap_h = ids;
     if (M.req_rows > 0) {
-        if (M.head_row % 16 || embd_row_bytes % 16) throw std::runtime_error("unsupported: request rows of the draft head need row sizes that are multiples of 16 bytes");
+        if (M.head_row % 16) throw std::runtime_error("unsupported: request rows of the draft head need a row size that is a multiple of 16 bytes");
         M.mark.assign(V, 0);
         M.rows_mod = std::make_unique<gpu::Module>("draft_rows");
         M.rows_fn = gpu::Kernel(*M.rows_mod, "draft_rows");
-        MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_rows), std::size_t(M.req_rows) * (12 + embd_row_bytes) + 64, hipHostMallocDefault));
+        MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_rows), std::size_t(M.req_rows) * 3 * sizeof(int), hipHostMallocDefault));
     }
     // the chain: one block, and a head with the rows of the draft vocabulary
     PMtp t{};
+    M.table.alloc(sizeof t);
     t.layer = decode_layer(static_cast<int>(cfg.n_layer));
     t.eh_proj = table_of(M.eh_proj);
     t.enorm = M.enorm;
     t.hnorm = M.hnorm;
-    t.emb = M.emb.as<std::uint8_t>();
+    t.emb = M.emb;
     t.emb_type = static_cast<int>(tok_embd->type_id);
     t.emb_row = static_cast<int>(embd_row_bytes);
     t.idmap = M.idmap.as<int>();
@@ -2066,7 +2117,8 @@ void Engine::Impl::setup_mtp() {
     M.table.upload(&t, sizeof t);
     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_emb), std::size_t(kMaxCatch) * E * 4, hipHostMallocDefault));
     kernels[0].draft = std::make_unique<DecodeObject>("decode_mtp", "decode_mtp", g);
-    st.vram_mtp_bytes = M.dense_bytes + M.head_rows.size() + M.sketch.size() + M.emb.size() + M.idmap.size() + M.memory.size() + M.chain.bytes();
+    st.vram_mtp_bytes = M.dense_bytes + M.head_rows.size() + M.sketch.size() + M.idmap.size() + M.memory.size() + M.chain.bytes();
+    st.host_pinned_bytes += ids.size() * embd_row_bytes;
     if (mode == ExpertMode::Vram) {
         const ExpertSrc& e = expert_src[cfg.n_layer];
         st.vram_mtp_bytes += e.g->n_bytes + e.u->n_bytes + e.d->n_bytes;
@@ -2096,9 +2148,7 @@ void Engine::Impl::mtp_request_rows(const std::int32_t* prompt, int n) {
     for (std::size_t i = 0; i < R && want.size() < R; ++i) take(M.fill[i]);   // R entries, so the rows always fill up
     std::sort(want.begin(), want.end());   // the row order decides ties and the sampler's draws: it must not depend on what the rows held before
     MAAVO_HIP(hipStreamSynchronize(stream));   // the staging of the previous call and the host maps are free
-    int* ids = reinterpret_cast<int*>(M.h_rows);
-    int *row = ids + R, *gone = row + R;
-    std::uint8_t* emb = M.h_rows + align_up(R * 12, 16);
+    int *const ids = M.h_rows, *const row = ids + R, *const gone = row + R;
     int k = 0, ng = 0;
     for (std::size_t i = 0; i < R; ++i) {
         const std::int32_t old = M.idmap_h[S + i];
@@ -2106,28 +2156,25 @@ void Engine::Impl::mtp_request_rows(const std::int32_t* prompt, int n) {
         if (!std::binary_search(want.begin(), want.end(), old)) gone[ng++] = old;
         ids[k] = want[i];
         row[k] = static_cast<int>(S + i);
-        std::memcpy(emb + std::size_t(k) * embd_row_bytes, embedding_row(want[i]), embd_row_bytes);
+        std::memcpy(M.emb + (S + i) * embd_row_bytes, embedding_row(want[i]), embd_row_bytes);
         ++k;
     }
     if (k) {
         ++M.rows_epoch;
         for (int i = 0; i < k; ++i) M.idmap_h[static_cast<std::size_t>(row[i])] = ids[i];
         maavo_dr::RowFill a{};
-        a.head_src = M.head_src;
+        a.head_src = static_cast<const std::uint8_t*>(output.w);
         a.head_dst = M.head_rows.as<std::uint8_t>();
         a.sketch_src = head_sketch;
         a.sketch_dst = M.sketch.size() ? M.sketch.as<std::uint8_t>() : nullptr;
-        a.emb_src = emb;
-        a.emb_dst = M.emb.as<std::uint8_t>();
         a.idmap = M.idmap.as<int>();
-        a.inv = smp ? smp->remap_rows(gone, ng, ids, row, k) : nullptr;   // a sampler made later reads idmap_h
+        a.inv = sampler().remap_rows(gone, ng, ids, row, k);
         a.ids = ids;
         a.row = row;
         a.gone = gone;
         a.n = k;
         a.n_gone = ng;
         a.head_row = M.head_row;
-        a.emb_row = static_cast<int>(embd_row_bytes);
         M.rows_fn.launch(static_cast<unsigned>(std::min(k, 480)), 256, stream, a);
     }
     st.mtp_rows_changed = k;
@@ -2306,10 +2353,9 @@ long Engine::mtp_rows_audit() {
     if (!M.on) throw std::runtime_error("mtp_rows_audit: no draft head");
     MAAVO_HIP(hipStreamSynchronize(I.stream));
     const std::size_t R = static_cast<std::size_t>(M.rows), hb = static_cast<std::size_t>(M.head_row), eb = I.embd_row_bytes;
-    std::vector<std::uint8_t> head(R * hb), emb(R * eb);
+    std::vector<std::uint8_t> head(R * hb);
     std::vector<std::int32_t> ids(R);
     M.head_rows.download(head.data(), head.size());
-    M.emb.download(emb.data(), emb.size());
     M.idmap.download(ids.data(), R * 4);
     const gguf::TensorInfo* ot = I.find("output.weight");
     long bad = 0;
@@ -2323,10 +2369,9 @@ long Engine::mtp_rows_audit() {
         const std::int32_t t = M.idmap_h[i];
         if (inv[static_cast<std::size_t>(t)] >= 0) ++bad;   // a token with two rows
         inv[static_cast<std::size_t>(t)] = static_cast<std::int32_t>(i);
-        bad += ids[i] != t || std::memcmp(head.data() + i * hb, ot->data + static_cast<std::size_t>(t) * hb, hb) || std::memcmp(emb.data() + i * eb, I.embedding_row(t), eb);
+        bad += ids[i] != t || std::memcmp(head.data() + i * hb, ot->data + static_cast<std::size_t>(t) * hb, hb) || std::memcmp(M.emb + i * eb, I.embedding_row(t), eb);
     }
-    if (I.smp) bad += I.smp->audit_rows(inv.data());
-    return bad;
+    return bad + I.sampler().audit_rows(inv.data());
 }
 int Engine::mtp_past() const { return impl_->mtp.n; }
 void Engine::mtp_keep_hidden(int i) {
@@ -2432,6 +2477,15 @@ const char* Engine::Impl::sketch_blocker(std::size_t rows) const {
     if (rows / kSketchRows < 8 * static_cast<std::size_t>(wgs)) return "it has fewer than 64 rows per workgroup";
     return nullptr;
 }
+// How many of the best logits of a row a draw with these parameters depends on; kAllLogits: on all of them. Penalties that only lower logits take no more tokens away from the best than their window
+// holds.
+int Engine::Impl::best_needed(const sampling::Params& sp) {
+    const int k = sp.greedy() ? 1 : sp.top_k;
+    if (k <= 0) return kAllLogits;
+    if (!sp.has_penalties()) return k;
+    if (sp.penalty_last_n < 0 || sp.repeat_penalty < 1.f || sp.presence_penalty < 0.f || sp.frequency_penalty < 0.f) return kAllLogits;
+    return static_cast<int>(std::min<std::int64_t>(std::int64_t(k) + sp.penalty_last_n, 1 << 30));
+}
 // For a caller who needs `keep` of the best logits of a head: how many of them the kernel looks for in the sketch. 0: it computes all logits
 int Engine::Impl::screened(const std::uint8_t* sketch, int keep) const {
     return sketch && !full_head && keep != kAllLogits && keep <= maavo_pk::kScreenTop ? std::max(keep, 1) : 0;
@@ -2442,22 +2496,61 @@ void Engine::Impl::head_args(maavo_pk::PTokenW& tk, bool argmax, int keep) const
     tk.want_logits = tk.want_head && (top || keep != kNoLogits);
     tk.top = tk.want_head ? top : 0;
 }
+// Before a pass. One that computes all logits reads the whole output matrix, which takes longer over PCIe than all the rest. So if the matrix is in host memory, the first such pass gets a copy of it in
+// the place of a few rows of experts, for the passes after it too, until something else needs the rows. A cache that cannot lend so many leaves the pass to read the host's.
+void Engine::Impl::place_matrix(maavo_pk::PTokenW& tk) {
+    if (!head_far || !tk.want_head || tk.top) return;
+    const std::size_t bytes = find("output.weight")->n_bytes;
+    if (!matrix_copy && bytes <= static_cast<std::size_t>(cache_lend) * cache_pitch) {
+        matrix_copy = cache->lend_copy(output.w, bytes);
+        ++st.head_copies;
+    }
+    tk.matrix = matrix_copy;
+}
+void Engine::Impl::drop_matrix() {
+    if (std::exchange(matrix_copy, nullptr)) cache->unlend();
+}
 void Engine::Impl::check_logits(const char* who, int row, const sampling::Params& sp) const {
-    if (win_logits == kNoLogits || row < 0 || row >= win_n)
+    if (win_logits == kNoLogits || row < 0 || row >= win_rows)
         throw std::runtime_error(std::string(who) + ": window position " + std::to_string(row) + " has no stored logits (eval_window_keep or eval_ms_keep first)");
     const int need = best_needed(sp);
     if (win_logits != kAllLogits && (need == kAllLogits || need > win_logits))
         throw std::runtime_error(std::string(who) + ": the last pass has kept the " + std::to_string(win_logits) + " best logits of a row, these sampling parameters need " +
                                  (need == kAllLogits ? "all" : std::to_string(need)));
 }
+// The output head for the last position of a prefill: a window pass without its blocks. Leaves the logits in row 0
+void Engine::Impl::head_pass(std::int32_t* argmax, int keep) {
+    if (!prefill_end) throw std::runtime_error("unavailable: the sequence does not end where a prefill has ended");
+    maavo_pk::PTokenW tk{};
+    tk.behind = end_hidden;
+    tk.img = maavo_pk::kNoImages;
+    tk.prof = opt.prof;
+    head_args(tk, argmax != nullptr, keep);
+    place_matrix(tk);
+    launch(window_kernel(1), trunk, tk);
+    trunk.read(stream, 1, 0);
+    MAAVO_HIP(hipStreamSynchronize(stream));
+    if (trunk.reply->ctl.abort) {
+        trunk.clear_control();
+        missed_before = 0;
+        throw std::runtime_error("a grid barrier of the window kernel timed out in the output head behind a prefill");
+    }
+    if (argmax) *argmax = trunk.reply->tokens[0];
+    win_logits = tk.want_logits ? tk.top : kNoLogits;
+    win_rows = 1;
+}
+std::int32_t Engine::first_token(const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index) {
+    impl_->head_pass(nullptr, Impl::best_needed(sp));
+    return sample_row(0, sp, hist, n_hist, seed, index);
+}
 void Engine::eval_window_keep(const std::int32_t* tokens, int n, int start_pos, const sampling::Params& sp, std::int32_t* argmax) {
     Impl& I = *impl_;
     if (I.opt.exec != ExecMode::Window) throw std::runtime_error("eval_window_keep needs the window exec mode");
-    I.eval_window({.tokens = tokens, .n = n, .start_pos = start_pos, .argmax = argmax, .keep = best_needed(sp)});
+    I.eval_window({.tokens = tokens, .n = n, .start_pos = start_pos, .argmax = argmax, .keep = Impl::best_needed(sp)});
 }
 int Engine::debug_window_logits(int row, float* z) {
     Impl& I = *impl_;
-    if (I.win_logits == Impl::kNoLogits || row < 0 || row >= I.win_n) throw std::runtime_error("debug_window_logits: window position " + std::to_string(row) + " has no stored logits");
+    if (I.win_logits == Impl::kNoLogits || row < 0 || row >= I.win_rows) throw std::runtime_error("debug_window_logits: window position " + std::to_string(row) + " has no stored logits");
     MAAVO_HIP(hipMemcpyAsync(z, I.trunk.g.logits + std::size_t(row) * I.cfg.n_vocab, std::size_t(I.cfg.n_vocab) * 4, hipMemcpyDeviceToHost, I.stream));
     MAAVO_HIP(hipStreamSynchronize(I.stream));
     return I.win_logits;
@@ -2602,7 +2695,7 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
     const GpuSampler::DraftBuffers db = S.draft_buffers();
     ++I.rnd.seq;
     tk.logits = db.qbuf;
-    tk.top = I.screened(M.chain.g.sketch, best_needed(sp));
+    tk.top = I.screened(M.chain.g.sketch, Impl::best_needed(sp));
     tk.route_log = mail.mtp_routes;
     GpuSampler::fill_params(sp, tk.ds.prm);
     tk.ds.seed = seed;
@@ -2818,6 +2911,7 @@ void Engine::Impl::abandon(ExpertCache::PassGuard& pg, const DecodeProgram& p) n
 template <class... A>
 void Engine::Impl::run_window(const char* who, const DecodeObject& kernel, maavo_pk::PTokenW& tk, const Position* t, int n, int staged, float* logits, const A&... more) {
     ++st.win_calls;
+    place_matrix(tk);
     if (cache) cache->check();
     ExpertCache::Updates table;
     ExpertCache::PassGuard pg(cache.get(), table, pass_sched());
@@ -2895,7 +2989,8 @@ void Engine::Impl::eval_window(const WindowJob& w) {
     history.insert(history.end(), w.tokens, w.tokens + n);
     n_past = start_pos + n;
     win_start = start_pos;
-    win_n = n;
+    win_n = win_rows = n;
+    prefill_end = false;
     win_head_valid = tk.want_head != 0;
     win_logits = tk.want_logits ? tk.top : kNoLogits;
     win_was_ms = false;
@@ -2924,7 +3019,7 @@ void Engine::rollback(int to_pos) {
     I.n_past = to_pos;
     I.history.resize(to_pos);
     trim_images(I.images, to_pos);
-    I.win_n = to_pos - I.win_start;
+    I.win_n = I.win_rows = to_pos - I.win_start;
     I.ckpt_drop_after(to_pos);
 }
 
@@ -2951,11 +3046,16 @@ void Engine::Impl::setup_prefill() {
     b.engram_type = engram->type_id;
     b.engram_map = engram_map;
     if (mtp.on) {
+        b.mtp = true;
         b.mtp_eh = mtp.eh_proj;
         b.mtp_enorm = mtp.enorm;
         b.mtp_hnorm = mtp.hnorm;
-        b.mtp_hprev = mtp.hprev;
+        end_hidden = mtp.hprev;
+    } else {
+        own_hidden.alloc(HD * 4);
+        end_hidden = own_hidden.as<float>();
     }
+    b.behind = end_hidden;
     if (mode == ExpertMode::Cache) {
         for (std::size_t il = 0; il < cfg.n_layer; ++il) b.stores.push_back({cgeom[il].host_dev, cgeom[il].g});
         b.ranges = cache_rng.as<maavo_pk::PCacheRng>();
@@ -3167,9 +3267,9 @@ int Engine::prefill_part(const std::int32_t* tokens, int n, const PrefillRun& ru
     call.run_start = std::min(run.pos0, start);
     call.run_end = run.end;
     call.history = &I.history;
-    call.argmax_last = argmax_last;
     call.want = want;
     call.images = spans.empty() ? nullptr : &pictures;
+    I.drop_matrix();   // the run borrows the rows
     I.pf->run(call, I.pf_info);
     I.kvg_poll("prefill");
     const int done = I.pf_info.tokens_done;
@@ -3180,6 +3280,15 @@ int Engine::prefill_part(const std::int32_t* tokens, int n, const PrefillRun& ru
     trim_images(I.images, I.n_past);
     if (I.mtp.on) I.mtp.n = I.n_past;   // its cache holds every position, and its kept hidden state is the one behind the last
     I.no_window();
+    I.prefill_end = done == call.n;
+    if (argmax_last && I.prefill_end) {
+        if (I.opt.exec == ExecMode::Window) I.head_pass(argmax_last, Impl::kNoLogits);
+        else {
+            MAAVO_HIP(hipMemcpyAsync(I.H, I.end_hidden, HD * 4, hipMemcpyDeviceToDevice, I.stream));
+            I.ops_head(nullptr, argmax_last);
+            MAAVO_HIP(hipStreamSynchronize(I.stream));
+        }
+    }
     // The next turn of a conversation goes on from the end of the run
     if (done > 0 && (I.n_past == run.end ? (I.n_past & 63) == 0 : I.opt.prefix_interval > 0 && I.pf_ckpt_due(I.n_past))) {
         const auto t = std::chrono::steady_clock::now();
@@ -4747,7 +4856,7 @@ void Engine::eval_ms_keep(const MsRun* runs, int nruns, std::int32_t* argmax) {
     if (I.opt.exec != ExecMode::Window) throw std::runtime_error("eval_ms_keep needs the window exec mode");
     int keep = 1;   // as many as the run that needs most
     for (int r = 0; r < nruns; ++r) {
-        const int k = runs[r].sampling ? best_needed(*runs[r].sampling) : 1;
+        const int k = runs[r].sampling ? Impl::best_needed(*runs[r].sampling) : 1;
         keep = keep == Impl::kAllLogits || k == Impl::kAllLogits ? Impl::kAllLogits : std::max(keep, k);
     }
     I.eval_ms(runs, nruns, argmax, nullptr, keep);
@@ -4864,7 +4973,8 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
         }
     }
     // the hidden states and logits rows of the pass belong to the pass rows; the live sequence's MTP / sampler calls may use them only after a pass that contains it
-    win_n = N;
+    win_n = win_rows = N;
+    prefill_end = false;
     win_head_valid = primary && tk.want_head != 0;   // the MTP calls of the live sequence (hsel, mtp_keep_hidden) may read the hidden states of its pass rows
     win_logits = tk.want_logits ? tk.top : kNoLogits;   // of every pass row: sample_row(row) samples any session's row
     win_was_ms = true;

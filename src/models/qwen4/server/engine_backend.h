@@ -8,9 +8,8 @@
 // Both modes run engine::decode (M5.3: the one generation loop, per-token callback and cancellation). Greedy requests give the same tokens in
 // both modes (M5.2 exactness); sampled requests (temperature > 0 / penalties, seeded) use exact speculative rejection sampling in the speculative mode, so
 // the token distribution equals plain sampling. Sampling needs ExecMode::Window (the sampler reads the window pass's head logits).
-// Prefill: ONE function, EngineBackend::prefill(). Default (M9.2): batched Engine::prefill (needs EngineOptions::prefill_chunk > 0); a sampled request draws the first
-// token on the host from the last position's logits with the CPU reference sampler (same distribution and RNG as the GPU sampler). Selectable: teacher-forced
-// windows of 4 positions (eval_window) in window mode, token by token otherwise.
+// Prefill: ONE function, EngineBackend::prefill(). Default (M9.2): batched Engine::prefill (needs EngineOptions::prefill_chunk > 0), then Engine::first_token for a sampled request.
+// Selectable: teacher-forced windows of 4 positions (eval_window) in window mode, token by token otherwise.
 // Prefix reuse: see prefix_plan.h; only without the MTP draft (the MTP cache would need the matching hidden states), and only
 // when enabled explicitly. Default: every request resets the engine and prefills the whole prompt.
 #include <cstddef>

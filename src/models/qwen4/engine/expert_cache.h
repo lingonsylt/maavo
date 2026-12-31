@@ -134,6 +134,8 @@ public:
     // Lending, between two passes: the experts in the topmost `rows` active rows (0: all lend_slots) leave the cache and the caller may use the memory until unlend()
     void lend(int rows = 0);
     void unlend();
+    // Lends as many rows as `bytes` take and has them hold a copy of `from`, host memory, until unlend(). Returns its address once it is complete
+    const std::uint8_t* lend_copy(const void* from, std::size_t bytes);
     int lend_slots() const { return cfg_.lend_slots; }
     int lend_first() const { return active_slots() - cfg_.lend_slots; }   // first row of the lendable block
     // Between two passes and with nothing lent: hands the topmost n active rows to the caller, or takes n of them back. The lendable block moves with them. Both return the number of active rows.

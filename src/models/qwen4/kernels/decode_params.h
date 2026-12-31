@@ -56,9 +56,13 @@ constexpr int down_type(int kind) {
 //   steps  [32 lanes][8 rows] bytes: the step of the 64 columns of a lane
 //   rows   [8 rows] PSketchRow
 struct PSketchRow { float unit, err; };          // err: root mean square error of a weight
+// For a second look at the rows that the sketch leaves over: one more bit b per weight, which is then about (4h + 2b - 7) * step * unit, with half the error. Blocks of eight rows:
+//   bits   [8 rows][32 lanes][2] words; bit k + 8c of word m of a lane: column 64 * lane + 32 * m + 4 * k + c
+//   rows   [8 rows] PSketchRow
 constexpr int kSketchRows = 8, kSketchLanes = 32, kSketchCodes = kE / 4;    // rows of a block; steps, and bytes of codes of a row
 constexpr int kSketchSteps = kSketchRows * kSketchCodes, kSketchUnits = kSketchSteps + kSketchLanes * kSketchRows, kSketchBlock = kSketchUnits + kSketchRows * 8;   // offsets in a block, its size
-constexpr int kScreenTop = 48;       // largest number of best rows the screened head is asked for
+constexpr int kFineBits = kE / 8, kFineUnits = kSketchRows * kFineBits, kFineBlock = kFineUnits + kSketchRows * 8;   // bytes of bits of a row; offset in a block, its size
+constexpr int kScreenTop = 128;      // largest number of best rows the screened head is asked for
 
 // ---------------------------------------------------------------------------------------------
 // Phases of the two programs, in the order of a pass. Between two phases stands a grid barrier.
@@ -192,7 +196,7 @@ struct PMtp {                        // what the draft chain has beside its bloc
     PLayer layer;                    // QSA and experts, with its own K, V and indexer rows
     PLin eh_proj;                    // [kE][2 kE]: embedding and one stream of the hidden state
     const float PK_AS *enorm, *hnorm;        // [kE], [kHD]
-    const uint8_t PK_AS * emb;       // [n_rows][emb_row] embeddings of the draft vocabulary, in the type of the file
+    const uint8_t PK_AS * emb;       // host memory: [n_rows][emb_row] embeddings of the draft vocabulary, in the type of the file
     int emb_type, emb_row;           // ggml type id (13 Q5_K, 8 Q8_0, 20 IQ4_NL), bytes per row
     const int PK_AS * idmap;         // [n_rows] token of every row, ascending
     int PK_AS *d_tok, *d_row;        // [kMaxDraft] the drafts: token, row
@@ -265,6 +269,10 @@ struct PGlobalW {
     PHc head_hc;
     PLin output;
     const uint8_t PK_AS * sketch;    // [output.rows / 8][kSketchBlock] of the output matrix; null: no screened head
+    const uint8_t PK_AS * fine;      // [output.rows / 8][kFineBlock], for the second look of a window pass
+    int far;                         // 1: `output` is in host memory,
+    const uint8_t PK_AS * held;      // but these rows of it are in VRAM (those of the draft head),
+    const int PK_AS * held_at;       // [output.rows] each at its place among them, the others at -1. Null: no row is, and `held` is any place in VRAM as long as a row
     float rms_eps, theta_scale;
     int n_rot, idx_top_blocks;       // idx_top_blocks: pooled blocks a token attends to at most
     int n_vocab, score_stride;       // length of a logits row, of a scores row

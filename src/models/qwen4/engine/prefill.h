@@ -44,10 +44,11 @@ struct PrefillBinding {
     std::size_t engram_row_bytes = 0;
     std::uint32_t engram_type = 0;                 // ggml type id: IQ4_NL or Q4_1
     const platform::MappedFile* engram_map = nullptr;   // the mapping that holds the engram table
-    // The MTP block: a run fills its KV cache, too. mtp_hprev null: there is none
+    float* behind = nullptr;                       // device [8192]: receives the residual streams behind the last position of a run. With an MTP block it holds those behind the last position before it
+    // The MTP block: a run fills its KV cache, too
+    bool mtp = false;
     Lin mtp_eh;
     const float *mtp_enorm = nullptr, *mtp_hnorm = nullptr;
-    float* mtp_hprev = nullptr;                    // device [8192]: the hidden state behind the last position, before and after a run
     // With an expert cache, per trunk layer: the pinned store with all experts, and what the pointers in LayerW::experts are checked against
     struct Store { const std::uint8_t* dev = nullptr; ExpertGeom geom; };
     std::vector<Store> stores;
@@ -67,7 +68,6 @@ struct PrefillCall {
     int n = 0, pos0 = 0;
     int run_start = 0, run_end = 0;                // the run that the call is a piece of; a call on its own: pos0 and pos0 + n
     std::vector<std::int32_t>* history = nullptr;  // the tokens in front of pos0; afterwards also those that were evaluated
-    std::int32_t* argmax_last = nullptr;           // the greedy token behind the last position
     const PrefillLogits* want = nullptr;
     PrefillImages* images = nullptr;
 };

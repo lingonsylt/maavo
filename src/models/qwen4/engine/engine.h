@@ -110,6 +110,8 @@ struct EngineStats {
     double ms_last_eval = 0;                // host wall time of the last eval() including the final sync
     std::size_t vram_dense_bytes = 0, vram_expert_bytes = 0, vram_state_bytes = 0, vram_scratch_bytes = 0;
     std::size_t host_pinned_bytes = 0;
+    bool head_on_host = false;          // the output matrix is part of them: a pass reads the few rows from there that it needs. How often a pass that needs all of them
+    int head_copies = 0;                // had the matrix copied to VRAM, in the place of experts, for itself and those after it
     // the last window pass
     unsigned barriers_last_eval = 0;
     unsigned long long moe_union_sum = 0, moe_union_cnt = 0;   // cumulative: distinct experts per MoE layer of the window kernel (sum, number of layers)
@@ -206,6 +208,8 @@ public:
     const cpu::ref::VisionConfig* vision_config() const;    // null: no encoder loaded
     std::vector<ImageSpan> sequence_images() const;         // images of the live sequence
     int prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr, const std::vector<ImageInput>* images = nullptr);
+    // Directly after a prefill that was not cut short: draws the token behind its last position like sample_row() that of a window pass. Needs the window exec mode.
+    std::int32_t first_token(const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index);
     void debug_set_round_opts(unsigned mask);   // task V2: see EngineOptions::round_opts (A/B of both arms on one engine)
     int miss_lanes() const;                      // workgroups that serve missing experts in window passes (EngineOptions::miss_lanes)
     void debug_set_miss_lanes(int lanes);        // A/B on one engine; needs the expert cache

@@ -156,11 +156,21 @@ MAAVO_TEST(cache_vmm_reset_returns_slots) {
         // a long synthetic context (cyclic prompt tokens) through the batched prefill: the KV grows to 36K positions
         std::vector<std::int32_t> long_ids;
         for (int i = 0; i < 36000; ++i) long_ids.push_back(kPrompt[std::size_t(i) % (kPrompt.size() - 1)]);
+        // A pass that computes all logits has the output matrix copied into rows of the cache. The growing KV cache wants them, and so does the reset
+        std::vector<float> all(e->config().n_vocab);
+        const auto borrow = [&] {
+            const int copies = e->stats().head_copies;
+            e->eval(kPrompt[0], e->n_past(), all.data(), nullptr);
+            return e->stats().head_copies - copies;
+        };
+        e->reset();
+        CHECK(borrow() == 1 && borrow() == 0);
         e->reset();
         const int done = e->prefill(long_ids.data(), static_cast<int>(long_ids.size()));
         CHECK(done == static_cast<int>(long_ids.size()));
         slots_grown = e->stats().cache_slots;
         kv_grown = e->stats().kv_mapped_bytes;
+        CHECK(borrow() == 1);
         e->reset();
         slots_reset = e->stats().cache_slots;
         kv_reset = e->stats().kv_mapped_bytes;

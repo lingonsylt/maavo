@@ -29,8 +29,9 @@ Since then (the table was not measured again):
 - Two workgroups read weights ahead into the Infinity Cache, activations in 16 bits, a recurrent state that takes 229 MiB less: 16.4% less time per token, 220 → 263 tokens/s on the same prompts with two seeds (`docs/reports/task_read_ahead_report.md`).
 - Routers in 16 bits, the sketch also for the draft head, two attention phases that overlap with their neighbours, and a draft gate with four thresholds: 2 to 5% less time per pass, 20% less per chain of three drafts, 264 → 272 tokens/s on the same prompts with one seed (`docs/reports/task_shorter_rounds_report.md`).
 - A round in two launches instead of five. The decode window takes its inputs itself, starts before its engram rows are read, and verifies its drafts: 2.00% less time per round on 4 prompts of 37K to 39K tokens (`docs/reports/task_round_launches_report.md`).
+- The output matrix lies in host memory, and a pass fetches the few rows it needs: six more experts per layer in VRAM, 1.56% less time per round on the same 4 prompts, 442 MiB more pinned RAM (`docs/reports/task_host_head_report.md`).
 
-Prompts: a third less time since 2026-12-31. 36,864 tokens take 6.5 s instead of 10.2 s (3622 → 5628 tokens/s), 200 new tokens behind 30,000 take 143 ms instead of 202 ms. A second step on the same day took another 4.1% off long prompts, 5646 → 5889 tokens/s for 36,864 tokens (`docs/reports/task_prefill_speed_report.md`).
+Prompts: a third less time since 2026-12-31. 36,864 tokens take 6.5 s instead of 10.2 s (3622 → 5628 tokens/s), 200 new tokens behind 30,000 take 143 ms instead of 202 ms. A second step on the same day took another 4.1% off long prompts, 5646 → 5889 tokens/s for 36,864 tokens (`docs/reports/task_prefill_speed_report.md`). With the output matrix in host memory 200 new tokens behind 30,000 take 109 ms.
 
 The original target was a median of 180 tokens/s on short prompts. Short prompts were not measured again since December; the 8 long prompts above are past it.
 

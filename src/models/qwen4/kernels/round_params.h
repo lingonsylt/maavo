@@ -82,9 +82,11 @@ struct PTokenW {                     // argument of a window pass
     PImagePos img;
     PFold fold;
     int top;                         // > 0: the screened head. Only the `top` best logits of a token are asked for: PGlobalW::logits has them, and lower values in all rows that are not among them
-    int drafts;                      // the last tokens of the pass, so many, are the first drafts of the chain before it (PMtp::d_row): their embeddings are on the device
+    int drafts;                      // the last tokens of the pass, so many, are the first drafts of the chain before it (PMtp::d_row): the kernel knows their embeddings
     int ntable;                      // table changes of the expert cache (table_write.h), in pinned memory
     const unsigned long long PK_AS * table;
+    const float PK_AS * behind;      // not null: the pass is only the output head of one token, behind these residual streams [kHD]
+    const uint8_t PK_AS * matrix;    // where the head that computes all logits finds the output matrix; null: PGlobalW::output
     maavo_rnd::RoundVerify verify;
 };
 

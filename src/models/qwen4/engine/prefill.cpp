@@ -100,7 +100,7 @@ struct Scratch {
     struct { float *Q, *K, *V, *Ik, *Iq, *Qn, *IQn, *scores; int *sel, *nsel, *nub; unsigned* ub; half* O; } qsa;
     struct { float *logits, *wts, *gate, *shared; int *hist, *first, *pair_tok, *slot; Tile* tiles; TileRanges* ranges; half *h, *sh, *y; } moe;
     struct { half* X; } mtp;                // [4][cap][2 E]
-    struct { float* logits; int* tok; } head;
+    struct { float* logits; } head;
 };
 
 // Small tables of the experts. They stay on the device; the host reads the first three after every chunk
@@ -162,7 +162,7 @@ struct Prefiller::Impl {
 
     // The inputs of a chunk, gathered by the host. Two of them: while the GPU works on a chunk, the next one is gathered
     struct Input { gpu::PinnedBuffer emb, gram; } in[2];   // [chunk][E]; [chunk][kGram][engram_row_bytes]
-    gpu::PinnedBuffer rope, logits, tok;
+    gpu::PinnedBuffer rope, logits;
     gpu::DeviceBuffer own;                           // the scratch memory, when there is no expert cache to borrow it from
     Scratch s{};
 
@@ -211,7 +211,6 @@ struct Prefiller::Impl {
             x.gram.ensure(static_cast<std::size_t>(chunk) * kGram * b.engram_row_bytes);
         }
         logits.ensure(static_cast<std::size_t>(n_vocab) * 4);
-        tok.ensure(sizeof(std::int32_t));
         d_tables.alloc(tab.bytes);
         d_tables.zero();
         MAAVO_HIP(hipStreamSynchronize(nullptr));
@@ -261,7 +260,7 @@ struct Prefiller::Impl {
         }
         if (n_ple > 1) refuse("supports one PLE block, the model has " + std::to_string(n_ple));
         if (b.engram_type != kIQ4_NL && b.engram_type != kQ4_1) refuse("reads IQ4_NL and Q4_1 engram rows, not ggml type " + std::to_string(b.engram_type));
-        if (b.mtp_hprev) {
+        if (b.mtp) {
             const LayerW& L = layers.back();
             if (cfg.kpool(n_layer) != 4) refuse("needs the indexer pooling ratio 4, the MTP block has " + std::to_string(cfg.kpool(n_layer)));
             connection(L.hc_attn);
@@ -288,7 +287,7 @@ struct Prefiller::Impl {
         s.a16 = m.take<half>(T * row16(E));
         s.abf = m.take<half>(T * row16(E));
         s.y = m.take<float>(T * row32(E));
-        s.emb = m.take<float>(b.mtp_hprev ? T * row32(E) : 0);
+        s.emb = m.take<float>(b.mtp ? T * row32(E) : 0);
         s.gram = m.take<std::uint8_t>(T * kGram * b.engram_row_bytes);
         s.ids = m.take<int>(cfg.n_layer * T * 8);
         s.rope = m.take<int>((T + 4) * 3);
@@ -344,9 +343,8 @@ struct Prefiller::Impl {
         s.moe.shared = m.take<float>(T * row32(E));
         s.moe.y = m.take<half>(std::min<std::size_t>(T, kPassTokens) * 8 * E + pairs * row16(0));
         next();
-        s.mtp.X = m.take<half>(b.mtp_hprev ? 4 * T * row16(2 * E) : 0);
+        s.mtp.X = m.take<half>(b.mtp ? 4 * T * row16(2 * E) : 0);
         next();
-        s.head.tok = m.take<int>(kHeadRows);
         s.head_rows = std::clamp(static_cast<int>((m.most - m.used) / (cfg.n_vocab * std::size_t(4))), 1, kHeadRows);
         s.head.logits = m.take<float>(static_cast<std::size_t>(s.head_rows) * cfg.n_vocab);
         return m.most;
@@ -650,15 +648,15 @@ struct Prefiller::Impl {
         }
     }
 
+    // The residual streams behind so many tokens of the chunk
+    void keep(void* to, int tokens) { op("pf_copy_rows", dim3(2, 4), 256, to, s.H + std::size_t(tokens - 1) * kToken, E * 4ull, E * 4ull, kStream * 4ull); }
+
     // The KV cache of the MTP block. Its input at a position is made of the embedding there and the hidden state behind the position in front of it. Overwrites the residual
     void fill_mtp(int T, int pos0) {
         const LayerW& L = layers.back();
-        const auto keep = [&](void* to, int tokens) {   // the hidden state behind so many tokens of the chunk
-            op("pf_copy_rows", dim3(2, 4), 256, to, s.H + std::size_t(tokens - 1) * kToken, E * 4ull, E * 4ull, kStream * 4ull);
-        };
-        op("pf_mtp_prep", dim3(T), 256, s.emb, s.H, b.mtp_hprev, b.mtp_enorm, b.mtp_hnorm, eps, s.mtp.X, T);
+        op("pf_mtp_prep", dim3(T), 256, s.emb, s.H, b.behind, b.mtp_enorm, b.mtp_hnorm, eps, s.mtp.X, T);
         if (saved > 0) keep(b.image + StateImage::size(b.state->blocks()), saved);
-        keep(b.mtp_hprev, T);
+        keep(b.behind, T);
         for (int i = 0; i < 4; ++i) product(b.mtp_eh, s.mtp.X + std::size_t(i) * T * row16(2 * E), row16(2 * E), T, s.H + i * kStream, kToken);
         to_add = false;
         mix(L.hc_attn, s.H, T, s.abf);
@@ -738,33 +736,24 @@ struct Prefiller::Impl {
         copy(s.rope, rope.dev(), static_cast<std::size_t>(out - rope.host<int>()) * sizeof(int));
     }
 
-    // Logits and greedy tokens behind n rows of the residual
-    void head(int row, int n) {
-        to_add = false;
-        mix(b.head_hc, s.H + static_cast<std::size_t>(row) * kToken, n, nullptr);
-        product(b.output, s.a16, row16(E), n, s.head.logits, n_vocab);
-        op("pf_argmax_rows", dim3(n), 1024, s.head.logits, n_vocab, s.head.tok);
-        tick("head");
-    }
-    // The logits that the call wants of this chunk. The greedy token behind the last position of the call will be in `tok` when the stream has come so far
-    void output(int T, int pos0, bool last) {
-        Timer timer(stats->head_ms);
+    // The logits that the call wants of this chunk. For tools and tests: the matrix may lie in host memory
+    void output(int T, int pos0) {
         const PrefillLogits* w = call->want;
-        const int hi = w ? std::min(w->hi, pos0 + T) : 0;
-        int row = -1;   // of s.head.tok, for the last position
-        for (int p = w ? std::max(w->lo, pos0) : 0; p < hi; p += s.head_rows) {
+        if (!w) return;
+        Timer timer(stats->head_ms);
+        const int hi = std::min(w->hi, pos0 + T);
+        for (int p = std::max(w->lo, pos0); p < hi; p += s.head_rows) {
             const int n = std::min(s.head_rows, hi - p);
-            head(p - pos0, n);
+            to_add = false;
+            mix(b.head_hc, s.H + static_cast<std::size_t>(p - pos0) * kToken, n, nullptr);
+            product(b.output, s.a16, row16(E), n, s.head.logits, n_vocab);
+            tick("head");
             const std::size_t bytes = static_cast<std::size_t>(n) * cfg.n_vocab * sizeof(float);
             logits.ensure(bytes);
             MAAVO_HIP(hipMemcpyAsync(logits.host(), s.head.logits, bytes, hipMemcpyDeviceToHost, st));
             MAAVO_HIP(hipStreamSynchronize(st));
             for (int i = 0; i < n; ++i) w->fn(p + i, logits.host<float>() + static_cast<std::size_t>(i) * cfg.n_vocab);
-            if (p + n == pos0 + T) row = n - 1;
         }
-        if (!last || !call->argmax_last) return;
-        if (row < 0) { head(T - 1, 1); row = 0; }
-        MAAVO_HIP(hipMemcpyAsync(tok.host(), s.head.tok + row, sizeof(std::int32_t), hipMemcpyDeviceToHost, st));
     }
 
     // Sends the routes of the last tokens of the call to the host
@@ -820,7 +809,7 @@ struct Prefiller::Impl {
                 feed(1);
             }
             place_images(T, pos0);
-            op("pf_embed", dim3(T), 256, x.emb.dev<float>(), s.H, b.mtp_hprev ? s.emb : nullptr);
+            op("pf_embed", dim3(T), 256, x.emb.dev<float>(), s.H, b.mtp ? s.emb : nullptr);
             to_add = false;
             tick("input");
             for (int il = 0; il < n_layer; ++il) {
@@ -829,8 +818,9 @@ struct Prefiller::Impl {
             }
         }
         stats->enqueue_ms -= stats->prep_ms - prep;
-        output(T, pos0, next == 0);
-        if (b.mtp_hprev) fill_mtp(T, pos0);
+        output(T, pos0);
+        if (b.mtp) fill_mtp(T, pos0);
+        else keep(b.behind, T);
         if (cache) {
             send_routes(T, pos0);
             MAAVO_HIP(hipMemcpyAsync(h_tables.host(), d_tables.data(), tab.to_host, hipMemcpyDeviceToHost, st));
@@ -848,7 +838,6 @@ struct Prefiller::Impl {
         add_phases();
         if (cache) read_tables();
         end_pass(pass, cache && next == 0);
-        if (next == 0 && call->argmax_last) *call->argmax_last = *tok.host<std::int32_t>();
     }
 
     void check(const PrefillCall& c) const {

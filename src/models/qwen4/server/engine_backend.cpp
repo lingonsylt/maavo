@@ -498,8 +498,7 @@ std::int32_t EngineBackend::prefill(const std::vector<std::int32_t>& prompt, int
     if (opt_.batched_prefill) {
         std::vector<engine::Engine::ImageInput> images;
         for (const PromptImage& im : opt.images) images.push_back({im.image, {im.first, im.nx, im.ny, im.hash}});
-        // M9.2: one batched call for prompt[start..). Greedy: the engine returns the argmax after the last position. Sampled: the logits of the last position come
-        // back on the host and the first token is a draw with RNG index 0 (what prefill_window does on the GPU).
+        // One batched call for prompt[start..). A sampled request draws its first token with RNG index 0
         const std::int32_t* toks = prompt.data() + start;
         const int cnt = n - start;
         // M5.5: the engine polls the cancel function between chunks (about 0.8 s at 16K context); a cancelled prefill returns fewer tokens than asked
@@ -509,21 +508,9 @@ std::int32_t EngineBackend::prefill(const std::vector<std::int32_t>& prompt, int
         } guard{e_};
         if (cancel) e_.set_prefill_cancel(cancel);
         if (GenProgress* pr = opt.progress) e_.set_prefill_progress([pr](int pos) { pr->prefilled.store(pos, std::memory_order_relaxed); });
-        if (opt.sampling.needs_sampler()) {
-            std::vector<float> row;
-            engine::Engine::PrefillLogits want;
-            want.lo = n - 1;
-            want.hi = n;
-            want.fn = [&row, this](int, const float* lg) { row.assign(lg, lg + e_.n_vocab()); };
-            if (e_.prefill(toks, cnt, nullptr, &want, &images) < cnt) { cancelled = true; return -1; }
-            if (row.empty()) throw std::runtime_error("batched prefill returned no logits for the last position");
-            std::vector<sampling::Entry> ent;
-            sampling::build_entries(prompt.data(), n, opt.sampling.penalty_last_n, e_.n_vocab(), ent);
-            const sampling::Dist d = sampling::process(row.data(), e_.n_vocab(), opt.sampling, ent.data(), static_cast<int>(ent.size()));
-            last = d.sample(sampling::rng64(opt.seed, 0, 0));
-        } else {
-            if (e_.prefill(toks, cnt, &last, nullptr, &images) < cnt) { cancelled = true; return -1; }
-        }
+        const bool sampled = opt.sampling.needs_sampler();
+        if (e_.prefill(toks, cnt, sampled ? nullptr : &last, nullptr, &images) < cnt) { cancelled = true; return -1; }
+        if (sampled) last = e_.first_token(opt.sampling, prompt.data(), n, opt.seed, 0);
     } else if (e_.exec_mode() == engine::ExecMode::Window) {
         // windows of 4 positions; with the MTP draft the MTP cache is caught up per window (start must be 0 then: prefix reuse is refused with MTP)
         last = engine::prefill_window(e_, prompt, opt_.speculative, &opt.sampling, opt.seed, start);

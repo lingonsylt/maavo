@@ -732,16 +732,8 @@ sampling::Params r2_params(int kind) {
 std::int32_t r2_prefill(engine::Engine& e, const std::vector<std::int32_t>& ids, const sampling::Params& sp, std::uint64_t seed, int* kept) {
     const int n = static_cast<int>(ids.size()), start = e.prefix_restore(ids.data(), n);
     if (kept) *kept = start;
-    std::vector<float> row;
-    engine::Engine::PrefillLogits want;
-    want.lo = n - 1;
-    want.hi = n;
-    want.fn = [&](int, const float* lg) { row.assign(lg, lg + e.n_vocab()); };
-    CHECK(e.prefill(ids.data() + start, n - start, nullptr, &want) == n - start);
-    std::vector<sampling::Entry> ent;
-    sampling::build_entries(ids.data(), n, sp.penalty_last_n, e.n_vocab(), ent);
-    const sampling::Dist d = sampling::process(row.data(), e.n_vocab(), sp, ent.data(), static_cast<int>(ent.size()));
-    return d.sample(sampling::rng64(seed, 0, 0));
+    CHECK(e.prefill(ids.data() + start, n - start) == n - start);
+    return e.first_token(sp, ids.data(), n, seed, 0);
 }
 // stop_kind 0: runs to max_new; 1: the token callback stops at token n (a stop string); 2: cancelled once n tokens were delivered; 3: token `eog` ends the text
 R2Turn r2_turn(engine::Engine& e, const std::vector<std::int32_t>& ids, const sampling::Params& sp, std::uint64_t seed, const engine::SpecConfig& sc, int stop_kind, long n, std::int32_t eog, int max_new) {

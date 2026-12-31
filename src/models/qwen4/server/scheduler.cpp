@@ -460,16 +460,9 @@ void ConcurrentBackend::prefill_piece(Job& j, int max_tokens, bool pause_on_arri
         return pause_on_arrival && arrival_flag_.load();
     });
     std::int32_t first = -1;
-    std::vector<float> row;
-    engine::Engine::PrefillLogits want;
-    if (final_piece && sampled) {
-        want.lo = j.n_prompt - 1;
-        want.hi = j.n_prompt;
-        want.fn = [&row, this](int, const float* lg) { row.assign(lg, lg + e_.n_vocab()); };
-    }
     j.pf_wait_ms += now_ms() - j.t_last_piece_end;
     const double t0 = now_ms();
-    const int done = e_.prefill_part(prompt.data() + pos, n, j.run, final_piece && !sampled ? &first : nullptr, final_piece && sampled ? &want : nullptr);
+    const int done = e_.prefill_part(prompt.data() + pos, n, j.run, final_piece && !sampled ? &first : nullptr);
     const double t1 = now_ms();
     j.t_last_piece_end = t1;
     ++j.pieces;
@@ -493,13 +486,7 @@ void ConcurrentBackend::prefill_piece(Job& j, int max_tokens, bool pause_on_arri
         return;
     }
     if (done < n || pos + done < j.n_prompt) return;   // paused (another request arrived) or more pieces to go
-    if (sampled) {
-        if (row.empty()) throw std::runtime_error("batched prefill returned no logits for the last position");
-        std::vector<sampling::Entry> ent;
-        sampling::build_entries(prompt.data(), j.n_prompt, j.opt.sampling.penalty_last_n, e_.n_vocab(), ent);
-        const sampling::Dist d = sampling::process(row.data(), e_.n_vocab(), j.opt.sampling, ent.data(), static_cast<int>(ent.size()));
-        first = d.sample(sampling::rng64(j.opt.seed, 0, 0));
-    }
+    if (sampled) first = e_.first_token(j.opt.sampling, prompt.data(), j.n_prompt, j.opt.seed, 0);
     finish_prefill(j, first);
 }
 
