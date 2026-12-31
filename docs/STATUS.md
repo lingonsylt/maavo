@@ -8,7 +8,7 @@ Last updated 2026-12-31. Keep this page short and put detailed evidence in repor
 - **Server:** OpenAI and Anthropic endpoints, `maavo` launcher, two models (regular and abliterated), image input (M9, M11, M12). The memory for a parked session is pinned between requests, not during one: 28 of the last 300 requests had waited 522 ms for it on average. Concurrent decode exists but is opt-in (M10).
 - **Dashboard** with controls, history and an MCP server for agents (M13).
 - **More than one engine:** each model has its own in `src/models/<name>/`, and `docs/RUNBOOK_new_model.md` is the way to add one, with a gate per step. Tried out with Gemma 4 26B-A4B up to step 2: correct, not optimised, hidden from the menus (`docs/reports/multi_model.md`).
-- **Installer and releases** up to v0.1.0-rc.3 (`docs/RELEASES.md`).
+- **Installer and releases** for Linux on gfx1101. See the [release candidates](https://github.com/lingonsylt/maavo/releases) and [installation guide](RELEASES.md).
 - **Pull request tests** on GitHub: CPU tests and a compile of the GPU code, no GPU tests (`docs/RUNBOOK_tests.md`).
 
 Decode speed at the server's default sampling, tokens/s (`docs/reports/round_2026-12.md`):
