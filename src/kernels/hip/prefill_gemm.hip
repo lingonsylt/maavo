@@ -140,9 +140,9 @@ __device__ __forceinline__ void multiply(const f16* const (&ap)[T::AV], const ui
 }
 
 // ---- dense -----------------------------------------------------------------------------------------------------------------------------------------------
-// A [M][lda], C [M][ldc] F32, W: rows of K / BE blocks
+// A [M][lda], C [M][ldc] F32 or, with `halves`, F16, W: rows of K / BE blocks
 template <class DQ, bool BF, class T>
-__device__ __forceinline__ void dense(const f16* A, int lda, const uint8_t* W, int M, int N, int K, float* Cg, int ldc) {
+__device__ __forceinline__ void dense(const f16* A, int lda, const uint8_t* W, int M, int N, int K, void* C, int ldc, int halves) {
     __shared__ __attribute__((aligned(16))) f16 smem[T::kLds];
     const int m0 = blockIdx.y * T::BM, n0 = blockIdx.x * T::BN;
     const int tid = threadIdx.x, w = tid >> 5, l = tid & 31, wm = w / T::WGN, wn = w % T::WGN;
@@ -160,18 +160,20 @@ __device__ __forceinline__ void dense(const f16* A, int lda, const uint8_t* W, i
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int m = m0 + wm * (T::BM / T::WGM) + tm * 16 + 2 * i + (l >> 4);
-                if (m < M && n < N) Cg[(size_t)m * ldc + n] = acc[tm][tn][i];
+                if (m >= M || n >= N) continue;
+                if (halves) static_cast<f16*>(C)[(size_t)m * ldc + n] = (f16)acc[tm][tn][i];
+                else static_cast<float*>(C)[(size_t)m * ldc + n] = acc[tm][tn][i];
             }
         }
 }
 
 // grid = (ceil(N / 128), ceil(M / 128 or 64)): the blocks of a time read the same rows of A. The small tiles are for products that would fill too few blocks with the large ones.
 #define PF_DENSE(NAME, DQ, BF)                                                                                                                                                                   \
-    extern "C" __global__ __launch_bounds__(256) PF_WAVES_128 void pf_gemm_##NAME(const f16* A, int lda, const uint8_t* W, int M, int N, int K, float* C, int ldc) {                             \
-        dense<DQ, BF, Tile128>(A, lda, W, M, N, K, C, ldc);                                                                                                                                      \
+    extern "C" __global__ __launch_bounds__(256) PF_WAVES_128 void pf_gemm_##NAME(const f16* A, int lda, const uint8_t* W, int M, int N, int K, void* C, int ldc, int halves) {                             \
+        dense<DQ, BF, Tile128>(A, lda, W, M, N, K, C, ldc, halves);                                                                                                                                      \
     }                                                                                                                                                                                            \
-    extern "C" __global__ __launch_bounds__(256) PF_WAVES_64 void pf_gemm_##NAME##_s(const f16* A, int lda, const uint8_t* W, int M, int N, int K, float* C, int ldc) {                          \
-        dense<DQ, BF, Tile64>(A, lda, W, M, N, K, C, ldc);                                                                                                                                       \
+    extern "C" __global__ __launch_bounds__(256) PF_WAVES_64 void pf_gemm_##NAME##_s(const f16* A, int lda, const uint8_t* W, int M, int N, int K, void* C, int ldc, int halves) {                          \
+        dense<DQ, BF, Tile64>(A, lda, W, M, N, K, C, ldc, halves);                                                                                                                                       \
     }
 PF_DENSE(q8_0, DQ_Q8_0, false)
 PF_DENSE(q6_k, DQ_Q6_K, false)
@@ -184,8 +186,8 @@ PF_DENSE(iq2_xxs, DQ_IQ2_XXS, false)
 PF_DENSE(iq2_xs, DQ_IQ2_XS, false)
 PF_DENSE(iq2_s, DQ_IQ2_S, false)
 PF_DENSE(bf16, DQ_BF16, true)   // A and W are BF16
-extern "C" __global__ __launch_bounds__(256) PF_WAVES_64 void pf_gemm_router(const f16* A, int lda, const uint8_t* W, int M, int N, int K, float* C, int ldc) {   // a BF16 matrix for F16 rows
-    dense<DQ_BF16_F16, false, Tile64>(A, lda, W, M, N, K, C, ldc);
+extern "C" __global__ __launch_bounds__(256) PF_WAVES_64 void pf_gemm_router(const f16* A, int lda, const uint8_t* W, int M, int N, int K, void* C, int ldc, int halves) {   // a BF16 matrix for F16 rows
+    dense<DQ_BF16_F16, false, Tile64>(A, lda, W, M, N, K, C, ldc, halves);
 }
 
 // ---- hyper-connections (spec 3.4) ------------------------------------------------------------------------------------------------------------------------------

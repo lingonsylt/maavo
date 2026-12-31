@@ -95,7 +95,7 @@ struct Scratch {
     float *hist, *conv;                     // the PLE history and a convolution state in front of the chunk
     // The blocks and the head use the same memory one after the other
     struct { float *Eg, *key, *value, *G, *N; half* E16; } ple;
-    struct { float *qkvz, *ba, *u, *beta, *decay, *o, *scale; half *o16, *k, *kt, *q, *t, *p; } gdn;
+    struct { half *qkvz, *u, *o, *o16, *kt, *m, *p; float *ba, *beta, *decay, *scale; } gdn;
     struct { float *Q, *K, *V, *Ik, *Iq, *Qn, *IQn, *scores; int *sel, *nsel, *nub; unsigned* ub; half* O; } qsa;
     struct { float *logits, *wts, *gate, *shared; int *hist, *first, *pair_tok, *slot; Tile* tiles; TileRanges* ranges; half *h, *sh, *y; } moe;
     struct { half* X; } mtp;                // [4][cap][2 E]
@@ -300,16 +300,16 @@ struct Prefiller::Impl {
         s.ple.G = m.take<float>(T * row32(HD));
         s.ple.N = m.take<float>(T * row32(HD));
         next();
-        s.gdn.qkvz = m.take<float>(T * row32(12288));
+        s.gdn.qkvz = m.take<half>(T * row16(12288));
         s.gdn.ba = m.take<float>(T * 64);
-        s.gdn.u = m.take<float>(T * row32(HD));
+        s.gdn.u = m.take<half>(T * row16(HD));
         s.gdn.beta = m.take<float>(T * 32);
         s.gdn.decay = m.take<float>(T * 32);
-        s.gdn.o = m.take<float>(T * row32(4096));
+        s.gdn.o = m.take<half>(T * row16(4096));
         s.gdn.o16 = m.take<half>(T * row16(4096));
-        for (half** p : {&s.gdn.k, &s.gdn.kt, &s.gdn.q}) *p = m.take<half>(groups * 16 * 64 * 128);
-        for (half** p : {&s.gdn.t, &s.gdn.p}) *p = m.take<half>(groups * 32 * 10 * 256);
-        s.gdn.scale = m.take<float>(groups * 32 * 192);
+        s.gdn.kt = m.take<half>(groups * 16 * 64 * 128);
+        for (half** p : {&s.gdn.m, &s.gdn.p}) *p = m.take<half>(groups * 32 * 10 * 256);
+        s.gdn.scale = m.take<float>(groups * 32 * 128);
         next();
         s.stride = z.blocks;
         s.slice = z.blocks <= kTop ? z.cap : std::clamp(static_cast<int>(kScores / 4 / static_cast<std::size_t>(z.blocks)) & ~15, 16, z.cap);
@@ -418,9 +418,11 @@ struct Prefiller::Impl {
     }
 
     // C [M][w.rows] = A [M][w.cols] w^T. A is BF16 for a BF16 matrix, otherwise F16
-    void product(const Lin& w, const half* A, int lda, int M, float* C, int ldc) {
+    template <class C>
+    void product(const Lin& w, const half* A, int lda, int M, C* to, int ldc) {
         const bool small = div_up(M, 128) * div_up(w.rows, 128) < 200;   // too few of the large tiles for the whole GPU
-        gemm.launch((kernel_for("pf_gemm_", w) + (small ? "_s" : "")).c_str(), dim3(div_up(w.rows, 128), div_up(M, small ? 64 : 128)), 256, st, A, lda, w.w, M, w.rows, w.cols, C, ldc);
+        gemm.launch((kernel_for("pf_gemm_", w) + (small ? "_s" : "")).c_str(), dim3(div_up(w.rows, 128), div_up(M, small ? 64 : 128)), 256, st, A, lda, w.w, M, w.rows, w.cols, to, ldc,
+                    std::is_same_v<C, half> ? 1 : 0);
     }
 
     // ---- the blocks ------------------------------------------------------------------------------------------------------------------------------------------
@@ -467,19 +469,19 @@ struct Prefiller::Impl {
     void gdn(const LayerW& L, int T, int pos0) {
         const int g = L.gdn_index, lead = pos0 & 63, groups = div_up(lead + T, 64);   // of 64 positions
         auto& x = s.gdn;
-        product(L.qkvz, s.a16, row16(E), T, x.qkvz, row32(12288));
+        product(L.qkvz, s.a16, row16(E), T, x.qkvz, row16(12288));
         product(L.beta_alpha, s.a16, row16(E), T, x.ba, 64);
         tick("gdn in");
         copy(s.conv, b.state->conv(g, b.state->slot(pos0 - 1)), std::size_t(maavo_pk::kCSlot) * 4);
-        op("pf_gdn_conv", dim3(HD / 256, T), 256, x.qkvz, L.conv1d, s.conv, b.state->conv(g, b.state->slot(pos0 + T - 1)), x.u, x.ba, L.dt, L.A, x.beta, x.decay, T, eps);
+        op("pf_gdn_conv", dim3(8, div_up(T, 8)), 256, x.qkvz, L.conv1d, s.conv, b.state->conv(g, b.state->slot(pos0 + T - 1)), x.u, x.ba, L.dt, L.A, x.beta, x.decay, T, eps);
         if (saved > 0) op("pf_gdn_convstate", dim3(HD / 256), 256, x.qkvz, s.conv, b.image + StateImage::conv(g), saved);
         tick("gdn conv");
         float* const S = b.state->S(g);   // a workgroup reads its rows before it writes them
-        op("pf_gdn_c1", dim3(16, groups), 256, x.u, x.beta, x.decay, T, lead, x.k, x.kt, x.q, x.t, x.p, x.scale);
-        op("pf_gdn_c2", dim3(128), 128, x.u, x.k, x.kt, x.q, x.t, x.p, x.scale, S, S, x.o, T, lead, groups, saved > 0 ? b.image + g * StateImage::kBlock : nullptr,
+        op("pf_gdn_prep", dim3(16, groups), 256, x.u, x.beta, x.decay, T, lead, x.kt, x.m, x.p, x.scale);
+        op("pf_gdn_scan", dim3(128), 128, x.u, x.kt, x.m, x.p, x.scale, S, S, x.o, T, lead, groups, saved > 0 ? b.image + g * StateImage::kBlock : nullptr,
            saved > 0 ? (lead + saved - 1) >> 6 : -1);
         tick("gdn scan");
-        op("pf_gdn_out", dim3(T * 32), 128, x.o, x.qkvz, L.ssm_norm, eps, x.o16);
+        op("pf_gdn_out", dim3(4, div_up(T, 4)), 256, x.o, x.qkvz, L.ssm_norm, eps, T, x.o16);
         product(L.ssm_out, x.o16, row16(4096), T, s.y, row32(E));
         tick("gdn out");
     }

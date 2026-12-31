@@ -81,6 +81,7 @@ __device__ __forceinline__ float sum16(float v) {   // over the lanes 0 .. 15 or
     v += of_lane_xor<2>(v);
     return v + of_lane_xor<1>(v);
 }
+__device__ __forceinline__ float sum32(float v) { v = sum16(v); return v + __builtin_bit_cast(float, of_lane_xor16(__builtin_bit_cast(uint32_t, v))); }
 
 // ---- dequantisation ----------------------------------------------------------------------------------------------------------------------------------------
 // BE, BB: elements and bytes of a block (src/core/quant/blocks.h). The 32 elements of sub-block sb of the weight row rowp go to o[16], two halves a word, the lower element in the low half.

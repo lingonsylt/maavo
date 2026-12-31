@@ -792,7 +792,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             {"v_fma_f32", FMA(Plain)}, {"v_fmac_f32", FMA(Fmac)}, {"v_fmaak_f32", FMA(Fmaak)}, {"v_fmamk_f32", FMA(Fmamk)},
             {"v_max_f32", V2(float, float, fmax_of(a, b))}, {"v_min_f32", V2(float, float, fmin_of(a, b))}, {"v_max3_f32", V3(float, float, float, fmax_of(fmax_of(a, b), c))},
             {"v_maxmin_f32", V3(float, float, float, fmin_of(fmax_of(a, b), c))},
-            {"v_rcp_f32", V1(float, 1.0f / a)}, {"v_rcp_iflag_f32", V1(float, 1.0f / a)}, {"v_sqrt_f32", V1(float, __builtin_sqrtf(a))}, {"v_exp_f32", V1(float, ::exp2f(a))},
+            {"v_rcp_f32", V1(float, 1.0f / a)}, {"v_rcp_iflag_f32", V1(float, 1.0f / a)}, {"v_sqrt_f32", V1(float, __builtin_sqrtf(a))}, {"v_rsq_f32", V1(float, (float)(1.0 / __builtin_sqrt(a)))}, {"v_exp_f32", V1(float, ::exp2f(a))},
             {"v_rndne_f32", V1(float, __builtin_rintf(a))}, {"v_trunc_f32", V1(float, __builtin_truncf(a))}, {"v_floor_f32", V1(float, __builtin_floorf(a))},
             {"v_ldexp_f32", V2(float, i32, ldexp_of(a, b))}, {"v_frexp_mant_f32", V1(float, std::isfinite(a) ? [](float x) { int e; return std::frexp(x, &e); }(a) : a)},
             {"v_frexp_exp_i32_f32", V1(float, std::isfinite(a) ? [](float x) { int e; std::frexp(x, &e); return e; }(a) : 0)},

@@ -200,10 +200,14 @@ MAAVO_TEST(prefill_products) {
             const auto dC = up(std::vector<float>(std::size_t(M) * LDC, -7.f));
             if (type == "router" && !small) continue;
             G.launch(("pf_gemm_" + type + (small && type != "router" ? "_s" : "")).c_str(), dim3(div_up(N, 128), div_up(M, small ? 64 : 128)), 256, nullptr, dA.as<half>(), LDA, dW.as<std::uint8_t>(), M,
-                     N, K, dC.as<float>(), LDC);
+                     N, K, dC.as<float>(), LDC, 0);
             const auto got = down<float>(dC, std::size_t(M) * LDC);
             if (!C.empty()) CHECK(got == C);   // the size of the tiles does not change the sums
             C = got;
+            const auto dH = up(halves(std::vector<float>(C.size(), -7.f)));
+            G.launch(("pf_gemm_" + type + (small && type != "router" ? "_s" : "")).c_str(), dim3(div_up(N, 128), div_up(M, small ? 64 : 128)), 256, nullptr, dA.as<half>(), LDA, dW.as<std::uint8_t>(), M,
+                     N, K, dH.as<half>(), LDC, 1);
+            CHECK(down<half>(dH, C.size()) == halves(C));
         }
         std::vector<float> rows;
         for (int m = 0; m < M; ++m) {
@@ -321,20 +325,20 @@ MAAVO_TEST(prefill_ple) {
 // ---- Gated DeltaNet ---------------------------------------------------------------------------------------------------------------------------------------------
 
 namespace {
-struct Scan {   // pf_gdn_c1 and pf_gdn_c2
+struct Scan {   // pf_gdn_prep and pf_gdn_scan
     const PfLauncher& O;
-    DeviceBuffer k, kt, q, tm, pm, gs;
+    DeviceBuffer kt, m, p, gs;
     Scan(const PfLauncher& o, int Tmax) : O(o) {
         const std::size_t n = (Tmax + 126) / 64;
-        for (DeviceBuffer* b : {&k, &kt, &q}) *b = DeviceBuffer(n * 16 * 64 * 128 * 2);
-        for (DeviceBuffer* b : {&tm, &pm}) *b = DeviceBuffer(n * 32 * 10 * 256 * 2);
-        gs = DeviceBuffer(n * 32 * 192 * 4);
+        kt = DeviceBuffer(n * 16 * 64 * 128 * 2);
+        for (DeviceBuffer* b : {&m, &p}) *b = DeviceBuffer(n * 32 * 10 * 256 * 2);
+        gs = DeviceBuffer(n * 32 * 128 * 4);
     }
     // T tokens from position pos0 on. mid: the state behind the first `rows` tokens
-    void run(const float* u, const float* beta, const float* gdec, const float* Sin, float* Sout, float* o, int T, int pos0, float* mid = nullptr, int rows = 0) const {
+    void run(const half* u, const float* beta, const float* gdec, const float* Sin, float* Sout, half* o, int T, int pos0, float* mid = nullptr, int rows = 0) const {
         const int lead = pos0 & 63, groups = div_up(lead + T, 64);
-        O.launch("pf_gdn_c1", dim3(16, groups), 256, nullptr, u, beta, gdec, T, lead, k.as<half>(), kt.as<half>(), q.as<half>(), tm.as<half>(), pm.as<half>(), gs.as<float>());
-        O.launch("pf_gdn_c2", dim3(128), 128, nullptr, u, k.as<half>(), kt.as<half>(), q.as<half>(), tm.as<half>(), pm.as<half>(), gs.as<float>(), Sin, Sout, o, T, lead, groups, mid,
+        O.launch("pf_gdn_prep", dim3(16, groups), 256, nullptr, u, beta, gdec, T, lead, kt.as<half>(), m.as<half>(), p.as<half>(), gs.as<float>());
+        O.launch("pf_gdn_scan", dim3(128), 128, nullptr, u, kt.as<half>(), m.as<half>(), p.as<half>(), gs.as<float>(), Sin, Sout, o, T, lead, groups, mid,
                  mid ? (lead + rows - 1) >> 6 : -1);
     }
 };
@@ -360,27 +364,27 @@ MAAVO_TEST(prefill_gdn) {
     st.reset(cfg);
     st.S = rnd(st.S.size(), 49, 0.05f);
     const auto a = rnd(std::size_t(T) * E, 48);
-    const auto qkvz = up_rows(times(w.qkvz, a, T), 12288), ba = up(times(w.beta_alpha, a, T));
+    const auto qkvz = up_rows(halves(times(w.qkvz, a, T)), 12288), ba = up(times(w.beta_alpha, a, T));
     const auto S = up(st.S), conv = up(st.conv), dcw = up(w.conv1d), ddt = up(w.dt), da = up(w.a), dn = up(w.norm);
     std::vector<float> y(std::size_t(T) * E);
     ref::gdn_forward(ctx, w, st, a.data(), T, y.data());
     const Scan scan(O, T);
-    const auto u = room<float>(T, HD), o = room<float>(T, 4096), o16 = room<half>(T, 4096);
+    const auto u = room<half>(T, HD), o = room<half>(T, 4096), o16 = room<half>(T, 4096);
     DeviceBuffer beta(T * 32 * 4), gdec(T * 32 * 4), conv_mid(HD * 3 * 4), conv_end(HD * 3 * 4), conv_part(HD * 3 * 4);
     for (int c = 0; c < 2; ++c) {
         const int t0 = c ? T1 : 0, n = c ? T - T1 : T1;
-        const float* const x = qkvz.as<float>() + std::size_t(t0) * row32(12288);
+        const half* const x = qkvz.as<half>() + std::size_t(t0) * row16(12288);
         const float* const from = (c ? conv_mid : conv).as<float>();
-        O.launch("pf_gdn_conv", dim3(HD / 256, n), 256, nullptr, x, dcw.as<float>(), from, (c ? conv_end : conv_mid).as<float>(), u.as<float>(), ba.as<float>() + t0 * 64, ddt.as<float>(), da.as<float>(),
+        O.launch("pf_gdn_conv", dim3(8, div_up(n, 8)), 256, nullptr, x, dcw.as<float>(), from, (c ? conv_end : conv_mid).as<float>(), u.as<half>(), ba.as<float>() + t0 * 64, ddt.as<float>(), da.as<float>(),
                  beta.as<float>(), gdec.as<float>(), n, eps);
         if (c) O.launch("pf_gdn_convstate", dim3(HD / 256), 256, nullptr, x, from, conv_part.as<float>(), n);
-        scan.run(u.as<float>(), beta.as<float>(), gdec.as<float>(), S.as<float>(), S.as<float>(), o.as<float>(), n, t0);
-        O.launch("pf_gdn_out", dim3(n * 32), 128, nullptr, o.as<float>(), x, dn.as<float>(), eps, o16.as<half>() + std::size_t(t0) * row16(4096));
+        scan.run(u.as<half>(), beta.as<float>(), gdec.as<float>(), S.as<float>(), S.as<float>(), o.as<half>(), n, t0);
+        O.launch("pf_gdn_out", dim3(4, div_up(n, 4)), 256, nullptr, o.as<half>(), x, dn.as<float>(), eps, n, o16.as<half>() + std::size_t(t0) * row16(4096));
     }
     const auto end = down<float>(conv_end, HD * 3);
     const double e[] = {rms_rel(times(w.out, floats(down_rows<half>(o16, T, 4096)), T), y), rms_rel(down<float>(S, st.S.size()), st.S), rms_rel(end, st.conv)};
     std::printf("  output %.2e, state %.2e, state of the convolution %.2e\n", e[0], e[1], e[2]);
-    CHECK(e[0] < 3e-3 && e[1] < 2e-3 && e[2] < 1e-6);
+    CHECK(e[0] < 3e-3 && e[1] < 2e-3 && e[2] < 3e-4);   // the state of the convolution holds inputs that went through F16
     CHECK(down<float>(conv_part, HD * 3) == end);
 }
 
@@ -395,14 +399,16 @@ MAAVO_TEST(prefill_gdn_scan) {
             const double s = std::sqrt(std::inner_product(x, x + D, x, 0.0));
             for (int d = 0; d < D; ++d) x[d] = float(x[d] / s);
         }
+        const auto hu = halves(u);
+        u = floats(hu);
         const auto beta = pos_rnd(TM * 32, 9, 0.f, 1.f), gdec = pos_rnd(TM * 32, 10, strong ? -5.f : -0.5f, 0.f), S = rnd(std::size_t(32) * D * D, 12, 0.05f);
-        const auto du = up_rows(u, HD), db = up(beta), dg = up(gdec), dS = up(S), dO = room<float>(TM, 4096);
+        const auto du = up_rows(hu, HD), db = up(beta), dg = up(gdec), dS = up(S), dO = room<half>(TM, 4096);
         DeviceBuffer dSo(S.size() * 4), mid(S.size() * 4);
         const Scan scan(O, TM);
         double worst_o = 0, worst_s = 0;
         for (const auto& [T, pos0] : {std::pair{1, 0}, {1, 77}, {37, 0}, {64, 64}, {100, 13}, {200, 63}, {300, 5}}) {
-            scan.run(du.as<float>(), db.as<float>(), dg.as<float>(), dS.as<float>(), dSo.as<float>(), dO.as<float>(), T, pos0);
-            const auto So = down<float>(dSo, S.size()), Oo = down_rows<float>(dO, T, 4096);
+            scan.run(du.as<half>(), db.as<float>(), dg.as<float>(), dS.as<float>(), dSo.as<float>(), dO.as<half>(), T, pos0);
+            const auto So = down<float>(dSo, S.size()), Oo = floats(down_rows<half>(dO, T, 4096));
             std::vector<double> wantS, wantO;
             std::vector<float> gotS, gotO;
             for (const int j : {0, 5, 16, 31})
@@ -428,8 +434,8 @@ MAAVO_TEST(prefill_gdn_scan) {
         CHECK(worst_o < 2e-3 && worst_s < 2e-3);
 
         const auto one = [&](const float* in, float* out, float* half_way = nullptr, int rows = 0) {
-            scan.run(du.as<float>(), db.as<float>(), dg.as<float>(), in, out, dO.as<float>(), TM, 0, half_way, rows);
-            return down_rows<float>(dO, TM, 4096);
+            scan.run(du.as<half>(), db.as<float>(), dg.as<float>(), in, out, dO.as<half>(), TM, 0, half_way, rows);
+            return floats(down_rows<half>(dO, TM, 4096));
         };
         const auto O1 = one(dS.as<float>(), dSo.as<float>()), S1 = down<float>(dSo, S.size());
         const auto place = up(S);   // the state is written where it was read
@@ -437,10 +443,10 @@ MAAVO_TEST(prefill_gdn_scan) {
         for (const int c : {128, 192}) {
             CHECK(differing(one(dS.as<float>(), dSo.as<float>(), mid.as<float>(), c), O1) == 0);
             DeviceBuffer Sc(S.size() * 4);
-            scan.run(du.as<float>(), db.as<float>(), dg.as<float>(), dS.as<float>(), Sc.as<float>(), dO.as<float>(), c, 0);
+            scan.run(du.as<half>(), db.as<float>(), dg.as<float>(), dS.as<float>(), Sc.as<float>(), dO.as<half>(), c, 0);
             CHECK(differing(down<float>(Sc, S.size()), down<float>(mid, S.size())) == 0);
-            scan.run(du.as<float>() + std::size_t(c) * row32(HD), db.as<float>() + c * 32, dg.as<float>() + c * 32, Sc.as<float>(), dSo.as<float>(), dO.as<float>() + std::size_t(c) * row32(4096), TM - c, c);
-            CHECK(differing(down_rows<float>(dO, TM, 4096), O1) == 0 && differing(down<float>(dSo, S.size()), S1) == 0);
+            scan.run(du.as<half>() + std::size_t(c) * row16(HD), db.as<float>() + c * 32, dg.as<float>() + c * 32, Sc.as<float>(), dSo.as<float>(), dO.as<half>() + std::size_t(c) * row16(4096), TM - c, c);
+            CHECK(differing(floats(down_rows<half>(dO, TM, 4096)), O1) == 0 && differing(down<float>(dSo, S.size()), S1) == 0);
         }
     }
 }
@@ -645,7 +651,7 @@ MAAVO_TEST(prefill_router) {
     for (float& v : ties) v = float(g() % 30) * 0.25f;
     const auto dW = up(W), da = up_rows(a16, E), dg = up(gate), dt = up(ties);
     DeviceBuffer ids(T * 32), wts(T * 32), sg(T * 4), logits(T * 1024);
-    G.launch("pf_gemm_router", dim3(2, div_up(T, 64)), 256, nullptr, da.as<half>(), row16(E), dW.as<std::uint8_t>(), T, 256, E, logits.as<float>(), 256);
+    G.launch("pf_gemm_router", dim3(2, div_up(T, 64)), 256, nullptr, da.as<half>(), row16(E), dW.as<std::uint8_t>(), T, 256, E, logits.as<float>(), 256, 0);
     const auto compare = [&](const char* what, const DeviceBuffer& scores, const std::vector<float>& z) {
         O.launch("pf_route", dim3(div_up(T, 8)), 256, nullptr, scores.as<float>(), dg.as<float>(), da.as<half>(), T, ids.as<int>(), wts.as<float>(), sg.as<float>());
         std::vector<int> id(T * 8);

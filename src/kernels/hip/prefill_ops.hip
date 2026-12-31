@@ -141,81 +141,75 @@ extern "C" __global__ __launch_bounds__(256) void pf_ple_hist(const float* Nn, c
 }
 
 // ---- GDN (spec 3.5) ------------------------------------------------------------------------------------------------------------------------------------------
-// The causal convolution of q, k and v (4 taps) with silu; q and k are then normalised (32 heads of 128 channels: the blocks 0 .. 15). u [T][8192]. Also the scalars of the scan, beta and the exponent gdec of the
-// decay [T][32], and the state of the convolution behind the chunk: conv_in, conv_out [8192][3], the last 3 inputs, oldest first. grid = (32, T).
-extern "C" __global__ __launch_bounds__(256) void pf_gdn_conv(const float* qkvz, const float* conv_w, const float* conv_in, float* conv_out, float* u, const float* ba,
+// The causal convolution (4 taps) of q, k and v with silu: u [T][8192], 64 rows of 128 channels, 16 of q, 16 of k and 32 of v, of which those of q and k are then normalised. Also the scalars of the scan,
+// beta and the exponent gdec of the decay [T][32], and the state of the convolution behind the chunk: conv_in, conv_out [8192][3], the last 3 inputs, oldest first.
+// A wave takes one row for 8 tokens. grid = (8, ceil(T / 8)).
+extern "C" __global__ __launch_bounds__(256) void pf_gdn_conv(const f16* qkvz, const float* conv_w, const float* conv_in, float* conv_out, f16* u, const float* ba,
                                                               const float* dt, const float* A, float* beta, float* gdec, int T, float eps) {
-    __shared__ float sh[8];
-    const int t = blockIdx.y, ch = blockIdx.x * 256 + threadIdx.x;
-    auto samp = [&](int tt) -> float { return tt >= 0 ? qkvz[(size_t)tt * row32(12288) + ch] : conv_in[(size_t)ch * 3 + 3 + tt]; };
-    float sum = 0.f;
-    sum += conv_w[ch * 4 + 0] * samp(t - 3);
-    sum += conv_w[ch * 4 + 1] * samp(t - 2);
-    sum += conv_w[ch * 4 + 2] * samp(t - 1);
-    sum += conv_w[ch * 4 + 3] * samp(t);
-    float v = silu_f(sum);
-    if (blockIdx.x < 16) {   // block-uniform
-        constexpr int D = 128;
-        float s = v * v;
-        for (int m = 16; m > 0; m >>= 1) s += __shfl_xor(s, m);
-        const int w = threadIdx.x >> 5;
-        if ((threadIdx.x & 31) == 0) sh[w] = s;
-        __syncthreads();
-        const int h0 = (w >> 2) * 4;
-        float r = 0.f;
-        for (int i = 0; i < 4; ++i) r += sh[h0 + i];
-        v = v * (1.0f / sqrtf(r / (float)D + eps / (float)D)) * (1.0f / sqrtf((float)D));
+    constexpr int R = 8;
+    const int t0 = blockIdx.y * R, tid = threadIdx.x, ch = blockIdx.x * 1024 + tid * 4;
+    float x[R + 3][4];   // the tokens t0 - 3 ..
+    f32x4 taps[4];
+    f16x4 raw[R + 3];
+#pragma unroll
+    for (int i = 0; i < R + 3; ++i) raw[i] = *reinterpret_cast<const f16x4*>(qkvz + (size_t)min(max(t0 - 3 + i, 0), T - 1) * row16(12288) + ch);
+#pragma unroll
+    for (int c = 0; c < 4; ++c) taps[c] = *reinterpret_cast<const f32x4*>(conv_w + (ch + c) * 4);
+#pragma unroll
+    for (int i = 0; i < R + 3; ++i)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) x[i][c] = t0 || i >= 3 ? (float)raw[i][c] : conv_in[(ch + c) * 3 + i];
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+        float v[4], s = 0.f;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            v[c] = silu_f(taps[c].x * x[i][c] + taps[c].y * x[i + 1][c] + taps[c].z * x[i + 2][c] + taps[c].w * x[i + 3][c]);
+            s += v[c] * v[c];
+        }
+        const float scale = blockIdx.x < 4 ? __builtin_amdgcn_rsqf(sum32(s) + eps) : 1.f;
+        if (t0 + i < T) *reinterpret_cast<f16x4*>(u + (size_t)(t0 + i) * row16(8192) + ch) = f16x4{(f16)(v[0] * scale), (f16)(v[1] * scale), (f16)(v[2] * scale), (f16)(v[3] * scale)};
     }
-    u[(size_t)t * row32(8192) + ch] = v;
-    if (t == 0)
-        for (int j = 0; j < 3; ++j) conv_out[(size_t)ch * 3 + j] = samp(T - 3 + j);
-    if (blockIdx.x == 0 && threadIdx.x < 32) {
-        const int j = threadIdx.x;
+    if (t0 == 0)
+        for (int c = 0; c < 4; ++c)
+            for (int i = 0; i < 3; ++i) conv_out[(ch + c) * 3 + i] = T - 3 + i >= 0 ? (float)qkvz[(size_t)(T - 3 + i) * row16(12288) + ch + c] : conv_in[(ch + c) * 3 + T + i];
+    const int t = t0 + (tid >> 5), j = tid & 31;
+    if (blockIdx.x == 0 && t < T) {
         beta[t * 32 + j] = sigm(ba[t * 64 + j]);
         const float alpha = ba[t * 64 + 32 + j] + dt[j];
-        const float sp = alpha > 20.f ? alpha : log1pf(expf(alpha));
-        gdec[t * 32 + j] = sp * A[j];
+        gdec[t * 32 + j] = (alpha > 20.f ? alpha : log1pf(expf(alpha))) * A[j];
     }
 }
 
-// The state of the convolution behind the first Tm tokens of the chunk. grid = 32.
-extern "C" __global__ __launch_bounds__(256) void pf_gdn_convstate(const float* qkvz, const float* conv_in, float* conv_out, int Tm) {
+// The state of the convolution behind the first n tokens of the chunk. grid = 32.
+extern "C" __global__ __launch_bounds__(256) void pf_gdn_convstate(const f16* qkvz, const float* conv_in, float* conv_out, int n) {
     const int ch = blockIdx.x * 256 + threadIdx.x;
-    for (int j = 0; j < 3; ++j) {
-        const int tt = Tm - 3 + j;
-        conv_out[(size_t)ch * 3 + j] = tt >= 0 ? qkvz[(size_t)tt * row32(12288) + ch] : conv_in[(size_t)ch * 3 + 3 + tt];
-    }
+    for (int i = 0; i < 3; ++i) conv_out[ch * 3 + i] = n - 3 + i >= 0 ? (float)qkvz[(size_t)(n - 3 + i) * row16(12288) + ch] : conv_in[ch * 3 + n + i];
 }
 
 // The scan: per token the state S decays, S = exp(g_t) S, and takes the correction S += beta_t (v_t - S k_t) k_t^T; the output is S q_t. It runs over sub-chunks of 64 positions, all of it matrix products.
 // With S0 the state in front of a sub-chunk, gamma_t = exp(G_t), G_t the sum of the exponents g of the sub-chunk up to t, and the rows t, s of the sub-chunk:
-//   A[t][s] = beta_t exp(G_t - G_s) (k_t . k_s) for s < t,  Tm = (I + A)^-1                                   (pf_gdn_c1, F32 forward substitution)
-//   P[t][s] = exp(G_t - G_s) (q_t . k_s) for s <= t                                                            (pf_gdn_c1)
-//   R = diag(beta) (V - diag(gamma) K S0^T),  U = Tm R                       (U row t = the delta beta_t (v_t - S~_t k_t) of the per-token form)
-//   O = diag(gamma) Q S0^T + P U,  S = gamma_last S0 + sum_s exp(G_last - G_s) u_s k_s^T                       (pf_gdn_c2, sequential over the sub-chunks)
+//   A[t][s] = beta_t exp(G_t - G_s) (k_t . k_s) for s < t,  M = (I + A)^-1 diag(beta)                          (pf_gdn_prep, F32 forward substitution)
+//   P[t][s] = exp(G_t - G_s) (q_t . k_s) for s <= t                                                            (pf_gdn_prep)
+//   R = V - diag(gamma) K S0^T,  U = M R                                     (U row t = the delta beta_t (v_t - S~_t k_t) of the per-token form)
+//   O = diag(gamma) Q S0^T + P U,  S = gamma_last S0 + sum_s exp(G_last - G_s) u_s k_s^T                       (pf_gdn_scan, one sub-chunk after the other)
 // All products are WMMA with F16 operands and F32 accumulation; the state is F32 and rounded to F16 only as an operand.
-// Sub-chunks are aligned to absolute positions: sub-chunk c holds the rows v = 64 c + p, token t = v - a0 (a0 = pos0 & 63). Rows outside [0, T) are padding
-// (q = k = v = 0, beta = 0, decay exponent 0) and add exact zeros everywhere, so the result of a sub-chunk depends only on its tokens and its alignment: a run cut
-// at a multiple of 64 gives the same bits as one uninterrupted run (cuts elsewhere round differently).
-// Scratch per call (nch = ceil((a0 + T) / 64)): Kh, Qh [nch][16][64][128] F16 (k, q of the 16 key heads); Tm, Pm [nch][32][10][16][16] F16 (the 10 lower
-// 16x16 tiles of each 64x64 matrix, tile (mi, ni <= mi) at mi (mi + 1) / 2 + ni, row-major inside); gsc [nch][32][3][64] F32: gamma_t, exp(G_last - G_t), beta_t.
-__device__ __forceinline__ int gc_tri(int mi, int ni) { return mi * (mi + 1) / 2 + ni; }
-// Element at a 32-bit byte offset from a wave-uniform base (global addressing with a scalar base and a 32-bit vector offset: no 64-bit address per lane).
-template <class X> __device__ __forceinline__ const X* gc_at(const X* base, unsigned byte_ofs) { return reinterpret_cast<const X*>(reinterpret_cast<const char*>(base) + byte_ofs); }
-template <class X> __device__ __forceinline__ X* gc_atw(X* base, unsigned byte_ofs) { return reinterpret_cast<X*>(reinterpret_cast<char*>(base) + byte_ofs); }
-// Workgroup barrier that orders LDS only: __syncthreads() also waits for every outstanding global load and store, which would put the global latency of the
-// next sub-chunk's loads (and of the output stores) on the sequential critical path.
+// Sub-chunks are aligned to absolute positions: sub-chunk c holds the rows v = 64 c + p, token t = v - a0 (a0 = pos0 & 63). For the rows outside [0, T) k is 0 in A and P, beta 0 and the exponent of the
+// decay 0. They add exact zeros everywhere, so the result of a sub-chunk depends only on its tokens and its alignment: a run cut at a multiple of 64 gives the same bits as one uninterrupted run (cuts
+// elsewhere round differently).
+// From one kernel to the other, for the nch = ceil((a0 + T) / 64) sub-chunks, matrices in tiles of 16 x 16 F16 (row-major inside): Kt [nch][16 key heads][8][4] = K^T; M, P [nch][32][10], the lower tiles
+// of the 64 x 64, tile (r, c <= r) at tri(r, c); gs [nch][32][2][64] F32: gamma_t, exp(G_last - G_t).
+__device__ __forceinline__ int tri(int r, int c) { return r * (r + 1) / 2 + c; }
+// Workgroup barrier that orders LDS only: __syncthreads() also waits for every outstanding global load and store
 __device__ __forceinline__ void lds_sync() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
-#define GC_OCC __attribute__((amdgpu_waves_per_eu(5)))   // pf_gdn_c2: 5 waves per SIMD, all 128 blocks resident on the 30 WGPs, up to 256 VGPRs per wave
 
 // grid = (16 key heads, nch), block 256 (the key heads of one sub-chunk run together: they read the same token rows). Value heads kh and kh + 16 share the key head (and so K K^T and Q K^T).
-extern "C" __global__ __launch_bounds__(256) void pf_gdn_c1(const float* __restrict__ u, const float* __restrict__ beta, const float* __restrict__ gdec, int T, int a0,
-                                                           f16* __restrict__ Kh, f16* __restrict__ KhT, f16* __restrict__ Qh, f16* __restrict__ Tm, f16* __restrict__ Pm,
-                                                           float* __restrict__ gsc) {
+extern "C" __global__ __launch_bounds__(256) void pf_gdn_prep(const f16* __restrict__ u, const float* __restrict__ beta, const float* __restrict__ gdec, int T, int a0,
+                                                             f16* __restrict__ Kt, f16* __restrict__ Mt, f16* __restrict__ Pt, float* __restrict__ gs) {
     constexpr int D = 128, KP = 136, AP = 68;
     __shared__ __attribute__((aligned(16))) unsigned char smem[2 * 64 * AP * 4 + 2 * 48 * 64 * 4];   // ks, qs [64][KP] F16, then A^T [2][64][AP] and Xs [2][48][64] F32
     __shared__ float sG[2][64], sB[2][64];
@@ -224,20 +218,14 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_c1(const float* __restr
     float* As = reinterpret_cast<float*>(smem);
     float* Xs = As + 2 * 64 * AP;
     const int ch = blockIdx.y, kh = blockIdx.x, tid = threadIdx.x, w = tid >> 5, l = tid & 31, lr = l & 15, hi = l >> 4;
-    float4 xin[16];   // 64 rows x (q | k) x 32 float4: all loads issued before the first store
+    u32x4 xin[8];   // 64 rows x (q | k) x 16 vectors
 #pragma unroll
-    for (int m = 0; m < 16; ++m) {
-        const int idx = tid + 256 * m, p = idx >> 6, qk = (idx >> 5) & 1, v4 = idx & 31, t = ch * 64 + p - a0;
-        xin[m] = (t >= 0 && t < T) ? *reinterpret_cast<const float4*>(u + (size_t)t * row32(8192) + (qk ? 2048 : 0) + kh * D + v4 * 4) : make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int m = 0; m < 8; ++m) {
+        const int t = ch * 64 + w + 8 * m - a0;
+        xin[m] = t >= 0 && t < T ? *reinterpret_cast<const u32x4*>(u + (size_t)t * row16(8192) + hi * 2048 + kh * D + lr * 8) : u32x4{0, 0, 0, 0};
     }
 #pragma unroll
-    for (int m = 0; m < 16; ++m) {
-        const int idx = tid + 256 * m, p = idx >> 6, qk = (idx >> 5) & 1, v4 = idx & 31;
-        const float4 x = xin[m];
-        const uint2 hv = make_uint2(pack2(x.x, x.y), pack2(x.z, x.w));
-        *reinterpret_cast<uint2*>((qk ? ks : qs) + p * KP + v4 * 4) = hv;
-        *reinterpret_cast<uint2*>((qk ? Kh : Qh) + ((size_t)(ch * 16 + kh) * 64 + p) * D + v4 * 4) = hv;
-    }
+    for (int m = 0; m < 8; ++m) *reinterpret_cast<u32x4*>((hi ? ks : qs) + (w + 8 * m) * KP + lr * 8) = xin[m];
     if (tid < 128) {
         const int h = tid >> 6, p = tid & 63, j = kh + 16 * h, t = ch * 64 + p - a0;
         const bool ok = t >= 0 && t < T;
@@ -249,7 +237,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_c1(const float* __restr
         float g = 0.f;
         for (int p = 0; p < 64; ++p) { g += sG[tid][p]; sG[tid][p] = g; }
     }
-    // Gram tiles: ids 0..9 = K K^T, 10..19 = Q K^T, lower tiles (mi >= ni) in gc_tri order. Wave w computes ids w, w + 8, w + 16.
+    // Gram tiles: ids 0..9 = K K^T, 10..19 = Q K^T, lower tiles (mi >= ni) in the order of tri. Wave w computes ids w, w + 8, w + 16.
     float8 acc[3];
     int tmi[3], tni[3];
 #pragma unroll
@@ -258,7 +246,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_c1(const float* __restr
         const int id = w + 8 * n, tr = id % 10;
         const int mi = tr >= 6 ? 3 : tr >= 3 ? 2 : tr >= 1 ? 1 : 0;
         tmi[n] = mi;
-        tni[n] = tr - gc_tri(mi, 0);
+        tni[n] = tr - tri(mi, 0);
         if (id < 20) {
             const f16* A = (id < 10 ? ks : qs) + (16 * mi + lr) * KP;
             const f16* B = ks + (16 * tni[n] + lr) * KP;
@@ -266,14 +254,13 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_c1(const float* __restr
             for (int k = 0; k < 8; ++k) acc[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ld_frag(A + 16 * k), ld_frag(B + 16 * k), acc[n]);
         }
     }
-    // K^T of the sub-chunk ([key dim][row], the B operand of the state update in pf_gdn_c2), from the F16 rows in LDS
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
-        const int idx = tid + 256 * m, i = idx >> 3, p8 = (idx & 7) * 8;
+    for (int m = 0; m < 4; ++m) {   // K^T
+        const int idx = tid + 256 * m, d = idx >> 3, s = (idx & 7) * 8;
         f16 x[8];
 #pragma unroll
-        for (int e = 0; e < 8; ++e) x[e] = ks[(p8 + e) * KP + i];
-        *reinterpret_cast<uint4*>(KhT + ((size_t)(ch * 16 + kh) * D + i) * 64 + p8) = *reinterpret_cast<const uint4*>(x);
+        for (int e = 0; e < 8; ++e) x[e] = ks[(s + e) * KP + d];
+        *reinterpret_cast<uint4*>(Kt + (((size_t)(ch * 16 + kh) * 8 + (d >> 4)) * 4 + (s >> 4)) * 256 + (d & 15) * 16 + (s & 15)) = *reinterpret_cast<const uint4*>(x);
     }
     __syncthreads();   // ks / qs are dead from here (As overwrites them); the prefix sums are visible
 #pragma unroll
@@ -290,7 +277,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_c1(const float* __restr
                     As[(h * 64 + s) * AP + t] = s < t ? sB[h][t] * expf(sG[h][t] - sG[h][s]) * acc[n][r] : 0.f;   // transposed
                 }
             } else {
-                f16* pb = Pm + ((size_t)(ch * 32 + kh + 16 * h) * 10 + gc_tri(mi, ni)) * 256;
+                f16* pb = Pt + ((size_t)(ch * 32 + kh + 16 * h) * 10 + tri(mi, ni)) * 256;
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
                     const int t = 16 * mi + 2 * r + hi;
@@ -301,20 +288,20 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_c1(const float* __restr
     }
     if (tid < 128) {
         const int h = tid >> 6, p = tid & 63;
-        float* g = gsc + (size_t)(ch * 32 + kh + 16 * h) * 192;
+        float* g = gs + (size_t)(ch * 32 + kh + 16 * h) * 128;
         g[p] = expf(sG[h][p]);
         g[64 + p] = expf(sG[h][63] - sG[h][p]);
-        g[128 + p] = sB[h][p];
     }
     __syncthreads();
-    // (I + A)^-1 by forward substitution, one column s per thread (x_t = T[t][s]): x_t = [t == s] - sum_{r < t} A[t][r] x_r, summed in r order. Right-looking in
+    // (I + A)^-1 by forward substitution, one column s per thread (x_t = X[t][s]): x_t = [t == s] - sum_{r < t} A[t][r] x_r, summed in r order. Right-looking in
     // blocks of 16 rows: y holds the partial sums of the current block; the finished rows of the earlier blocks are read back from LDS (Xs). A is held transposed
     // (At[r][t] = A[t][r]) so that one row r gives the coefficients of 16 consecutive t as four broadcast float4 reads.
     if (tid < 128) {
         const int h = tid >> 6, s = tid & 63, ni = s >> 4;
+        const float bs = sB[h][s];
         const float* At = As + h * 64 * AP;
         float* Xh = Xs + h * 48 * 64;
-        f16* tb = Tm + (size_t)(ch * 32 + kh + 16 * h) * 10 * 256;
+        f16* tb = Mt + (size_t)(ch * 32 + kh + 16 * h) * 10 * 256;
 #pragma unroll 1
         for (int b = 0; b < 4; ++b) {
             float y[16];
@@ -337,7 +324,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_c1(const float* __restr
             for (int rr = 0; rr < 16; ++rr) {
                 const float xr = y[rr];
                 if (b < 3) Xh[(16 * b + rr) * 64 + s] = xr;
-                if (ni <= b) tb[gc_tri(b, ni) * 256 + rr * 16 + (s & 15)] = (f16)xr;
+                if (ni <= b) tb[tri(b, ni) * 256 + rr * 16 + (s & 15)] = (f16)(xr * bs);
                 const float4* ar = reinterpret_cast<const float4*>(At + (16 * b + rr) * AP + 16 * b);
 #pragma unroll
                 for (int q = (rr + 1) / 4; q < 4; ++q) {
@@ -352,149 +339,191 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_c1(const float* __restr
     }
 }
 
-// grid = 32 value heads x 4 blocks of 32 value columns (blockIdx = j * 4 + cb), block 128 (4 waves; all 128 blocks resident at 5 waves per SIMD, so every wave
-// has the registers to load the global inputs of a phase as one batch). Sequential over the nch sub-chunks. Wave w owns the rows 16 w .. 16 w + 15 of the
-// sub-chunk (Y = K S0^T, Z = Q S0^T, R, U = Tm R, O = gamma Z + P U) and the state tiles (value rows 16 (w >> 1) .., key columns 16 ((w & 1) * 4 + e) .., e < 4),
-// held in F32 in WMMA accumulator layout. Three LDS barriers per sub-chunk; every LDS buffer is read before the barrier after which the next sub-chunk rewrites
-// it (S0h: Y, Z; sg: R, Z, U2T and gl; RT: U; UT, U2T: O and the state update, rewritten after the first barrier of the next sub-chunk).
-extern "C" __global__ __launch_bounds__(128) GC_OCC void pf_gdn_c2(const float* __restrict__ u, const f16* __restrict__ Kh, const f16* __restrict__ KhT, const f16* __restrict__ Qh,
-                                                                  const f16* __restrict__ Tm, const f16* __restrict__ Pm, const float* __restrict__ gsc, const float* S_in,
-                                                                  float* S_out, float* __restrict__ o, int T, int a0, int nch, float* S_mid, int mid_ch) {
-    constexpr int D = 128, SP = 136, TP = 72;
-    __shared__ __attribute__((aligned(16))) f16 S0h[32 * SP];
-    __shared__ __attribute__((aligned(16))) f16 RT[32 * TP], UT[32 * TP], U2T[32 * TP];   // [value column][row]
-    __shared__ float sg[192];
-    const int j = blockIdx.x >> 2, c0 = (blockIdx.x & 3) * 32, kh = j & 15, tid = threadIdx.x, w = tid >> 5, l = tid & 31, lr = l & 15, hi = l >> 4;
+// Block 128 = 4 waves: 32 of the 128 columns of a value head. grid = 32 value heads x 4. All of the 128 blocks are resident on the 30 WGPs, at most 5 waves per SIMD.
+// Wave w has the rows 16 w .. of K, Q, V, of K S0^T, Q S0^T, R and O; the state for the key dimensions 32 w .. 32 w + 31; and of U the tiles w & 1 of the columns, those for the rows 0 and 3 or 1 and 2 (in
+// tiles), which take 5 products of tiles either way.
+// The sub-chunks form one chain, and a load that is waited for in it stops the block. What they read is known in advance, so the operands from memory are one stream of fragments in the order of their use,
+// of which AHEAD are under way. Every buffer in LDS is read before the barrier behind which it is written again.
+extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(5))) void pf_gdn_scan(const f16* u, const f16* Kt, const f16* Mt, const f16* Pt, const float* gs, const float* S_in,
+                                                                                                      float* S_out, f16* o, int T, int a0, int nch, float* S_mid, int mid_ch) {
+    constexpr int D = 128, SP = 136, TP = 72;   // pitches that spread a column of fragments over the banks of LDS
+    constexpr int V0 = 16, M0 = V0 + 2, P0 = M0 + 5, K0 = P0 + 4, N = K0 + 8, AHEAD = 12;   // the stream of a sub-chunk: K and Q in turn, then V, M, P and K^T
+    __shared__ __attribute__((aligned(16))) f16 S0[32 * SP], R[32 * TP], U[32 * TP], Ue[32 * TP], one[16 * 16];   // [column][key dimension], [column][row]; Ue[c][s] = exp(G_last - G_s) U[c][s]
+    __shared__ float sg[2][64];
+    const int j = blockIdx.x >> 2, c0 = (blockIdx.x & 3) * 32, kh = j & 15, tid = threadIdx.x, l = tid & 31, lr = l & 15, hi = l >> 4;
+    const int w = __builtin_amdgcn_readfirstlane(tid >> 5), inner = w >> 1, uc = w & 1;
     const float isq = 1.0f / sqrtf((float)D);
-    const int sm = w >> 1, sn0 = (w & 1) * 4;
-    float8 S[4];
+
+    struct Step { const f16 *m, *p, *k; uint32_t row; };   // tiles of the sub-chunk; offset of the lane's row of u
+    const auto step_of = [&](int ch) __attribute__((always_inline)) {
+        const size_t tiles = (size_t)(ch * 32 + j) * 10 * 256;
+        return Step{Mt + tiles, Pt + tiles, Kt + (size_t)((ch * 16 + kh) * 8 + 2 * w) * 4 * 256, (uint32_t)min(max(ch * 64 + 16 * w + lr - a0, 0), T - 1) * (uint32_t)(row16(8192) * 2)};
+    };
+    const f16* const uh = u + kh * D;
+    const f16* const uv = u + 4096 + j * D + c0;
+    uint32_t lane = lr * 32;
+    const auto frag = [](const f16* base, uint32_t bytes, int more) __attribute__((always_inline)) {
+        struct { u32x4 a, b; } v = {*at<const u32x4>(base, bytes, more), *at<const u32x4>(base, bytes, more + 16)};
+        return __builtin_bit_cast(half16, v);
+    };
+    const auto load = [&](auto I, Step& s) __attribute__((always_inline)) -> half16 {
+        here(s.row, lane);
+        if constexpr (I < V0) return frag(uh + (I & 1 ? 0 : 2048), s.row, (I >> 1) * 32);
+        else if constexpr (I < M0) return frag(uv, s.row, (I - V0) * 32);
+        else if constexpr (I < P0) return frag(s.m + (I - M0 < 1 + inner ? tri(inner, I - M0) : tri(3 - inner, I - M0 - 1 - inner)) * 256, lane, 0);
+        else if constexpr (I < K0) return frag(s.p + tri(w, min(I - P0, w)) * 256, lane, 0);   // the tiles above the diagonal are not used
+        else return frag(s.k, lane, ((I - K0) & 1) * 2048 + ((I - K0) >> 1) * 512);
+    };
+    uint32_t cell = (hi * D + lr) * 4;
+    const auto state = [&](auto* s, int i, int r) __attribute__((always_inline)) {   // value r of the lane in tile i
+        here(cell);
+        return at<std::remove_pointer_t<decltype(s)>>(s + (size_t)(j * D + c0 + 16 * (i >> 1) + (r & 4) * 2) * D + 32 * w, cell, ((r & 3) * 2 * D + 16 * (i & 1)) * 4);
+    };
+
+    float8 S[2][2];   // tiles [columns][key dimensions]
 #pragma unroll
-    for (int e = 0; e < 4; ++e)
+    for (int i = 0; i < 4; ++i)
 #pragma unroll
-        for (int r = 0; r < 8; ++r) S[e][r] = S_in[((size_t)j * D + c0 + 16 * sm + 2 * r + hi) * D + 16 * (sn0 + e) + lr];
+        for (int r = 0; r < 8; ++r) S[i >> 1][i & 1][r] = *state(S_in, i, r);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)   // the matrix that turns V, which comes in rows, into the layout of a product
+        if (tid < 64) one[tid * 4 + i] = (tid * 4 + i) % 17 == 0 ? 1.f16 : 0.f16;
+    half16 f[N + AHEAD];   // the fragments of this sub-chunk and the first ones of the next
+    Step now = step_of(0);
+    each<AHEAD>([&](auto I) __attribute__((always_inline)) { f[I] = load(I, now); });
+    float g = gs[j * 128 + tid];
     for (int ch = 0; ch < nch; ++ch) {
-        const int tb = (ch * 32 + j) * 10 * 256;
-        // phase 1 inputs: the A fragments of Y and Z (rows 16 w ..), v (unconditional loads, row clamped into the call: padding rows have beta = 0), the scalars
-        half16 fy[8], fz[8];
-        {
-            const unsigned ao = (unsigned)((((ch * 16 + kh) * 64 + 16 * w + lr) * D) * 2);
+        const int behind = min(ch + 1, nch - 1);
+        Step next = step_of(behind);
+        const auto refill = [&](auto I) __attribute__((always_inline)) {   // fragment I has been used
+            fence();
+            if constexpr (I + AHEAD < N) f[I + AHEAD] = load(std::integral_constant<int, I + AHEAD>{}, now);
+            else f[I + AHEAD] = load(std::integral_constant<int, I + AHEAD - N>{}, next);
+            fence();
+        };
 #pragma unroll
-            for (int k = 0; k < 8; ++k) fy[k] = ld_frag(gc_at(Kh, ao + 32 * k));
+        for (int i = 0; i < 4; ++i)
 #pragma unroll
-            for (int k = 0; k < 8; ++k) fz[k] = ld_frag(gc_at(Qh, ao + 32 * k));
-        }
-        float vv[2][8];
-#pragma unroll
-        for (int ct = 0; ct < 2; ++ct)
-#pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                const int t = min(max(ch * 64 + 16 * w + 2 * r + hi - a0, 0), T - 1);
-                vv[ct][r] = *gc_at(u, (unsigned)((t * row32(8192) + 4096 + j * D + c0 + 16 * ct + lr) * 4));
-            }
-        const float sg0 = *gc_at(gsc, (unsigned)(((ch * 32 + j) * 192 + tid) * 4));
-        const float sg1 = tid < 64 ? *gc_at(gsc, (unsigned)(((ch * 32 + j) * 192 + 128 + tid) * 4)) : 0.f;
-#pragma unroll
-        for (int e = 0; e < 4; ++e)
-#pragma unroll
-            for (int r = 0; r < 8; ++r) S0h[(16 * sm + 2 * r + hi) * SP + 16 * (sn0 + e) + lr] = (f16)S[e][r];
-        sg[tid] = sg0;
-        if (tid < 64) sg[128 + tid] = sg1;
+            for (int r = 0; r < 8; ++r) S0[(16 * (i >> 1) + 2 * r + hi) * SP + 32 * w + 16 * (i & 1) + lr] = (f16)S[i >> 1][i & 1][r];
+        sg[tid >> 6][tid & 63] = g;
+        g = gs[(behind * 32 + j) * 128 + tid];
         lds_sync();
-        float8 Y[2], Z[2];
+
+        float8 Y[2] = {}, Z[2] = {};
+        each<8>([&](auto K) __attribute__((always_inline)) {
 #pragma unroll
-        for (int ct = 0; ct < 2; ++ct) Y[ct] = Z[ct] = float8{0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-        for (int k = 0; k < 8; ++k)
-#pragma unroll
-            for (int ct = 0; ct < 2; ++ct) {
-                const half16 b = ld_frag(S0h + (16 * ct + lr) * SP + 16 * k);
-                Y[ct] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fy[k], b, Y[ct]);
-                Z[ct] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fz[k], b, Z[ct]);
+            for (int c = 0; c < 2; ++c) {
+                const half16 b = ld_frag(S0 + (16 * c + lr) * SP + 16 * K);
+                Y[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(f[2 * K], b, Y[c]);
+                Z[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(f[2 * K + 1], b, Z[c]);
             }
-        // phase 2 inputs: Tm row block w (blocks above the diagonal are not used: the load is clamped to the diagonal block)
-        half16 ft[4];
+            refill(std::integral_constant<int, 2 * K>{});
+            refill(std::integral_constant<int, 2 * K + 1>{});
+        });
+        float gamma[8];
 #pragma unroll
-        for (int k = 0; k < 4; ++k) ft[k] = ld_frag(gc_at(Tm, (unsigned)((tb + gc_tri(w, min(k, w)) * 256 + lr * 16) * 2)));
+        for (int r = 0; r < 8; ++r) gamma[r] = sg[0][16 * w + 2 * r + hi];
+        const half16 unit = ld_frag(one + lr * 16);
+        each<2>([&](auto C) __attribute__((always_inline)) {
 #pragma unroll
-        for (int ct = 0; ct < 2; ++ct)
+            for (int r = 0; r < 8; ++r) { Y[C][r] *= -gamma[r]; Z[C][r] *= gamma[r]; }
+            Y[C] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(f[V0 + C], unit, Y[C]);
+            refill(std::integral_constant<int, V0 + C>{});
 #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                const int p = 16 * w + 2 * r + hi, c = 16 * ct + lr;
-                RT[c * TP + p] = (f16)(sg[128 + p] * (vv[ct][r] - sg[p] * Y[ct][r]));
-                Z[ct][r] *= sg[p];
-            }
-        const float gl = sg[63];
+            for (int r = 0; r < 8; ++r) R[(16 * C + lr) * TP + 16 * w + 2 * r + hi] = (f16)Y[C][r];
+        });
+        const float last = sg[0][63];
         lds_sync();
-        // phase 3 inputs: P row block w, the K^T fragments of the first two state tiles
-        half16 fp[4], fk[4][4];
+
+        float8 un[2] = {};   // U for the rows of tile `inner` and of tile 3 - inner
+        each<5>([&](auto I) __attribute__((always_inline)) {
+            const half16 b = ld_frag(R + (16 * uc + lr) * TP + 16 * (I < 1 + inner ? I : I - 1 - inner));
+            if constexpr (I == 0) un[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(f[M0 + I], b, un[0]);
+            else if constexpr (I > 1) un[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(f[M0 + I], b, un[1]);
+            else if (inner) un[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(f[M0 + I], b, un[0]);
+            else un[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(f[M0 + I], b, un[1]);
+            refill(std::integral_constant<int, M0 + I>{});
+        });
 #pragma unroll
-        for (int k = 0; k < 4; ++k) fp[k] = ld_frag(gc_at(Pm, (unsigned)((tb + gc_tri(w, min(k, w)) * 256 + lr * 16) * 2)));
-#pragma unroll
-        for (int e = 0; e < 2; ++e)
-#pragma unroll
-            for (int k = 0; k < 4; ++k) fk[e][k] = ld_frag(gc_at(KhT, (unsigned)((((ch * 16 + kh) * D + 16 * (sn0 + e) + lr) * 64 + 16 * k) * 2)));
-#pragma unroll
-        for (int uc = 0; uc < 2; ++uc) {   // U = Tm R: tiles (rows 16 w .., columns 16 uc ..)
-            float8 U = float8{0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-            for (int k = 0; k < 4; ++k)
-                if (k <= w) U = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ft[k], ld_frag(RT + (16 * uc + lr) * TP + 16 * k), U);
+        for (int i = 0; i < 2; ++i)
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
-                const int p = 16 * w + 2 * r + hi, c = 16 * uc + lr;
-                UT[c * TP + p] = (f16)U[r];
-                U2T[c * TP + p] = (f16)(sg[64 + p] * U[r]);
+                const int p = 16 * (i ? 3 - inner : inner) + 2 * r + hi, at = (16 * uc + lr) * TP + p;
+                U[at] = (f16)un[i][r];
+                Ue[at] = (f16)(sg[1][p] * un[i][r]);
             }
-        }
         lds_sync();
+
+        each<4>([&](auto K) __attribute__((always_inline)) {
+            if (K <= w)
 #pragma unroll
-        for (int e = 2; e < 4; ++e)
+                for (int c = 0; c < 2; ++c) Z[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(f[P0 + K], ld_frag(U + (16 * c + lr) * TP + 16 * K), Z[c]);
+            refill(std::integral_constant<int, P0 + K>{});
+        });
 #pragma unroll
-            for (int k = 0; k < 4; ++k) fk[e][k] = ld_frag(gc_at(KhT, (unsigned)((((ch * 16 + kh) * D + 16 * (sn0 + e) + lr) * 64 + 16 * k) * 2)));
+        for (int i = 0; i < 4; ++i)
 #pragma unroll
-        for (int ct = 0; ct < 2; ++ct) {   // O = gamma Z + P U
+            for (int r = 0; r < 8; ++r) S[i >> 1][i & 1][r] *= last;
+        each<4>([&](auto K) __attribute__((always_inline)) {
+            const half16 a[2] = {ld_frag(Ue + lr * TP + 16 * K), ld_frag(Ue + (16 + lr) * TP + 16 * K)};
+            each<2>([&](auto I) __attribute__((always_inline)) {
 #pragma unroll
-            for (int k = 0; k < 4; ++k)
-                if (k <= w) Z[ct] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fp[k], ld_frag(UT + (16 * ct + lr) * TP + 16 * k), Z[ct]);
+                for (int c = 0; c < 2; ++c) S[c][I] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[c], f[K0 + 2 * K + I], S[c][I]);
+                refill(std::integral_constant<int, K0 + 2 * K + I>{});
+            });
+        });
+        const int t0 = ch * 64 + 16 * w - a0;   // the token of the wave's first row
+        const auto put = [&](auto Whole) __attribute__((always_inline)) {
+            uint32_t ofs = (uint32_t)(t0 + hi) * (row16(4096) * 2) + lr * 2;
 #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                const int t = ch * 64 + 16 * w + 2 * r + hi - a0;
-                if (t >= 0 && t < T) *gc_atw(o, (unsigned)((t * row32(4096) + j * D + c0 + 16 * ct + lr) * 4)) = Z[ct][r] * isq;
-            }
-        }
-        half16 fu[4];
+            for (int r = 0; r < 8; ++r, ofs += 2 * row16(4096) * 2)
+                if (Whole || (t0 + 2 * r + hi >= 0 && t0 + 2 * r + hi < T)) {
+                    here(ofs);
 #pragma unroll
-        for (int k = 0; k < 4; ++k) fu[k] = ld_frag(U2T + (16 * sm + lr) * TP + 16 * k);
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-#pragma unroll
-            for (int r = 0; r < 8; ++r) S[e][r] *= gl;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) S[e] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fu[k], fk[e][k], S[e]);
-        }
+                    for (int c = 0; c < 2; ++c) *at<f16>(o + j * D + c0, ofs, c * 32) = (f16)(Z[c][r] * isq);
+                }
+        };
+        if (t0 >= 0 && t0 + 16 <= T) put(std::true_type{});
+        else put(std::false_type{});
         if (ch == mid_ch) {   // a checkpoint position inside the chunk: what a chunk that ends here would leave
 #pragma unroll
-            for (int e = 0; e < 4; ++e)
+            for (int i = 0; i < 4; ++i)
 #pragma unroll
-                for (int r = 0; r < 8; ++r) S_mid[((size_t)j * D + c0 + 16 * sm + 2 * r + hi) * D + 16 * (sn0 + e) + lr] = S[e][r];
+                for (int r = 0; r < 8; ++r) *state(S_mid, i, r) = S[i >> 1][i & 1][r];
         }
+        now = next;
+#pragma unroll
+        for (int i = 0; i < AHEAD; ++i) f[i] = f[N + i];
     }
 #pragma unroll
-    for (int e = 0; e < 4; ++e)
+    for (int i = 0; i < 4; ++i)
 #pragma unroll
-        for (int r = 0; r < 8; ++r) S_out[((size_t)j * D + c0 + 16 * sm + 2 * r + hi) * D + 16 * (sn0 + e) + lr] = S[e][r];
+        for (int r = 0; r < 8; ++r) *state(S_out, i, r) = S[i >> 1][i & 1][r];
 }
 
-// og16[t][j] = f16(rmsnorm(o[t][j]) ssm_norm sigmoid(z[t][j])) for the 32 heads j of 128; z: the last 4096 columns of qkvz. grid = 32 T.
-extern "C" __global__ __launch_bounds__(128) void pf_gdn_out(const float* o, const float* qkvz, const float* ssm_norm, float eps, f16* og16) {
-    __shared__ float sh[32];
-    constexpr int D = 128;
-    const int t = blockIdx.x >> 5, j = blockIdx.x & 31, c = threadIdx.x;
-    const float v = o[(size_t)t * row32(4096) + j * D + c];
-    const float so = block_sum(v * v, sh);
-    const float nsc = 1.0f / sqrtf(so / (float)D + eps);
-    const float z = qkvz[(size_t)t * row32(12288) + 8192 + j * D + c];
-    og16[(size_t)t * row16(4096) + j * D + c] = (f16)((v * nsc * ssm_norm[c]) * sigm(z));
+// o16[t][j] = f16(rmsnorm(o[t][j]) ssm_norm sigmoid(z[t][j])) for the 32 heads j of 128; z: the last 4096 columns of qkvz. A wave takes one head for 4 tokens: grid = (4, ceil(T / 4)).
+extern "C" __global__ __launch_bounds__(256) void pf_gdn_out(const f16* o, const f16* qkvz, const float* ssm_norm, float eps, int T, f16* o16) {
+    constexpr int R = 4;
+    const int t0 = blockIdx.y * R, ch = blockIdx.x * 1024 + threadIdx.x * 4;
+    const f32x4 norm = *reinterpret_cast<const f32x4*>(ssm_norm + (threadIdx.x & 31) * 4);
+    f16x4 v[R], z[R];
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+        const size_t t = min(t0 + i, T - 1);
+        v[i] = *reinterpret_cast<const f16x4*>(o + t * row16(4096) + ch);
+        z[i] = *reinterpret_cast<const f16x4*>(qkvz + t * row16(12288) + 8192 + ch);
+    }
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+        float s = 0.f;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) s += (float)v[i][c] * (float)v[i][c];
+        const float scale = __builtin_amdgcn_rsqf(sum32(s) / 128.f + eps);
+        f16x4 r;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) r[c] = (f16)((float)v[i][c] * scale * norm[c] * sigm((float)z[i][c]));
+        if (t0 + i < T) *reinterpret_cast<f16x4*>(o16 + (size_t)(t0 + i) * row16(4096) + ch) = r;
+    }
 }
 
 // ---- QSA (spec 3.6) ------------------------------------------------------------------------------------------------------------------------------------------
