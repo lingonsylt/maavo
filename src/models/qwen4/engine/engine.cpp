@@ -457,10 +457,9 @@ struct Engine::Impl {
     ~Impl() {
         platform::close_random_reader(engram_rd);
         if (blob_spare.valid()) delete[] blob_spare.get();
-        cache.reset();   // stops the policy thread before the memory it edits goes away
-        if (stream) {
-            (void)hipStreamSynchronize(stream);
-        }
+        if (stream) (void)hipStreamSynchronize(stream);
+        pf.reset();      // these two wait for streams, the prefill for this one as well
+        cache.reset();
         for (void* p : pinned) (void)hipHostFree(p);
         if (h_H) (void)hipHostFree(h_H);
         if (h_eng) (void)hipHostFree(h_eng);
