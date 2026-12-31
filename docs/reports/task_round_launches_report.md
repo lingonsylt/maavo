@@ -26,7 +26,7 @@ The gaps shrank by more than the round did. The card runs at its power limit, so
 
 - **Plain launches.** The chain, the window and the verification were cooperative launches. The runtime needs 40 to 50 µs more in front of such a kernel (43.3 µs against 4.0 before the window, 61.2 against 13.2 before the verification). The kernels never needed one: they bring their own barriers, and the engine does not launch more workgroups than the card has room for.
 - **The window takes its inputs itself.** Its first phase (`P_INPUT`, `decode_input.h`) reads the embeddings, the table changes of the expert cache and its state from one block of pinned memory (`PInputs`). The drafts are still on the device from the chain, so the host can launch the window as soon as it knows how many there are.
-- **It starts without its engram rows.** They come from a file of 11.5 GB, and those of the last draft are often not in memory: in 153 of 369 rounds they took 148 µs on average. The model needs them in front of block 1, and there the pass now waits for them (`P_PLE_ROWS`). It waits 7.7 µs on average.
+- **It starts without its engram rows.** They come from a file of 11.5 GB, and those of the last draft are often not in memory: in 153 of 369 rounds they took 148 µs on average. The model needs them in front of block 1, and there the pass now waits for them (`P_PLE_ROWS`). That phase, with its wait, takes 7.7 µs on average.
 - **It verifies its drafts itself**, in two phases behind the head (`P_CAND`, `P_DRAW`, `decode_verify.h`), and publishes the result with one store. The arithmetic is that of the separate kernel, so the draws are the same.
 - **The expert cache works beside the passes.** Scores, evictions and refills of the pass before are done while the next kernel runs. In front of a window only the list of table changes is left.
 
@@ -59,8 +59,8 @@ One compute queue less (27.5 MiB of VRAM) and two kernels less.
 
 ## Checks
 
-- On the card, 52 workgroups, monitors settings: a window pass against single passes, rollback, a failed pass, miss lanes (all rows bit-identical); the reference path; the screened head and drafts; passes over several sessions; five scheduler tests; the distributions of the sampled rounds. 34 tests, none failed.
-- Rounds in every mode against each other: 420 replies with 10,985 rounds, 3741 of them fused, all with the same tokens. After injected failures (rows that cannot be read, a kernel that gives up, a tag that never comes) the next request runs as if nothing had happened, in 32 cases.
+- On the card, 52 workgroups, monitors settings: a window pass against single passes, rollback, a failed pass, miss lanes (all rows bit-identical); the reference path; the screened head and drafts; passes over several sessions; five scheduler tests; the distributions of the sampled rounds. 24 tests, none failed.
+- Four tests of whole rounds. Rounds in every mode against each other: 420 replies with 10,985 rounds, 3741 of them fused, all with the same tokens. After injected failures (rows that cannot be read, a kernel that gives up, a tag that never comes) the next request runs as if nothing had happened, in 32 cases.
 - KL gate of the decode kernels: mean KLD 0.006118, top-1 98.3683%, the numbers of the build before.
 - In the emulator: window passes against single passes, and a sampled reply with fused and with ordinary rounds.
 - The nine CPU tests.
