@@ -28,13 +28,16 @@ def vram_used_mib():
     return int((card / "mem_info_vram_used").read_text()) >> 20
 
 
-def run(program, a, out):
+def wait_for_card():
     for _ in range(60):   # the process before may still hold memory
         if not any(Path("/sys/class/kfd/kfd/proc").iterdir()):
-            break
+            return
         time.sleep(1)
-    else:
-        sys.exit("another program uses the graphics card")
+    sys.exit("another program uses the graphics card")
+
+
+def run(program, a, out):
+    wait_for_card()
     command = [program, "--model", a.model, "--prefill", "batched", "--prefill-bench", a.lengths, "--runs", str(a.runs), "--bench-text", a.text, "--experts", "cache", "--exec", "window",
                "--wgs", "52", "--ctx", "131344", "--kv-int8", "1", "--cache-reserve", str(max(5120, vram_used_mib() + 3072)), "--cache-profile", "config/expert_profile_iq4xs.bin"]
     if a.behind:

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run a timing batch: takes the GPU lock, keeps scripts/build_run.sh jobs out, and starts only when the one-minute load is low enough.
-#   scripts/timing_run.sh <cmd...>     do not nest it in gpu_run.sh or build_run.sh, and do not call either from <cmd>
+#   scripts/timing_run.sh <cmd...>     <cmd> must not build: scripts/build_run.sh refuses to run inside of it
 # MAAVO_TIMING_LOAD (2.5): highest one-minute load at the start. Gives up with exit 75 after 300 s. Prints load and MemAvailable before and after.
 set -u
 if [ "${MAAVO_TIMING_INNER:-0}" != 1 ]; then
@@ -17,7 +17,7 @@ while ! awk -v m="${MAAVO_TIMING_LOAD:-2.5}" 'NR == 1 {exit $1 > m}' /proc/loada
     sleep 2
 done
 state start
-"$@" 7>&- 8>&-
+MAAVO_TIMING=1 "$@" 7>&- 8>&-
 rc=$?
 state end
 exit $rc

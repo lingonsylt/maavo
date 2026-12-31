@@ -2,8 +2,9 @@
 # Run a compile or other CPU-heavy job so that it never overlaps a timing batch and at most two run at once on this machine:
 #   scripts/build_run.sh <cmd...>
 # Lowest priority. Waits while scripts/timing_run.sh holds (or waits for) the machine, then takes one of two slots.
-# Never call it from inside timing_run.sh. Lock files are in ${XDG_RUNTIME_DIR:-/tmp}. MAAVO_BUILD_MEMFREE_GIB (4): stops the job below this MemAvailable (AGENTS.md).
+# Inside of timing_run.sh it refuses. Lock files are in ${XDG_RUNTIME_DIR:-/tmp}. MAAVO_BUILD_MEMFREE_GIB (4): stops the job below this MemAvailable (AGENTS.md).
 set -u
+if [[ ${MAAVO_TIMING:-0} == 1 ]]; then echo "build_run: refused: a timing run is on, and it would wait for this job" >&2; exit 2; fi
 d=${XDG_RUNTIME_DIR:-/tmp}
 exec 7>"$d/maavo-build-gate.lock" 8>"$d/maavo-build.lock"
 flock 7; flock -s 8; flock -u 7

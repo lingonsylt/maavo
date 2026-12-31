@@ -92,8 +92,12 @@ Both inputs changed when the archived instructions were removed. For a compariso
 
 `scripts/bench/quick.sh <build dir> [tag]` runs one engine process (`maavo-long --mode quick`): plain and adaptive-spec decode on chat_1, code_1 and math_1 (warm-up plus 2 counted runs),
 16K batched prefill, and plain and spec decode at 32K depth. It prints one summary table and writes `bench/results/quick/<tag>/{run.log,summary.txt,open_profile.txt,info.txt}`.
-It takes the GPU lock itself (`MAAVO_GPU_LOCKED=1` if the caller holds it). Environment: `RUNS`, `N`, `QPREFILL`, `QDEPTH`, `MODEL`, `MTP_FILE`, `EXTRA`.
+It takes the GPU lock itself. Environment: `RUNS`, `N`, `QPREFILL`, `QDEPTH`, `MODEL`, `MTP_FILE`, `EXTRA`.
 The spec output must equal the plain output (the `exact` column).
+
+## Comparing two servers
+
+`scripts/timing_run.sh scripts/bench/server_ab.py OUT 'COMMAND A' 'COMMAND B' --order ABBAABBA` starts the two servers in turns and gives each an agent session of 20 turns (`scripts/bench/agent_replay.py`). It prints the change of the time per token, of the prefill and of whole requests, with 95% intervals over the pairs of turns. A process takes about 40 s, so 12 of them fit into one hold. With 120 pairs the interval of the time per token is about 1.4% to each side, that of the prefill of later turns 0.5%.
 
 ## Comparing two builds of the decode kernels
 
