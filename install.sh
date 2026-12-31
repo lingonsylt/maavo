@@ -19,7 +19,9 @@ root=$HOME/.local/share/maavo
 bin=$HOME/.local/bin
 sdk=$HOME/.local/opt/rocm-sdk-7.13          # the default of serve.sh and install-rocm.sh
 suffix=linux-x86_64-znver4-gfx1101
-pinned_mib=17072                            # expert store of UD-IQ4_XS (scripts/memcheck.sh); the engine refuses to start below this + 4096 MiB
+# The default UD-IQ4_XS setup pins 17072 MiB of experts with the Q4_K draft block
+# and a 417177600-byte output matrix before the 4 GiB headroom check in engine_open.cpp.
+pinned_mib=$((17072 + (417177600 + 1048575) / 1048576))
 
 # The exact files the engine was tested with: sha256, bytes, revision, path. Upstream replaced the first shard later under the same name,
 # so the revision matters. mtp: updated draft block (faster decode). mmproj: image input.

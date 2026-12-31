@@ -11,7 +11,7 @@ for this one card and this one model.
 |---|---|
 | Graphics card | Radeon RX 7800 XT (16 GB) |
 | Processor | AMD Zen 4 or newer (Ryzen 7000 or later) |
-| Memory | 32 GB, with 21,168 MiB available when maavo starts |
+| Memory | 32 GB, with 21,566 MiB available when maavo starts |
 | Disk | 34.5 GB for the model, 1.5 GB for the ROCm runtime and up to 16 GiB for saved sessions while it runs |
 | System | Linux with systemd and glibc 2.38 or newer, such as Ubuntu 24.04 or CachyOS |
 | Packages | bash, curl, unzip, flock (in util-linux) and libatomic (`libatomic1` on Debian and Ubuntu) |
