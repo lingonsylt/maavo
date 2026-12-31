@@ -42,7 +42,7 @@ Regular model, 52 workgroups, production switches, `maavo-round-replay`, 400 tok
 |---|---|---|---|---:|---:|
 | 5120 MiB left at the start | 3072 MiB kept free | 125 → 150 | 11.9 → 6.5 | 7.330, −4.88% [−5.98, −3.78] | −4.87% [−5.85, −3.89] |
 | the same, both with 1597 MiB less | | 100 → 127 | 22.3 → 11.4 | 8.134, −10.21% [−12.15, −8.28] | −9.92% [−11.31, −8.54] |
-| commit `ecefb79` | rows without losses, no copies, limit 256; both 5120 MiB | 125, 125 | | 7.366, −0.43% [−0.70, −0.16] | −0.46% [−0.69, −0.23] |
+| commit `cb70049` | rows without losses, no copies, limit 256; both 5120 MiB | 125, 125 | | 7.366, −0.43% [−0.70, −0.16] | −0.46% [−0.69, −0.23] |
 
 The last line in more detail: the first 16 rounds of a reply took 9 to 17 ms less (one prompt had a stall of 109 ms in A and is left out), the later ones hardly changed. Agents often write replies of 20 to 60 rounds.
 

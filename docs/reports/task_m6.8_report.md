@@ -1,7 +1,7 @@
 # Task M6.8 report: non-GEMM prefill phases
-## Integrated release build on 119c86d, 2026-12-18
+## Integrated release build on 65b9474, 2026-12-18
 
-The original work on ae7c4ae is preserved below. These are the acceptance runs with M6.7 enabled in both arms and M6.11 recovery intact. Evidence lives in `bench/results/m6.8/integrated/`.
+The original work on 6b58328 is preserved below. These are the acceptance runs with M6.7 enabled in both arms and M6.11 recovery intact. Evidence lives in `bench/results/m6.8/integrated/`.
 
 | Prefill | Pairs | Start load | Mean B − A (ms) | Change | 95% CI (ms) |
 |---|---:|---:|---:|---:|---:|
@@ -17,7 +17,7 @@ CTest passed 15/15 and 5/5 in `ctest1.log` and `ctest2.log`. The two focused ker
 
 ## Original study
 
-Model UD-IQ4_XS, expert cache mode, chunk 4096, RX 7800 XT (gfx1101). Build `build_m68` (uncommitted tree on ae7c4ae). Every number below comes from a log in
+Model UD-IQ4_XS, expert cache mode, chunk 4096, RX 7800 XT (gfx1101). Build `build_m68` (uncommitted tree on 6b58328). Every number below comes from a log in
 `bench/results/m6.8/` or from a `maavo_gpu_tests` / ctest run quoted here.
 
 ## Original measurements before integration with M6.7

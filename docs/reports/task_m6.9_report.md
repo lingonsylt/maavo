@@ -1,6 +1,6 @@
 # M6.9 — QSA block selection
 
-Release build on 270488e with M6.9 applied, RX 7800 XT, UD-IQ4_XS, M6.7 and M6.8 enabled. Logs under `bench/results/m6.9/`.
+Release build on 5a679f0 with M6.9 applied, RX 7800 XT, UD-IQ4_XS, M6.7 and M6.8 enabled. Logs under `bench/results/m6.9/`.
 
 ## Change
 

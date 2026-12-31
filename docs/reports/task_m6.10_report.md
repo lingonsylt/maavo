@@ -1,6 +1,6 @@
 # M6.10 — QSA indexer scoring
 
-Base 02df4cd, Linux release build on RX 7800 XT, UD-IQ4_XS. Evidence in `bench/results/m6.10/`.
+Base 724d026, Linux release build on RX 7800 XT, UD-IQ4_XS. Evidence in `bench/results/m6.10/`.
 
 A workgroup computes 16 tokens by 256 pooled keys. Each wave reuses each query fragment across two sets of 16 keys. Eight adjacent query components are split into high and low halves together. A row-dependent XOR permutes whole fragments within each shared row, replacing the padded layout. The shared query uses 32768 bytes. The accumulation order and visible key bounds match the original WMMA path. `MAAVO_PF_SCORE2=0` selects that original path. Explicit `MAAVO_PF_SCORE=fma` still takes precedence.
 

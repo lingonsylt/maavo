@@ -1,6 +1,6 @@
 # M9.10 — one penalty upload per sampler launch
 
-Base `c8734d4`. Linux release build on the RX 7800 XT, kernel 7.3.7-2-cachyos, HIP SDK 7.13, power cap 212000000 µW. The GPU clock was dynamic, with a sysfs sample of 1669 MHz during the batch.
+Base `6a001d4`. Linux release build on the RX 7800 XT, kernel 7.3.7-2-cachyos, HIP SDK 7.13, power cap 212000000 µW. The GPU clock was dynamic, with a sysfs sample of 1669 MHz during the batch.
 
 The verifier used to enqueue a pinned host-to-device copy for every nonempty row. With two drafts and a populated history that meant three copies. The verifier and batched sampler now write the same entries consecutively and upload them once. An empty batch sends nothing. Each row still has its original entry limit and its own count. Draft steps retain separate pinned staging ranges because they can be queued asynchronously. No kernel changes or extra allocations.
 

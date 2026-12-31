@@ -115,7 +115,7 @@ So the restriction is host-only data, with the checkpoints written another way. 
 **Setup.**
 
 - `scripts/bench/agent_replay.sh` with `AGENTS=3`, `TURNS=11` and `--sessions 4 --park-mib 1024`, cold start, greedy (`--temperature 0`).
-- One lock hold. HEAD build: `bench/results/m10.6b/head_build`, from `git archive` of f841832.
+- One lock hold. HEAD build: `bench/results/m10.6b/head_build`, from `git archive` of fec396a.
 - Final run set: `bench/results/m10.6b/replay_v2` (worker started after the prefill), order head1, prefer, noprefer, head2.
 - Load at the batch start: 1.46.
 

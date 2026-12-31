@@ -192,7 +192,7 @@ The DMA variants write lent slot memory with the copy engine, which the M4.1c ru
 
 ## 5. A/B tables
 
-All at 32K depth (`--prefill-incr 32768`; state files `incr32768.state` for prose and `code32768.state` for code, made by the first run of each). Order ABBA, one untimed warm-up per side, A = `MAAVO_PF_RSTAGE=0`, B = 1. Build `build_m66a` (HEAD 331f4da plus this change).
+All at 32K depth (`--prefill-incr 32768`; state files `incr32768.state` for prose and `code32768.state` for code, made by the first run of each). Order ABBA, one untimed warm-up per side, A = `MAAVO_PF_RSTAGE=0`, B = 1. Build `build_m66a` (HEAD 373e0c0 plus this change).
 
 **Final, prose, 5 pairs** (`final_ab_long.log`; load 2.04 at start, 2.76 at end):
 

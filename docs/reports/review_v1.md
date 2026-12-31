@@ -1,6 +1,6 @@
 # Review r1 of V1 (confidence gate, `MAAVO_SPEC_GATE`)
 
-Reviewed: `v1/final.patch` on 504d1bf (my worktree's base, and identical to the diff in the author's worktree). Line numbers are those after the patch. Paths without a prefix are in `vp26/`.
+Reviewed: `v1/final.patch` on 854ce9c (my worktree's base, and identical to the diff in the author's worktree). Line numbers are those after the patch. Paths without a prefix are in `vp26/`.
 
 ## Verdict: accept after fixes
 

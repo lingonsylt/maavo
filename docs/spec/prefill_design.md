@@ -1,6 +1,6 @@
 # The batched prefill
 
-How a prompt is evaluated, as of 2026-12-31. The host side is `src/models/qwen4/engine/prefill.cpp`; the kernels are `prefill_gemm.hip` (matrix products) and `prefill_ops.hip` (everything between them) in `src/models/qwen4/kernels/`, and `prefill_params.h` is what both sides share. The math is in `qwen4exp_model.md`, the numeric reference is `src/models/qwen4/ref/layers.cpp`. Measurements: `docs/reports/task_prefill_speed_report.md`. The design of 2026-12-12 that this replaces: `git show 49844ab:docs/spec/prefill_design.md`.
+How a prompt is evaluated, as of 2026-12-31. The host side is `src/models/qwen4/engine/prefill.cpp`; the kernels are `prefill_gemm.hip` (matrix products) and `prefill_ops.hip` (everything between them) in `src/models/qwen4/kernels/`, and `prefill_params.h` is what both sides share. The math is in `qwen4exp_model.md`, the numeric reference is `src/models/qwen4/ref/layers.cpp`. Measurements: `docs/reports/task_prefill_speed_report.md`. The design of 2026-12-12 that this replaces: `git show 107bede:docs/spec/prefill_design.md`.
 
 ## 1. What it does
 

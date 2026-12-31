@@ -1,8 +1,8 @@
 # Task M7.12 report: idle-workgroup prefetch
 
-**Result: nothing kept. The kernel sources are back at HEAD `9725b2c`.** The ceiling is large (1.7 to 1.9 ms per pass if every candidate phase started fully hot), and the prefetch works where it is aimed: the receiving phase gets faster. But the prefetch slows the phase that issues it, and no whole-pass A/B shows a gain. Every variant was equal to HEAD or slower, by 0.0 to +4.7 ms per pass at N=1 and N=3. The keep bar is -0.2 ms.
+**Result: nothing kept. The kernel sources are back at HEAD `4f7e992`.** The ceiling is large (1.7 to 1.9 ms per pass if every candidate phase started fully hot), and the prefetch works where it is aimed: the receiving phase gets faster. But the prefetch slows the phase that issues it, and no whole-pass A/B shows a gain. Every variant was equal to HEAD or slower, by 0.0 to +4.7 ms per pass at N=1 and N=3. The keep bar is -0.2 ms.
 
-Tree: HEAD `9725b2c` plus uncommitted changes (section 9). Build dirs `build_m712` (final tree) and `build_m712_head` (`git archive HEAD`, the HEAD side of `quick.sh`). Both can be deleted. Nothing was committed and `docs/archive/MASTER_PLAN.md` was not touched. Every GPU command went through `scripts/gpu_run.sh` (`quick.sh` takes the lock itself). `scripts/memcheck.sh` never warned: MemAvailable was 22.8 to 23.2 GB and swap used about 8.7 to 9.0 GB at every lock. No "grid barrier timed out" occurred.
+Tree: HEAD `4f7e992` plus uncommitted changes (section 9). Build dirs `build_m712` (final tree) and `build_m712_head` (`git archive HEAD`, the HEAD side of `quick.sh`). Both can be deleted. Nothing was committed and `docs/archive/MASTER_PLAN.md` was not touched. Every GPU command went through `scripts/gpu_run.sh` (`quick.sh` takes the lock itself). `scripts/memcheck.sh` never warned: MemAvailable was 22.8 to 23.2 GB and swap used about 8.7 to 9.0 GB at every lock. No "grid barrier timed out" occurred.
 
 ## 1. Ceiling (step 1)
 
@@ -62,7 +62,7 @@ The N=3 cold and flush columns disagree for hc down, ssm_out, qsa o and router (
 
 ## 2. What was built (not kept)
 
-All of it is in `docs/reports/task_m7.12_tried.patch` (against `9725b2c`, `git apply`-able). Every switch lives only in that patch; none is in the tree.
+All of it is in `docs/reports/task_m7.12_tried.patch` (against `4f7e992`, `git apply`-able). Every switch lives only in that patch; none is in the tree.
 
 - `pf712`: a chunked touch loop. It issues plain `global_load_dword` loads, one per 128-byte line, 4 per thread in flight per chunk, and sinks them with an `asm volatile` consumer. The M3.6 loads were `volatile`.
 - Each wave stops issuing when `wall_clock64()` passes its budget, `M712_BUDGET` ticks (10 ns each) after the WG found out it has no work. Idle WGs therefore arrive at the barrier before the busy ones.

@@ -6,7 +6,7 @@ Follow-up to `task_decode_shell_report.md`. A pass reads about 4 GB of weights o
 
 Sampled rounds as in production (server defaults, monitors settings: 52 workgroups, 5120 MiB reserve), regular model, 8 prompts of 19K to 40K tokens, order A B B A in one lock hold, 1052 paired rounds, all replies token for token the same (`D/stC.*`):
 
-| | main (`43704fc`) | this change | difference (95% interval) |
+| | main (`32013a7`) | this change | difference (95% interval) |
 |---|---|---|---|
 | ms per round | 11.822 | 10.555 | **-1.267 [-1.303, -1.231], -10.72%** |
 | tokens/s (two runs each) | 185.93, 184.75 | 207.18, 207.93 | |

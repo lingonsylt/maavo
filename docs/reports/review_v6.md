@@ -1,5 +1,5 @@
 # Review of V6 "thin shell" (r6, independent reviewer, 2026-12-23)
-Reviewed: `v6/v6_final.patch` on 504d1bf, plus `v6/v6_fix1.patch` (by reading only).
+Reviewed: `v6/v6_final.patch` on 854ce9c, plus `v6/v6_fix1.patch` (by reading only).
 
 ## Verdict: ACCEPT (v6_final.patch + v6_fix1.patch), switch default off
 - No kernel defect found. Bit-exact in everything that was run, including the end of a full 131072 KV.

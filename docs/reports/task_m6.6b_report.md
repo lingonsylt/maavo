@@ -1,6 +1,6 @@
 # Task M6.6b report: chunked (WMMA) GDN prefill scan
 
-Model UD-IQ4_XS, expert cache mode, chunk 4096, RX 7800 XT (gfx1101). Build `build_m66b` (uncommitted tree on b6cb7bf). Every number below is from a log in
+Model UD-IQ4_XS, expert cache mode, chunk 4096, RX 7800 XT (gfx1101). Build `build_m66b` (uncommitted tree on fb541a3). Every number below is from a log in
 `bench/results/m6.6b/` or from a `maavo_gpu_tests` run quoted here. Nothing is rounded beyond what the logs print.
 
 ## Summary

@@ -1,6 +1,6 @@
 # Pi agent latency on Maavo, 2026-12-22
 
-Review of 9b72d6b32965a84f50b1ffc8d5aaf09b410e6bdf. No model run, GPU measurement, runtime change or change to Pi. All timings below come from earlier local records. The new comparison mode has CPU tests only.
+Review of 0cfc95a1a37e8cab787ed6f37318359999d844f1. No model run, GPU measurement, runtime change or change to Pi. All timings below come from earlier local records. The new comparison mode has CPU tests only.
 
 ## Where the client waits
 

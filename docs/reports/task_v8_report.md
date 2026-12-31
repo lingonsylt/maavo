@@ -1,6 +1,6 @@
 # Task V8: audit of the decode path for overlooked levers
 
-2026-12-23, base 504d1bf. CPU and reading only: no GPU run, no product code changed. **Every gain below is an estimate.** Only the inputs are measured.
+2026-12-23, base 854ce9c. CPU and reading only: no GPU run, no product code changed. **Every gain below is an estimate.** Only the inputs are measured.
 
 ## 1. Result
 

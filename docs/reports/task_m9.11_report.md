@@ -1,6 +1,6 @@
 # M9.11 — greedy MTP readback
 
-Base `4362b2f`. The host consumes token IDs only. The draft kernel still writes its device-side row indices. Greedy drafting now reads only the requested token IDs and skips both result transfers on catch-up. The control, cache, profiling and synchronization paths stay intact. The pinned token allocation drops from eight ints to four. Sampled drafting already read only token IDs and still fits. The two builds' `decode_mtp.co` hashes match.
+Base `f947a26`. The host consumes token IDs only. The draft kernel still writes its device-side row indices. Greedy drafting now reads only the requested token IDs and skips both result transfers on catch-up. The control, cache, profiling and synchronization paths stay intact. The pinned token allocation drops from eight ints to four. Sampled drafting already read only token IDs and still fits. The two builds' `decode_mtp.co` hashes match.
 
 ## Evidence
 

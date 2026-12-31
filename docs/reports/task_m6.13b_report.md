@@ -26,7 +26,7 @@ The load average was between 2.34 and 3.89 there, above the limit of 3 at times,
 
 ## Before and after, production settings
 
-`build_release` (commit 75727ce) against `build_m613` (with M13 and this change), desktop mode, 5120 MiB reserve, 52 workgroups, greedy, fresh server per arm, order alternating (`bench/results/m6.13/ab_rounds1-4.jsonl`). Round 0 is left out (load average 4.43). The others had 1.39 to 2.65 and at least 9333 MiB available. Difference with 95 % t interval, n = 4:
+`build_release` (commit 14e258c) against `build_m613` (with M13 and this change), desktop mode, 5120 MiB reserve, 52 workgroups, greedy, fresh server per arm, order alternating (`bench/results/m6.13/ab_rounds1-4.jsonl`). Round 0 is left out (load average 4.43). The others had 1.39 to 2.65 and at least 9333 MiB available. Difference with 95 % t interval, n = 4:
 
 | | Old build | New − old |
 | --- | --- | --- |

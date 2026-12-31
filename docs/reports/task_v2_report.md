@@ -1,6 +1,6 @@
 # Task V2: the sampled decode round outside the verify window
 
-Base 504d1bf, date 2026-12-23, except the section "Stack" (base a762d1b, 2026-12-24). Raw files are in `bench/results/vp26/v2/` of the main checkout, called `$D` here. The chronological record is `$D/NOTES.md`, the rules written before the runs are `$D/RULES.md`.
+Base 854ce9c, date 2026-12-23, except the section "Stack" (base 2d6b4b7, 2026-12-24). Raw files are in `bench/results/vp26/v2/` of the main checkout, called `$D` here. The chronological record is `$D/NOTES.md`, the rules written before the runs are `$D/RULES.md`.
 
 ## Result
 
@@ -40,7 +40,7 @@ Any other value stops the engine at open with a message (patch f).
 
 ## Stack: V3, V1, V7 and V2 together, gate inside the fused round (2026-12-24)
 
-Base a762d1b (contains V6). **The test rule is met: keep the combination.** The rule: with everything else on, mask 12 must save at least 0.3 ms per round in both modes, with intervals that exclude zero and identical texts.
+Base 2d6b4b7 (contains V6). **The test rule is met: keep the combination.** The rule: with everything else on, mask 12 must save at least 0.3 ms per round in both modes, with intervals that exclude zero and identical texts.
 
 Batch st2, one a b b a server replay per mode, two process pairs each, load 1.53 to 2.89 (`$D/st2`):
 
@@ -64,7 +64,7 @@ A sampled round that cannot be fused runs on the ordinary path with V1's host ga
 
 ### Patches
 
-`$D/stack/a.patch` to `f.patch`, each on top of the one before. Applied in order on a762d1b they give exactly the tested source tree (this report is not in them). The timing batch and tests t1 to t5 ran on a to e, test t6 on a to f.
+`$D/stack/a.patch` to `f.patch`, each on top of the one before. Applied in order on 2d6b4b7 they give exactly the tested source tree (this report is not in them). The timing batch and tests t1 to t5 ran on a to e, test t6 on a to f.
 
 | step | content | hunks changed against the authors' patches |
 |---|---|---|
@@ -256,7 +256,7 @@ The rejected experiments are kept in `$D/patches/all_experiments_rr8.patch`.
 - Changed: `engine.{cpp,h}`, `sampler.{cpp,h}`, `spec.cpp` (one branch; `DraftController` untouched), `decode_mtp.hip`, `mtp_params.h`, `sampler.hip`, `tests/test_gpu_spec.cpp`, `CMakeLists.txt`, `cmake/maavo_gpu.cmake`.
 - For V1: `RoundResult::q[]` already returns the probability of each draft under the distribution it was drawn from. (Stack step e removed this field: the gate is decided on the GPU.)
 - Code objects that change: `decode_mtp`, `decode_mtp_img`, `decode_mtp_q8`, `decode_mtp_q8_img`, `sampler`, plus the new `decode_mtp_smp` and `round_ops`.
-- Patches: `$D/patches/final_clean.patch` (this diff) and `$D/patches/cut_catchup.patch` (the cut alone, against 504d1bf).
+- Patches: `$D/patches/final_clean.patch` (this diff) and `$D/patches/cut_catchup.patch` (the cut alone, against 854ce9c).
 
 ## Not run, not verified
 

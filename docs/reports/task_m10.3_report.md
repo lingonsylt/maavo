@@ -1,6 +1,6 @@
 # Task M10.3: multi-session window kernel, N ≤ 4 (report)
 
-Raw data: `bench/results/m10.3/` (`R/` below). Base: HEAD `b6cb7bf` (M7.17b).
+Raw data: `bench/results/m10.3/` (`R/` below). Base: HEAD `fb541a3` (M7.17b).
 
 ## 0. Summary
 
@@ -102,7 +102,7 @@ Test filter `window_ms` (`tests/test_gpu_window_ms.cpp`, in ctest group `gpu_win
 
 ## 3. ISA evidence (acceptance b)
 
-Method of M7.17b: `scripts/bench/m717_co.sh` (same flags for all), then `bench/results/m7.17b/dis.sh` and `kh.py`. This is a per-kernel hash of the disassembly with addresses and encodings stripped. HEAD = `git archive b6cb7bf` (`R/isa/head_src`). Output: `R/isa/isa_final.txt`.
+Method of M7.17b: `scripts/bench/m717_co.sh` (same flags for all), then `bench/results/m7.17b/dis.sh` and `kh.py`. This is a per-kernel hash of the disassembly with addresses and encodings stripped. HEAD = `git archive fb541a3` (`R/isa/head_src`). Output: `R/isa/isa_final.txt`.
 
 | object | this tree vs HEAD | hashes (identical on both sides) |
 |---|---|---|

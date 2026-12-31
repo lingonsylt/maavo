@@ -1,6 +1,6 @@
 # Task M9.5b: greedy spec against greedy plain, and a deterministic draft controller
 
-Build `build_m95b` (HEAD `e6342a8` plus the changes below), port 8096, one agent, `MAXTOK=384`, every run under `scripts/gpu_run.sh`. Raw data: `bench/results/m9.5b/` (batch scripts `batch1.sh` to `batch6.sh`, `ab.sh`, `repro.sh`; analysis `cmp_trace.py`, `fit_cost.py`, `ab_an.py`).
+Build `build_m95b` (HEAD `781621f` plus the changes below), port 8096, one agent, `MAXTOK=384`, every run under `scripts/gpu_run.sh`. Raw data: `bench/results/m9.5b/` (batch scripts `batch1.sh` to `batch6.sh`, `ab.sh`, `repro.sh`; analysis `cmp_trace.py`, `fit_cost.py`, `ab_an.py`).
 
 ## Result in one line
 Part 1: the window kernels are not the cause. Spec and plain differ because a speculative request that ends mid-window leaves the engine in a different state from plain decode. The next turn then cannot continue the live state and re-prefills the previous turn's tokens from an older checkpoint, so it sees prefill-computed KV rows where plain has decode-computed ones. A small host-side fix (`settle` in `engine::decode`) removes it: spec and plain are now identical, row by row. Part 2: a static-cost controller gives reproducible sampled output; the A/B shows no measurable throughput difference, with wide confidence intervals on a loaded machine.

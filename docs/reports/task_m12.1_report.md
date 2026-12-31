@@ -1,6 +1,6 @@
 # M12.1: the abliterated AD-IQ4_XS file in the engine and the server
 
-2026-12-22. File: `~/ai/models/gguf/qwen4-uncensored/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf` ("AD" below; "UD" is the regular UD-IQ4_XS). Base: main 8813256. Logs: `bench/results/m12.1/` (git-ignored, in the task's worktree).
+2026-12-22. File: `~/ai/models/gguf/qwen4-uncensored/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf` ("AD" below; "UD" is the regular UD-IQ4_XS). Base: main 2fa33a7. Logs: `bench/results/m12.1/` (git-ignored, in the task's worktree).
 
 ## Result
 
@@ -149,11 +149,11 @@ An earlier batch of eight runs is not counted: four of them started above load 3
   - One `gpu_backend` run between 08:05 and 08:07 was started without `scripts/gpu_run.sh`. Measurements by other agents in those minutes may be affected.
   - The speculative runs before 04:00 left a high load average behind, probably the reason the first M9.17 grid A/B started at 8.27. Later steps waited for the load to drop before releasing the lock.
 - `bench/results/m12.1/oracle_ad_0.kld` and `oracle_ad_1.kld` take about 5 GB each. Delete them when no more parity runs are planned.
-- Main has since moved to 2f2712c (server images). The patch applies to it cleanly; that combination was not built or tested.
+- Main has since moved to 127083e (server images). The patch applies to it cleanly; that combination was not built or tested.
 
 ## Added: speed against the regular file
 
-Both files on `maavo-server` in the desktop setting, greedy, no thinking, 11 prompts with up to 400 tokens, order A B B A in one lock hold, build of commit a9b8ff9. The two runs of a prompt are averaged first; 95 % t interval over prompts.
+Both files on `maavo-server` in the desktop setting, greedy, no thinking, 11 prompts with up to 400 tokens, order A B B A in one lock hold, build of commit 56c7383. The two runs of a prompt are averaged first; 95 % t interval over prompts.
 
 | | Regular | Abliterated |
 |---|---:|---:|

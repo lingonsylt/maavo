@@ -1,5 +1,5 @@
 # Review of V4 (r4): "fused hyper-connection phases" (hcf3), r4, independent reviewer, 2026-12-24
-Reviewed: `V4/v4_final.patch` on main d6a545c (applies cleanly), binaries `V4/bin_fin2`.
+Reviewed: `V4/v4_final.patch` on main 8198fe4 (applies cleanly), binaries `V4/bin_fin2`.
 
 ## Verdict: ACCEPT AFTER FIXES, switch default off
 - One small host fix (F1). It concerns only the pass after a grid-barrier timeout; I could not make it produce a wrong result.

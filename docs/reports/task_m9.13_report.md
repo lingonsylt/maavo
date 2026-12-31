@@ -1,6 +1,6 @@
 # M9.13 — wave scans in the GPU sampler
 
-Base 88144f8. The 256-thread radix suffix scan and the token walk's prefix scan previously ran eight shared-memory steps with two workgroup barriers each. Each wave now scans its 32 values with shuffles, publishes one total, and adds the wave totals on the appropriate side. The same helper handles block sums. This preserves vocabulary order and exact integer masses. The suffix above the current bin is its inclusive sum minus the bin itself. No change to floating point weights, RNG, grid barriers or acceptance arithmetic.
+Base 3ce3301. The 256-thread radix suffix scan and the token walk's prefix scan previously ran eight shared-memory steps with two workgroup barriers each. Each wave now scans its 32 values with shuffles, publishes one total, and adds the wave totals on the appropriate side. The same helper handles block sums. This preserves vocabulary order and exact integer masses. The suffix above the current bin is its inclusive sum minus the bin itself. No change to floating point weights, RNG, grid barriers or acceptance arithmetic.
 
 ## Measurement
 

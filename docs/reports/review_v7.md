@@ -1,6 +1,6 @@
 # Review r7: V7, draft vocabulary and request rows (2026-12-24)
 
-Reviewed: the three patches in V7/ on 504d1bf. I did not write the change. Everything below is in `bench/results/vp26/r7/`.
+Reviewed: the three patches in V7/ on 854ce9c. I did not write the change. Everything below is in `bench/results/vp26/r7/`.
 
 ## Verdict
 
@@ -101,4 +101,4 @@ One job of 116 s through `gpu_run.sh` (`job.sh`, `job.log`), linked against the 
 - prior10 + rows against the old list in a valid timing batch, and any timing at T = 1.
 - Speed with the switch off against `bin_head`. The run in item 3 is not a timing batch.
 - My mid-reply test through the disk spill or with images. The author's spill, image and scheduler tests passed with 1,024 rows; I read those logs and did not repeat them.
-- `--concurrent` with 2,048 rows, and the patches stacked on a762d1b.
+- `--concurrent` with 2,048 rows, and the patches stacked on 2d6b4b7.

@@ -336,7 +336,7 @@ Mine:
 - `tests/test_gpu_cache.cpp`: `cache_prefill_stage_threshold_exact`.
 - `scripts/bench/agent_replay.py`, `agent_replay.sh`, `agent_replay_ab.sh`, `agent_replay_decode.py`, `agent_replay_summary.py`: new.
 
-Not mine: the `CMakeLists.txt` change (maavo-headscreen-dump), `scripts/study/` and `src/tools/headscreen/` were in the same working tree; they have since been committed with M7.15 (b7baf13). My changes are all uncommitted, on top of a07b3b0.
+Not mine: the `CMakeLists.txt` change (maavo-headscreen-dump), `scripts/study/` and `src/tools/headscreen/` were in the same working tree; they have since been committed with M7.15 (9cc4a02). My changes are all uncommitted, on top of 2b0f3f1.
 
 Results: `bench/results/m9.3/` contains `smoke`, `ab1`–`ab5`, `sched`, `short`, `stagemin`, `stagemin2`, `tests_exact.log`, `tests_stage.log`, `ctest_full_{a,b}.log`; the replay directories each have `batch.log` (load and
 memory), server logs and jsonl.

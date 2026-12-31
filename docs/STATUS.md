@@ -33,7 +33,7 @@ Since then (the table was not measured again):
 - Activations lie in LDS so that no two lanes ask one bank for different words: 0.42% less time per round on 8 prompts. A round can have a fourth draft (`--spec 4`), which is no faster (`docs/reports/task_fourth_draft_report.md`).
 - The expert cache follows the free VRAM: it keeps 3072 MiB really free at all times instead of 5120 MiB at the start, and gives memory back when other programs need it. 25 more rows of experts, 4.88% less time per round on 8 prompts. Experts move out of rows that the prefill borrows, which saves about 10 ms at the start of a reply (`docs/reports/task_elastic_cache_report.md`).
 - The raw keys of the indexer lie in a ring: a KV cache of 128K positions takes 352 MiB less, the rows of a parked session 19% less. New thresholds for the draft gate: 0.73% less time per token on 8 prompts with 32 seeds (same report).
-- All steps since `67ae0e9` together, server against server on 8 conversations with follow-ups: 11.70% less time per token, 277.5 → 314.2 tokens/s. The abliterated model 20.45% less, 210.8 → 266.5 tokens/s (`docs/reports/server_comparison_2026-12-31.md`).
+- All steps since `343aded` together, server against server on 8 conversations with follow-ups: 11.70% less time per token, 277.5 → 314.2 tokens/s. The abliterated model 20.45% less, 210.8 → 266.5 tokens/s (`docs/reports/server_comparison_2026-12-31.md`).
 
 Prompts: a third less time since 2026-12-31. 36,864 tokens take 6.5 s instead of 10.2 s (3622 → 5628 tokens/s), 200 new tokens behind 30,000 take 143 ms instead of 202 ms. A second step on the same day took another 4.1% off long prompts, 5646 → 5889 tokens/s for 36,864 tokens (`docs/reports/task_prefill_speed_report.md`). With the output matrix in host memory 200 new tokens behind 30,000 take 109 ms. In the comparison of the two servers a follow-up of 300 to 1000 tokens took 269 ms on average instead of 343.
 
@@ -108,9 +108,9 @@ Reports are in `docs/reports/`.
 - The programs' defaults are the production settings (`SpecConfig::usual()`, `maavo-server --help`). The launch scripts add only what depends on the machine: model files, room for the desktop, workgroups.
 - Background disk work during decode needs a rate limit and its own decode A/B.
 
-## Historical sources (require the original Git history)
+## Historical sources
 
-- 120 one-off bench scripts of finished tasks: `git show 6bba657:scripts/bench/<name>`.
-- 74 more of them, the sources in `bench/spikes/` and `bench/sdma_litmus/`, the isolated-phase benchmark (`phase_bench.hip`) and the switched-off experiments of the window kernel: `git show c02fbea:<path>`.
-- The decode kernels before there was one set of them, `--exec persistent`, engram prestaging, `bench/kernels/`: `git show c02fbea:<path>`.
-- The programs of finished studies (`scripts/study/`, the dump tool of the head study, router prediction in `maavo-ref`), the CPU reference of the DFlash2 drafter (also in its parked branch), and the `.maavo` pack format with `maavo-pack`, which no engine ever read: `git show 18e83d0:<path>`.
+- 120 one-off bench scripts of finished tasks: `git show 3196215:scripts/bench/<name>`.
+- 74 more of them, the sources in `bench/spikes/` and `bench/sdma_litmus/`, the isolated-phase benchmark (`phase_bench.hip`) and the switched-off experiments of the window kernel: `git show e431abc:<path>`.
+- The decode kernels before there was one set of them, `--exec persistent`, engram prestaging, `bench/kernels/`: `git show e431abc:<path>`.
+- The programs of finished studies (`scripts/study/`, the dump tool of the head study, router prediction in `maavo-ref`), the CPU reference of the DFlash2 drafter, and the `.maavo` pack format with `maavo-pack`, which no engine ever read: `git show ba348cf:<path>`.

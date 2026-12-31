@@ -1,6 +1,6 @@
 # V6: remove the monolith tax of the N = 2..4 window kernels
 
-2026-12-23. Base 504d1bf. Raw data: `bench/results/vp26/v6` (V below). Verify = one N-token window pass; round = draft + verify.
+2026-12-23. Base 854ce9c. Raw data: `bench/results/vp26/v6` (V below). Verify = one N-token window pass; round = draft + verify.
 
 ## Result
 Compiling every phase of the window kernel as its own function (the "shell", `MAAVO_SHELL_KERNELS=1`, default off) makes a decode round faster in both modes. The logits are bit-identical.
@@ -108,4 +108,4 @@ The screens had 2 rounds each and started at loads of 3.26 and 3.92.
 - Verify pass: `scripts/timing_run.sh V/e1.sh h 3 _1` (`m` for the monitors settings). Replay: `scripts/timing_run.sh V/e2.sh h 9500`. Tables: `python3 V/evtab.py`.
 - Correctness: `scripts/gpu_run.sh V/q5.sh fin1`, `V/q6.sh fin1`, `V/q7.sh`.
 - Binaries: A = `vp26/bin_head`, B = `V/bin_fin` (built from `v6_final.patch`, without `v6_fix1.patch`).
-- Patches, in order, on 504d1bf: `V/v6_final.patch`, `V/v6_fix1.patch`. `ab.py` and `maavo-long` got new options in the first one; `ab.py` also no longer counts maavo-dashboard as a competing job.
+- Patches, in order, on 854ce9c: `V/v6_final.patch`, `V/v6_fix1.patch`. `ab.py` and `maavo-long` got new options in the first one; `ab.py` also no longer counts maavo-dashboard as a competing job.

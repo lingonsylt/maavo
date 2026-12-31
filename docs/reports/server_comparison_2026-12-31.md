@@ -1,6 +1,6 @@
 # The server against the version before, 2026-12-31
 
-Each step since `67ae0e9` has its own measurement in its own report. This is the sum: two complete servers, each with the settings that its launcher gives it (monitors profile), on the same conversations. The new one is `15ac2cc`.
+Each step since `343aded` has its own measurement in its own report. This is the sum: two complete servers, each with the settings that its launcher gives it (monitors profile), on the same conversations. The new one is `c61da39`.
 
 ## Result
 

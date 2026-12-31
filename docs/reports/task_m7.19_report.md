@@ -1,6 +1,6 @@
 # M7.19 — batch expert down projections in four-token verification
 
-Base `dbf230b`, Linux, RX 7800 XT, amdgpu on 7.3.7-2-cachyos, HIP headers 7.13.99004, automatic clocks and 212000000 µW power cap. Local evidence under `bench/results/m7.19/`.
+Base `d4f370c`, Linux, RX 7800 XT, amdgpu on 7.3.7-2-cachyos, HIP headers 7.13.99004, automatic clocks and 212000000 µW power cap. Local evidence under `bench/results/m7.19/`.
 
 ## Change
 
@@ -70,7 +70,7 @@ Start load 2.25, peak 2.69, MemAvailable 29224076 kB. No competing jobs observed
 
 ## Reproduction
 
-Save the baseline `build_release/hip/decode_window_spec.co` from dbf230b as an absolute path in `BASE`. Save the new code object as `NEW`. With model servers stopped, from the project root on the new unmodified release build, run the depth benchmark with both `MAAVO_NO_SPEC_KERNELS` and `MAAVO_NO_NS_KERNELS` unset.
+Save the baseline `build_release/hip/decode_window_spec.co` from d4f370c as an absolute path in `BASE`. Save the new code object as `NEW`. With model servers stopped, from the project root on the new unmodified release build, run the depth benchmark with both `MAAVO_NO_SPEC_KERNELS` and `MAAVO_NO_NS_KERNELS` unset.
 
 ```bash
 nice -n 19 ionice -c 3 scripts/gpu_run.sh python3 -B scripts/bench/ab.py \

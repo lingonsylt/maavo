@@ -1,6 +1,6 @@
 # Task M6.7 report: prefill WMMA GEMMs toward their compute floor
 
-Model UD-IQ4_XS, expert cache mode, chunk 4096, RX 7800 XT (gfx1101). Build `build_m67` (uncommitted tree on ae7c4ae). Every number below is from a log in
+Model UD-IQ4_XS, expert cache mode, chunk 4096, RX 7800 XT (gfx1101). Build `build_m67` (uncommitted tree on 6b58328). Every number below is from a log in
 `bench/results/m6.7/` (main tree), from `bench/results/m6.7/prof/` (profiles) or from a `maavo_gpu_tests` run quoted there. Nothing here is rounded beyond what the tools print.
 
 ## Summary

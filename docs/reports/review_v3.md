@@ -1,6 +1,6 @@
 # R3: review of V3 (lighter expert refills, admission margin)
 
-Patch `v3/patches/v3_final.patch`. Line numbers below: the patch applied to a762d1b. Paths are relative to `bench/results/vp26/` unless they start with `src/`.
+Patch `v3/patches/v3_final.patch`. Line numbers below: the patch applied to 2d6b4b7. Paths are relative to `bench/results/vp26/` unless they start with `src/`.
 
 ## Verdict
 

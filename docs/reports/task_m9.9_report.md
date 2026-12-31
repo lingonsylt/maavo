@@ -1,6 +1,6 @@
 # M9.9 — single sampler readback
 
-Base 4910085. Each synchronous draw, batch or verification copied its output to pinned memory and then copied the grid timeout flag to a stack variable. Both copies used the same stream. The new implementation stores results beside the flag in unused scratch padding and reads both into one pinned reply. The stream still synchronizes before any host access. The caller checks the flag before returning results and clears scratch on failure. Asynchronous draft output still goes to the existing device chain buffers.
+Base c12a32b. Each synchronous draw, batch or verification copied its output to pinned memory and then copied the grid timeout flag to a stack variable. Both copies used the same stream. The new implementation stores results beside the flag in unused scratch padding and reads both into one pinned reply. The stream still synchronizes before any host access. The caller checks the flag before returning results and clears scratch on failure. Asynchronous draft output still goes to the existing device chain buffers.
 
 The flag stays at byte offset 512. The 24-byte reply includes five integer slots, so the fourth batched draw stays separate from the flag. The scratch size and subsequent fields are unchanged. Both builds produced the same sampler.co SHA256, `3b1d165b7697c8baf96586463465e9d00d79ff971b459e506bcf0186df4b4312`.
 

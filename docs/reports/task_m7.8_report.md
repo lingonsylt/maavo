@@ -2,7 +2,7 @@
 
 Result: two changes kept, both bit-exact against HEAD. Saving is 0.38 to 0.94 ms per pass depending on N (table 3). Everything else I tried was negative or inside the noise and has been reverted (section 5).
 
-Tree: HEAD `57a71ed` plus the uncommitted working tree. Build dir `build_m78`. Model UD-IQ4_XS, MTP file as in `scripts/bench/m78_run.sh`. Nothing was committed and `docs/archive/MASTER_PLAN.md` was not touched.
+Tree: HEAD `8be9579` plus the uncommitted working tree. Build dir `build_m78`. Model UD-IQ4_XS, MTP file as in `scripts/bench/m78_run.sh`. Nothing was committed and `docs/archive/MASTER_PLAN.md` was not touched.
 
 ## 1. Census
 

@@ -6,7 +6,7 @@ A window pass can now take five tokens, so a round can verify four drafts. It wo
 
 Whole rounds of two builds with at most three drafts, which write the same tokens: eight agent prompts (20K and 38K tokens deep), 400 tokens each, processes in the order A B B A in one lock hold (`D/rt/lds`):
 
-| | before (`c69f0ce`) | now |
+| | before (`2aa570b`) | now |
 |---|---|---|
 | time per round, after the first eight | 7.388 ms | -0.031 ms [-0.042, -0.020], -0.42% [-0.56, -0.27] |
 | decode time of a reply | | -0.43% [-0.66, -0.20] |

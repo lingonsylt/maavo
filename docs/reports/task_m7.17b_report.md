@@ -21,7 +21,7 @@ Applied `docs/reports/task_m7.17_full.patch`, then removed the parts excluded fr
 
 ## 2. ISA evidence (CPU only; method as in the M7.17 report: `kh.py`, per-kernel hash of the instructions, addresses and encodings stripped)
 
-Code objects built with `scripts/bench/m717_co.sh` (same flags for all). HEAD = `git archive 323744f`.
+Code objects built with `scripts/bench/m717_co.sh` (same flags for all). HEAD = `git archive dfbceb0`.
 
 **`decode_window.co`, this tree vs HEAD (`R/isa_dw.txt`): IDENTICAL for 8 of 8 kernels.**
 

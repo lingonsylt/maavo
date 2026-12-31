@@ -4,7 +4,7 @@
 
 ## Result
 
-One block A B B A per line, `scripts/bench/prefill_ab.py`, two runs (follow-ups: seven) per process, an agent prompt. Before: `main` at `49844ab`. After: the merged build. The 95% intervals come from two pairs each, so they are wide.
+One block A B B A per line, `scripts/bench/prefill_ab.py`, two runs (follow-ups: seven) per process, an agent prompt. Before: `main` at `107bede`. After: the merged build. The 95% intervals come from two pairs each, so they are wide.
 
 | prompt | before | after | change |
 |---|---|---|---|
@@ -27,12 +27,12 @@ Follow-ups cost more here than in the first table. The server ends chunks where 
 
 ## What changed
 
-1. **The prefill is rewritten, and missing experts arrive while other work runs** (`c68b29a`). Half of the experts are not in the cache. Before, their copy began behind the router of their layer, and everything waited for it: 614 of 2558 ms in a trace of 8192 tokens. Now a kernel on a second stream (`pf_feed`) copies them for a layer while the two layers in front of it are computed. A run also borrows only as much of the expert cache as its longest chunk needs. The results did not change by a bit, in about half of the code: 60 variants of old experiments and four options are gone.
-2. **One pass over the residual between two blocks** (`4220554`): adding the output of a block, normalising and the first product of the next hyper-connection were three kernels, each of which read 134 MB from VRAM. The router became a product on the WMMA units, in BF16 as in decode.
-3. **A gap behind every row** of the matrices in the scratch memory (`7a02746`). Rows a multiple of 4 KB apart put everything that a tile reads into one of the 16 channels of the L2 cache.
-4. **Attention with half the instructions per cell** (`00572aa`): keys and values stay int8 until the product, and loads run 6 vectors ahead.
-5. **The recurrence of the GDN layers loads its operands ahead** (`e913a72`) and stays away from the compute unit where the feed runs (`c73883b`). Loads return in order within a compute unit, so each of its loads waited for PCIe there. 1650 → 412 µs per layer.
-6. **A launch checks its arguments** (`bedb748`), see below.
+1. **The prefill is rewritten, and missing experts arrive while other work runs** (`17d53e6`). Half of the experts are not in the cache. Before, their copy began behind the router of their layer, and everything waited for it: 614 of 2558 ms in a trace of 8192 tokens. Now a kernel on a second stream (`pf_feed`) copies them for a layer while the two layers in front of it are computed. A run also borrows only as much of the expert cache as its longest chunk needs. The results did not change by a bit, in about half of the code: 60 variants of old experiments and four options are gone.
+2. **One pass over the residual between two blocks** (`13d5085`): adding the output of a block, normalising and the first product of the next hyper-connection were three kernels, each of which read 134 MB from VRAM. The router became a product on the WMMA units, in BF16 as in decode.
+3. **A gap behind every row** of the matrices in the scratch memory (`495a96c`). Rows a multiple of 4 KB apart put everything that a tile reads into one of the 16 channels of the L2 cache.
+4. **Attention with half the instructions per cell** (`034a3a9`): keys and values stay int8 until the product, and loads run 6 vectors ahead.
+5. **The recurrence of the GDN layers loads its operands ahead** (`7d0bea2`) and stays away from the compute unit where the feed runs (`c6ec940`). Loads return in order within a compute unit, so each of its loads waited for PCIe there. 1650 → 412 µs per layer.
+6. **A launch checks its arguments** (`e4ef5c6`), see below.
 
 Traces of 8192 tokens after each step, one run each, so good for the order of size only: 1864.7 ms after step 1, 1731.7, 1620.7, 1543.2 after step 4, 1454.7 at the end. The card was slower in the last one: products that had not changed took about 8% longer than in the traces before.
 
@@ -64,7 +64,7 @@ The first token behind 8192 tokens of the test prompt is another one than before
 
 ## A second step
 
-2026-12-31, branch `prefill-next`, commits `d467d34` and `f10d6b4`. Before: the merged build of above (`main` at `67ae0e9`). One block A B B A per line, two pairs.
+2026-12-31, branch `prefill-next`, commits `1fbea07` and `8cb488b`. Before: the merged build of above (`main` at `343aded`). One block A B B A per line, two pairs.
 
 | prompt | before | after | change |
 |---|---|---|---|

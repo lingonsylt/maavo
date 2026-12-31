@@ -10,7 +10,7 @@ Design: `docs/design/m10_concurrency.md` sections 4.1, 5.1 and 7 (the M10.2 stag
 
   | Run | Switch TTFT mean | Median | Max | New tokens per switch (mean) |
   | --- | --- | --- | --- | --- |
-  | HEAD (a843327), sampled | 8.334 s | 8.022 s | 14.138 s | 24,258 |
+  | HEAD (3cfab04), sampled | 8.334 s | 8.022 s | 14.138 s | 24,258 |
   | sessions, pool on demand, sampled | 1.899 s | 1.825 s | 4.102 s | 4,015 |
   | HEAD, greedy | 8.165 s | 7.943 s | 14.135 s | 24,395 |
   | sessions, pool preallocated (2560 MiB), greedy | 1.523 s | 1.119 s | 3.349 s | 4,092 |
@@ -164,7 +164,7 @@ window + MTP engine: max_ctx 4096 (F16 KV), batched prefill in 256-token chunks,
 ### (c) C=1 unchanged
 
 `bench/results/m10.2/c1ab1` (order h1 s1 s2 h2) and `c1ab2` (order s3 h3 h4 s4); summary script `bench/results/m10.2/ab_c1.py` →
-`ab_c1.txt`. One agent, 16 turns, 23.7K → 86K tokens, sampled, cold start. HEAD build (`git archive a843327`, built into a scratch dir that was deleted afterwards; rebuild it for a rerun) against this build with
+`ab_c1.txt`. One agent, 16 turns, 23.7K → 86K tokens, sampled, cold start. HEAD build (`git archive 3cfab04`, built into a scratch dir that was deleted afterwards; rebuild it for a rerun) against this build with
 `--sessions 4`. The sessions runs routed `live` on all 60 requests after the first (`new`) and allocated no pool memory.
 
 | Pair | Decode tok/s HEAD / sessions | Prefill tok/s HEAD / sessions |

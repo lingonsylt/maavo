@@ -1,6 +1,6 @@
 # M6.11 correctness and timing evidence
 
-Base 15121e6. Linux release build. Evidence below is relative to `bench/results/m6.11/`. No timing conclusions.
+Base 64f94f9. Linux release build. Evidence below is relative to `bench/results/m6.11/`. No timing conclusions.
 
 ## Changes and regressions
 

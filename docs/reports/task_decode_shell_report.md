@@ -6,7 +6,7 @@ Follow-up to `task_hotpath_report.md`. That change made the decode window of the
 
 Sampled rounds as in production (server defaults, monitors settings: 52 workgroups, 5120 MiB reserve), 8 prompts of 19K to 40K tokens, order A B B A in one lock hold, 1052 paired rounds, all replies token for token the same. For the abliterated model 1230 paired rounds of 1250 and 1243, because its replies differ in places (see below):
 
-| | main (`c02fbea`) | this change | difference (95% interval) |
+| | main (`e431abc`) | this change | difference (95% interval) |
 |---|---|---|---|
 | Regular, ms per round (`D/stA.*`) | 12.723 | 11.820 | **-0.903 [-0.950, -0.856], -7.09%** |
 | Regular, tokens/s (two runs each) | 172.35, 172.12 | 185.07, 185.67 | |

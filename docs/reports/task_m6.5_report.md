@@ -1,6 +1,6 @@
 # Task M6.5 report: prefill toward the hardware ceiling
 
-Model UD-IQ4_XS, expert cache mode, chunk 4096, RX 7800 XT. Build `build_m65` (uncommitted tree on a843327). Every number below is from a log in `bench/results/m6.5/`. Nothing is rounded beyond what the logs print.
+Model UD-IQ4_XS, expert cache mode, chunk 4096, RX 7800 XT. Build `build_m65` (uncommitted tree on 3cfab04). Every number below is from a log in `bench/results/m6.5/`. Nothing is rounded beyond what the logs print.
 
 ## Result
 

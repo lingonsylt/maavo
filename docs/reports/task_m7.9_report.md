@@ -1,8 +1,8 @@
 # Task M7.9 report: more per-phase fixed costs off the critical path
 
-Result: **no change reaches the keep threshold (>= 0.2 ms per pass at N=1 or N=3, bit-exact). Nothing is kept.** Every kernel change was bit-exact (logit hashes equal M7.8 for the variants that were hashed), but none saved 0.2 ms in the interleaved A/B, several were slower, and the best single-phase census gains (up to 2.3 us per gate/up phase) were offset by an equal loss in the neighbouring phase or vanished inside the A/B noise. The kernel sources are back at HEAD `03aaa18` (the M7.8 kernel). The tree differs from HEAD only by one diagnostic in `maavo-long` and one script.
+Result: **no change reaches the keep threshold (>= 0.2 ms per pass at N=1 or N=3, bit-exact). Nothing is kept.** Every kernel change was bit-exact (logit hashes equal M7.8 for the variants that were hashed), but none saved 0.2 ms in the interleaved A/B, several were slower, and the best single-phase census gains (up to 2.3 us per gate/up phase) were offset by an equal loss in the neighbouring phase or vanished inside the A/B noise. The kernel sources are back at HEAD `b67ee3e` (the M7.8 kernel). The tree differs from HEAD only by one diagnostic in `maavo-long` and one script.
 
-Tree: HEAD `03aaa18` plus uncommitted `src/tools/long/main.cpp` and `scripts/bench/m79_run.sh`. Build dir `build_m79` (final tree), `build_m78` (HEAD, used as the HEAD side of `quick.sh`). Nothing committed, `docs/archive/MASTER_PLAN.md` not touched.
+Tree: HEAD `b67ee3e` plus uncommitted `src/tools/long/main.cpp` and `scripts/bench/m79_run.sh`. Build dir `build_m79` (final tree), `build_m78` (HEAD, used as the HEAD side of `quick.sh`). Nothing committed, `docs/archive/MASTER_PLAN.md` not touched.
 
 ## 1. What was tried
 
@@ -112,5 +112,5 @@ The WRPW row-per-wave settings (G3, SHD, Q1) and the F32 unroll are at or near t
 ## 8. Files
 
 Changed: `src/tools/long/main.cpp` (diagnostic: with `--prof`, env `MAAVO_WG_KIND=<phase kind number>` prints the per-workgroup mean work time of that phase kind as a `WG79` line; default off, no effect otherwise).
-New: `scripts/bench/m79_run.sh` (generic `maavo-long` call that writes `bench/results/m7.9/<tag>.log`), `docs/reports/task_m7.9_report.md`, `docs/reports/task_m7.9_tried.patch` (the p1 + a1 kernel changes, `git apply`-able on `03aaa18`; the u1/g1/t1 forms are described in section 1 only), results in `bench/results/m7.9/` (gitignored; includes the code objects in `co/`, about 47 MB, can be deleted).
+New: `scripts/bench/m79_run.sh` (generic `maavo-long` call that writes `bench/results/m7.9/<tag>.log`), `docs/reports/task_m7.9_report.md`, `docs/reports/task_m7.9_tried.patch` (the p1 + a1 kernel changes, `git apply`-able on `b67ee3e`; the u1/g1/t1 forms are described in section 1 only), results in `bench/results/m7.9/` (gitignored; includes the code objects in `co/`, about 47 MB, can be deleted).
 Kernel and engine sources are unchanged from HEAD. Not committed. Scratch build dirs: `build_m79` (final tree).

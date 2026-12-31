@@ -1,6 +1,6 @@
 # M10.4b scheduler lifetime and page exhaustion
 
-Base `42612d0`. Concurrency stays opt-in. No kernel or serving-default changes.
+Base `ff7de74`. Concurrency stays opt-in. No kernel or serving-default changes.
 
 ## Findings and changes
 

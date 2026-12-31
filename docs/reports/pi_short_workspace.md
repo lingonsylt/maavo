@@ -70,7 +70,7 @@ The binary linked into `build_release` afterwards (SHA-256 `172595644a6d079ef6f2
 
 ## Reproduction on the target
 
-With serving stopped, the measured build was a Release GPU build with `MAAVO_REF_MARCH=znver4`. Base commit `ac7acb0740c2966561746e6167b315c575a02f63` plus this change. RX 7800 XT, Linux 7.3.10-1-cachyos, ROCm SDK 7.13.0, GNU C++ 16.2.1, automatic clock policy, power cap 212000000 µW. Per-arm manifests are under `bench/results/pi23/` alongside logs of the command, uptime, load, available memory, clock states and process samples. All 38 GPU code objects match the original build. Headless, regular UD-IQ4_XS, int8 KV, 60 workgroups, 185 slots per layer at 758 MiB reserve, four sessions, 4,096 MiB parking, BF16 vision projector, adaptive k=3 and a 32,768-row MTP head. Determine the reserve for the current machine before running.
+With serving stopped, the measured build was a Release GPU build with `MAAVO_REF_MARCH=znver4`. Base commit `17f6fdff9fcf02a72db6f1b019be235ec8a5dbeb` plus this change. RX 7800 XT, Linux 7.3.10-1-cachyos, ROCm SDK 7.13.0, GNU C++ 16.2.1, automatic clock policy, power cap 212000000 µW. Per-arm manifests are under `bench/results/pi23/` alongside logs of the command, uptime, load, available memory, clock states and process samples. All 38 GPU code objects match the original build. Headless, regular UD-IQ4_XS, int8 KV, 60 workgroups, 185 slots per layer at 758 MiB reserve, four sessions, 4,096 MiB parking, BF16 vision projector, adaptive k=3 and a 32,768-row MTP head. Determine the reserve for the current machine before running.
 
 ```bash
 set -eu

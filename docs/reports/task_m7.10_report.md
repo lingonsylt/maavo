@@ -1,8 +1,8 @@
 # Task M7.10 report: the GDN step imbalance
 
-**Status: stopped early on "grid barrier timed out". Nothing is kept, and the kernel sources are back at HEAD `285b3ce`.** The imbalance is measured and its structure is understood. Every variant I built was bit-exact where it was hashed, but none beat the noise, and the last one (software-pipelined chains) was slower. I did not run the final-build deliverables: the 4K/32K A/B table, the quick.sh pair, the KL gate and ctest. There is no final build different from HEAD to run them on.
+**Status: stopped early on "grid barrier timed out". Nothing is kept, and the kernel sources are back at HEAD `167ab9f`.** The imbalance is measured and its structure is understood. Every variant I built was bit-exact where it was hashed, but none beat the noise, and the last one (software-pipelined chains) was slower. I did not run the final-build deliverables: the 4K/32K A/B table, the quick.sh pair, the KL gate and ctest. There is no final build different from HEAD to run them on.
 
-Tree: HEAD `285b3ce`, clean except for new scripts and one patch file (section 8). Build dir `build_m710` (HEAD sources). Nothing was committed and `docs/archive/MASTER_PLAN.md` was not touched. Every GPU command went through `scripts/gpu_run.sh`.
+Tree: HEAD `167ab9f`, clean except for new scripts and one patch file (section 8). Build dir `build_m710` (HEAD sources). Nothing was committed and `docs/archive/MASTER_PLAN.md` was not touched. Every GPU command went through `scripts/gpu_run.sh`.
 
 ## 0. Grid barrier timeout (stopped as the rules require)
 
@@ -113,7 +113,7 @@ Changed: none (kernel sources at HEAD).
 New:
 - `scripts/bench/m710_wg.sh`, `m710_wgv.sh`: per-WG phase profile at N=1 and N=3, optionally with a code object (set `KIND` for another phase kind).
 - `scripts/bench/m710_clk.sh`: samples the GPU clock and power during a run.
-- `docs/reports/task_m7.10_tried.patch`: the experimental kernel edits, against `285b3ce`.
+- `docs/reports/task_m7.10_tried.patch`: the experimental kernel edits, against `167ab9f`.
 - `docs/reports/task_m7.10_report.md`.
 - Results in `bench/results/m7.10/` (gitignored): logs, hashes, `co/` (about 10 code objects, a few MB each; can be deleted), `head_src/` (a `git archive` copy; can be deleted), `timeout_p1s/`.
 - Build dir `build_m710` (HEAD sources, can be deleted).

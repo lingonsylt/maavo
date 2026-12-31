@@ -2,7 +2,7 @@
 
 Note at the merge: neither `draft_vocab_mix.i32` nor `draft_vocab_prior10.i32` is in the repository. The review found that `mix` had lost basic tokens and that every list lacked the control tokens. `config/draft_vocab_agent.i32` is `prior10` with five control tokens in front. It was timed after the merge, see section "Timing of the merged list" at the end.
 
-Raw files: `bench/results/vp26/V7/` (V7/ below). Commands, order and failed runs: V7/NOTES.md. Baseline: `bin_head`, built at 38d73dc. All timing is greedy, with paired arms in one lock hold.
+Raw files: `bench/results/vp26/V7/` (V7/ below). Commands, order and failed runs: V7/NOTES.md. Baseline: `bin_head`, built at dd96d02. All timing is greedy, with paired arms in one lock hold.
 
 ## 1. Result
 

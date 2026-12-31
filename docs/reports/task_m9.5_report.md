@@ -1,6 +1,6 @@
 # Task M9.5: why identical server runs give different outputs
 
-Build `build_m95` (HEAD `9ef75a1` plus the changes below), port 8095, one agent, 8 turns, `MAXTOK=384`, prompts 23.7K to about 50K tokens, warm start, every run under `scripts/gpu_run.sh`. Raw data: `bench/results/m9.5/` (`b1_*` to `b5_*`, `cmp.py`, `hcmp.py`, `batch1.sh` to `batch5.sh`). Two runs are "identical" when every turn's reasoning, content and tool-call names and arguments are equal (tool-call ids excluded).
+Build `build_m95` (HEAD `84167ff` plus the changes below), port 8095, one agent, 8 turns, `MAXTOK=384`, prompts 23.7K to about 50K tokens, warm start, every run under `scripts/gpu_run.sh`. Raw data: `bench/results/m9.5/` (`b1_*` to `b5_*`, `cmp.py`, `hcmp.py`, `batch1.sh` to `batch5.sh`). Two runs are "identical" when every turn's reasoning, content and tool-call names and arguments are equal (tool-call ids excluded).
 
 ## Result in one line
 The cause is the adaptive draft controller. It chooses k from measured milliseconds, so k differs between runs, and a sampled speculative output depends on k. It is not a numeric bug: the logits are bit-identical run to run. The engine itself is deterministic.

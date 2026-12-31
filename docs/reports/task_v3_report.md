@@ -1,6 +1,6 @@
 # Task V3: expert misses and refills during decode
 
-2026-12-23, UD-IQ4_XS, RX 7800 XT, base 504d1bf. Raw files: `bench/results/vp26/v3/` (below: `v3/`). Rules written before each experiment: `v3/RULES.md`. Log: `v3/NOTES.md`.
+2026-12-23, UD-IQ4_XS, RX 7800 XT, base 854ce9c. Raw files: `bench/results/vp26/v3/` (below: `v3/`). Rules written before each experiment: `v3/RULES.md`. Log: `v3/NOTES.md`.
 
 ## 1. Result
 
@@ -108,5 +108,5 @@ In the timing holds, every arm of a session and mode gave the same argmax hash (
 
 - Engine: `src/engine/expert_cache.{h,cpp}`, `src/engine/engine.{h,cpp}`. Tests: `tests/test_gpu_cache.cpp` (new variant in `cache_miss_lane_bit_exact`), `tests/gpu_pool.h`.
 - Study: `scripts/study/v3_*.py`, `scripts/study/v3_cache_sim.cpp`, `bench/sdma_litmus/`.
-- Patches: `v3/patches/v3_final.patch` (this diff), `v3/patches/all_experiments.patch` (tracer, dummy copies, `--mode v3`, four-read copy kernel; against 504d1bf).
+- Patches: `v3/patches/v3_final.patch` (this diff), `v3/patches/all_experiments.patch` (tracer, dummy copies, `--mode v3`, four-read copy kernel; against 854ce9c).
 - Commands: `v3/cost/e1.sh` with the arms named in `v3/cost/e1a.log`; `v3/cost/h1.sh`; `v3/cost/h23.sh h2 52 119 s303:NWAB s202:BAWN s101:WNBA`; `v3/cost/h23.sh h3 60 185 s303:NBWA s404:ABNW s202:WANB`; all under `scripts/timing_run.sh`. Load during the holds: 1.1 to 2.8.

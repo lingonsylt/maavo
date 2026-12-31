@@ -6,7 +6,7 @@ Three changes to the decode path of the regular model. Raw data: `bench/results/
 
 Sampled rounds as in production (server defaults, monitors settings: 52 workgroups, 5120 MiB reserve), 8 prompts of 19K to 40K tokens, two builds in the order A B B A in one lock hold, 1052 paired rounds, all replies token for token the same (`D/m1.*`):
 
-| | main (`43da4e5`) | this branch | difference (95% interval) |
+| | main (`6708f00`) | this branch | difference (95% interval) |
 |---|---|---|---|
 | ms per round | 16.021 | 12.753 | **-3.267 [-3.500, -3.035], -20.39%** |
 | ms per round, without the first 8 rounds of a reply | 15.443 | 12.499 | -2.945 [-3.031, -2.859] |

@@ -1,6 +1,6 @@
 # Task M10.1 report: measurements for the concurrency design (items 2 to 6; item 1 out of scope)
 
-Date 2026-12-16, build `build_m101` (HEAD 3e25d6b plus the off-by-default debug hooks listed at the end), production
+Date 2026-12-16, build `build_m101` (HEAD 2e0b41a plus the off-by-default debug hooks listed at the end), production
 arguments of `scripts/serve.sh` on port 8097 under `scripts/gpu_run.sh`. All raw outputs are in
 `bench/results/m10.1/` (git-ignored).
 

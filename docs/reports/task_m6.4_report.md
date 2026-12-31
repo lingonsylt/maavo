@@ -1,6 +1,6 @@
 # Task M6.4 report: prefill throughput (kernels and compute path)
 
-Model UD-IQ4_XS, expert cache mode, chunk 4096, RX 7800 XT. Build `build_m64` (uncommitted tree on d9431e7). The baseline build is `bench/results/m6.4/src_base/build` (HEAD plus the new bench harness only). Every number below is from a log in `bench/results/m6.4/`. Nothing is rounded beyond what the logs print.
+Model UD-IQ4_XS, expert cache mode, chunk 4096, RX 7800 XT. Build `build_m64` (uncommitted tree on 95f17e9). The baseline build is `bench/results/m6.4/src_base/build` (HEAD plus the new bench harness only). Every number below is from a log in `bench/results/m6.4/`. Nothing is rounded beyond what the logs print.
 
 ## Result
 

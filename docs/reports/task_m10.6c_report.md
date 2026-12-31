@@ -1,6 +1,6 @@
 # M10.6c — Session restore equivalence
 
-Based on e5a7e53. Logs below are under `bench/results/m10.6c/`. This is a correctness and byte-volume check. HTTP replay was deferred.
+Based on f3b3d88. Logs below are under `bench/results/m10.6c/`. This is a correctness and byte-volume check. HTTP replay was deferred.
 
 ## Changes
 

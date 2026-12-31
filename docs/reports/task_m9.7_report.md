@@ -1,6 +1,6 @@
 # M9.7 — sampled speculative history copies
 
-Base 0635279. The sampled draft and verification paths each staged the full committed history every round, including with the model's default sampling settings (penalties disabled, M9.2). This change removes those two history copies when no penalty is active. The first draft reads the caller's history directly. Later drafts stage only the suffix used by the configured penalty window. Verification stages the same suffix and appends exactly one more draft before each successive row.
+Base fe6b547. The sampled draft and verification paths each staged the full committed history every round, including with the model's default sampling settings (penalties disabled, M9.2). This change removes those two history copies when no penalty is active. The first draft reads the caller's history directly. Later drafts stage only the suffix used by the configured penalty window. Verification stages the same suffix and appends exactly one more draft before each successive row.
 
 For a positive window N, no exposed row can need a committed token earlier than the last N. The original `build_entries` still computes its window on each extended prefix, so earlier drafts displace older committed tokens. A window of −1 retains all committed tokens. Zero disables penalties. No change to GPU kernels, synchronization, draft mapping, seeds, RNG indices or acceptance arithmetic. Draft steps that need previous sampled tokens still wait for them as before. Full-history penalties still require processing the complete history.
 

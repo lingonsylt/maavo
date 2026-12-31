@@ -6,7 +6,7 @@ A round of the fused sampled path was five launches: the draft chain, a copy of 
 
 Whole rounds of two builds that write the same tokens: four agent prompts, 36,864 of about 39,000 tokens already in the cache, monitors settings, regular model, processes in the order A B B A in one lock hold (`D/rt/l1`):
 
-| | before (`67ae0e9`) | now |
+| | before (`343aded`) | now |
 |---|---|---|
 | time per round, after the first eight | 7.844 ms | -0.157 ms [-0.169, -0.145], -2.00% [-2.16, -1.85] |
 | decode time of a reply | | -1.81% [-2.08, -1.55] |

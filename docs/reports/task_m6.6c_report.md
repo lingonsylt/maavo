@@ -1,6 +1,6 @@
 # Task M6.6c report: cut-invariant chunked GDN prefill scan, default on
 
-Model UD-IQ4_XS (correctness, A/B) and UD-IQ2_XXS (unit tests), expert cache mode, chunk 4096, RX 7800 XT (gfx1101). Build `build_m66c` (uncommitted tree on ec05146). Every number below
+Model UD-IQ4_XS (correctness, A/B) and UD-IQ2_XXS (unit tests), expert cache mode, chunk 4096, RX 7800 XT (gfx1101). Build `build_m66c` (uncommitted tree on f6f47c1). Every number below
 is from a log in `bench/results/m6.6c/` or a `maavo_gpu_tests` / ctest run quoted here.
 
 ## Summary

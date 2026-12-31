@@ -7,7 +7,7 @@ Goal — new models at maavo's speed, with an engine built for each model on dem
 - Every model has its own engine and its own server program in `src/models/<name>/`. Everything else is shared, and the server depends on no engine.
 - `docs/RUNBOOK_new_model.md` is the procedure: worth it, correct, fast, done. Each step has a gate that a script decides (`scripts/tools/model_gate.py`), and `scripts/tools/new_engine.sh` makes the starting copy.
 - Gemma 4 26B-A4B went through steps 1 and 2 with it. It is correct and works behind the server, but it is not optimised, so it is hidden from the menus.
-- Qwen4: all 47 compiled kernels are identical to those of main (dfe0ed0), and a test now fails when that changes. On the same 44 requests it writes the same text at the same speed as before.
+- Qwen4: all 47 compiled kernels are identical to those of main (2ceadf9), and a test now fails when that changes. On the same 44 requests it writes the same text at the same speed as before.
 
 ## What moved
 
@@ -56,7 +56,7 @@ A full GPU test exhausted the compositor’s VRAM and ended the desktop session.
 
 ## Qwen4 before and after
 
-`server_bench.py`, main (dfe0ed0) as A against this branch as B, order A B B A in one lock hold without swap, monitors settings (52 workgroups, 5120 MiB reserve), greedy, 9 short prompts and 2 long ones, 1 warm-up and 3 counted runs each. Medians in tokens/s:
+`server_bench.py`, main (2ceadf9) as A against this branch as B, order A B B A in one lock hold without swap, monitors settings (52 workgroups, 5120 MiB reserve), greedy, 9 short prompts and 2 long ones, 1 warm-up and 3 counted runs each. Medians in tokens/s:
 
 | | A | B | B | A |
 |---|---|---|---|---|

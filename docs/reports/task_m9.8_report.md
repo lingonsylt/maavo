@@ -1,6 +1,6 @@
 # M9.8 — long-window penalty counts
 
-Accepted against M9.7 (2cd1590). The sampler previously sorted every valid token in each penalty window before grouping equal IDs. For windows of at least 4096 positions where the vocabulary is at most 16 times the window length, count directly and track occupied IDs in a bitmap. Enumerating low bits first in ascending words produces the same sorted unique entries. Invalid IDs still consume a history position. Short windows and sparse ranges retain the sort path. The thresholds bound scratch relative to input and are tuning choices, not measured crossover points.
+Accepted against M9.7 (a3b580c). The sampler previously sorted every valid token in each penalty window before grouping equal IDs. For windows of at least 4096 positions where the vocabulary is at most 16 times the window length, count directly and track occupied IDs in a bitmap. Enumerating low bits first in ascending words produces the same sorted unique entries. Invalid IDs still consume a history position. Short windows and sparse ranges retain the sort path. The thresholds bound scratch relative to input and are tuning choices, not measured crossover points.
 
 At vocabulary size 248320 the extra arrays occupy 1024320 bytes per call in place of the sorted token buffer. The operation has no cross-request state. GPU kernels, floating point operations, sampling parameters and RNG indexing are unchanged.
 

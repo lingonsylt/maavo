@@ -2,8 +2,8 @@
 
 **Result: the verify pass is 0.44 ms (h) and 0.47 ms (m) faster per round, and the KL test of the decode kernels shows no loss (the limits are met). Behind `MAAVO_HC_FUSED=1`, default off. Reviewed: `review_v4.md`.**
 
-Raw data: `R` = `bench/results/vp26/V4`. Base: main d6a545c. Patch: `R/v4_final.patch` (uncommitted diff of the worktree). Binaries of this state: `R/bin_fin2`.
-The speed and KL runs used the same kernels on 504d1bf + V6's two patches; the `.text` of both fused objects they ran is unchanged (d7eefd93, e51d95e2).
+Raw data: `R` = `bench/results/vp26/V4`. Base: main 8198fe4. Patch: `R/v4_final.patch` (uncommitted diff of the worktree). Binaries of this state: `R/bin_fin2`.
+The speed and KL runs used the same kernels on 854ce9c + V6's two patches; the `.text` of both fused objects they ran is unchanged (d7eefd93, e51d95e2).
 
 ## Result
 
@@ -102,7 +102,7 @@ Do not read this as a gain. The arms generate their own text, the texts differ, 
 
 ## Rejected
 
-- **hcf1** (prep + down only), old kernel, h, 2 rounds: -0.208 / -0.343 / +0.352 ms, only N=3 resolved. hcf3 includes it. Patch: `R/old/hcf3_on_504d1bf.patch`.
+- **hcf1** (prep + down only), old kernel, h, 2 rounds: -0.208 / -0.343 / +0.352 ms, only N=3 resolved. hcf3 includes it. Patch: `R/old/hcf3_on_854ce9c.patch`.
 - **Memory barriers between the LDS loads of the up phase**, against the N=3 spills: spill counts unchanged, dropped.
 
 ## Not verified

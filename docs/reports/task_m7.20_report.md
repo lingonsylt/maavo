@@ -1,6 +1,6 @@
 # M7.20 — Specialize speculative verification by window size
 
-Base `309d23e`, RX 7800 XT, amdgpu on Linux 7.3.7-2-cachyos, HIP headers 7.13.99004, automatic clocks, 212000000 µW power cap. Raw files are in `bench/results/m7.20/`. All runs used the GPU lock with both servers stopped.
+Base `669e1f4`, RX 7800 XT, amdgpu on Linux 7.3.7-2-cachyos, HIP headers 7.13.99004, automatic clocks, 212000000 µW power cap. Raw files are in `bench/results/m7.20/`. All runs used the GPU lock with both servers stopped.
 
 Adaptive greedy decode improved in all eight paired comparisons. The fixed two-draft sampled gain was smaller and also held in all eight pairs. The 95% timing intervals exclude zero for both modes and all three verification sizes at depth 4096. The measurements cover engine decode and verification. HTTP throughput and generation speed at 32K and 128K were not measured.
 
