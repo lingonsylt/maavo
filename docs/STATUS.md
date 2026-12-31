@@ -33,8 +33,9 @@ Since then (the table was not measured again):
 - Activations lie in LDS so that no two lanes ask one bank for different words: 0.42% less time per round on 8 prompts. A round can have a fourth draft (`--spec 4`), which is no faster (`docs/reports/task_fourth_draft_report.md`).
 - The expert cache follows the free VRAM: it keeps 3072 MiB really free at all times instead of 5120 MiB at the start, and gives memory back when other programs need it. 25 more rows of experts, 4.88% less time per round on 8 prompts. Experts move out of rows that the prefill borrows, which saves about 10 ms at the start of a reply (`docs/reports/task_elastic_cache_report.md`).
 - The raw keys of the indexer lie in a ring: a KV cache of 128K positions takes 352 MiB less, the rows of a parked session 19% less. New thresholds for the draft gate: 0.73% less time per token on 8 prompts with 32 seeds (same report).
+- All steps since `67ae0e9` together, server against server on 8 conversations with follow-ups: 11.70% less time per token, 277.5 → 314.2 tokens/s. The abliterated model 20.45% less, 210.8 → 266.5 tokens/s (`docs/reports/server_comparison_2026-12-31.md`).
 
-Prompts: a third less time since 2026-12-31. 36,864 tokens take 6.5 s instead of 10.2 s (3622 → 5628 tokens/s), 200 new tokens behind 30,000 take 143 ms instead of 202 ms. A second step on the same day took another 4.1% off long prompts, 5646 → 5889 tokens/s for 36,864 tokens (`docs/reports/task_prefill_speed_report.md`). With the output matrix in host memory 200 new tokens behind 30,000 take 109 ms.
+Prompts: a third less time since 2026-12-31. 36,864 tokens take 6.5 s instead of 10.2 s (3622 → 5628 tokens/s), 200 new tokens behind 30,000 take 143 ms instead of 202 ms. A second step on the same day took another 4.1% off long prompts, 5646 → 5889 tokens/s for 36,864 tokens (`docs/reports/task_prefill_speed_report.md`). With the output matrix in host memory 200 new tokens behind 30,000 take 109 ms. In the comparison of the two servers a follow-up of 300 to 1000 tokens took 269 ms on average instead of 343.
 
 The original target was a median of 180 tokens/s on short prompts. Short prompts were not measured again since December; the 8 long prompts above are past it.
 
@@ -59,7 +60,7 @@ Not verified:
 - copied drafts headless and with the abliterated model;
 - stutter with a screen attached since the December round;
 - speed with images, or with `--concurrent`, with all December switches on;
-- headless speed since the decode window changed (`task_hotpath_report.md` and the four reports after it), and the abliterated model's since the third of them. The workgroups that read ahead are off on a full grid until somebody measures them there;
+- headless speed since the decode window changed (`task_hotpath_report.md` and the reports after it). The workgroups that read ahead are off on a full grid until somebody measures them there;
 - images with UD-IQ3_XXS (no longer refused).
 
 Known limits: images do not work with `--concurrent`. The release package has no expert profile.
@@ -72,7 +73,7 @@ Do not retry these without a new reason.
 |---|---|---|
 | DFlash2 drafter (M8, corrected in December) | equal to MTP when greedy, about 5% slower on agent work at temperature 1 (simulated) | `drafting_2026-12.md` |
 | Published retrained MTP blocks (ChainTuned v5, full256-opd) | accept fewer tokens at temperature 1 | `drafting_2026-12.md` |
-| A 4th draft | `--spec 4` works, but the 5th token of a pass brings its own missing experts: 1.9 ms with 150 rows of experts, 2.5 ms with 125. No faster on prompts with either; a simulation expects 1% for agent turns with 150 rows | `task_fourth_draft_report.md`, `task_elastic_cache_report.md` |
+| A 4th draft | `--spec 4` works, but the 5th token of a pass brings its own missing experts: 1.9 ms with 150 rows of experts, 2.5 ms with 125. No faster on prompts with either, nor in agent sessions with 150 rows: +0.32% [-1.11, +1.77] | `task_fourth_draft_report.md`, `task_elastic_cache_report.md`, `server_comparison_2026-12-31.md` |
 | LLVM's scheduler `max-ilp` for the decode kernels | resident passes 1.3 to 2.8 ms slower; for single phases only: no gain | `task_fourth_draft_report.md` |
 | Our own quantization format (D14) | estimated decode gain at most 4.4% | `task_m12.2_report.md` |
 | UD-IQ3_XXS in the menu | little speed for a clear loss of quality | log, 2026-12-22 |
