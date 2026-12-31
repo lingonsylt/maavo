@@ -841,7 +841,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             {"v_cndmask_b32", FN(cndmask<u32>, Cond, {B32, B32, B32, B32}, cndmask_calc)}, {"v_cndmask_b16", FN(cndmask<u16>, Cond, {B16, B16, B32, B32})},
             {"v_mov_b16", V1(u16, a)}, {"v_and_b16", V2(u16, u16, static_cast<u16>(a & b))}, {"v_or_b16", V2(u16, u16, static_cast<u16>(a | b))},
             {"v_lshlrev_b16", V2(u16, u16, static_cast<u16>(b << (a & 15)))}, {"v_lshrrev_b16", V2(u16, u16, static_cast<u16>(b >> (a & 15)))}, {"v_ashrrev_i16", V2(u16, i16, static_cast<i16>(b >> (a & 15)))},
-            {"v_mul_lo_u16", V2(u16, u16, static_cast<u16>(u32{a} * b))}, {"v_sub_nc_u16", V2(u16, u16, static_cast<u16>(a - b))},
+            {"v_mul_lo_u16", V2(u16, u16, static_cast<u16>(u32{a} * b))}, {"v_sub_nc_u16", V2(u16, u16, static_cast<u16>(a - b))}, {"v_add_nc_u16", V2(u16, u16, static_cast<u16>(a + b))},
             {"v_pk_lshlrev_b16", FN(packed<[](u16 a, u16 b) { return b << (a & 15); }>)}, {"v_pk_lshrrev_b16", FN(packed<[](u16 a, u16 b) { return b >> (a & 15); }>)},
             {"v_pk_sub_u16", FN(packed<[](u16 a, u16 b) { return a - b; }>)},
             {"v_pk_add_f16", FN(packed<[](u16 a, u16 b) { return std::bit_cast<u16>(static_cast<f16>(std::bit_cast<f16>(a) + std::bit_cast<f16>(b))); }>, Plain, {F16, F16, B32, B32})},
@@ -913,6 +913,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             {"s_barrier", SS([](Wave& w, const Inst&) { w.state = Wave::Barrier; })}, {"s_endpgm", SS([](Wave& w, const Inst&) { w.state = Wave::Done; })},
             {"s_trap", SS([](Wave& w, const Inst& i) { fault(w, i, "trap"); })},
             {"s_sendmsg_rtn_b64", {[](Wave& w, const Inst& i) { set64(w, i.d, kernel_clock()); }, nullptr, Nothing, {}, 0}}, {"s_sendmsg_rtn_b32", {[](Wave& w, const Inst& i) { set32(w, i.d, 0); }, nullptr, Nothing, {}, 0}},
+            {"s_getreg_b32", {[](Wave& w, const Inst& i) { set32(w, i.d, 0); }, nullptr, Nothing, {}, 0}},   // HW_ID1: everything runs on WGP 0
         };
         // global_* are flat_* with other addresses, s_cmpk_* are s_cmp_* with a constant of 16 bits
         std::vector<std::pair<std::string_view, Entry>> more;

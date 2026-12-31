@@ -32,10 +32,14 @@ struct Feed {
     const int* pairs;            // [256] pairs of every expert
     unsigned long long* where;   // [256][3] addresses of the gate, up and down matrix: written for the n experts
     int* place;                  // [256] place in the staging memory, -1 for the rest of the n experts (they are read from the store)
+    int* home;                   // the WGP of the running feed, -1: none
     unsigned long long stride;
     unsigned off[3], bytes;      // of the three matrices in an expert; bytes of all three together
     unsigned epoch;
     int n, cap;
 };
+
+// pf_gdn_scan: 128 workgroups do the work, one for each quarter of a value head. The others are there to take the place of those that start on the WGP of the feed
+constexpr int kScanParts = 128, kScanBlocks = 160;
 
 } // namespace maavo_pf

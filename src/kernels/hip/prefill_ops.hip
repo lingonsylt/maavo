@@ -209,7 +209,7 @@ __device__ __forceinline__ void lds_sync() {
 
 // grid = (16 key heads, nch), block 256 (the key heads of one sub-chunk run together: they read the same token rows). Value heads kh and kh + 16 share the key head (and so K K^T and Q K^T).
 extern "C" __global__ __launch_bounds__(256) void pf_gdn_prep(const f16* __restrict__ u, const float* __restrict__ beta, const float* __restrict__ gdec, int T, int a0,
-                                                             f16* __restrict__ Kt, f16* __restrict__ Mt, f16* __restrict__ Pt, float* __restrict__ gs) {
+                                                             f16* __restrict__ Kt, f16* __restrict__ Mt, f16* __restrict__ Pt, float* __restrict__ gs, int* taken) {
     constexpr int D = 128, KP = 136, AP = 68;
     __shared__ __attribute__((aligned(16))) unsigned char smem[2 * 64 * AP * 4 + 2 * 48 * 64 * 4];   // ks, qs [64][KP] F16, then A^T [2][64][AP] and Xs [2][48][64] F32
     __shared__ float sG[2][64], sB[2][64];
@@ -218,6 +218,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_prep(const f16* __restr
     float* As = reinterpret_cast<float*>(smem);
     float* Xs = As + 2 * 64 * AP;
     const int ch = blockIdx.y, kh = blockIdx.x, tid = threadIdx.x, w = tid >> 5, l = tid & 31, lr = l & 15, hi = l >> 4;
+    if (ch == 0 && kh == 0 && tid < 2) taken[tid] = 0;   // for pf_gdn_scan
     u32x4 xin[8];   // 64 rows x (q | k) x 16 vectors
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
@@ -339,18 +340,27 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_prep(const f16* __restr
     }
 }
 
-// Block 128 = 4 waves: 32 of the 128 columns of a value head. grid = 32 value heads x 4. All of the 128 blocks are resident on the 30 WGPs, at most 5 waves per SIMD.
+// Block 128 = 4 waves: a part of the work is 32 of the 128 columns of a value head. All of the kScanParts parts run at the same time, at most 5 waves per SIMD. A block takes the next part. On the WGP of the
+// feed every load waits for those from the host memory, and the slowest part decides about the time: a block that starts there leaves its part to another one, as long as there are enough of them.
+// taken: the parts that are taken, the blocks that left. grid = kScanBlocks.
 // Wave w has the rows 16 w .. of K, Q, V, of K S0^T, Q S0^T, R and O; the state for the key dimensions 32 w .. 32 w + 31; and of U the tiles w & 1 of the columns, those for the rows 0 and 3 or 1 and 2 (in
 // tiles), which take 5 products of tiles either way.
 // The sub-chunks form one chain, and a load that is waited for in it stops the block. What they read is known in advance, so the operands from memory are one stream of fragments in the order of their use,
 // of which AHEAD are under way. Every buffer in LDS is read before the barrier behind which it is written again.
 extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(5))) void pf_gdn_scan(const f16* u, const f16* Kt, const f16* Mt, const f16* Pt, const float* gs, const float* S_in,
-                                                                                                      float* S_out, f16* o, int T, int a0, int nch, float* S_mid, int mid_ch) {
+                                                                                                      float* S_out, f16* o, int T, int a0, int nch, float* S_mid, int mid_ch, int* taken, const int* feed_home) {
+    __shared__ int mine;
+    if (threadIdx.x == 0)
+        mine = __hip_atomic_load(feed_home, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != wgp_id() || atomicAdd(&taken[1], 1) >= maavo_pf::kScanBlocks - maavo_pf::kScanParts ? atomicAdd(&taken[0], 1)
+                                                                                                                                                               : maavo_pf::kScanParts;
+    __syncthreads();
+    const int part = __builtin_amdgcn_readfirstlane(mine);
+    if (part >= maavo_pf::kScanParts) return;
     constexpr int D = 128, SP = 136, TP = 72;   // pitches that spread a column of fragments over the banks of LDS
     constexpr int V0 = 16, M0 = V0 + 2, P0 = M0 + 5, K0 = P0 + 4, N = K0 + 8, AHEAD = 12;   // the stream of a sub-chunk: K and Q in turn, then V, M, P and K^T
     __shared__ __attribute__((aligned(16))) f16 S0[32 * SP], R[32 * TP], U[32 * TP], Ue[32 * TP], one[16 * 16];   // [column][key dimension], [column][row]; Ue[c][s] = exp(G_last - G_s) U[c][s]
     __shared__ float sg[2][64];
-    const int j = blockIdx.x >> 2, c0 = (blockIdx.x & 3) * 32, kh = j & 15, tid = threadIdx.x, l = tid & 31, lr = l & 15, hi = l >> 4;
+    const int j = part >> 2, c0 = (part & 3) * 32, kh = j & 15, tid = threadIdx.x, l = tid & 31, lr = l & 15, hi = l >> 4;
     const int w = __builtin_amdgcn_readfirstlane(tid >> 5), inner = w >> 1, uc = w & 1;
     const float isq = 1.0f / sqrtf((float)D);
 
@@ -1144,7 +1154,7 @@ extern "C" __global__ __launch_bounds__(288) void pf_feed(maavo_pf::Feed f) {
         pick[tid] = kOpen;
         slot[tid] = -1;
     }
-    if (tid == 0) { routes = 0; over = 0; }
+    if (tid == 0) { routes = 0; over = 0; __hip_atomic_store(f.home, wgp_id(), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
     __syncthreads();
     if (w == kCopy) {
         while (!over) {
@@ -1198,6 +1208,7 @@ extern "C" __global__ __launch_bounds__(288) void pf_feed(maavo_pf::Feed f) {
         over = 1;
     }
     __syncthreads();
+    if (tid == 0) __hip_atomic_store(f.home, -1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     if (tid < f.n) {
         const int e = ids[tid], at = slot[tid];
         const uint8_t* const x = at >= 0 ? f.stage + (size_t)at * f.stride : f.store + (size_t)e * f.stride;

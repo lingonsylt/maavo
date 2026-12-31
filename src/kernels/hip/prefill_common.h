@@ -64,6 +64,9 @@ __device__ __forceinline__ V* at(T* base, uint32_t bytes, int more = 0) {
 __device__ __forceinline__ void here(uint32_t& offset) { asm("" : "+v"(offset)); }
 template <class... O> __device__ __forceinline__ void here(uint32_t& first, O&... rest) { here(first); here(rest...); }
 
+// The number of the WGP that runs the thread, unique on the device
+__device__ __forceinline__ int wgp_id() { return __builtin_amdgcn_s_getreg(23 | 10 << 6 | 10 << 11); }   // HW_ID1, bits 10 .. 20: WGP, shader array, shader engine
+
 // f(0) .. f(N - 1), with constants for numbers
 template <class F, int... I> __device__ __forceinline__ void each_of(F& f, std::integer_sequence<int, I...>) { (f(std::integral_constant<int, I>{}), ...); }
 template <int N, class F> __device__ __forceinline__ void each(F f) { each_of(f, std::make_integer_sequence<int, N>{}); }

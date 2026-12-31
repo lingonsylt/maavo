@@ -108,6 +108,7 @@ struct Tables {
     int *pairs, *place;                     // [layer][kExperts]: (token, choice) pairs of an expert; its place in the staging memory (pf_feed)
     unsigned* known;                        // [layer]: the chunk whose routes are known
     unsigned long long* where;              // [2][kExperts][3]: the addresses of the matrices, for the layers with even and with odd numbers
+    int *home, *taken;                      // the WGP of the feed; [2] for pf_gdn_scan
     std::size_t to_host, bytes;
 
     Tables(std::uint8_t* base, std::size_t layers) {
@@ -118,6 +119,8 @@ struct Tables {
         to_host = m.used;
         known = m.take<unsigned>(layers);
         where = m.take<unsigned long long>(2 * kExperts * 3);
+        home = m.take<int>(1);
+        taken = m.take<int>(2);
         bytes = m.used;
     }
 };
@@ -477,9 +480,9 @@ struct Prefiller::Impl {
         if (saved > 0) op("pf_gdn_convstate", dim3(HD / 256), 256, x.qkvz, s.conv, b.image + StateImage::conv(g), saved);
         tick("gdn conv");
         float* const S = b.state->S(g);   // a workgroup reads its rows before it writes them
-        op("pf_gdn_prep", dim3(16, groups), 256, x.u, x.beta, x.decay, T, lead, x.kt, x.m, x.p, x.scale);
-        op("pf_gdn_scan", dim3(128), 128, x.u, x.kt, x.m, x.p, x.scale, S, S, x.o, T, lead, groups, saved > 0 ? b.image + g * StateImage::kBlock : nullptr,
-           saved > 0 ? (lead + saved - 1) >> 6 : -1);
+        op("pf_gdn_prep", dim3(16, groups), 256, x.u, x.beta, x.decay, T, lead, x.kt, x.m, x.p, x.scale, tab.taken);
+        op("pf_gdn_scan", dim3(maavo_pf::kScanBlocks), 128, x.u, x.kt, x.m, x.p, x.scale, S, S, x.o, T, lead, groups, saved > 0 ? b.image + g * StateImage::kBlock : nullptr,
+           saved > 0 ? (lead + saved - 1) >> 6 : -1, tab.taken, tab.home);
         tick("gdn scan");
         op("pf_gdn_out", dim3(4, div_up(T, 4)), 256, x.o, x.qkvz, L.ssm_norm, eps, T, x.o16);
         product(L.ssm_out, x.o16, row16(4096), T, s.y, row32(E));
@@ -550,6 +553,7 @@ struct Prefiller::Impl {
         f.pairs = tab.pairs + l * kExperts;
         f.where = where(il);
         f.place = tab.place + l * kExperts;
+        f.home = tab.home;
         f.stride = g.stride;
         for (int k = 0; k < 3; ++k) f.off[k] = static_cast<unsigned>(g.off[k]);
         f.bytes = static_cast<unsigned>(g.off[2] + g.len[2]);

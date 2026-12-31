@@ -327,19 +327,21 @@ MAAVO_TEST(prefill_ple) {
 namespace {
 struct Scan {   // pf_gdn_prep and pf_gdn_scan
     const PfLauncher& O;
-    DeviceBuffer kt, m, p, gs;
+    DeviceBuffer kt, m, p, gs, taken, home;
     Scan(const PfLauncher& o, int Tmax) : O(o) {
         const std::size_t n = (Tmax + 126) / 64;
         kt = DeviceBuffer(n * 16 * 64 * 128 * 2);
         for (DeviceBuffer* b : {&m, &p}) *b = DeviceBuffer(n * 32 * 10 * 256 * 2);
         gs = DeviceBuffer(n * 32 * 128 * 4);
+        taken = DeviceBuffer(8);
+        home = up(std::vector<int>{-1});
     }
     // T tokens from position pos0 on. mid: the state behind the first `rows` tokens
     void run(const half* u, const float* beta, const float* gdec, const float* Sin, float* Sout, half* o, int T, int pos0, float* mid = nullptr, int rows = 0) const {
         const int lead = pos0 & 63, groups = div_up(lead + T, 64);
-        O.launch("pf_gdn_prep", dim3(16, groups), 256, nullptr, u, beta, gdec, T, lead, kt.as<half>(), m.as<half>(), p.as<half>(), gs.as<float>());
-        O.launch("pf_gdn_scan", dim3(128), 128, nullptr, u, kt.as<half>(), m.as<half>(), p.as<half>(), gs.as<float>(), Sin, Sout, o, T, lead, groups, mid,
-                 mid ? (lead + rows - 1) >> 6 : -1);
+        O.launch("pf_gdn_prep", dim3(16, groups), 256, nullptr, u, beta, gdec, T, lead, kt.as<half>(), m.as<half>(), p.as<half>(), gs.as<float>(), taken.as<int>());
+        O.launch("pf_gdn_scan", dim3(maavo_pf::kScanBlocks), 128, nullptr, u, kt.as<half>(), m.as<half>(), p.as<half>(), gs.as<float>(), Sin, Sout, o, T, lead, groups, mid,
+                 mid ? (lead + rows - 1) >> 6 : -1, taken.as<int>(), home.as<int>());
     }
 };
 } // namespace
@@ -404,7 +406,7 @@ MAAVO_TEST(prefill_gdn_scan) {
         const auto beta = pos_rnd(TM * 32, 9, 0.f, 1.f), gdec = pos_rnd(TM * 32, 10, strong ? -5.f : -0.5f, 0.f), S = rnd(std::size_t(32) * D * D, 12, 0.05f);
         const auto du = up_rows(hu, HD), db = up(beta), dg = up(gdec), dS = up(S), dO = room<half>(TM, 4096);
         DeviceBuffer dSo(S.size() * 4), mid(S.size() * 4);
-        const Scan scan(O, TM);
+        Scan scan(O, TM);
         double worst_o = 0, worst_s = 0;
         for (const auto& [T, pos0] : {std::pair{1, 0}, {1, 77}, {37, 0}, {64, 64}, {100, 13}, {200, 63}, {300, 5}}) {
             scan.run(du.as<half>(), db.as<float>(), dg.as<float>(), dS.as<float>(), dSo.as<float>(), dO.as<half>(), T, pos0);
@@ -438,6 +440,10 @@ MAAVO_TEST(prefill_gdn_scan) {
             return floats(down_rows<half>(dO, TM, 4096));
         };
         const auto O1 = one(dS.as<float>(), dSo.as<float>()), S1 = down<float>(dSo, S.size());
+        const int here = 0;   // the workgroups on the WGP with this number leave their part to others
+        scan.home.upload(&here, 4);
+        CHECK(differing(one(dS.as<float>(), dSo.as<float>()), O1) == 0 && differing(down<float>(dSo, S.size()), S1) == 0);
+        CHECK(down<int>(scan.taken, 2)[1] > 0);
         const auto place = up(S);   // the state is written where it was read
         CHECK(differing(one(place.as<float>(), place.as<float>()), O1) == 0 && differing(down<float>(place, S.size()), S1) == 0);
         for (const int c : {128, 192}) {
@@ -852,6 +858,7 @@ MAAVO_TEST(prefill_feed) {
     for (int& v : pairs) v = g() % 2 ? int(g() % 100) : 0;
     const auto dpairs = up(pairs);
     const auto known = up(std::vector<unsigned>{5u});
+    const auto home = up(std::vector<int>{0});
     const bool one_by_one = gputest::g_device.name.rfind("emulated", 0) == 0;   // the wave that watches for the routes comes last there
     for (const unsigned epoch : {5u, 6u})   // the routes are known at once; they do not become known
         for (const int cap : {0, 1, 20, n, 200}) {
@@ -865,6 +872,7 @@ MAAVO_TEST(prefill_feed) {
             f.pairs = dpairs.as<int>();
             f.where = where.as<unsigned long long>();
             f.place = place.as<int>();
+            f.home = home.as<int>();
             f.stride = stride;
             f.off[1] = 1024; f.off[2] = 40000;
             f.bytes = len;
@@ -872,6 +880,7 @@ MAAVO_TEST(prefill_feed) {
             f.n = n;
             f.cap = cap;
             O.launch("pf_feed", dim3(1), 288, nullptr, f);
+            CHECK(down<int>(home, 1)[0] == -1);
             const auto at = down<int>(place, 256);
             const auto addr = down<unsigned long long>(where, 768);
             const auto mem = down<std::uint8_t>(stage, std::size_t(cap) * stride + guard);
