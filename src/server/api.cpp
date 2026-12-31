@@ -1571,6 +1571,8 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             if (!rs.gen.timing_note.empty()) line += " note=\"" + rs.gen.timing_note + "\"";
             std::fprintf(stderr, "[req %s] timing %s\n", log_id.c_str(), line.c_str());
         }
+        if (be_.max_concurrent() <= 1)
+            while (waiting_.load() == 0 && !shutting_down_.load() && be_.prepare()) {}
     } catch (const ApiError& e) {
         if (opt_.log_requests) std::fprintf(stderr, "[req %s] %s %s -> %d %s\n", log_id.c_str(), req.method.c_str(), req.path.c_str(), e.status, e.message.c_str());
         if (!w.started()) w.send(e.status, "application/json", error_body(err_api, e));

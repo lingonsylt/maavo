@@ -105,6 +105,10 @@ public:
     // M11.3a: true when generate() honours GenOptions::images. The API refuses requests with images with 400 otherwise.
     virtual bool supports_images() const { return false; }
 
+    // Work that the next request would have to wait for, such as memory that it may need. The server calls it behind a request whose reply is out, and again as long as it returns true and no
+    // request waits. One that arrives meanwhile waits for the call to end, so a call should take well below 100 ms.
+    virtual bool prepare() { return false; }
+
     // Backend facts for /health and the startup log (free text, no secrets).
     virtual std::string describe() const { return model_name(); }
 

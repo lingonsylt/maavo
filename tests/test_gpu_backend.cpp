@@ -170,6 +170,11 @@ MAAVO_TEST(backend_session_park_exact) {
         const server::GenResult ra = be->generate(pa, go, [](std::int32_t) { return true; }, nullptr);
         CHECK(ra.stop == server::StopReason::MaxTokens);
         CHECK(eng->park_configure(std::size_t(512) << 20, false, err));
+        int blocks = 0;
+        for (bool more = true; more; ++blocks) more = eng->park_reserve(nullptr);
+        const engine::Engine::ParkPoolInfo ahead = eng->park_pool_info();
+        std::printf("memory for the next park: %d calls, %zu MiB in %.1f ms\n", blocks, ahead.allocated >> 20, ahead.alloc_ms_total);
+        CHECK(ahead.used == 0 && ahead.allocated >= eng->park_need() && ahead.allocated < eng->park_need() + (std::size_t(64) << 20));
         const auto s1 = eng->state_snapshot();
         const auto c1 = eng->prefix_info().positions;
         const auto h1 = eng->sequence();
@@ -178,6 +183,7 @@ MAAVO_TEST(backend_session_park_exact) {
         auto img = eng->park(false, 8, io, err);
         CHECK(img != nullptr);
         std::printf("park: %d tokens, %.1f MiB, %.2f ms (copy %.2f, alloc %.2f), %d checkpoints\n", io.n_past, io.bytes / 1048576.0, io.ms, io.copy_ms, io.alloc_ms, io.n_ckpt);
+        CHECK(eng->park_pool_info().allocated == ahead.allocated && io.alloc_ms == 0);
         CHECK(eng->n_past() == 0);
         std::int32_t am = -1;
         CHECK(eng->prefill(pb.data(), static_cast<int>(pb.size()), &am) == static_cast<int>(pb.size()));   // another sequence overwrites KV and state

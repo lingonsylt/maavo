@@ -79,10 +79,11 @@ struct Slot {
 
 } // namespace
 
-// M10.2: pinned host pool of the park images. Pages of kPage bytes carved from blocks of kBlock bytes, allocated on demand up to the budget and kept until the engine closes.
+// The pinned host memory of parked sessions: pages of kPage bytes in blocks of kBlock bytes, which are allocated when they are needed, up to the budget, and kept until the engine closes. A block
+// takes some tens of milliseconds, so Engine::park_reserve allocates ahead.
 struct ParkPool {
     static constexpr std::size_t kPage = std::size_t(16) << 20;
-    static constexpr std::size_t kBlock = std::size_t(256) << 20;
+    static constexpr std::size_t kBlock = std::size_t(64) << 20;
     std::size_t budget = 0;
     std::vector<std::uint8_t*> blocks;
     std::vector<std::uint8_t*> free_pages;
@@ -91,24 +92,29 @@ struct ParkPool {
     double alloc_ms_total = 0;
     ~ParkPool() { for (std::uint8_t* b : blocks) (void)hipHostFree(b); }
     std::size_t can_take() const { return free_pages.size() * kPage + (budget > allocated ? (budget - allocated) / kBlock * kBlock : 0); }
-    // pages for `bytes`; grows the pool by whole blocks. Throws with the reason.
+    bool can_grow() const { return allocated + kBlock <= budget; }
+    // One more block
+    void grow() {
+        const auto t0 = std::chrono::steady_clock::now();
+        void* b = nullptr;
+        const hipError_t e = hipHostMalloc(&b, kBlock, hipHostMallocDefault);
+        if (e != hipSuccess) throw std::runtime_error(std::string("unavailable: hipHostMalloc of a park pool block failed: ") + hipGetErrorString(e));
+        blocks.push_back(static_cast<std::uint8_t*>(b));
+        allocated += kBlock;
+        for (std::size_t o = 0; o < kBlock; o += kPage) free_pages.push_back(static_cast<std::uint8_t*>(b) + o);
+        alloc_ms_total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    // Pages for `bytes`; grows the pool when it has too few. Throws with the reason.
     std::vector<std::uint8_t*> take(std::size_t bytes, double& alloc_ms, bool new_image = true) {
         const std::size_t np = (bytes + kPage - 1) / kPage;
-        const auto t0 = std::chrono::steady_clock::now();
+        const double before = alloc_ms_total;
         while (free_pages.size() < np) {
-            if (allocated + kBlock > budget)
+            if (!can_grow())
                 throw std::runtime_error("park pool budget: the image needs " + std::to_string(np * kPage >> 20) + " MiB, " + std::to_string(free_pages.size() * kPage >> 20) +
                                          " MiB free and " + std::to_string((budget - std::min(budget, allocated)) >> 20) + " MiB not yet allocated of a " + std::to_string(budget >> 20) + " MiB budget");
-            void* b = nullptr;
-            const hipError_t e = hipHostMalloc(&b, kBlock, hipHostMallocDefault);
-            if (e != hipSuccess) throw std::runtime_error(std::string("unavailable: hipHostMalloc of a park pool block failed: ") + hipGetErrorString(e));
-            blocks.push_back(static_cast<std::uint8_t*>(b));
-            allocated += kBlock;
-            for (std::size_t o = 0; o < kBlock; o += kPage) free_pages.push_back(static_cast<std::uint8_t*>(b) + o);
+            grow();
         }
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        alloc_ms += ms;
-        alloc_ms_total += ms;
+        alloc_ms += alloc_ms_total - before;
         std::vector<std::uint8_t*> out(free_pages.end() - static_cast<std::ptrdiff_t>(np), free_pages.end());
         free_pages.resize(free_pages.size() - np);
         used += np * kPage;
@@ -3660,6 +3666,15 @@ std::size_t Engine::park_need(const ParkedState* prev) const {
     Impl& I = *impl_;
     if (I.n_past < 1 || static_cast<int>(I.history.size()) != I.n_past) return 0;
     return I.park_plan(prev).extra_pages * ParkPool::kPage;
+}
+
+bool Engine::park_reserve(const ParkedState* prev) {
+    const auto& pool = impl_->park_pool;
+    const std::size_t need = pool ? park_need(prev) : 0, back = prev && !park_is_incremental(prev) ? parked_pinned_bytes(*prev) : 0;
+    const auto short_of = [&] { return pool->free_pages.size() * ParkPool::kPage + back < need && pool->can_grow(); };
+    if (!need || !short_of()) return false;
+    pool->grow();
+    return short_of();
 }
 
 bool Engine::park_is_incremental(const ParkedState* prev) const {

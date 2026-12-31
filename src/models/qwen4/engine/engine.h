@@ -312,6 +312,8 @@ public:
     // the extra pages of an incremental park, or those of a full image (prev is then given back by park(), count it as free).
     std::size_t park_need(const ParkedState* prev = nullptr) const;   // 0 when there is nothing to park
     bool park_is_incremental(const ParkedState* prev) const;
+    // Allocates one block for the pool if park(.., prev) would need it now and the budget allows it. True: another one is needed. For idle moments: a block takes some tens of milliseconds.
+    bool park_reserve(const ParkedState* prev);
     ParkedPtr park(bool keep_live, int keep_ckpts, ParkIo& io, std::string& error, ParkedPtr prev = nullptr);
     bool unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& error, bool link = false);
     // What prefix_restore(tokens, n) would keep on the live state, or on the image after unpark (read only). lcp (optional) receives the common prefix with that history.

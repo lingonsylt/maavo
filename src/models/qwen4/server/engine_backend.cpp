@@ -231,6 +231,18 @@ void EngineBackend::evict_session(GenResult& r, const char* why, const std::stri
     sessions_.erase(v);   // its pages go back to the pool, its checkpoints are freed: the next request of that agent prefills from scratch
 }
 
+// The memory that the live session needs when another one takes its place
+bool EngineBackend::prepare() {
+    const auto live = sessions_.find(active_);
+    if (!sessions_on() || live == sessions_.end()) return false;
+    try {
+        return e_.park_reserve(live->second.park.get());
+    } catch (const std::exception& x) {
+        std::fprintf(stderr, "sessions: no memory ahead for the next park: %s\n", x.what());
+        return false;
+    }
+}
+
 void EngineBackend::park_active(GenResult& r, bool keep_live, const std::string& protect) {
     if (active_.empty()) return;
     auto it = sessions_.find(active_);

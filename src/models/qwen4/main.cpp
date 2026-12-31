@@ -105,7 +105,7 @@ void usage() {
         "                    requests are routed by longest prefix match or the X-Maavo-Session header\n"
         "  --park-full       every park copies the whole image (the M10.2 behaviour); default: incremental park of a session that was parked before\n"
         "  --evict-policy P  session eviction when the park pool or the session count is full: predict (default; next use from the request gaps) or lru\n"
-        "  --park-mib N      pinned budget of the park pool (default 4096; allocated in 256 MiB blocks when first needed, --park-prealloc: at startup)\n"
+        "  --park-mib N      pinned budget of the park pool (default 4096; allocated in blocks of 64 MiB, ahead of the need when the server is idle; --park-prealloc: at startup)\n"
         "  --park-ckpts N    prefix checkpoints a parked session keeps (minimum 2, default 3, about 63 MiB each, pageable)\n"
         "  --park-spill-gib N   M10.6a: a session evicted from the park pool is written to a spill file (O_DIRECT) and read back when its next request comes; N GiB of disk at most\n"
         "                    (default 16; 0 = off: evicted sessions are dropped and re-prefill). With --sessions > 1 only.\n"

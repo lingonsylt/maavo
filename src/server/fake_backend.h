@@ -51,6 +51,10 @@ public:
                        const CancelFn& cancel) override;
     GenResult generate_impl(const std::vector<std::int32_t>& prompt, const GenOptions& opt, const TokenCallback& on_token, const CancelFn& cancel);
     std::string describe() const override { return "fake backend (scripted, no model)"; }
+    // prepare() has this many calls of `ms` each to do from now on
+    void set_idle_work(int calls, int ms) { idle_ms_ = ms; idle_calls_ = 0; idle_left_ = calls; }
+    int idle_calls() const { return idle_calls_; }
+    bool prepare() override;
 
 private:
     const ChatFormat& format_;
@@ -59,6 +63,7 @@ private:
     int delay_ms_ = 0;
     int prefill_chunk_ = 0, prefill_ms_ = 0;
     std::atomic<int> calls_{0};
+    std::atomic<int> idle_left_{0}, idle_calls_{0}, idle_ms_{0};
     std::atomic<int> last_stop_{static_cast<int>(StopReason::Eog)};
     mutable std::mutex mu_;
     std::atomic<int> running_{0};

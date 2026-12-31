@@ -780,6 +780,20 @@ MAAVO_TEST(srv_requests_are_serialised_in_a_queue) {
     CHECK_EQ(s.backend.max_concurrent(), 1);   // never two generations at once
 }
 
+// The work of GenerateBackend::prepare is done behind the reply, one call after another, and a request that comes meanwhile waits for one call at most
+MAAVO_TEST(srv_idle_work_waits_for_the_reply_and_yields_to_requests) {
+    TestServer s([](const std::string&) { return std::string("0123456789"); });
+    const std::string ask = R"({"enable_thinking":false,"messages":[{"role":"user","content":"x"}]})";
+    s.backend.set_idle_work(3, 60);
+    CHECK_EQ(s.post("/v1/chat/completions", ask).status, 200);
+    CHECK(s.backend.idle_calls() <= 1);
+    for (int i = 0; i < 400 && s.backend.idle_calls() < 3; ++i) platform::sleep_ms(5);
+    CHECK_EQ(s.backend.idle_calls(), 3);
+    s.backend.set_idle_work(100000, 5);
+    for (int i = 0; i < 3; ++i) CHECK_EQ(s.post("/v1/chat/completions", ask).status, 200);
+    CHECK(s.backend.idle_calls() < 1000);
+}
+
 // ---- M9.3: platform calls used by the request accounting and the engram mapping -----------------------------------------------------------------
 MAAVO_TEST(srv_m93_platform_faults_and_mapping) {
     const maavo::platform::FaultCounts a = maavo::platform::process_faults();
