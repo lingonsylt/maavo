@@ -12,7 +12,7 @@
 
 Test engines that size themselves by the free VRAM leave room for the desktop, as `maavo start monitors` does (`tests/gpu_room.h`): what other programs hold plus 3072 MiB, at least 5120 MiB. They run on 52 workgroups. Tools that you start yourself need the same room as `--reserve`, or `--vram-room 3072`: with that the engine gives memory back when other programs need it. `MAAVO_TEST_RESERVE_MIB=512` and `MAAVO_TEST_WGS=60` test the headless settings, only for a card without a desktop. Using these settings on a display GPU can crash the compositor.
 
-When other programs need much RAM, run `ctest` in a unit without swap: `scripts/gpu_run.sh systemd-run --user --pipe --wait -q -p MemorySwapMax=0 --working-directory=$PWD ctest ...`. Otherwise the driver stops the queues while pages of the engine are swapped out, and tests that take a minute time out after 15.
+`scripts/gpu_run.sh` and `scripts/timing_run.sh` run their command in a control group that may not swap. The GPU reads the experts from host memory that the driver does not lock. While the kernel swaps out pages of it, the driver stops the queues again and again: replies take almost twice the time, and tests that take a minute time out after 15. If the wrapper reports that group as unavailable, timings are not valid.
 
 Do not run GPU tests while a model server (maavo or Strata) runs. Go through `scripts/gpu_run.sh`, for example
 `scripts/gpu_run.sh ctest -L quick` (from the build directory: `../scripts/gpu_run.sh ctest -L quick`). Keep one lock hold under about 15 minutes. `full` takes four of them; a job that is killed at a time limit can leave a test process behind that still holds memory, so check `pgrep maavo_gpu_tests` before the next one:
@@ -42,7 +42,7 @@ A change that makes a kernel faster is kept when all of these hold:
 - the needles pass, and prefix reuse gives the same output as a full prefill;
 - `kernels_unchanged_<engine>` is updated in the same commit (`scripts/tools/kernel_fingerprint.py update BUILD ENGINE`). It fails when the compiled code of an engine changes, also through a shared header. When it fails for an engine you did not mean to change, undo that, or run this list for that engine too;
 - `kernel_lanes_<engine>` passes: no kernel reads a register of a lane that a branch has left out (`scripts/tools/lane_check.py`);
-- a paired, interleaved A/B in one hold of the lock shows a gain whose 95% confidence interval excludes zero (for the prefill: `scripts/bench/prefill_ab.py`). Use `scripts/timing_run.sh`, and run the batch in a unit with `MemorySwapMax=0` (`systemd-run --user --pipe --wait -p MemorySwapMax=0 ...`), because swapping ruins the times. One valid A B B A batch per mode is enough for effects of 0.5 ms per round or more.
+- a paired, interleaved A/B in one hold of the lock shows a gain whose 95% confidence interval excludes zero (for the prefill: `scripts/bench/prefill_ab.py`). Use `scripts/timing_run.sh`. One valid A B B A batch per mode is enough for effects of 0.5 ms per round or more.
 
 ## The kernels without the graphics card
 

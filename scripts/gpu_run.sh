@@ -5,5 +5,24 @@
 # (wrap the batch script, not each run), so no other agent's kernels run in between.
 # Once the lock is held, prints MemAvailable and the swap use to stderr, with a warning when MemAvailable is too low for an engine open (scripts/memcheck.sh). It never refuses.
 # MAAVO_NO_MEMCHECK=1 turns the print off.
-if [ "${MAAVO_NO_MEMCHECK:-0}" = 1 ]; then exec flock "${XDG_RUNTIME_DIR:-/tmp}/maavo-gpu.lock" "$@"; fi
-exec flock "${XDG_RUNTIME_DIR:-/tmp}/maavo-gpu.lock" bash -c 'source "$1"; shift; maavo_memcheck "gpu_run, lock held"; exec "$@"' gpu_run "$(dirname "${BASH_SOURCE[0]}")/memcheck.sh" "$@"
+# <cmd> runs in a control group that may not swap. The GPU reads the experts from host memory that the driver does not lock: while the kernel tries to swap it out, the driver
+# stops the queues of the process again and again, and replies take almost twice the time (measured 2026-12-31 without this).
+if [[ ${MAAVO_GPU_INNER:-0} != 1 ]]; then MAAVO_GPU_INNER=1 exec flock "${XDG_RUNTIME_DIR:-/tmp}/maavo-gpu.lock" "${BASH_SOURCE[0]}" "$@"; fi
+unset MAAVO_GPU_INNER
+source "$(dirname "${BASH_SOURCE[0]}")/memcheck.sh"
+[[ ${MAAVO_NO_MEMCHECK:-0} == 1 ]] || maavo_memcheck "gpu_run, lock held"
+
+may_swap() {   # unless the control group of this process, or one above it, forbids it
+    local group
+    group=$(sed -n 's/^0:://p' /proc/self/cgroup)
+    while [[ $group == /?* ]]; do
+        [[ $(cat "/sys/fs/cgroup$group/memory.swap.max" 2>/dev/null) != 0 ]] || return 1
+        group=${group%/*}
+    done
+}
+if may_swap; then
+    scope=(systemd-run --user --scope --quiet --collect --property=MemorySwapMax=0)
+    if "${scope[@]}" true 2>/dev/null; then exec "${scope[@]}" "$@"; fi
+    echo "gpu_run: unavailable: a control group without swap (systemd-run --user --scope). Timings are not valid while the kernel swaps." >&2
+fi
+exec "$@"
