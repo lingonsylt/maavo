@@ -70,6 +70,18 @@ if(MAAVO_GPU)
 
     add_library(maavo_qwen4_engine STATIC
         src/models/qwen4/engine/engine.cpp
+        src/models/qwen4/engine/engine_open.cpp
+        src/models/qwen4/engine/engine_memory.cpp
+        src/models/qwen4/engine/engine_ops.cpp
+        src/models/qwen4/engine/engine_decode.cpp
+        src/models/qwen4/engine/engine_draft.cpp
+        src/models/qwen4/engine/engine_head.cpp
+        src/models/qwen4/engine/engine_round.cpp
+        src/models/qwen4/engine/engine_prefill.cpp
+        src/models/qwen4/engine/engine_state.cpp
+        src/models/qwen4/engine/engine_park.cpp
+        src/models/qwen4/engine/engine_spill.cpp
+        src/models/qwen4/engine/engine_sessions.cpp
         src/models/qwen4/engine/decode_program.cpp
         src/models/qwen4/engine/head_sketch.cpp
         src/models/qwen4/engine/recurrent.cpp
