@@ -8,13 +8,13 @@
 #include <exception>
 #include <stdexcept>
 
+#include "core/clock.h"
 #include "core/sampling.h"
 #include "models/qwen4/engine/spec.h"
 
 namespace maavo::server {
 
 namespace {
-double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 double mib(std::size_t b) { return static_cast<double>(b) / 1048576.0; }
 int lcp_of(const std::vector<std::int32_t>& a, const std::vector<std::int32_t>& b) {
     const std::size_t n = std::min(a.size(), b.size());
@@ -175,7 +175,7 @@ void ConcurrentBackend::loop() {
         {
             std::unique_lock<std::mutex> lk(mu_);
             if (stop_) break;
-            if (jobs_.empty() && arrivals_.empty() && (residents_.empty() || live_job_)) cv_.wait_for(lk, std::chrono::milliseconds(200), [&] { return stop_ || !arrivals_.empty(); });
+            if (jobs_.empty() && arrivals_.empty() && (residents_.empty() || live_job_)) cv_.wait_for(lk, std::chrono::milliseconds(100), [&] { return stop_ || !arrivals_.empty(); });
             if (stop_) break;
         }
         try {
@@ -219,6 +219,7 @@ int ConcurrentBackend::free_slot() const {
 }
 
 void ConcurrentBackend::step() {
+    e_.follow_vram();
     {
         std::lock_guard<std::mutex> lk(mu_);
         while (!arrivals_.empty()) { jobs_.push_back(arrivals_.front()); arrivals_.pop_front(); }

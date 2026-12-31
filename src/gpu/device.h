@@ -32,6 +32,16 @@ DeviceInfo select_gfx1101();
 // another process holds the GPU.
 void vram_info(std::size_t& free_bytes, std::size_t& total_bytes);
 
+// The VRAM of a card that no program holds, from the driver's counter: hipMemGetInfo does not see what other programs draw with. A look takes about 10 us; memory that is given back shows up within 50 ms.
+class FreeVram {
+public:
+    explicit FreeVram(int device);   // HIP ordinal. Throws "unavailable: <reason>" when there is no such counter
+    std::size_t operator()() const;
+private:
+    std::string used_;               // the file
+    std::size_t total_ = 0;
+};
+
 class Event {
 public:
     explicit Event(unsigned flags = hipEventDefault) { MAAVO_HIP(hipEventCreateWithFlags(&e_, flags)); }

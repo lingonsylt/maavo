@@ -10,7 +10,7 @@
 `gpu_quick` is ONE `maavo_gpu_tests` process with a curated, ordered subtest list (`MAAVO_GPU_QUICK_FILTER` in CMakeLists.txt). It has at least one GPU test per subsystem
 (gemv, moe, ops, prefill kernels, sampling, window, spec, backend, forward, cache). It is a smoke tier, not a replacement for `full`: run `full` once on the final build.
 
-Test engines that size themselves by the free VRAM leave room for the desktop, as `maavo start monitors` does (`tests/gpu_room.h`): what other programs hold plus 3072 MiB, at least 5120 MiB. They run on 52 workgroups. `MAAVO_TEST_RESERVE_MIB=512` and `MAAVO_TEST_WGS=60` test the headless settings, only for a card without a desktop: on 2026-12-29 a test without this room took the VRAM of the compositor, and the desktop session ended.
+Test engines that size themselves by the free VRAM leave room for the desktop, as `maavo start monitors` does (`tests/gpu_room.h`): what other programs hold plus 3072 MiB, at least 5120 MiB. They run on 52 workgroups. Tools that you start yourself need the same room as `--reserve`, or `--vram-room 3072`: with that the engine gives memory back when other programs need it. `MAAVO_TEST_RESERVE_MIB=512` and `MAAVO_TEST_WGS=60` test the headless settings, only for a card without a desktop: on 2026-12-29 a test without this room took the VRAM of the compositor, and the desktop session ended.
 
 When other programs need much RAM, run `ctest` in a unit without swap: `scripts/gpu_run.sh systemd-run --user --pipe --wait -q -p MemorySwapMax=0 --working-directory=$PWD ctest ...`. Otherwise the driver stops the queues while pages of the engine are swapped out, and tests that take a minute time out after 15.
 

@@ -774,7 +774,7 @@ struct Prefiller::Impl {
                 const int* r = routes.host<int>() + (il * kLearn + t) * 8;
                 ids.insert(ids.end(), r, r + 8);
             }
-        pass.end({ids.data(), n, 0, n_layer, n_layer});
+        pass.end({.ids = ids.data(), .ntok = n, .nlayer = n_layer, .stride = n_layer, .refill = false});
     }
     // What the kernels say about the experts of the chunk
     void read_tables() {

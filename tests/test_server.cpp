@@ -780,18 +780,28 @@ MAAVO_TEST(srv_requests_are_serialised_in_a_queue) {
     CHECK_EQ(s.backend.max_concurrent(), 1);   // never two generations at once
 }
 
-// The work of GenerateBackend::prepare is done behind the reply, one call after another, and a request that comes meanwhile waits for one call at most
-MAAVO_TEST(srv_idle_work_waits_for_the_reply_and_yields_to_requests) {
+// GenerateBackend::idle runs only between two requests, and one that comes meanwhile waits for a single call
+MAAVO_TEST(srv_idle_work_yields_to_requests) {
     TestServer s([](const std::string&) { return std::string("0123456789"); });
     const std::string ask = R"({"enable_thinking":false,"messages":[{"role":"user","content":"x"}]})";
-    s.backend.set_idle_work(3, 60);
-    CHECK_EQ(s.post("/v1/chat/completions", ask).status, 200);
-    CHECK(s.backend.idle_calls() <= 1);
-    for (int i = 0; i < 400 && s.backend.idle_calls() < 3; ++i) platform::sleep_ms(5);
+    s.backend.set_idle_work(3, 1);
+    CHECK(s.api.idle() && s.api.idle() && !s.api.idle());
     CHECK_EQ(s.backend.idle_calls(), 3);
-    s.backend.set_idle_work(100000, 5);
+    s.backend.set_idle_work(1 << 20, 5);
+    std::atomic<bool> done{false};
+    std::thread ticks([&] { while (!done) (void)s.api.idle(); });
     for (int i = 0; i < 3; ++i) CHECK_EQ(s.post("/v1/chat/completions", ask).status, 200);
     CHECK(s.backend.idle_calls() < 1000);
+    s.backend.set_token_delay_ms(20);
+    const int before = s.backend.generate_calls();
+    std::thread reply([&] { (void)s.post("/v1/chat/completions", ask); });
+    while (s.backend.generate_calls() == before) platform::sleep_ms(1);
+    const int calls = s.backend.idle_calls();
+    platform::sleep_ms(50);
+    CHECK_EQ(s.backend.idle_calls(), calls);
+    reply.join();
+    done = true;
+    ticks.join();
 }
 
 // ---- M9.3: platform calls used by the request accounting and the engram mapping -----------------------------------------------------------------

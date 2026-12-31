@@ -47,6 +47,8 @@ public:
     // Shutdown: running generations see cancel() true.
     void shutdown() { shutting_down_ = true; }
     int queued() const { return waiting_.load(); }
+    // Lets the backend do a piece of its work for idle times, unless a request runs or waits. True: there is more of it. Never waits for a request.
+    bool idle();
 
 private:
     void acquire_slot();

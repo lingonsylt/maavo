@@ -136,15 +136,16 @@ struct PHc {                         // hyper-connection of a half layer
 struct PExpert {                     // == gpu::ExpertPtrsHost
     const void PK_AS *gate, *up, *down;
 };
-// Where the pointers of a block's expert table may lead when the experts are cached (host_lo == 0: not checked)
+// Where the pointers of a block's expert table may lead when the experts are cached (host_lo == 0: not checked): into one of three ranges
 struct PCacheRng {
     unsigned long long host_lo, host_hi;     // host store [256][stride], as the device sees it
     unsigned long long arena_lo, arena_hi;   // rows of the VRAM arena in use
+    unsigned long long loose_lo, loose_hi;   // from the lowest row outside of it to the highest
     unsigned long long stride;
     unsigned off[3];                         // gate, up, down inside an expert
-    unsigned pad[3];
+    unsigned pad;
 };
-static_assert(sizeof(PCacheRng) == 64);
+static_assert(sizeof(PCacheRng) == 72);
 
 // K, V and indexer rows of one block. The row of position p is p, or, for a paged sequence, pt[p / kMsPage] * mK + p % kMsPage; indexer rows and pooled blocks have their own multipliers.
 struct PKv {
@@ -224,14 +225,14 @@ struct Ctl {
 static_assert(sizeof(Ctl) == 1280 + 2048);
 
 // The expert cache as the engine saw it just before the pass. It only decides which workgroup computes what, and where a missing expert is kept: the weights are read through the expert table.
-constexpr int kLandMax = 96;
+constexpr int kLandMax = 256;          // the first passes of a reply miss up to 200, and the rows that the prompt had borrowed are empty
 constexpr int kLaneMinWg = 24;       // smallest grid with miss lanes: at least 18 workgroups are left for the resident experts
 struct PSched {
     unsigned long long res[kLogLayers][4];   // bit x of block il: expert x is in VRAM
-    unsigned long long arena;                // address of slot row 0
+    unsigned long long cells;                // address of the lowest row
     int lanes;                               // workgroups that take the missing experts of a block
     int nland;                               // used entries of land
-    unsigned land[kLandMax];                 // free cells for the missing experts of the pass, in the order of (block, first route): (address - arena) / 256
+    unsigned land[kLandMax];                 // free cells for the missing experts of the pass, in the order of (block, first route): (address - cells) / 256
 };
 
 // Rotary positions of a sequence with images that all end in front of the tokens of the pass: position r has the rotary position r - shift. The pooled key of a block takes the position of its

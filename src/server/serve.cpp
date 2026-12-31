@@ -87,7 +87,8 @@ int serve(GenerateBackend& backend, const ServeOptions& o, ServerOptions so) {
                                              : (o.allow_greedy_fallback ? "greedy only (requests for temperature > 0 run greedy, flagged in X-Maavo-Notes)" : "greedy only (requests for temperature > 0 are refused)"),
                  o.default_thinking ? "on" : "off", o.api_key.empty() ? "; no API key" : "; API key required");
     std::thread watcher([&] {
-        while (!g_stop) platform::sleep_ms(100);
+        while (!g_stop)
+            if (!api.idle()) platform::sleep_ms(100);
         api.shutdown();
         http.stop();
     });

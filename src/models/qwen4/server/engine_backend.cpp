@@ -7,6 +7,7 @@
 #include <exception>
 #include <stdexcept>
 
+#include "core/clock.h"
 #include "core/image_ids.h"
 #include "models/qwen4/ref/vision.h"
 #include "models/qwen4/engine/spec.h"
@@ -16,7 +17,6 @@
 namespace maavo::server {
 
 namespace {
-double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 }
 
 std::unique_ptr<EngineBackend> EngineBackend::create(engine::Engine& engine, const tok::Tokenizer& tokenizer, const EngineBackendOptions& opt, std::string& error) {
@@ -231,14 +231,16 @@ void EngineBackend::evict_session(GenResult& r, const char* why, const std::stri
     sessions_.erase(v);   // its pages go back to the pool, its checkpoints are freed: the next request of that agent prefills from scratch
 }
 
-// The memory that the live session needs when another one takes its place
-bool EngineBackend::prepare() {
-    const auto live = sessions_.find(active_);
-    if (!sessions_on() || live == sessions_.end()) return false;
+// The size of the expert cache, and the memory that the live session needs when another one takes its place
+bool EngineBackend::idle() {
+    if (idle_failed_) return false;
     try {
-        return e_.park_reserve(live->second.park.get());
+        e_.follow_vram();
+        const auto live = sessions_.find(active_);
+        return sessions_on() && live != sessions_.end() && e_.park_reserve(live->second.park.get());
     } catch (const std::exception& x) {
-        std::fprintf(stderr, "sessions: no memory ahead for the next park: %s\n", x.what());
+        std::fprintf(stderr, "backend: no more idle work before the next request: %s\n", x.what());
+        idle_failed_ = true;
         return false;
     }
 }
@@ -538,6 +540,7 @@ std::int32_t EngineBackend::prefill(const std::vector<std::int32_t>& prompt, int
 GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const GenOptions& opt, const TokenCallback& on_token, const CancelFn& cancel) {
     const double tg = now_ms();
     GenResult r;
+    idle_failed_ = false;
     // M9.3: per-phase accounting. Faults are the whole process's (every thread: the gathers run on helper threads).
     auto T = [&r](const char* k, double v) { r.timing.emplace_back(k, v); };
     platform::FaultCounts fprev = platform::process_faults();

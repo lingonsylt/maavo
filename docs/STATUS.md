@@ -5,7 +5,7 @@ Last updated 2026-12-31. Keep this page short and put detailed evidence in repor
 ## Done
 
 - **Engine:** loader and tokenizer, correct forward pass, expert cache, speculative decoding with MTP, batched prefill, 128K context, prefix reuse (M0 to M7).
-- **Server:** OpenAI and Anthropic endpoints, `maavo` launcher, two models (regular and abliterated), image input (M9, M11, M12). Concurrent decode exists but is opt-in (M10).
+- **Server:** OpenAI and Anthropic endpoints, `maavo` launcher, two models (regular and abliterated), image input (M9, M11, M12). The memory for a parked session is pinned between requests, not during one: 28 of the last 300 requests had waited 522 ms for it on average. Concurrent decode exists but is opt-in (M10).
 - **Dashboard** with controls, history and an MCP server for agents (M13).
 - **More than one engine:** each model has its own in `src/models/<name>/`, and `docs/RUNBOOK_new_model.md` is the way to add one, with a gate per step. Tried out with Gemma 4 26B-A4B up to step 2: correct, not optimised, hidden from the menus (`docs/reports/multi_model.md`).
 - **Installer and releases** up to v0.1.0-rc.3 (`docs/RELEASES.md`).
@@ -31,6 +31,7 @@ Since then (the table was not measured again):
 - A round in two launches instead of five. The decode window takes its inputs itself, starts before its engram rows are read, and verifies its drafts: 2.00% less time per round on 4 prompts of 37K to 39K tokens (`docs/reports/task_round_launches_report.md`).
 - The output matrix lies in host memory, and a pass fetches the few rows it needs: six more experts per layer in VRAM, 1.56% less time per round on the same 4 prompts, 442 MiB more pinned RAM (`docs/reports/task_host_head_report.md`).
 - Activations lie in LDS so that no two lanes ask one bank for different words: 0.42% less time per round on 8 prompts. A round can have a fourth draft (`--spec 4`), which is no faster (`docs/reports/task_fourth_draft_report.md`).
+- The expert cache follows the free VRAM: it keeps 3072 MiB really free at all times instead of 5120 MiB at the start, and gives memory back when other programs need it. 25 more rows of experts, 4.88% less time per round on 8 prompts. Experts move out of rows that the prefill borrows, which saves about 10 ms at the start of a reply (`docs/reports/task_elastic_cache_report.md`).
 
 Prompts: a third less time since 2026-12-31. 36,864 tokens take 6.5 s instead of 10.2 s (3622 → 5628 tokens/s), 200 new tokens behind 30,000 take 143 ms instead of 202 ms. A second step on the same day took another 4.1% off long prompts, 5646 → 5889 tokens/s for 36,864 tokens (`docs/reports/task_prefill_speed_report.md`). With the output matrix in host memory 200 new tokens behind 30,000 take 109 ms.
 

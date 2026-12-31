@@ -39,7 +39,7 @@ struct EngineBackendOptions {
     // host pool (Engine::park). Requests are routed by longest prefix match or the X-Maavo-Session header (docs/design/m10_concurrency.md section 5.1). max_sessions <= 1: off
     // (one timeline, the behaviour before M10.2).
     int max_sessions = 1;
-    std::size_t park_mib = 4096;  // pinned budget of the park pool, allocated in blocks of 64 MiB when a session needs them (prepare(); park_prealloc: at startup)
+    std::size_t park_mib = 4096;  // pinned budget of the park pool, allocated in blocks of 64 MiB when a session needs them (idle(); park_prealloc: at startup)
     bool park_prealloc = false;
     bool park_incremental = true; // keep a parked session's image after its unpark and top it up at the next park (M10.2b); false: every park is a full copy (M10.2)
     bool evict_lru = false;       // eviction policy: false = predicted next use (session inter-arrival history), true = least recently used (the M10.2 policy)
@@ -70,7 +70,7 @@ public:
     bool supports_sampling() const override { return e_.exec_mode() == engine::ExecMode::Window; }
     bool supports_images() const override { return e_.vision_config() && opt_.batched_prefill; }   // M11.3b: create() has compared the vision file with image_preprocessing()
     std::string describe() const override;
-    bool prepare() override;
+    bool idle() override;
     ~EngineBackend() override;
     // M10.6a: the spill tier as set up (empty when off) and its note (file system, NOCOW, or the reason it is unavailable)
     const std::string& spill_dir() const { return spill_run_dir_; }
@@ -89,6 +89,7 @@ private:
     engine::Engine& e_;
     const tok::Tokenizer& tk_;
     EngineBackendOptions opt_;
+    bool idle_failed_ = false;        // idle() waits for the next request, which will say what is wrong
     // ---- M10.2 sessions ----
     struct Session {
         std::string id;

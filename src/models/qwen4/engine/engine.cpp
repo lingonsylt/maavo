@@ -21,6 +21,7 @@
 #include <thread>
 #include <immintrin.h>
 
+#include "core/clock.h"
 #include "core/quant/dequant.h"
 #include "models/qwen4/ref/layers.h"
 #include "models/qwen4/engine/decode_program.h"
@@ -149,6 +150,7 @@ struct Engine::Impl {
     EngineStats st;
     ExpertMode mode = ExpertMode::Vram;
     DebugHook hook;
+    int device = 0;                     // HIP ordinal
     hipStream_t stream = nullptr;
 
     std::unique_ptr<gpu::GemvKernels> gemv;
@@ -176,6 +178,14 @@ struct Engine::Impl {
     std::size_t cache_pitch = 0;        // bytes of one slot row
     std::size_t cache_head = 0;         // bytes of the MTP block's cells, in front of the rows
     int cache_lend = 0;                 // slots lent to the batched prefill
+    // EngineOptions::vram_room_mib: the arena has only the rows that the KV cache and the prefill can ask for. The others lie in memory of their own and come and go
+    std::function<std::size_t()> free_vram;   // null: the cache keeps its size
+    std::vector<DeviceBuffer> more_rows;
+    double vram_look = 0, vram_grow = 0;      // no look at the counter, no growth before these times
+    std::function<void(int)> on_progress;     // set_prefill_progress()
+    void follow_vram();
+    int grow_cache(int rows);
+    void cache_changed();                     // the stats
     // M7.4c static KV mapping: per QSA layer six regions (K, V, Ks, Vs, idxraw, pooled), all mapped at open (see EngineOptions::kv_initial_positions). The arena is declared above kvr: the KV
     // ranges alias its handles and are released first.
     std::vector<gpu::VmmRegion> kvr;
@@ -1202,7 +1212,7 @@ void Engine::Impl::kv_static_map() {
     std::size_t free_b = 0, tot = 0;
     gpu::vram_info(free_b, tot);
     const std::size_t reserve = std::size_t(opt.cache_reserve_mib) << 20;
-    const std::size_t extra = std::min<std::size_t>(sched.size(), free_b > reserve ? (free_b - reserve) / g : 0);
+    const std::size_t extra = std::min<std::size_t>(sched.size(), free_b > reserve && !free_vram ? (free_b - reserve) / g : 0);
     {
         std::vector<int> add(kvr.size(), 0);
         for (std::size_t k = 0; k < extra; ++k) ++add[sched[k].region];
@@ -1300,21 +1310,20 @@ void Engine::Impl::kvg_poll(const char* who) {
 }
 
 void Engine::Impl::kv_grow_to(int target) {
-    const int slots_before = cache ? cache->active_slots() : 0;
+    const int slots_before = st.cache_slots;
     const int rows = kv_rows_for(kv_alias_count(target));
     if (rows > cache->retired_slots()) {
         MAAVO_HIP(hipStreamSynchronize(stream));
         drop_matrix();
-        const int act = cache->retire(rows - cache->retired_slots());   // logical: drain, demote, range-check records. Throws "unavailable" when too few slots would remain
-        st.cache_slots = act;
-        st.cache_slots_retired = st.cache_slots_initial - act;
+        cache->retire(rows - cache->retired_slots());   // logical: drain, demote, range-check records. Throws "unavailable" when too few slots would remain
+        cache_changed();
     }
     kv_pos = target;
     kv_zero_active();   // hand-over: the chunks that come into use hold expert slots (or stale KV) and are zeroed before any kernel reads them
     kv_update_stats();
     kvg_push();
     if (opt.verbose)
-        std::fprintf(stderr, "engine: KV addressable for %d positions (%.0f MiB), expert cache slots per layer %d -> %d\n", target, st.kv_mapped_bytes / 1048576.0, slots_before, cache->active_slots());
+        std::fprintf(stderr, "engine: KV addressable for %d positions (%.0f MiB), expert cache slots per layer %d -> %d\n", target, st.kv_mapped_bytes / 1048576.0, slots_before, st.cache_slots);
 }
 
 // reset(): the context is gone, so the KV above the initial positions is handed back and every retired slot row returns to the cache. Purely logical (M7.4c). Nothing is in flight (the
@@ -1337,11 +1346,10 @@ void Engine::Impl::kv_shrink() {
         const int s0 = cache->active_slots();
         dev_zero(cache->row(s0), std::size_t(retired) * cache_pitch);   // the rows held KV: zeroed before the cache refills them
         MAAVO_HIP(hipStreamSynchronize(stream));
-        const int act = cache->unretire(retired);
-        st.cache_slots = act;
-        st.cache_slots_retired = st.cache_slots_initial - act;
+        cache->unretire(retired);
+        cache_changed();
         st.cache_slots_returned += retired;
-        if (opt.verbose) std::fprintf(stderr, "engine: reset gave back %d slot rows, expert cache slots per layer %d\n", retired, act);
+        if (opt.verbose) std::fprintf(stderr, "engine: reset gave back %d slot rows, expert cache slots per layer %d\n", retired, st.cache_slots);
     }
 }
 
@@ -1716,7 +1724,7 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
         if (I.cfg.n_expert != 256 || I.cfg.n_expert_used != 8 || I.cfg.n_embd != E || I.cfg.hc != HC || I.cfg.ssm_dt_rank != NV ||
             I.cfg.n_ff_exp != FF || I.cfg.ssm_d_state != 128 || I.cfg.head_dim != 256 || I.cfg.idx_head_dim != 128)
             throw std::runtime_error("unsupported: the engine kernels are fixed to the Qwen4-35B-A3B shapes");
-        gpu::select_gfx1101();
+        I.device = gpu::select_gfx1101().index;
         MAAVO_HIP(hipStreamCreate(&I.stream));
         phase("config + device init");
         I.bind_all();
@@ -2217,7 +2225,17 @@ void Engine::Impl::setup_cache() {
     const std::size_t pitch = cfg.n_layer * cell, mtp_cell = cgeom.size() > cfg.n_layer ? cgeom[cfg.n_layer].g.stride : 0;
     std::size_t free_b = 0, total_b = 0;
     gpu::vram_info(free_b, total_b);
-    const std::size_t reserve = std::size_t(opt.cache_reserve_mib) << 20;
+    std::size_t reserve = std::size_t(opt.cache_reserve_mib) << 20;
+    if (opt.vram_room_mib > 0 && opt.cache_slots <= 0) {
+        try {
+            free_vram = opt.free_vram ? opt.free_vram : gpu::FreeVram(device);
+            free_b = free_vram();
+            reserve = std::size_t(opt.vram_room_mib) << 20;
+        } catch (const std::exception& e) {
+            free_vram = nullptr;
+            std::fprintf(stderr, "engine: the expert cache cannot follow the free VRAM and leaves %d MiB at open: %s\n", opt.cache_reserve_mib, e.what());
+        }
+    }
     if (free_b <= reserve) throw std::runtime_error("unavailable: no VRAM left for the expert cache (" + std::to_string(free_b >> 20) + " MiB free, reserve " + std::to_string(reserve >> 20) + " MiB)");
     const auto rows_in = [&](std::size_t bytes, std::size_t row) { return static_cast<int>(std::min<std::size_t>(256, bytes / row)); };
     int slots = opt.cache_slots > 0 ? std::min(opt.cache_slots, 256) : rows_in(free_b - reserve, pitch + mtp_cell);
@@ -2228,8 +2246,7 @@ void Engine::Impl::setup_cache() {
     if (slots < 4) throw std::runtime_error("unavailable: the expert cache would get fewer than 4 slots per layer (" + std::to_string(free_b >> 20) + " MiB free)");
     cache_head = std::size_t(mtp_slots) * mtp_cell;
     cache_pitch = pitch;
-    const std::size_t arena_b = cache_head + std::size_t(slots) * pitch;
-    if (arena_b + reserve > free_b && opt.cache_slots > 0) throw std::runtime_error("unavailable: " + std::to_string(slots) + " slots per layer need " + std::to_string(arena_b >> 20) + " MiB, only " + std::to_string(free_b >> 20) + " MiB free");
+    if (cache_head + std::size_t(slots) * pitch + reserve > free_b && opt.cache_slots > 0) throw std::runtime_error("unavailable: " + std::to_string(slots) + " slots per layer need " + std::to_string((cache_head + std::size_t(slots) * pitch) >> 20) + " MiB, only " + std::to_string(free_b >> 20) + " MiB free");
     // The prefill borrows its scratch memory from the topmost rows
     int lend = 0;
     if (pf) {
@@ -2239,6 +2256,12 @@ void Engine::Impl::setup_cache() {
                                      " slots per layer; lower --prefill-chunk");
     }
     cache_lend = lend;
+    int loose = 0;
+    if (free_vram) {   // what the KV cache takes at most, what the prefill borrows, four rows that always stay, and one for the rounding
+        loose = std::max(0, slots - (static_cast<int>((kv_bytes_for(opt.max_ctx) - kv_bytes_for(kv_pos) + pitch - 1) / pitch) + lend + 4 + 1));
+        slots -= loose;
+    }
+    const std::size_t arena_b = cache_head + std::size_t(slots) * pitch;
     ph("cache: sizing");
     slot_vmm.reserve(arena_b, gpu::VmmRegion::granularity());   // 2 MiB chunks, the same size as the KV chunks that alias the top ones
     slot_vmm.map_new(0, slot_vmm.chunks());                       // mapped once, here; retire / unretire never touch the driver
@@ -2267,19 +2290,74 @@ void Engine::Impl::setup_cache() {
     cc.verbose = opt.verbose;
     cache = std::make_unique<ExpertCache>(cc, std::move(cl));
     ph("cache: controller ctor (module, zero arena)");
+    st.cache_slots_initial = slots;
+    grow_cache(loose);
     cache->seed();
     ph("cache: seed (shader copy of resident experts)");
     if (pf) pf->bind_cache(cache.get());
-    st.vram_cache_bytes = arena_b;
-    st.cache_slots = slots;
-    st.cache_slots_initial = slots;
+    cache_changed();
     st.mtp_slots = mtp_slots;
     st.vram_free_before_cache = free_b;
     if (opt.verbose)
-        std::fprintf(stderr, "engine: expert cache arena %.0f MiB = %d slots x %d layers + %d for the MTP block (free VRAM was %.0f MiB, reserve %d MiB, %.1f%% of the trunk's experts resident)%s\n", arena_b / 1048576.0,
-                     slots, static_cast<int>(cfg.n_layer), mtp_slots, free_b / 1048576.0, opt.cache_reserve_mib, 100.0 * slots / 256.0,
-                     lend > 0 ? (", up to " + std::to_string(lend) + " slots per layer lent to the batched prefill").c_str() : "");
+        std::fprintf(stderr, "engine: expert cache %.0f MiB = %d slots x %d layers%s + %d for the MTP block (free VRAM was %.0f MiB, reserve %zu MiB, %.1f%% of the trunk's experts resident)%s\n", st.vram_cache_bytes / 1048576.0,
+                     st.cache_slots, static_cast<int>(cfg.n_layer), free_vram ? (", " + std::to_string(cache->loose_rows()) + " of them follow the free VRAM,").c_str() : "", mtp_slots, free_b / 1048576.0, reserve >> 20,
+                     100.0 * st.cache_slots / 256.0, lend > 0 ? (", up to " + std::to_string(lend) + " slots per layer lent to the batched prefill").c_str() : "");
 }
+
+void Engine::Impl::cache_changed() {
+    st.cache_slots = cache->active_slots() + cache->loose_rows();
+    st.cache_slots_retired = cache->retired_slots();
+    st.vram_cache_bytes = cache_head + std::size_t(st.cache_slots_initial + cache->loose_rows()) * cache_pitch;
+}
+// Up to `rows` rows more, as many as the card gives. Returns their number
+int Engine::Impl::grow_cache(int rows) {
+    const std::size_t had = more_rows.size();
+    std::vector<std::uint8_t*> at;
+    MAAVO_HIP(hipSetDevice(device));   // every thread has a device of its own
+    try {
+        while (static_cast<int>(at.size()) < rows) at.push_back(more_rows.emplace_back(cache_pitch).as<std::uint8_t>());
+    } catch (const std::exception&) {}   // no more to be had
+    if (!cache->add_rows(at)) {
+        more_rows.resize(had);
+        at.clear();
+        vram_grow = 1e300;
+        std::fprintf(stderr, "engine: the expert cache cannot grow: the new memory lies too far from the old\n");
+    }
+    cache_changed();
+    return static_cast<int>(at.size());
+}
+// Other programs share the card. What they need comes out of the cache, and what they leave goes into it.
+void Engine::Impl::follow_vram() {
+    constexpr std::size_t kSlack = std::size_t(64) << 20;    // the free memory may move by this much either way before the cache answers
+    const double now = now_ms(), ms = opt.free_vram ? 0 : 1;
+    if (!free_vram || now < vram_look) return;
+    vram_look = now + 50 * ms;
+    const std::size_t room = std::size_t(opt.vram_room_mib) << 20;
+    std::size_t free_b = 0;
+    try { free_b = free_vram(); } catch (const std::exception& e) {
+        free_vram = nullptr;
+        std::fprintf(stderr, "engine: the expert cache keeps its size from now on: %s\n", e.what());
+        return;
+    }
+    if (free_b + kSlack < room) {
+        const int n = static_cast<int>(std::min<std::size_t>(more_rows.size(), (room - free_b + cache_pitch - 1) / cache_pitch));
+        vram_grow = now + 30000 * ms;                        // whoever starts a game does not stop at the first allocation
+        if (n == 0) return;
+        MAAVO_HIP(hipStreamSynchronize(stream));
+        cache->drop_rows(n);
+        more_rows.resize(more_rows.size() - static_cast<std::size_t>(n));
+        st.cache_rows_given += n;
+        vram_look = now_ms() + 150 * ms;                     // the counter shows it a little later
+        cache_changed();
+        if (opt.verbose) std::fprintf(stderr, "engine: %zu MiB of VRAM were free: the expert cache gives back %d rows, %d slots per layer\n", free_b >> 20, n, st.cache_slots);
+    } else if (free_b >= room + kSlack + cache_pitch && now >= vram_grow && st.cache_slots < 256) {
+        vram_grow = now + 250 * ms;                          // a few rows at a time: a pass waits until they are filled, 2.5 ms each
+        const int n = grow_cache(static_cast<int>(std::min({std::size_t(8), static_cast<std::size_t>(256 - st.cache_slots), (free_b - room - kSlack) / cache_pitch})));
+        st.cache_rows_taken += n;
+        if (opt.verbose && n > 0) std::fprintf(stderr, "engine: %zu MiB of VRAM were free: the expert cache takes %d rows, %d slots per layer\n", free_b >> 20, n, st.cache_slots);
+    }
+}
+void Engine::follow_vram() { impl_->follow_vram(); }
 
 bool Engine::has_expert_cache() const { return impl_->cache != nullptr; }
 ExpertCacheStats Engine::cache_stats() const {
@@ -3011,6 +3089,7 @@ void Engine::Impl::setup_prefill() {
     }
     pf = std::make_unique<Prefiller>(std::move(b), opt.prefill_chunk, opt.prefill_prof);
     if (checkpoints) pf->set_chunk_hook([this](int pos, bool in_image) { if (in_image || pf_ckpt_due(pos)) ckpt_take(pos, in_image); });
+    pf->set_progress([this](int pos) { follow_vram(); if (on_progress) on_progress(pos); });   // between two chunks nothing is in flight
     if (opt.verbose) std::fprintf(stderr, "engine: batched prefill in chunks of up to %d tokens, up to %.0f MiB of scratch memory\n", opt.prefill_chunk, static_cast<double>(pf->memory()) / 1048576.0);
 }
 
@@ -3071,7 +3150,7 @@ void Engine::set_prefill_cancel(std::function<bool()> f) {
     if (impl_->pf) impl_->pf->set_cancel(std::move(f));
 }
 void Engine::set_prefill_progress(std::function<void(int)> f) {
-    if (impl_->pf) impl_->pf->set_progress(std::move(f));
+    impl_->on_progress = std::move(f);
 }
 
 // ---- images (M11.3b) -----------------------------------------------------------------------------------------------------------------------------
@@ -3171,6 +3250,7 @@ int Engine::prefill_part(const std::int32_t* tokens, int n, const PrefillRun& ru
     Impl& I = *impl_;
     const int from = I.n_past;
     if (!I.pf) throw std::runtime_error("prefill: the engine was opened without the batched prefill (EngineOptions::prefill_chunk = 0)");
+    I.follow_vram();
     if (I.hook) throw std::runtime_error("unsupported: debug taps need teacher-forced evaluation (--prefill teacher)");
     if (n < 1 || run.pos0 < 0 || run.pos0 > from || from + n > run.end)
         throw std::runtime_error("prefill: the positions [" + std::to_string(from) + ", " + std::to_string(from + n) + ") are no piece of the run [" + std::to_string(run.pos0) + ", " + std::to_string(run.end) + ")");

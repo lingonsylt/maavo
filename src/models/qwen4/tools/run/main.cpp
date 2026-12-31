@@ -70,7 +70,7 @@ struct Args {
     int study_from = 0;
     int mtp_vocab = 32768, mtp_request_rows = 0, runs = 3;
     int bench_window = 0, bench_pre = 3;
-    int cache_slots = 0, cache_reserve = 512;
+    int cache_slots = 0, cache_reserve = 512, vram_room = 0;
     double cache_halflife = 125.0;
     std::string cache_profile;
     bool cache_audit = false;
@@ -124,6 +124,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--wgs") { if (!next_int(a.wgs)) return false; }
         else if (s == "--cache-slots") { if (!next_int(a.cache_slots)) return false; }       // M4.1: expert cache slots per layer (0: from the free VRAM)
         else if (s == "--cache-reserve") { if (!next_int(a.cache_reserve)) return false; }   // MiB of VRAM left free
+        else if (s == "--vram-room") { if (!next_int(a.vram_room)) return false; }           // EngineOptions::vram_room_mib
         else if (s == "--cache-profile") { if (!next(a.cache_profile)) return false; }
         else if (s == "--cache-halflife") { std::string t; if (!next(t)) return false; a.cache_halflife = std::atof(t.c_str()); }
         else if (s == "--cache-audit") a.cache_audit = true;                                        // debug: compare the device tables with the policy's view after every pass
@@ -294,6 +295,7 @@ int main(int argc, char** argv) {
     eo.kv_int8 = a.kv_int8;
     eo.cache_slots = a.cache_slots;
     eo.cache_reserve_mib = a.cache_reserve;
+    eo.vram_room_mib = a.vram_room;
     eo.cache_halflife = a.cache_halflife;
     eo.cache_profile = a.cache_profile;
     eo.cache_audit = a.cache_audit;

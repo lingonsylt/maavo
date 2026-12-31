@@ -6,6 +6,7 @@
 //
 // Cells. The trunk layers share theirs: the policy is global and a layer has as many experts in VRAM as it earns. Their cells form rows of one per layer, and whole rows can be lent to the batched
 // prefill as scratch memory (lend) or handed to the growing KV cache (retire). The MTP block has experts of another size and cells of its own, in front of the rows: they are never lent or retired.
+// Further rows can lie outside of the arena, each in memory of its own, and come and go between two passes (Engine::follow_vram).
 //
 // How an expert gets into a cell:
 //   * Landing. A window kernel with miss lanes (decode_moe.h) copies every expert it misses into a free cell it was given and computes from the copy. The expert crosses the link once, and after
@@ -76,7 +77,7 @@ struct ExpertCacheStats {
     std::uint64_t vram_expert_bytes = 0;                  // expert bytes they read from cells
     std::uint64_t landed = 0;                             // experts the kernels left in a cell
     std::uint64_t refills = 0, refill_bytes = 0;          // refill copies
-    std::uint64_t evictions = 0, table_writes = 0;
+    std::uint64_t evictions = 0, moved = 0, table_writes = 0;   // moved: out of rows that something else needed
     std::uint64_t rejected = 0, dropped = 0;              // missed experts without a copy: score too low; no free cell or too many copies at once
     std::vector<std::uint64_t> layer_sel, layer_miss;     // per layer
     std::uint64_t seed_bytes = 0;
@@ -104,7 +105,8 @@ public:
     struct Updates { const unsigned long long* list = nullptr; int n = 0; };
     // Routing log of a pass: the 8 experts of token t in layer layer0 + l are ids[(t * stride + l) * 8 ...]
     // missed: how many experts the kernel took for missing, -1 for a pass without lanes. The record must name as many, or an expert would be looked for in the cell of another
-    struct Routes { const int* ids = nullptr; int ntok = 0, layer0 = 0, nlayer = 0, stride = 0, missed = -1; };
+    // refill: the experts it missed are worth a copy. Those of a prompt are not: the reply needs few of them, and lands these itself (docs/reports/task_elastic_cache_report.md)
+    struct Routes { const int* ids = nullptr; int ntok = 0, layer0 = 0, nlayer = 0, stride = 0, missed = -1; bool refill = true; };
 
     // Brackets a pass, from before its launch until its stream has synchronised. end() without routes: the pass failed, nothing it landed is kept. Leaving the scope without end(), by an
     // exception, poisons the cache: whether the kernel still runs is unknown. A null cache makes it a no-op.
@@ -144,6 +146,12 @@ public:
     int active_slots() const { return cfg_.slots - retired_; }
     int retired_slots() const { return retired_; }
 
+    // Rows outside of the arena, pitch() bytes each, between two passes. add_rows() fills them with the best experts that are away; false: they lie too far from the others and are not used.
+    // drop_rows() empties the last n: nothing points there any more.
+    bool add_rows(const std::vector<std::uint8_t*>& at);
+    void drop_rows(int n);
+    int loose_rows() const { return static_cast<int>(loose_.size()); }
+
     // In VRAM according to the device table of the running (or the last) pass
     bool resident(int il, int expert) const { return (bits_[static_cast<std::size_t>(il) * 4 + (expert >> 6)] >> (expert & 63)) & 1; }
     // The experts of a layer that are not, the one with the highest score first. Returns their number (out: up to 256 ids)
@@ -181,13 +189,14 @@ private:
         int ntok = 0, layer0 = 0, nlayer = 0;
         int landing = -1;           // cells it could land experts in; -1: a pass without lanes
         int missed = -1;            // Routes::missed
+        bool refill = true;         // Routes::refill
     };
 
     void begin(void* stream, Updates* changes, maavo_pk::PSched* sched);
     void end(const Routes& r);
     void digest_ended();
     void digest(const Pass& p);
-    void refill(Pool& P);
+    void refill(Pool& P, int spare);
     void weakest(const Pool& P, int n);
     void finish_copies(bool wait);
     void place(int key, int cell);
@@ -196,22 +205,27 @@ private:
     int collect_updates();
     void write_table(void* stream, int n);
     void apply_updates();
-    void take_rows(int first, int last);
+    void take_cells(int first, int last);
+    void take_rows(int first, int last) { take_cells(first * n_trunk_, last * n_trunk_); }
     void return_rows(int first, int last);
     void write_rng();
     void zero_dev(void* p, std::size_t n);
     void copy_dev(void* dst, const void* src, std::size_t n, int wgs);
-    void upload_words(void* dst, const void* src, std::size_t n);
     void idle(const char* who) const;
     template <class F> void guarded(F&& f);
+    std::size_t cell_bytes() const { return cfg_.pitch / static_cast<std::size_t>(n_trunk_); }
     std::uint8_t* cell_ptr(int cell) const;
+    const std::uint8_t* lowest() const;    // row, by address
+    std::uint64_t fill(Pool& P);
     const std::uint8_t* store_ptr(int key) const;
     Pool& pool_of(int layer) { return pools_[static_cast<std::size_t>(L_[static_cast<std::size_t>(layer)].pool)]; }
 
-    // An expert is a key, layer * 256 + id. The cells are numbered row by row, those of the MTP block follow the ones of all rows.
+    // An expert is a key, layer * 256 + id. The cells are numbered row by row, those of the MTP block follow the ones of the arena's rows, and the rows outside of it come last.
     ExpertCacheCfg cfg_;
     std::uint8_t* rows_ = nullptr;         // row 0
     int n_trunk_ = 0;                      // trunk layers: cells per row
+    int fixed_ = 0;                        // cells of the arena
+    std::vector<std::uint8_t*> loose_;     // the rows outside of it
     std::vector<ExpertCacheLayer> L_;
     std::vector<Pool> pools_;
     std::vector<double> score_;            // [key]

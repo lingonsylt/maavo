@@ -190,6 +190,7 @@ extern "C" {
 // ---- device
 hipError_t hipGetDeviceCount(int* n) { *n = 1; return hipSuccess; }
 hipError_t hipGetDevice(int* d) { *d = 0; return hipSuccess; }
+hipError_t hipDeviceGetPCIBusId(char*, int, int) { return hipErrorNotSupported; }
 hipError_t hipSetDevice(int d) { return d == 0 ? hipSuccess : hipErrorInvalidDevice; }
 static std::atomic<unsigned> g_flags{0};
 hipError_t hipSetDeviceFlags(unsigned f) { g_flags = f; return hipSuccess; }

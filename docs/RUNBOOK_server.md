@@ -67,7 +67,9 @@ scripts/gpu_run.sh build/linux-release/maavo-server --model "$MODEL" --exec wind
 
 Adaptive draft length (M5.3): add `--spec-adaptive` (draft length 1..K chosen per round by `engine::DraftController`; K is the `--spec` value). Since M7.21b it weighs the draft lengths with a fixed cost table; `--spec-clock-cost` uses measured times as before. `--spec-static-cost` additionally keeps a sampled request out of passes shared with other requests, so that its output is reproducible.
 
-Expert cache (M4.1): add `--experts cache --cache-profile config/expert_profile_iq4xs.bin` (plus `--cache-slots N` / `--cache-reserve MiB` if needed).
+Expert cache (M4.1): add `--experts cache --cache-profile config/expert_profile_iq4xs.bin` (plus `--cache-slots N`, `--cache-reserve MiB` or `--vram-room MiB` if needed).
+
+`--vram-room 3072` (what `maavo start monitors` uses): the cache takes all VRAM but 3072 MiB and keeps it that way. It reads the driver's counter of the VRAM in use between two passes and ten times a second when idle. Is less free, it gives back whole rows (67 MiB each) until the room is there again. When more has been free for 30 seconds it takes rows again, 8 at a time. What it never gives back: the rows that the KV cache and the prefill may need, 53 per layer at 128K context. The log has a line for every change, and `cache_slots` in a request's timing line is the number of slots at its end. Without the option the cache keeps the size it got at the start, and `--cache-reserve` is what it leaves free then.
 
 Smoke test after start (the model load takes a while; the log line `listening on` marks readiness):
 ```

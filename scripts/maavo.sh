@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Start, stop and inspect the production maavo-server with the settings measured for this PC (Linux target only).
 #   maavo start              pick the mode from the monitors plugged into the RX 7800 XT
-#   maavo start monitors     desktop in use: 52 workgroups, 5120 MiB reserve or more (at least 3072 MiB really free at start)
+#   maavo start monitors     desktop in use: 52 workgroups. The expert cache keeps 3072 MiB of VRAM free at all times, whatever other programs do
 #   maavo start headless     no monitors: 60 workgroups, 512 MiB reserve or more. Refused while a monitor is connected, unless --force
 #   maavo start --model NAME another tested model file (config/setups.tsv; 'maavo models' lists them); with or without a mode
 #   maavo restart [mode]     stop, then start again with the same mode and model (or the given ones)
 #   maavo stop | status | logs | models | state      (state: one line of JSON for maavo-dashboard; models --all: also those whose engine is not optimised yet)
 # --dry-run prints the choice and changes nothing. Install: ln -s "$PWD/scripts/maavo.sh" ~/.local/bin/maavo
-# The engine sizes its cache from hipMemGetInfo, which does not see VRAM held by other programs (measured 2026-12-21). So the VRAM others hold
-# is read from sysfs here, with our server stopped, and added to the reserve.
+# Without --vram-room (headless mode, or a driver without the counter) the engine sizes its cache once, from hipMemGetInfo, which does not see VRAM held by other
+# programs (measured 2026-12-21). So the VRAM others hold is read from sysfs here, with our server stopped, and added to the reserve.
 set -euo pipefail
 root=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 unit=maavo-server
@@ -131,7 +131,12 @@ start() {
     if [[ $engine == qwen4 ]]; then
         reserve=$(( others + room > floor ? others + room : floor ))
         tuning=(--cache-reserve "$reserve" --wgs "$wgs" --park-mib "$park" ${vision:+--mmproj "$vision"})
-        echo "Other programs hold $others MiB of VRAM. Workgroups $wgs, reserve $reserve MiB."
+        if [[ $mode == monitors ]]; then
+            tuning+=(--vram-room "$room")
+            echo "Other programs hold $others MiB of VRAM. Workgroups $wgs. The expert cache leaves $room MiB free and gives memory back when other programs need it."
+        else
+            echo "Other programs hold $others MiB of VRAM. Workgroups $wgs, reserve $reserve MiB."
+        fi
     else
         reserve=$(( others + room ))
         tuning=(--vram-reserve "$reserve")

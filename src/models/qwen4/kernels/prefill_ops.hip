@@ -1067,7 +1067,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_moe_plan(const int* hist, i
     for (int k = 0; k < 3; ++k) {
         const unsigned long long v = __hip_atomic_load(entry + k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         if (range) {
-            const bool store = v >= range->host_lo && v < range->host_hi, cell = v >= range->arena_lo && v < range->arena_hi;
+            const bool store = v >= range->host_lo && v < range->host_hi, cell = (v >= range->arena_lo && v < range->arena_hi) || (v >= range->loose_lo && v < range->loose_hi);
             if (!store && !cell) wrong = k;
             else if (store != gone) wrong = 3;
         }

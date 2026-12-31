@@ -120,7 +120,7 @@ __device__ __forceinline__ void top8(const float PK_AS* logits, int* ids, float*
 }
 
 // Entries of a block's expert table. The host changes the table between passes, so the loads are atomic: they do not come from a cache line of an earlier pass. With an expert cache every
-// address is checked: one outside the host store and the arena is not followed but counted (the host reports it as an error after the pass), and the host's copy of the expert is read instead.
+// address is checked: one outside the host store and the rows in VRAM is not followed but counted (the host reports it as an error after the pass), and the host's copy of the expert is read instead.
 struct TableEntry {
     unsigned long long v[3];
     __device__ __forceinline__ void load(const PLayer* Ly, int id) {
@@ -134,7 +134,7 @@ struct TableEntry {
         if (kLanes && Ly->xrng && r->host_lo) {
 #pragma unroll
             for (int k = 0; k < 3; ++k) {
-                if ((a[k] >= r->host_lo && a[k] < r->host_hi) || (a[k] >= r->arena_lo && a[k] < r->arena_hi)) continue;
+                if ((a[k] >= r->host_lo && a[k] < r->host_hi) || (a[k] >= r->arena_lo && a[k] < r->arena_hi) || (a[k] >= r->loose_lo && a[k] < r->loose_hi)) continue;
                 Ctl PK_AS* c = G->ctl;
                 __hip_atomic_fetch_add((unsigned*)&c->bad_ptr, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                 c->bad_blk = (unsigned)Ly->blk; c->bad_id = (unsigned)id; c->bad_k = (unsigned)k; c->bad_val = a[k];
@@ -359,7 +359,7 @@ __device__ __forceinline__ uint8_t PK_AS* land_cell(const PGlobalW* G, int m) {
     const PSched* S = sched_of(G);
     const int i = uniform(s_land) + m;
     if (i >= S->nland) return nullptr;
-    return (uint8_t PK_AS*)(S->arena + (unsigned long long)S->land[i] * 256u);
+    return (uint8_t PK_AS*)(S->cells + (unsigned long long)S->land[i] * 256u);
 }
 // The calling wave copies NM pieces of W 16-byte words
 template <int NM, int W>

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <charconv>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -10,12 +9,12 @@
 #include <stdexcept>
 #include <string>
 
+#include "core/clock.h"
 #include "core/copy_draft.h"
 
 namespace maavo::engine {
 
 namespace {
-double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 } // namespace
 
 void SpecStats::add(const SpecStats& o) {
@@ -201,6 +200,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     if (!spec) {
         std::int32_t next = first;
         for (;;) {
+            e.follow_vram();
             if (cancelled()) { o.stop = GenStop::Cancelled; return finish(); }
             if (skip_emit) skip_emit = false;
             else if (emit(next)) return finish();
@@ -248,6 +248,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         if (c >= 0 && c < nc && hsel[c] >= 0) e.mtp_keep_hidden(hsel[c]);
     };
     for (;;) {
+        e.follow_vram();
         if (cancelled()) { o.stop = GenStop::Cancelled; settle(e.n_past()); return finish(); }
         if (yielded()) { o.stop = GenStop::Yield; o.pending = pend; settle(e.n_past()); return finish(); }
         const int P = e.n_past();

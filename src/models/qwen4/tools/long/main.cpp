@@ -52,7 +52,7 @@ struct Args {
     std::string save_state, load_state, state_dir, qprompts = "bench/prompts/chat_1.txt,bench/prompts/code_1.txt,bench/prompts/math_1.txt", summary_file;
     std::string ns = "1,2,3,4", lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script, ab;
     double halflife = 125.0;
-    int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, wgs = 0, top = 20, qprefill = 16384, qdepth = 32768;
+    int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, vram_room = 0, dump_win = 0, wgs = 0, top = 20, qprefill = 16384, qdepth = 32768;
     bool spec = true, plain = true, mtp = true, prof = false, wg_prof = false, hash_logits = false;
     engine::Streamers streamers;
 };
@@ -99,6 +99,7 @@ bool parse(int argc, char** argv, Args& a) {
             if (!nx(t) || std::sscanf(t.c_str(), "%d:%d:%d", &a.streamers.workgroups, &a.streamers.depth, &a.streamers.mib) < 1) return false;
         }
         else if (s == "--cache-reserve") { if (!ni(a.cache_reserve)) return false; }
+        else if (s == "--vram-room") { if (!ni(a.vram_room)) return false; }
         else if (s == "--dump-n") { if (!ni(a.dump_n)) return false; }
         else if (s == "--dump-win") { if (!ni(a.dump_win)) return false; }
         else if (s == "--chunk") { if (!ni(a.chunk)) return false; }
@@ -188,6 +189,7 @@ bool open_all(Ctx& c, int max_ctx, bool want_mtp, std::string& err) {
     eo.streamers = a.streamers;
     eo.cache_slots = a.cache_slots;
     eo.cache_reserve_mib = a.cache_reserve;
+    eo.vram_room_mib = a.vram_room;
     eo.cache_profile = a.cache_profile;
     eo.cache_halflife = a.halflife;
     eo.prefill_chunk = a.chunk;

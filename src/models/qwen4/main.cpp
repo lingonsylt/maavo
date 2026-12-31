@@ -59,7 +59,7 @@ struct Args {
     int wgs = 0, miss_lanes = 8;
     bool screened_head = true;
     int kv_int8 = -1;   // M7.2: 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
-    int cache_slots = 0, cache_reserve = 512;
+    int cache_slots = 0, cache_reserve = 512, vram_room = 0;
     std::string cache_profile;
     double cache_halflife = 125.0;
     // M9.3
@@ -93,6 +93,8 @@ void usage() {
         "  --no-mtp-file     with --spec and no --mtp-file: do not use ~/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf (the updated MTP block, M5.4) even\n"
         "                    when it exists; by default it is used when it exists and the model's own block 40 is not already Q4_K (logged at start)\n"
         "  --cache-slots N  --cache-reserve MiB  --cache-profile FILE  --cache-halflife X     (expert cache, --experts cache)\n"
+        "  --vram-room MiB   the expert cache takes all VRAM but this much, whoever holds the rest, and follows what other programs do: it gives memory back when they need it and takes it\n"
+        "                    again when they are done. --cache-reserve (by default the cache keeps the size it got at the start) then counts only if the driver has no counter for it\n"
         "  --prefill batched|teacher (batched)  --prefill-chunk N (4096)   batched prefill (Engine::prefill) or teacher-forced windows\n"
         "  --prefix-reuse    keep the engine state between requests: the longest common token prefix is reused, recurrent state from host checkpoints (M7.1)\n"
         "  --prefix-cache-mib N  host RAM for the checkpoints (default 1536; one is about 66 MiB); --prefix-interval N positions between grid checkpoints (default 2048)\n"
@@ -165,6 +167,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--kv-int8") { if (!next_int(a.kv_int8)) return false; }
         else if (s == "--cache-slots") { if (!next_int(a.cache_slots)) return false; }
         else if (s == "--cache-reserve") { if (!next_int(a.cache_reserve)) return false; }
+        else if (s == "--vram-room") { if (!next_int(a.vram_room)) return false; }
         else if (s == "--cache-profile") { if (!next(a.cache_profile)) return false; }
         else if (s == "--cache-halflife") { std::string t; if (!next(t)) return false; a.cache_halflife = std::atof(t.c_str()); }
         else if (s == "--concurrent") { if (!next_int(a.concurrent) || a.concurrent < 0 || a.concurrent == 1 || a.concurrent > 4) return false; }
@@ -274,6 +277,7 @@ int main(int argc, char** argv) {
         eo.kv_int8 = a.kv_int8;
         eo.cache_slots = a.cache_slots;
         eo.cache_reserve_mib = a.cache_reserve;
+        eo.vram_room_mib = a.vram_room;
         if (a.concurrent > 1) {   // M10.4: the secondaries' recurrent states (77.6 MiB each) and page pool are allocated after the open, from the VRAM the expert cache leaves free
             const int extra = a.conc_pool_mib + a.concurrent * 80 + 64;
             eo.cache_reserve_mib = a.cache_reserve + extra;

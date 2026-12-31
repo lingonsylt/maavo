@@ -51,10 +51,10 @@ public:
                        const CancelFn& cancel) override;
     GenResult generate_impl(const std::vector<std::int32_t>& prompt, const GenOptions& opt, const TokenCallback& on_token, const CancelFn& cancel);
     std::string describe() const override { return "fake backend (scripted, no model)"; }
-    // prepare() has this many calls of `ms` each to do from now on
+    // idle() has this many calls of `ms` each to do from now on
     void set_idle_work(int calls, int ms) { idle_ms_ = ms; idle_calls_ = 0; idle_left_ = calls; }
     int idle_calls() const { return idle_calls_; }
-    bool prepare() override;
+    bool idle() override;
 
 private:
     const ChatFormat& format_;

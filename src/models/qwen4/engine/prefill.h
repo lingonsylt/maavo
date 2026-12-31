@@ -85,7 +85,7 @@ public:
     // Asked between two chunks: true ends the run there.
     void set_cancel(std::function<bool()> f);
     bool cancelled() const;
-    // Called after every chunk with the position behind it. For display.
+    // Called after every chunk, when nothing is in flight, with the position behind it.
     void set_progress(std::function<void(int pos_end)> f);
     // Called with the positions at which the state can be saved: behind a chunk that is not the last, and, inside the last chunk of a run, behind the last multiple of 64 (in_image: the sequence is
     // already further, PrefillBinding::image has the state)

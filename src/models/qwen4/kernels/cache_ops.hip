@@ -11,6 +11,16 @@ extern "C" __global__ __launch_bounds__(256) void cache_copy(uint4* __restrict__
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
 }
 
+// Copies cells of n16 * 16 bytes: list[2 i] = to, list[2 i + 1] = from. A workgroup takes `piece` * 16 bytes of one
+extern "C" __global__ __launch_bounds__(256) void cache_move(const unsigned long long* list, unsigned long long n16, unsigned piece) {
+    const unsigned pieces = (unsigned)((n16 + piece - 1) / piece), cell = blockIdx.x / pieces, first = blockIdx.x % pieces * piece;
+    uint4* __restrict__ to = reinterpret_cast<uint4*>(list[2 * cell]);
+    const uint4* __restrict__ from = reinterpret_cast<const uint4*>(list[2 * cell + 1]);
+    const unsigned end = min(first + piece, (unsigned)n16);
+    for (unsigned i = first + threadIdx.x; i < end; i += 256) to[i] = from[i];
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+}
+
 // dst[0 .. n) = 0; n16 = n / 16, dst 16-byte aligned. For fresh allocations: no line of an earlier allocation at the same address survives.
 extern "C" __global__ __launch_bounds__(256) void cache_zero(uint4* __restrict__ dst, unsigned long long n16) {
     const uint4 z = make_uint4(0, 0, 0, 0);

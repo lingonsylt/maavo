@@ -61,6 +61,10 @@ struct EngineOptions {
     int cache_slots = 0;                // slots per trunk layer; 0: as many as the free VRAM allows after everything else (minus cache_reserve_mib)
     int mtp_slots = 0;                  // slots of the MTP block; 0: 160, fewer when VRAM is short (setup_cache), and as many as cache_slots when that is given
     int cache_reserve_mib = 512;        // VRAM left free for the driver, the desktop and the engram / logits staging
+    // > 0: the cache takes all VRAM but this much, whoever holds the rest, and keeps it that way: it gives rows back when other programs need the memory and takes new ones when they are done
+    // (Engine::follow_vram). cache_reserve_mib then does not count. 0, cache_slots given, or no counter for the VRAM in use: the size at open stays
+    int vram_room_mib = 0;
+    std::function<std::size_t()> free_vram;   // for tests: bytes that no program holds, instead of the driver's counter. The cache then answers without its usual delays
     double cache_halflife = 125.0;      // LFU decay half-life in tokens (M2.3)
     std::string cache_profile;          // expert usage profile (config/expert_profile_iq4xs.bin); empty: slots fill on demand
     double cache_admit_margin = 1.0;    // ExpertCacheCfg::admit_margin
@@ -118,6 +122,7 @@ struct EngineStats {
     std::size_t vram_mtp_bytes = 0;     // dense MTP weights + experts + draft head + embedding rows + scratch
     std::size_t vram_cache_bytes = 0;   // M4.1: slot arena
     int cache_slots = 0;                // M4.1: slots per layer
+    int cache_rows_given = 0, cache_rows_taken = 0;   // rows that went to other programs, and rows that came since open (Engine::follow_vram)
     std::size_t vram_free_before_cache = 0;   // M4.1: free VRAM when the arena was sized
     // M7.2
     int cache_slots_initial = 0;        // slots per layer at open
@@ -159,6 +164,10 @@ public:
     // this handle does, so a program (or the test pool) that closes an engine and opens the next one for the same model keeps the handle in between and skips the 9 to 15 s of pinning.
     // nullptr in the other expert modes. Hold at most one at a time: two models do not fit the host memory.
     std::shared_ptr<void> expert_store_handle() const;
+
+    // Between two passes: the expert cache answers to what other programs do with the VRAM (EngineOptions::vram_room_mib). Looks at the counter every 50 ms at most. prefill() calls it at its start,
+    // the decode loop before every round; an engine that waits needs a caller too, or it holds on to what a program that starts meanwhile would need.
+    void follow_vram();
 
     // Forget the sequence (KV, indexer, GDN and conv states, PLE history).
     void reset();
