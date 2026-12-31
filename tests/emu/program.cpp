@@ -190,17 +190,36 @@ void describe(const Launch& a, const std::vector<std::unique_ptr<Group>>& groups
         }
 }
 
-// Calls and time per kernel, printed at the end when MAAVO_EMU_STATS is set
+// Calls and time per kernel, printed at the end when MAAVO_EMU_STATS is set. With MAAVO_EMU_STATS=2 also what a workgroup costs on the card: a lower limit of the time of a kernel is
+// workgroups x clocks / (120 SIMDs or 120 LDS ports x 2.43 GHz), or its bytes at 580 GB/s
 struct Stats {
-    struct Row { u64 launches = 0, groups = 0, instructions = 0, us = 0; };
+    struct Row { u64 launches = 0, groups = 0, instructions = 0, us = 0, alu = 0, lds = 0, load = 0, store = 0; };
     std::map<std::string, Row> rows;
-    bool on = setting("MAAVO_EMU_STATS", 0) != 0;
+    const int level = setting("MAAVO_EMU_STATS", 0);
+    const bool on = level > 0;
+    std::map<const Code*, std::vector<Cost>> costs;
+    void add(Row& r, const Code& code, const std::vector<u64>& hits) {
+        std::vector<Cost>& c = costs[&code];
+        if (c.empty()) for (const Inst& i : code.inst) c.push_back(cost(i.text));
+        for (std::size_t i = 0; i < hits.size(); ++i) {
+            r.alu += hits[i] * c[i].alu;
+            r.lds += hits[i] * c[i].lds;
+            r.load += hits[i] * c[i].load;
+            r.store += hits[i] * c[i].store;
+        }
+    }
     ~Stats() {
         if (!on) return;
         std::vector<std::pair<std::string, Row>> v(rows.begin(), rows.end());
         std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.us > b.second.us; });
         std::fprintf(stderr, "%-28s %9s %11s %14s %9s\n", "kernel", "launches", "workgroups", "instructions", "seconds");
         for (const auto& [name, r] : v) std::fprintf(stderr, "%-28s %9llu %11llu %14llu %9.2f\n", name.c_str(), static_cast<unsigned long long>(r.launches), static_cast<unsigned long long>(r.groups), static_cast<unsigned long long>(r.instructions), static_cast<double>(r.us) * 1e-6);
+        if (level < 2) return;
+        std::fprintf(stderr, "%-28s %11s %11s %11s %11s   per workgroup\n", "kernel", "ALU clocks", "LDS clocks", "bytes read", "written");
+        for (const auto& [name, r] : v) {
+            const double n = static_cast<double>(r.groups);
+            std::fprintf(stderr, "%-28s %11.0f %11.0f %11.0f %11.0f\n", name.c_str(), static_cast<double>(r.alu) / n, static_cast<double>(r.lds) / n, static_cast<double>(r.load) / n, static_cast<double>(r.store) / n);
+        }
     }
 };
 Stats g_stats;
@@ -431,17 +450,38 @@ void launch(const Kernel& k, const u32 (&grid)[3], const u32 (&block)[3], void**
         }
     };
     std::atomic<u64> count{0};
+    std::vector<u64> ran(g_stats.level > 1 ? a->code->inst.size() : 0);   // how often each instruction ran
+    std::mutex ran_m;
+    struct Counting {   // of one thread
+        std::vector<u64>& all;
+        std::mutex& m;
+        std::vector<u64> mine{std::vector<u64>(all.size())};
+        Counting(std::vector<u64>& a, std::mutex& l) : all(a), m(l) { hits = all.empty() ? nullptr : mine.data(); }
+        ~Counting() {
+            hits = nullptr;
+            const std::lock_guard lock(m);
+            for (std::size_t i = 0; i < all.size(); ++i) all[i] += mine[i];
+        }
+    };
     if (!together) {
         std::atomic<u32> index{0};
+        std::atomic<u64> steps{0};
         const auto work = [&](int) {
             guarded([&] {
+                const Counting counting(ran, ran_m);
                 static thread_local Group g;
                 u64 c = 0;
                 for (u32 i; (i = index.fetch_add(1)) < n;) {
                     start(g, *a, i);
-                    for (int idle = 0; !g.done;) {
-                        if (advance(g, *a->code, idle > 0)) { idle = 0; continue; }
-                        if (++idle > 100000) throw std::runtime_error("a workgroup waits for itself or for another one");
+                    // A workgroup may wait for one that runs at the same time, but not for one that has not started
+                    u64 seen = 0, since = 0;
+                    for (bool idle = false; !g.done;) {
+                        if (advance(g, *a->code, idle)) { idle = false; ++steps; continue; }
+                        const u64 at = steps.load(), now = microseconds();
+                        if (!idle || at != seen) { seen = at; since = now; }
+                        else if (now - since > 2000000) throw std::runtime_error("a workgroup waits for itself or for one that does not run");
+                        idle = true;
+                        std::this_thread::yield();
                     }
                     for (const auto& w : g.waves) c += w->executed;
                 }
@@ -471,6 +511,7 @@ void launch(const Kernel& k, const u32 (&grid)[3], const u32 (&block)[3], void**
         } join{watch, over_m, over_cv, over};
         const auto work = [&](int me) {
             guarded([&] {
+                const Counting counting(ran, ran_m);
                 const u32 size = static_cast<u32>(team().size());
                 for (u32 i = static_cast<u32>(me); i < n; i += size) start(*groups[i], *a, i);
                 static std::atomic<u32> ready{0};
@@ -514,6 +555,7 @@ void launch(const Kernel& k, const u32 (&grid)[3], const u32 (&block)[3], void**
         r.groups += n;
         r.instructions += count;
         r.us += microseconds() - t0;
+        if (g_stats.level > 1) g_stats.add(r, *a->code, ran);
     }
 }
 

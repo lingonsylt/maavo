@@ -1166,7 +1166,7 @@ u32 Code::at(u64 host) const {
 }
 
 bool decode(Code& code, const std::string& line, u32 address, u32 bytes) {
-    static constexpr std::string_view idle[] = {"s_waitcnt", "s_delay_alu", "s_nop", "s_clause", "s_code_end", "s_sendmsg ", "s_set_inst_prefetch_distance", "buffer_gl", "v_nop", "s_sethalt"};
+    static constexpr std::string_view idle[] = {"s_waitcnt", "s_delay_alu", "s_nop", "s_sleep", "s_clause", "s_code_end", "s_sendmsg ", "s_set_inst_prefetch_distance", "buffer_gl", "v_nop", "s_sethalt"};
     for (std::string_view x : idle) if (line.starts_with(x)) return false;
     try {
         code.texts.emplace_back(new char[line.size() + 1]);
@@ -1232,6 +1232,7 @@ bool decode(Code& code, const std::string& line, u32 address, u32 bytes) {
     }
 }
 
+thread_local u64* hits = nullptr;
 void run(Wave& w, const Code& code) {
     running = &code;
     const Inst* const all = code.inst.data();
@@ -1239,11 +1240,30 @@ void run(Wave& w, const Code& code) {
     u64 count = 0;
     while (w.state == Wave::Run) {
         if (w.pc >= n) throw std::runtime_error("the code ended without s_endpgm");
+        if (hits) ++hits[w.pc];
         const Inst& i = all[w.pc++];
         i.fn(w, i);
         ++count;
     }
     w.executed += count;
+}
+
+Cost cost(std::string_view text) {
+    const std::string_view name = text.substr(0, text.find(' '));
+    const auto has = [&](const char* x) { return name.find(x) != std::string_view::npos; };
+    Cost c;
+    if (name.starts_with("v_")) {
+        c.alu = name.starts_with("v_wmma_") ? 32 : has("_f64") ? 16 : has("_mul_lo_u32") || has("_mul_hi_") || has("_mad_u64") || has("_mad_i64") ? 4 : 1;
+        return c;
+    }
+    const bool lds = name.starts_with("ds_");
+    if (!lds && !name.starts_with("global_") && !name.starts_with("flat_") && !name.starts_with("scratch_")) return c;
+    u32 bytes = has("b128") ? 16 : has("b96") ? 12 : has("b64") || has("u64") ? 8 : has("b32") || has("u32") || has("f32") ? 4 : has("16") ? 2 : 1;
+    if (has("_2addr") || has("2st64")) bytes *= 2;
+    bytes *= 32;
+    if (lds) c.lds = std::max(1u, bytes / 128);
+    else (has("store") ? c.store : c.load) = bytes;
+    return c;
 }
 std::string where(const Wave& w, const Code& code) { return w.pc > 0 && w.pc <= code.inst.size() ? code.inst[w.pc - 1].text : "?"; }
 

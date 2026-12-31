@@ -110,6 +110,12 @@ struct Code {
 bool decode(Code& code, const std::string& text, u32 address, u32 bytes);
 // Executes until the wave stops at a barrier, waits for another workgroup or ends
 void run(Wave& w, const Code& code);
+// While this is not null, run() counts here how often this thread executes each instruction of the code
+extern thread_local u64* hits;
+
+// What the card needs to execute an instruction for a wave: clocks of the arithmetic units of a SIMD, clocks of one of the two ports of the LDS, bytes from and to memory
+struct Cost { u32 alu = 0, lds = 0, load = 0, store = 0; };
+Cost cost(std::string_view text);
 // The instruction a thread is executing, for messages
 std::string where(const Wave& w, const Code& code);
 

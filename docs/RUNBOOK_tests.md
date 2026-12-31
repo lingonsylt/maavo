@@ -56,7 +56,8 @@ scripts/gpu_run.sh scripts/emu_run.sh <build dir>/maavo-long --model <file> --mo
 It never opens the graphics card, so it is the way to check a kernel while the card is in use, and the first run of a kernel that might hang. It needs Linux and a processor with AVX-512, as this PC has.
 
 - What it finds: wrong results, addresses outside an allocation (it prints the instruction, the workgroup, the wave and the registers), reads of registers, LDS or memory that nobody has written (they are filled with garbage), workgroups that wait for each other for good.
-- What it does not find: anything about time, caches and hazards, missing `s_waitcnt` instructions, the size of the pipelines. `rcp`, `sqrt`, `exp` and `log` are rounded correctly, the card is off by a bit now and then. So two builds can be compared bit for bit inside the emulator, but not the emulator with the card.
+- What a kernel costs at least: `MAAVO_EMU_STATS=2` prints, per workgroup, the clocks of the arithmetic units and of the LDS and the bytes it reads and writes. How to get a time from them: `Stats` in `tests/emu/program.cpp`.
+- What it does not find: anything about waiting, caches and hazards, missing `s_waitcnt` instructions, the size of the pipelines. `rcp`, `sqrt`, `exp` and `log` are rounded correctly, the card is off by a bit now and then. So two builds can be compared bit for bit inside the emulator, but not the emulator with the card.
 - Time: about 1.2 s for a pass of one token through the UD-IQ2_XXS model, 3.3 s for four tokens, 1 to 2 minutes for a prefill of 576 tokens. Tests that prefill thousands of tokens take too long. RAM: about 19 GB with that model and the default size of the card, 9000 MiB (`MAAVO_EMU_VRAM_MIB`).
 
 A change still has to pass its tests on the card.
