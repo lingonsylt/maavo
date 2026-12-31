@@ -572,7 +572,7 @@ struct Prefiller::Impl {
         auto& x = s.moe;
         const int pairs = 8 * T, nb = div_up(pairs, 1024), gone = n_away[l];
         int* const ids = s.ids + l * static_cast<std::size_t>(s.cap) * 8;
-        gemm.launch("pf_gemm_router", dim3(kExperts / 128, div_up(T, 64)), 256, st, s.a16, row16(E), L.router.w, T, kExperts, E, x.logits, kExperts);
+        gemm.launch("pf_gemm_router", dim3(kExperts / 128, div_up(T, 64)), 256, st, s.a16, row16(E), L.router.w, T, kExperts, E, x.logits, kExperts, 0);
         op("pf_route", dim3(div_up(T, 8)), 256, x.logits, L.shexp_gate, s.a16, T, ids, x.wts, x.gate);
         tick("router");
         op("pf_sort_count", dim3(nb), 256, ids, pairs, x.hist);
