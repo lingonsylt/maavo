@@ -3,9 +3,14 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "platform/platform.h"
+
 namespace maavo::gpu {
 
 bool find_gfx1101(DeviceInfo& out, std::string& why) {
+    // What the runtime takes of the VRAM is missing for the experts. It reads these at its first call:
+    platform::default_env("GPU_MAX_HW_QUEUES", "1");                // streams of the same priority share a queue. Each one costs 27.5 MiB, and only copies run beside another kernel (ExpertCache::copy_stream)
+    platform::default_env("HSA_SCRATCH_SINGLE_LIMIT", "33554432");  // scratch memory held ready for a queue: 32 MiB instead of 140. A kernel that needs more gets it for one launch; the largest in production needs 10
     int n = 0;
     hipError_t e = hipGetDeviceCount(&n);
     if (e != hipSuccess) {

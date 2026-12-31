@@ -147,6 +147,10 @@ public:
     // The experts of a layer that are not, the one with the highest score first. Returns their number (out: up to 256 ids)
     int away(int il, std::uint8_t* out) const;
 
+    // The stream (hipStream_t) of the copies that run beside a pass. Its priority is high, which gives it a queue of its own: the few workgroups of a copy get their places before the next kernel of the
+    // pass. The prefill's feeds use it as well.
+    void* copy_stream() const { return stream_; }
+
     void check() const;                             // throws when the cache is poisoned
     void poison(const std::string& why) noexcept;   // the first reason is kept
     // The kernels reported n table pointers outside the allowed ranges: poisons the cache and throws (what: the last one)
@@ -226,7 +230,7 @@ private:
     std::string error_;
     ExpertCacheStats st_;
 
-    void* stream_ = nullptr;               // hipStream_t of the refill copies and of the work between passes
+    void* stream_ = nullptr;               // copy_stream(); also for the work between passes
     std::unique_ptr<gpu::Launcher> ops_;   // cache_ops
     unsigned long long* list_[2] = {nullptr, nullptr};   // pinned lists of table changes: one is filled while a kernel may still read the other
     int cur_ = 0;

@@ -75,8 +75,10 @@ ExpertCache::ExpertCache(const ExpertCacheCfg& cfg, std::vector<ExpertCacheLayer
         for (int c = first + cells - 1; c >= first; --c) P.free.push_back(c);   // the lowest rows are used first
     }
     reset_stats();
+    int low = 0, high = 0;
+    MAAVO_HIP(hipDeviceGetStreamPriorityRange(&low, &high));
     hipStream_t hs = nullptr;
-    MAAVO_HIP(hipStreamCreateWithFlags(&hs, hipStreamNonBlocking));
+    MAAVO_HIP(hipStreamCreateWithPriority(&hs, hipStreamNonBlocking, high));
     stream_ = hs;
     ops_ = std::make_unique<gpu::Launcher>("cache_ops");
     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&stage_), nl * kTableBytes, hipHostMallocDefault));

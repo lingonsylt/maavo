@@ -222,13 +222,10 @@ struct Prefiller::Impl {
         if (b.stores.size() != cfg.n_layer || !b.ranges) throw std::logic_error("prefill: the expert stores of all trunk layers are needed");
         order.ensure(b.stores.size() * kExperts);
         routes.ensure(b.stores.size() * kLearn * 8 * sizeof(int));
-        int low = 0, high = 0;
-        MAAVO_HIP(hipDeviceGetStreamPriorityRange(&low, &high));
-        MAAVO_HIP(hipStreamCreateWithPriority(&feed_st, hipStreamNonBlocking, high));   // its single workgroup needs a place soon and takes hardly any
     }
     ~Impl() {
         (void)hipStreamSynchronize(st);
-        if (feed_st) { (void)hipStreamSynchronize(feed_st); (void)hipStreamDestroy(feed_st); }
+        if (feed_st) (void)hipStreamSynchronize(feed_st);
     }
 
     // Refuses a model that has no kernels for one of its tensor types
@@ -929,7 +926,10 @@ struct Prefiller::Impl {
 Prefiller::Prefiller(PrefillBinding b, int chunk, bool profile) : p_(std::make_unique<Impl>(std::move(b), chunk, profile)) {}
 Prefiller::~Prefiller() = default;
 std::size_t Prefiller::memory() const { return p_->size_of(p_->largest()); }
-void Prefiller::bind_cache(ExpertCache* c) { p_->cache = c; }
+void Prefiller::bind_cache(ExpertCache* c) {
+    p_->cache = c;
+    p_->feed_st = static_cast<hipStream_t>(c->copy_stream());
+}
 void Prefiller::run(const PrefillCall& call, PrefillStats& st) { p_->run(call, st); }
 void Prefiller::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 bool Prefiller::cancelled() const { return p_->cancel && p_->cancel(); }

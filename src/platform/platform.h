@@ -43,6 +43,7 @@ bool delete_file(const std::string& path, std::string& error);
 long long file_size(const std::string& path); // -1 on error
 std::string temp_dir();                        // OS temp directory, trailing slash removed
 std::string exe_dir();                           // directory of the running executable (" if unobtainable)
+void default_env(const char* name, const char* value);   // for this process, unless the variable is set already. Not while other threads read the environment
 
 // ---------- memory and disk ----------
 struct MemoryStatus {

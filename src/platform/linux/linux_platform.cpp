@@ -160,6 +160,8 @@ std::string temp_dir() {
     return "/tmp";
 }
 
+void default_env(const char* name, const char* value) { (void)setenv(name, value, 0); }
+
 std::string exe_dir() {
     char buf[4096];
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);

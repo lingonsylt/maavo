@@ -278,6 +278,10 @@ std::string temp_dir() {
     return s;
 }
 
+void default_env(const char* name, const char* value) {
+    if (!std::getenv(name)) (void)_putenv_s(name, value);
+}
+
 std::string exe_dir() {
     wchar_t buf[MAX_PATH];
     DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
@@ -286,6 +290,7 @@ std::string exe_dir() {
     std::string::size_type slash = s.find_last_of("\\/ ");
     return slash == std::string::npos ? std::string() : s.substr(0, slash);
 }
+
 
 ProcessMemory process_memory() {   // M7.11: not implemented on this platform
     ProcessMemory out;
