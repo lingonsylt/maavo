@@ -92,7 +92,7 @@ void usage() {
                  "                 [--temp T --top-p P --top-k K --min-p P --presence X --frequency X --repeat X --repeat-last-n N --seed S]   (with --spec: sampled plain vs\n"
                  "                 sampled speculative, tok/s and acceptance; no exactness comparison, the outputs differ by design)\n"
                  "                 [--prefill teacher|batched] [--prefill-chunk N] [--prefill-prof] [--cmp-prefill N]\n"
-                 "                 [--prefill-bench N1,N2,.. [--runs N] [--bench-text FILE] [--prefill-incr P [--incr-state FILE]]]   (speed of the batched prefill)\n"
+                 "                 [--prefill-bench N1,N2,.. [--runs N] [--bench-text FILE] [--prefill-incr P [--incr-state FILE]]]   (speed of the batched prefill; with --spec K it also fills the KV cache of the MTP block)\n"
                  "                 [--bench-window N]   (window mode: after the generation, replay it in windows of N tokens: exactness check + time per pass)\n");
 }
 
@@ -306,6 +306,13 @@ int main(int argc, char** argv) {
     else if (a.prefill == "teacher") eo.prefill_chunk = 0;
     else { std::fprintf(stderr, "unknown --prefill %s (teacher or batched)\n", a.prefill.c_str()); return 2; }
     const bool batched = a.prefill == "batched";
+    if (!a.spec.empty() || !a.study.empty()) {   // the modes that evaluate the MTP block
+        eo.mtp = true;
+        eo.mtp_vocab = a.mtp_vocab;
+        eo.mtp_request_rows = a.mtp_request_rows;
+        eo.mtp_vocab_list = a.mtp_list;
+        eo.mtp_file = a.mtp_file;
+    }
 
     // ---- KL mode ---------------------------------------------------------------------------------
     if (!a.kl_base.empty()) {
@@ -431,7 +438,6 @@ int main(int argc, char** argv) {
         if (static_cast<int>(corpus.size()) < N) { std::fprintf(stderr, "the corpus has %zu tokens\n", corpus.size()); return 1; }
         eo.max_ctx = std::max(eo.max_ctx, N + 64);
         eo.prefill_chunk = a.prefill_chunk;
-        if (!a.spec.empty()) { eo.mtp = true; eo.mtp_vocab = a.mtp_vocab; eo.mtp_request_rows = a.mtp_request_rows; eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file; }
         auto eng = engine::Engine::open(*file, eo, err);
         if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
         if (!a.spec.empty()) {   // MTP cache fill: windowed prefill + mtp_draft catch-up (what spec.cpp does) vs Engine::prefill, then three drafts from each state
@@ -613,9 +619,6 @@ int main(int argc, char** argv) {
         if (f) { f.seekg(0, std::ios::end); const std::size_t nb = static_cast<std::size_t>(f.tellg()); f.seekg(0); ids.resize(nb / 4); f.read(reinterpret_cast<char*>(ids.data()), ids.size() * 4); }
         if (ids.size() < 16) { std::fprintf(stderr, "cannot read token file %s\n", a.study.c_str()); return 1; }
         eo.exec = engine::ExecMode::Window;
-        eo.mtp = true;
-        eo.mtp_vocab = a.mtp_vocab; eo.mtp_request_rows = a.mtp_request_rows;
-        eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file;
         eo.max_ctx = std::max<int>(eo.max_ctx, static_cast<int>(ids.size()) + 8);
         auto eng = engine::Engine::open(*file, eo, err);
         if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
@@ -673,11 +676,6 @@ int main(int argc, char** argv) {
         prompt_ids = tk->encode(prompt_text, true, false);
     }
     eo.max_ctx = std::max<int>(eo.max_ctx, static_cast<int>(prompt_ids.size()) + a.n + 8);
-    if (!a.spec.empty()) {
-        eo.mtp = true;
-        eo.mtp_vocab = a.mtp_vocab; eo.mtp_request_rows = a.mtp_request_rows;
-        eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file;
-    }
     auto eng = engine::Engine::open(*file, eo, err);
     if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
     if (!a.quiet) std::fprintf(stderr, "prompt: %zu tokens\n", prompt_ids.size());
