@@ -705,6 +705,18 @@ template <class T, auto F, bool RETURN> void ds_atomic(Wave& w, const Inst& i) {
         if constexpr (RETURN) w.v[i.d.reg].l[l] = static_cast<u32>(old);
     });
 }
+// Source 1 is the new value, source 2 the one it replaces
+void ds_compare_store(Wave& w, const Inst& i) {
+    w.works();
+    const Vec addr = w.v[i.s[0].reg], x = w.v[i.s[1].reg], expected = w.v[i.s[2].reg];
+    each(w.exec(), [&](int l) {
+        u8* const p = local(w, i, addr.l[l] + static_cast<u32>(i.offset), 4);
+        u32 old;
+        std::memcpy(&old, p, 4);
+        if (old == expected.l[l]) std::memcpy(p, &x.l[l], 4);
+        w.v[i.d.reg].l[l] = old;
+    });
+}
 u8* scratch_at(const Wave& w, const Inst& i, int l, int vaddr, int saddr, std::size_t bytes) {
     const u32 a = (i.s[vaddr].kind == Operand::V ? w.v[i.s[vaddr].reg].l[l] : 0u) + (i.s[saddr].kind == Operand::S ? w.s[i.s[saddr].reg] : 0u) + static_cast<u32>(i.offset);
     if (a + bytes > w.g->scratch_bytes) fault(w, i, "scratch address " + std::to_string(a) + " outside of " + std::to_string(w.g->scratch_bytes) + " bytes");
@@ -855,7 +867,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             {"ds_store_b8", MEM(ds_store_small<u8, 0>)}, {"ds_store_b16", MEM(ds_store_small<u16, 0>)}, {"ds_store_b16_d16_hi", MEM(ds_store_small<u16, 16>)},
             {"ds_add_u32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a + b; }, false>)}, {"ds_add_rtn_u32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a + b; }, true>)},
             {"ds_add_u64", MEM(ds_atomic<u64, [](u64 a, u64 b) { return a + b; }, false>)}, {"ds_max_u32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a > b ? a : b; }, false>)},
-            {"ds_or_b32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a | b; }, false>)},
+            {"ds_or_b32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a | b; }, false>)}, {"ds_cmpstore_rtn_b32", MEM(ds_compare_store)},
             {"s_load_b32", MEM(load_scalar<1>)}, {"s_load_b64", MEM(load_scalar<2>)}, {"s_load_b128", MEM(load_scalar<4>)}, {"s_load_b256", MEM(load_scalar<8>)}, {"s_load_b512", MEM(load_scalar<16>)},
             // scalar
             {"s_mov_b32", S2([](Wave& w, const Inst& i) { set32(w, i.d, s32(w, i.s[0])); })}, {"s_movk_i32", S2([](Wave& w, const Inst& i) { set32(w, i.d, static_cast<u32>(i32{static_cast<i16>(s32(w, i.s[0]))})); })},
