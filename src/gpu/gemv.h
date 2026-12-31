@@ -80,8 +80,8 @@ public:
 private:
     int act_terms_ = 2;
     std::map<std::string, std::unique_ptr<Module>> modules_;
-    mutable std::map<std::string, hipFunction_t> fn_cache_;
-    hipFunction_t find(WType t, int npad, const GemvConfig& cfg) const;
+    mutable std::map<std::string, Kernel> kernels_;   // those launched so far
+    const Kernel& find(WType t, int npad, const GemvConfig& cfg) const;
 };
 
 } // namespace maavo::gpu

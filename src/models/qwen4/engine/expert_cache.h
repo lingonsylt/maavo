@@ -32,7 +32,7 @@
 #include <vector>
 
 // No HIP header here: the HIP headers define macros (__noinline__) that break the standard headers included after them.
-namespace maavo::gpu { struct ExpertPtrsHost; class Module; }
+namespace maavo::gpu { struct ExpertPtrsHost; class Launcher; }
 namespace maavo_pk { struct PSched; }
 
 namespace maavo::engine {
@@ -224,8 +224,7 @@ private:
     ExpertCacheStats st_;
 
     void* stream_ = nullptr;               // hipStream_t of the refill copies and of the work between passes
-    std::unique_ptr<gpu::Module> mod_;
-    void *fn_copy_ = nullptr, *fn_zero_ = nullptr, *fn_words_ = nullptr, *fn_table_ = nullptr;   // hipFunction_t
+    std::unique_ptr<gpu::Launcher> ops_;   // cache_ops
     unsigned long long* list_[2] = {nullptr, nullptr};   // pinned lists of table changes: one is filled while a kernel may still read the other
     int cur_ = 0;
     std::uint8_t* stage_ = nullptr;        // pinned staging of the uploads and of the audit

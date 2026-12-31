@@ -78,11 +78,7 @@ ExpertCache::ExpertCache(const ExpertCacheCfg& cfg, std::vector<ExpertCacheLayer
     hipStream_t hs = nullptr;
     MAAVO_HIP(hipStreamCreateWithFlags(&hs, hipStreamNonBlocking));
     stream_ = hs;
-    mod_ = std::make_unique<gpu::Module>("cache_ops");
-    fn_copy_ = mod_->function("cache_copy");
-    fn_zero_ = mod_->function("cache_zero");
-    fn_words_ = mod_->function("cache_copy_words");
-    fn_table_ = mod_->function("cache_write_table");
+    ops_ = std::make_unique<gpu::Launcher>("cache_ops");
     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&stage_), nl * kTableBytes, hipHostMallocDefault));
     for (auto& l : list_) MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&l), nl * kE * 32, hipHostMallocDefault));
     // Every table and cell starts as zeros written by a shader: no cache line of an earlier allocation at the same address survives
@@ -140,25 +136,18 @@ void ExpertCache::idle(const char* who) const {
 // ---- device work ---------------------------------------------------------------------------------------------------------------------------------------------
 
 void ExpertCache::zero_dev(void* p, std::size_t n) {
-    unsigned long long n16 = n / 16;
-    void* args[] = {&p, &n16};
     const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(1024, (n + 4095) / 4096));
-    MAAVO_HIP(hipModuleLaunchKernel(static_cast<hipFunction_t>(fn_zero_), grid, 1, 1, 256, 1, 1, 0, static_cast<hipStream_t>(stream_), args, nullptr));
+    ops_->launch("cache_zero", grid, 256, static_cast<hipStream_t>(stream_), p, static_cast<unsigned long long>(n / 16));
 }
 void ExpertCache::copy_dev(void* dst, const void* src, std::size_t n, int wgs) {
-    unsigned long long n16 = n / 16;
-    void* args[] = {&dst, &src, &n16};
-    MAAVO_HIP(hipModuleLaunchKernel(static_cast<hipFunction_t>(fn_copy_), static_cast<unsigned>(wgs), 1, 1, 256, 1, 1, 0, static_cast<hipStream_t>(stream_), args, nullptr));
+    ops_->launch("cache_copy", static_cast<unsigned>(wgs), 256, static_cast<hipStream_t>(stream_), dst, src, static_cast<unsigned long long>(n / 16));
 }
 // Host bytes to a device address by a shader (n: a multiple of 8, at most the staging size); synchronous
 void ExpertCache::upload_words(void* dst, const void* src, std::size_t n) {
     hipStream_t s = static_cast<hipStream_t>(stream_);
     MAAVO_HIP(hipStreamSynchronize(s));   // the staging memory is free
     std::memcpy(stage_, src, n);
-    unsigned long long n8 = n / 8;
-    const void* from = stage_;
-    void* args[] = {&dst, &from, &n8};
-    MAAVO_HIP(hipModuleLaunchKernel(static_cast<hipFunction_t>(fn_words_), 1, 1, 1, 256, 1, 1, 0, s, args, nullptr));
+    ops_->launch("cache_copy_words", 1, 256, s, dst, stage_, static_cast<unsigned long long>(n / 8));
     MAAVO_HIP(hipStreamSynchronize(s));
 }
 // The ranges the table pointers of every layer must lie in: its store, and the arena without the retired rows
@@ -220,9 +209,7 @@ int ExpertCache::collect_updates() {
 }
 void ExpertCache::write_table(void* stream, int n) {
     if (n == 0) return;
-    const void* list = list_[cur_];
-    void* args[] = {&list, &n};
-    MAAVO_HIP(hipModuleLaunchKernel(static_cast<hipFunction_t>(fn_table_), 1, 1, 1, 256, 1, 1, 0, static_cast<hipStream_t>(stream), args, nullptr));
+    ops_->launch("cache_write_table", 1, 256, static_cast<hipStream_t>(stream), list_[cur_], n);
 }
 void ExpertCache::apply_updates() {
     write_table(stream_, collect_updates());

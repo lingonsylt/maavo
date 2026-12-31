@@ -16,7 +16,7 @@ using namespace maavo_smp;
 struct GpuSampler::Impl {
     Config c;
     gpu::Module mod{"sampler"};
-    hipFunction_t fn = nullptr;
+    gpu::Kernel run{mod, "smp_run"};
     gpu::DeviceBuffer scr, qst, qbuf, ent_d, inv_d;
     Ent* ent_h = nullptr;            // pinned [kMaxRows][ent_cap]
     Reply* reply_h = nullptr;       // pinned
@@ -28,7 +28,6 @@ struct GpuSampler::Impl {
     int wgs = 60;
 
     explicit Impl(const Config& cfg) : c(cfg) {
-        fn = mod.function("smp_run");
         wgs = std::min(std::max(c.wgs, 1), kMaxWg);
         if (c.n_vocab % 4 != 0) throw std::runtime_error("sampler: n_vocab must be a multiple of 4");
         if (c.draft_rows % 4 != 0) throw std::runtime_error("sampler: draft_rows must be a multiple of 4");
@@ -94,10 +93,7 @@ struct GpuSampler::Impl {
         if (count)
             MAAVO_HIP(hipMemcpyAsync(ent_d.as<Ent>() + offset, ent_h + offset, count * sizeof(Ent), hipMemcpyHostToDevice, c.stream));
     }
-    void launch(SmpArgs& a) {
-        void* argv[1] = {&a};
-        MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn, wgs, 1, 1, 256, 1, 1, 0, c.stream, argv));
-    }
+    void launch(const SmpArgs& a) { run.launch_cooperative(static_cast<unsigned>(wgs), 256, c.stream, a); }
     Reply* reply_d() { return &scr.as<Scr>()->reply; }
     void read_reply() {
         MAAVO_HIP(hipMemcpyAsync(reply_h, reply_d(), sizeof(Reply), hipMemcpyDeviceToHost, c.stream));

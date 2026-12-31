@@ -248,7 +248,7 @@ std::vector<double> DecodeProgram::workgroup_times(int ticks) const {
 }
 
 DecodeObject::DecodeObject(const std::string& name, const char* kernel, const PGlobalW& g, const std::string& file)
-    : mod_(file.empty() ? std::make_unique<gpu::Module>(name) : std::make_unique<gpu::Module>(name, file)), fn_(mod_->function(kernel)) {
+    : mod_(file.empty() ? std::make_unique<gpu::Module>(name) : std::make_unique<gpu::Module>(name, file)), kernel_(*mod_, kernel) {
     std::map<std::pair<int, int>, PCode> functions;   // by phase class and variant
     for (const gpu::CodeFunction& f : mod_->functions("_ZL12decode_phaseILi", "g_code")) {
         int cls = 0, variant = 0;

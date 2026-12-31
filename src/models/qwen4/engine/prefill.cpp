@@ -18,13 +18,13 @@
 #include "models/qwen4/ref/layers.h"
 #include "cpu/ref/ops.h"
 #include "gpu/device.h"
-#include "gpu/prefill_launch.h"
+#include "gpu/module.h"
 #include "models/qwen4/kernels/decode_params.h"   // PCacheRng, the sizes of the recurrent state
 #include "models/qwen4/kernels/prefill_params.h"
 
 namespace maavo::engine {
 
-using gpu::PfLauncher;
+using gpu::Launcher;
 using maavo_pf::kStream;
 using maavo_pf::kToken;
 using maavo_pf::row16;
@@ -153,8 +153,8 @@ struct Prefiller::Impl {
     ExpertCache* cache = nullptr;
 
     hipStream_t st, feed_st = nullptr;
-    PfLauncher gemm{"prefill_gemm"}, ops{"prefill_ops"};
-    std::optional<PfLauncher> gram_ops, image_ops;   // for engram tables and PLE projections of other types; for chunks with images
+    Launcher gemm{"prefill_gemm"}, ops{"prefill_ops"};
+    std::optional<Launcher> gram_ops, image_ops;   // for engram tables and PLE projections of other types; for chunks with images
     cpu::ref::ThreadPool pool{kThreads};
 
     // The inputs of a chunk, gathered by the host. Two of them: while the GPU works on a chunk, the next one is gathered
@@ -493,7 +493,7 @@ struct Prefiller::Impl {
     void fill_caches(const LayerW& L, int T, int pos0, bool only) {
         const auto& x = s.qsa;
         const int rot = static_cast<int>(cfg.n_rot), first = pos0 / 4, blocks = (pos0 + T) / 4 - first;
-        const auto run = [&](const PfLauncher& P, auto... positions) {
+        const auto run = [&](const Launcher& P, auto... positions) {
             P.launch("pf_qsa_prep", dim3(23, T), 256, st, x.Q, x.K, x.V, x.Ik, x.Iq, L.q_norm, L.k_norm, L.idx_q_norm, x.Qn, x.IQn, L.Kc, L.Vc, L.idxraw, pos0, b.theta_scale, rot, eps, only ? 1 : 0, L.Ks,
                      L.Vs, b.kv_i8 ? 1 : 0, positions...);
             if (blocks > 0) P.launch("pf_qsa_pool", dim3(blocks), 128, st, L.idxraw, L.pooled, L.idx_k_norm, first, b.theta_scale, rot, eps, positions...);

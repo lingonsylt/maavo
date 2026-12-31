@@ -11,7 +11,7 @@
 
 #include "cpu/ref/ops.h"
 #include "gpu/device.h"
-#include "gpu/prefill_launch.h"
+#include "gpu/module.h"
 
 namespace maavo::engine {
 
@@ -162,7 +162,7 @@ struct VisionGpu::Plan {
 
 struct VisionGpu::Impl : VisionGpu::Plan {
     ref::ThreadPool pool;
-    gpu::PfLauncher ops{"vision_ops"};
+    gpu::Launcher ops{"vision_ops"};
     hipStream_t st = nullptr, cs = nullptr;        // compute, weight copies
     gpu::Event copied[2], used[2];
     gpu::PinnedBuffer stage_mem, io;

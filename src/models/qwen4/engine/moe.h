@@ -41,7 +41,7 @@ public:
              const void* xm, float* h, float* part, float* out, int ntok, hipStream_t s = nullptr, int rpw_gu = 1,
              int rpw_down = 1) const;
 private:
-    Module mod_{"moe_gemv"};
+    Launcher ops_{"moe_gemv"};
     int act_terms_ = 2;
 };
 

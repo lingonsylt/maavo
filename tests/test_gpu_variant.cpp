@@ -20,8 +20,7 @@
 #include "models/qwen4/engine/engine.h"
 #include "gpu_pool.h"
 #include "gpu/device.h"
-#include "gpu/ops.h"
-#include "gpu/prefill_launch.h"
+#include "gpu/module.h"
 #include "models/qwen4/kernels/prefill_params.h"
 #include "test_framework.h"
 
@@ -54,8 +53,8 @@ std::vector<T> down(const DeviceBuffer& b, std::size_t n) {
 
 MAAVO_TEST(variant_engram_kernels_vs_cpu) {
     const int T = 5;
-    PfLauncher ev("engram_var");
-    OpsLauncher ops("engram_var");
+    Launcher ev("engram_var");
+    Launcher ops("engram_var");
     for (std::uint32_t type : {quant::GGML_Q4_1, quant::GGML_IQ4_NL}) {
         const bool q41 = type == quant::GGML_Q4_1;
         const int bb = q41 ? 20 : 18, rb = 4 * bb;

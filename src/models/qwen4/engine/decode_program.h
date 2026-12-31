@@ -68,14 +68,12 @@ public:
     // One cooperative launch: every workgroup is on the GPU for as long as the pass takes
     template <class... A>
     void launch(hipStream_t stream, const DecodeProgram& p, A... args) const {
-        const maavo_pk::PGlobalW* table = p.table();
-        void* argv[] = {static_cast<void*>(&table), static_cast<void*>(&args)...};
-        MAAVO_HIP(hipModuleLaunchCooperativeKernel(fn_, static_cast<unsigned>(p.g.n_wg + p.g.streamers), 1, 1, 256, 1, 1, 0, stream, argv));
+        kernel_.launch_cooperative(static_cast<unsigned>(p.g.n_wg + p.g.streamers), 256, stream, p.table(), args...);
     }
 
 private:
     std::unique_ptr<gpu::Module> mod_;
-    hipFunction_t fn_ = nullptr;
+    gpu::Kernel kernel_;
 };
 
 // Several arrays in one zeroed device allocation, each at a multiple of 256 bytes

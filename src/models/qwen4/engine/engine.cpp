@@ -39,7 +39,6 @@
 #include "gpu/gemv.h"
 #include "gpu/module.h"
 #include "models/qwen4/engine/moe.h"
-#include "gpu/ops.h"
 #include "models/qwen4/kernels/draft_rows_params.h"
 
 namespace maavo::engine {
@@ -146,7 +145,7 @@ struct Engine::Impl {
 
     std::unique_ptr<gpu::GemvKernels> gemv;
     std::unique_ptr<gpu::MoeKernels> moe;
-    std::unique_ptr<gpu::OpsLauncher> ops;
+    std::unique_ptr<gpu::Launcher> ops;
     std::uint64_t nl = 0;   // launches outside ops (GEMV, quantize, MoE)
 
     // weights
@@ -158,7 +157,7 @@ struct Engine::Impl {
     quant::DequantFn embd_deq = nullptr, engram_deq = nullptr;
     std::size_t embd_row_bytes = 0, engram_row_bytes = 0;
     bool ple_quant = false;     // M12.1: the PLE projections are quantized (AD-IQ4_XS), not BF16
-    std::unique_ptr<gpu::OpsLauncher> evar;   // engram_var.co: the op of ExecMode::Ops that reads a Q4_1 engram table
+    std::unique_ptr<gpu::Launcher> evar;   // engram_var.co: the op of ExecMode::Ops that reads a Q4_1 engram table
     DeviceBuffer dense_arena, expert_vram, state, scratch, expert_tables;
     std::vector<void*> pinned;           // hipHostMalloc'd expert buffers (host-pinned mode; the cache mode's store is `store`)
     std::shared_ptr<PinnedStore> store;  // M7.5: cache mode: the pinned store, shared with other engines of this process that run the same model
@@ -181,7 +180,7 @@ struct Engine::Impl {
     std::size_t kv_buf_bytes(int b, std::size_t n) const;
     int kv_chunks_for(int b, int n) const;                  // chunks of buffer b needed for n positions
     int kv_first_pos(int b, int c) const;                   // smallest n with kv_chunks_for(b, n) > c
-    std::unique_ptr<gpu::Module> zero_mod;
+    std::unique_ptr<gpu::Launcher> cache_ops;
     void dev_zero(void* p, std::size_t n);   // shader zero fill (n multiple of 16)
     std::vector<std::size_t> kv_zeroed;      // per region: bytes already zeroed
     void kv_map_dedicated(int target);       // allocate(): reserve done; map the first chunks of every region to its own physical memory
@@ -260,7 +259,7 @@ struct Engine::Impl {
     std::uint8_t* h_engw = nullptr;                // pinned [kWMax][16]: their engram rows
     maavo_pk::PSched* h_sched = nullptr;           // pinned: the expert cache as a pass finds it, and the miss lanes; null without the cache
     std::unique_ptr<gpu::Module> ops_mod;          // round_ops
-    hipFunction_t f_window_in = nullptr, f_fold = nullptr;
+    gpu::Kernel f_window_in, f_fold;
     template <class F>
     void each_decode_module(F f) const {
         for (const Kernels& k : kernels) {
@@ -358,7 +357,7 @@ struct Engine::Impl {
         std::vector<std::uint32_t> mark;           // [n_vocab] stamp of the last call that saw the token
         std::uint32_t stamp = 0;
         std::unique_ptr<gpu::Module> rows_mod;
-        hipFunction_t rows_fn = nullptr;
+        gpu::Kernel rows_fn;
         std::uint8_t* h_rows = nullptr;            // pinned staging: ids, rows, gone, embedding rows
         std::uint64_t rows_epoch = 0, draft_epoch = 0;   // spec_verify: the drafts were drawn with the rows the head has now
         int n = 0;                                 // MTP positions evaluated with true hidden states
@@ -375,7 +374,7 @@ struct Engine::Impl {
     unsigned round_opts = 0;                       // task V2 (EngineOptions::round_opts)
     // Task V2 (kRoundChain): kernels and buffers of the fused sampled round, made at its first use
     struct Round {
-        hipFunction_t fver = nullptr;
+        gpu::Kernel fver;
         DeviceBuffer buf;                             // [4] draft lists, [4] target lists, Bar
         maavo_rnd::CandList *cd = nullptr, *cv = nullptr;
         maavo_rnd::Bar* bar = nullptr;
@@ -835,8 +834,7 @@ struct Engine::Impl {
 
     // ---- recurrent state (recurrent.h) ---------------------------------------------------------------------------------------------------------
     void launch_fold(maavo_rnd::Fold f) {
-        void* args[] = {&f};
-        MAAVO_HIP(hipModuleLaunchKernel(f_fold, rec.blocks() * NV, 1, 1, maavo_pk::kGH, 1, 1, 0, stream, args, nullptr));
+        f_fold.launch(static_cast<unsigned>(rec.blocks() * NV), maavo_pk::kGH, stream, f);
     }
     // S of the live sequence takes the steps of the tokens evaluated so far. They cannot be taken back afterwards.
     void settle() {
@@ -1148,11 +1146,9 @@ std::size_t Engine::Impl::kv_bytes_for(int target) const {   // physical bytes (
     return t * std::size_t(n_qsa);
 }
 void Engine::Impl::dev_zero(void* p, std::size_t n) {
-    if (!zero_mod) zero_mod = std::make_unique<gpu::Module>("cache_ops");
-    unsigned long long n16 = n / 16;
-    void* args[2] = {&p, &n16};
+    if (!cache_ops) cache_ops = std::make_unique<gpu::Launcher>("cache_ops");
     const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(1024, (n + 4095) / 4096));
-    MAAVO_HIP(hipModuleLaunchKernel(zero_mod->function("cache_zero"), grid, 1, 1, 256, 1, 1, 0, stream, args, nullptr));
+    cache_ops->launch("cache_zero", grid, 256, stream, p, static_cast<unsigned long long>(n / 16));
 }
 void Engine::Impl::kv_update_stats() {
     std::size_t t = 0;
@@ -1735,10 +1731,10 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
         }
         I.gemv = std::make_unique<gpu::GemvKernels>();
         I.moe = std::make_unique<gpu::MoeKernels>();
-        I.ops = std::make_unique<gpu::OpsLauncher>();
-        if (opt.exec == ExecMode::Ops && I.engram->type_id == quant::GGML_Q4_1) I.evar = std::make_unique<gpu::OpsLauncher>("engram_var");
+        I.ops = std::make_unique<gpu::Launcher>("ops");
+        if (opt.exec == ExecMode::Ops && I.engram->type_id == quant::GGML_Q4_1) I.evar = std::make_unique<gpu::Launcher>("engram_var");
         I.ops_mod = std::make_unique<gpu::Module>("round_ops");
-        I.f_fold = I.ops_mod->function("gdn_fold");
+        I.f_fold = gpu::Kernel(*I.ops_mod, "gdn_fold");
         phase("module load (gemv, moe, ops)");
         I.theta_scale = std::pow(I.cfg.rope_freq_base, -2.0f / static_cast<float>(I.cfg.n_rot));
         I.wgs = opt.wgs > 0 ? opt.wgs : 60;
@@ -1954,7 +1950,7 @@ void Engine::Impl::setup_decode() {
         *h_sched = {};
         h_sched->lanes = g.n_wg < kLaneMinWg ? 0 : std::clamp(opt.miss_lanes, 0, g.n_wg / 4);
     }
-    f_window_in = ops_mod->function("window_in");
+    f_window_in = gpu::Kernel(*ops_mod, "window_in");
     kernels.emplace_back();
     for (int n = 1; n <= kWMax; ++n) kernels[0].window[n - 1] = std::make_unique<DecodeObject>("decode_window_n" + std::to_string(n), "decode_window", g);
     if (opt.mtp) {
@@ -2025,7 +2021,7 @@ void Engine::Impl::setup_mtp() {
         if (M.head_row % 16 || embd_row_bytes % 16) throw std::runtime_error("unsupported: request rows of the draft head need row sizes that are multiples of 16 bytes");
         M.mark.assign(V, 0);
         M.rows_mod = std::make_unique<gpu::Module>("draft_rows");
-        M.rows_fn = M.rows_mod->function("draft_rows");
+        M.rows_fn = gpu::Kernel(*M.rows_mod, "draft_rows");
         MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&M.h_rows), std::size_t(M.req_rows) * (12 + embd_row_bytes) + 64, hipHostMallocDefault));
     }
     // the chain: one block, and a head with the rows of the draft vocabulary
@@ -2127,8 +2123,7 @@ void Engine::Impl::mtp_request_rows(const std::int32_t* prompt, int n) {
         a.n_gone = ng;
         a.head_row = M.head_row;
         a.emb_row = static_cast<int>(embd_row_bytes);
-        void* argv[1] = {&a};
-        MAAVO_HIP(hipModuleLaunchKernel(M.rows_fn, static_cast<unsigned>(std::min(k, 480)), 1, 1, 256, 1, 1, 0, stream, argv, nullptr));
+        M.rows_fn.launch(static_cast<unsigned>(std::min(k, 480)), 256, stream, a);
     }
     st.mtp_rows_changed = k;
     st.mtp_rows_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -2524,7 +2519,7 @@ void Engine::Impl::setup_round() {
     rnd.bar = reinterpret_cast<Bar*>(rnd.cd + 8);
     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&rnd.mail), sizeof(RoundMail), hipHostMallocCoherent));
     std::memset(static_cast<void*>(rnd.mail), 0, sizeof(RoundMail));
-    rnd.fver = ops_mod->function("round_verify");
+    rnd.fver = gpu::Kernel(*ops_mod, "round_verify");
 }
 // Waits until (*tag >> shift) is the current sequence number. The kernels publish it with a system-scope release after everything the host reads. sleep_ms: the first part of a long wait
 // sleeps instead of spinning; returns false when the result was already there after the sleep (it was too long). A kernel that never publishes (its grid barrier timed out) is detected through the stream: once it is idle the tag must be there.
@@ -2590,8 +2585,7 @@ maavo_rnd::RoundVerify Engine::Impl::round_verify_args(int k, std::uint64_t seed
 // The window pass of a fused round with the verify kernel behind it. The host rows are in the staging buffers (round_gather).
 void Engine::Impl::round_window(maavo_rnd::RoundVerify a, const std::int32_t* win, int start_pos, std::int32_t* argmax) {
     const std::function<void()> verify = [&] {
-        void* va[1] = {&a};
-        MAAVO_HIP(hipModuleLaunchCooperativeKernel(rnd.fver, static_cast<unsigned>(wgs), 1, 1, 256, 1, 1, 0, stream, va));
+        rnd.fver.launch_cooperative(static_cast<unsigned>(wgs), 256, stream, a);
     };
     struct Reset { Impl& I; ~Reset() { I.rnd.verify = nullptr; } } r{*this};
     rnd.verify = &verify;
@@ -2833,8 +2827,7 @@ void Engine::Impl::window_inputs(int n, const ExpertCache::Updates& table) {
     in.sched_words = pass_sched() ? static_cast<int>(sizeof(maavo_pk::PSched) / 4) : 0;
     in.table = table.list;
     in.ntable = table.n;
-    void* args[] = {&in};
-    MAAVO_HIP(hipModuleLaunchKernel(f_window_in, 16, 1, 1, 256, 1, 1, 0, stream, args, nullptr));
+    f_window_in.launch(16, 256, stream, in);
 }
 
 // The pass has ended and its reply is on the host: the routes go to the cache, and errors of the kernel are thrown

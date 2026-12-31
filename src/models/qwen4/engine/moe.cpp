@@ -70,21 +70,16 @@ void MoeKernels::run(MoeKind kind, const ExpertPtrsHost* experts, const int* ids
     p.terms = act_terms_;
     const char* nm = ki.name;
     char name[96];
-    void* argv[1] = {&p};
-    const int pairs = 8 * ntok;
+    const unsigned pairs = 8 * static_cast<unsigned>(ntok);
+    const auto blocks = [](int rows, int per_block) { return static_cast<unsigned>((rows + per_block - 1) / per_block); };
 
     std::snprintf(name, sizeof name, "moe_gu_%s_n%d_r%d", nm, N, rpw_gu);
     int rows_per_wg = 8 * (32 >> p.lrow_gu) * rpw_gu;
-    MAAVO_HIP(hipModuleLaunchKernel(mod_.function(name), (p.rows_gu + rows_per_wg - 1) / rows_per_wg, pairs, 1, 256, 1, 1,
-                                    0, s, argv, nullptr));
+    ops_.launch(name, {blocks(p.rows_gu, rows_per_wg), pairs}, 256, s, p);
     std::snprintf(name, sizeof name, "moe_down_%s_n%d_r%d", nm, N, rpw_down);
     rows_per_wg = 8 * (32 >> p.lrow_down) * rpw_down;
-    MAAVO_HIP(hipModuleLaunchKernel(mod_.function(name), (p.rows_down + rows_per_wg - 1) / rows_per_wg, pairs, 1, 256, 1, 1,
-                                    0, s, argv, nullptr));
-    struct { MoeParamsHost p; int N; } cb{p, N};
-    void* argv2[2] = {&cb.p, &cb.N};
-    MAAVO_HIP(hipModuleLaunchKernel(mod_.function("moe_combine"), (p.rows_down + 255) / 256, ntok, 1, 256, 1, 1, 0, s,
-                                    argv2, nullptr));
+    ops_.launch(name, {blocks(p.rows_down, rows_per_wg), pairs}, 256, s, p);
+    ops_.launch("moe_combine", {blocks(p.rows_down, 256), static_cast<unsigned>(ntok)}, 256, s, p, N);
 }
 
 } // namespace maavo::gpu

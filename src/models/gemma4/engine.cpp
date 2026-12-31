@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "gpu/device.h"
-#include "gpu/prefill_launch.h"
+#include "gpu/module.h"
 #include "platform/platform.h"
 
 namespace maavo::gemma4 {
@@ -81,7 +81,7 @@ struct Engine::Impl {
     Config c;
     int ctx = 0, position = 0, highest = 0;   // highest: end of the positions written since reset(); it decides what a ring still holds
     int in_vram = 0;
-    std::unique_ptr<gpu::PfLauncher> ops;
+    std::unique_ptr<gpu::Launcher> ops;
     hipStream_t s = nullptr;
     std::vector<Layer> layers;
     DeviceBuffer embedding, output_norm, freq, freq_sliding;
@@ -115,7 +115,7 @@ void Engine::Impl::open(const gguf::GgufFile& f, const EngineOptions& opt) {
     if (opt.ctx < 1 || opt.ctx > c.context_train) throw std::runtime_error("--ctx must be 1.." + std::to_string(c.context_train));
     ctx = opt.ctx;
     gpu::select_gfx1101();
-    ops = std::make_unique<gpu::PfLauncher>("gemma4_ops");
+    ops = std::make_unique<gpu::Launcher>("gemma4_ops");
     MAAVO_HIP(hipStreamCreate(&s));
 
     const std::uint64_t E = c.n_embd, F = c.n_ff, X = c.n_expert, FX = c.n_ff_exp;

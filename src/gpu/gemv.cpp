@@ -87,16 +87,14 @@ int GemvKernels::lrow_log2(WType t, int cols) {
     return l;
 }
 
-hipFunction_t GemvKernels::find(WType t, int npad, const GemvConfig& cfg) const {
+const Kernel& GemvKernels::find(WType t, int npad, const GemvConfig& cfg) const {
     const std::string name = kernel_name(t, npad, cfg);
-    auto it = fn_cache_.find(name);
-    if (it != fn_cache_.end()) return it->second;
+    const auto it = kernels_.find(name);
+    if (it != kernels_.end()) return it->second;
     const Module& m = *modules_.at(std::string("gemv_") + wtype_info(t).name);
     if (!m.has_function(name.c_str()))
         throw std::runtime_error("unavailable: kernel " + name + " is not instantiated");
-    hipFunction_t f = m.function(name.c_str());
-    fn_cache_[name] = f;
-    return f;
+    return kernels_.emplace(name, Kernel(m, name)).first->second;
 }
 
 bool GemvKernels::has_config(WType t, int ntok, const GemvConfig& cfg) const {
@@ -114,12 +112,12 @@ GemvConfig GemvKernels::default_config(WType t, int rows, int cols, int ntok) co
 
 void GemvKernels::quantize_x(const float* x, void* xq, void* xm, int cols, int ntok, hipStream_t s) const {
     if (cols % 32) throw std::invalid_argument("quantize_x: cols % 32 != 0");
-    const Kernel<const float*, void*, void*, int, int, int> k(*modules_.at("quantize_x"), "quantize_x");
+    const Kernel k(*modules_.at("quantize_x"), "quantize_x");
     const long long groups = (long long)(cols / 32) * ntok;           // 8 lanes each
     const int threads = 256;
     long long blocks = (groups * 8 + threads - 1) / threads;
     if (blocks > 4096) blocks = 4096;
-    k.launch(dim3((unsigned)blocks), dim3(threads), 0, s, x, xq, xm, cols, ntok, act_terms_);
+    k.launch((unsigned)blocks, threads, s, x, xq, xm, cols, ntok, act_terms_);
 }
 
 void GemvKernels::gemv(WType t, const void* w, int rows, int cols, const void* xq, const void* xm, float* y,
@@ -129,7 +127,7 @@ void GemvKernels::gemv(WType t, const void* w, int rows, int cols, const void* x
     const GemvConfig c = cfg ? *cfg : default_config(t, rows, cols, ntok);
     const int ll = lrow_log2(t, cols);
     if (c.ks > 1 && ll < 4) throw std::invalid_argument("ks > 1 needs at least 16 lanes per row");
-    hipFunction_t f = find(t, npad, c);
+    const Kernel& k = find(t, npad, c);
     GemvParamsHost p;
     p.w = w;
     p.xq = xq;
@@ -145,8 +143,7 @@ void GemvKernels::gemv(WType t, const void* w, int rows, int cols, const void* x
     const int rs = 32 >> ll;
     const int rows_per_wg = (kWaves / c.ks) * rs * c.rpw;
     const unsigned grid = (unsigned)((rows + rows_per_wg - 1) / rows_per_wg);
-    void* argv[1] = {&p};
-    MAAVO_HIP(hipModuleLaunchKernel(f, grid, 1, 1, kWaves * 32, 1, 1, 0, s, argv, nullptr));
+    k.launch(grid, kWaves * 32, s, p);
 }
 
 } // namespace maavo::gpu

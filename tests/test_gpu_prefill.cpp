@@ -17,7 +17,7 @@
 #include "models/qwen4/engine/engine.h"
 #include "gpu/device.h"
 #include "gpu/gemv.h"
-#include "gpu/prefill_launch.h"
+#include "gpu/module.h"
 #include "gpu_pool.h"
 #include "models/qwen4/kernels/decode_params.h"
 #include "models/qwen4/kernels/prefill_params.h"
@@ -181,7 +181,7 @@ std::vector<float> times(const ref::Mat& w, const std::vector<float>& x, int T) 
 
 // The strides are longer than the rows. What lies between the rows must be neither read nor written.
 MAAVO_TEST(prefill_products) {
-    PfLauncher G("prefill_gemm");
+    Launcher G("prefill_gemm");
     constexpr int M = 200, N = 260, K = 1024, LDA = K + 16, LDC = N + 12;   // neither M nor N fills the last tile
     const auto x = rnd(std::size_t(M) * LDA, 5);
     const auto run = [&](const std::string& type, bool bf16, const ref::Mat& w, double limit) {
@@ -234,7 +234,7 @@ MAAVO_TEST(prefill_products) {
 // The way from the residual to the input of a block and the gates of its output, then the way back
 // Into a block, out of it and into the next one. The way out is a step of its own or, in one pass, the first half of the next connection.
 MAAVO_TEST(prefill_hyper_connections) {
-    PfLauncher G("prefill_gemm"), O("prefill_ops");
+    Launcher G("prefill_gemm"), O("prefill_ops");
     const auto cfg = small_cfg();
     constexpr int T = 150, cap = 192, R = 260, Z = 272;   // the kernels want room for a multiple of 64 tokens
     constexpr unsigned long long part = cap * Z;
@@ -288,7 +288,7 @@ MAAVO_TEST(prefill_hyper_connections) {
 
 // 20 tokens in two chunks. The second one is shorter than the history of 9 vectors.
 MAAVO_TEST(prefill_ple) {
-    PfLauncher O("prefill_ops");
+    Launcher O("prefill_ops");
     const auto cfg = small_cfg();
     constexpr int T = 20, T1 = 13;
     ref::Ctx ctx{pool(), cfg, nullptr, false};
@@ -326,9 +326,9 @@ MAAVO_TEST(prefill_ple) {
 
 namespace {
 struct Scan {   // pf_gdn_prep and pf_gdn_scan
-    const PfLauncher& O;
+    const Launcher& O;
     DeviceBuffer kt, m, p, gs, taken, home;
-    Scan(const PfLauncher& o, int Tmax) : O(o) {
+    Scan(const Launcher& o, int Tmax) : O(o) {
         const std::size_t n = (Tmax + 126) / 64;
         kt = DeviceBuffer(n * 16 * 64 * 128 * 2);
         for (DeviceBuffer* b : {&m, &p}) *b = DeviceBuffer(n * 32 * 10 * 256 * 2);
@@ -348,7 +348,7 @@ struct Scan {   // pf_gdn_prep and pf_gdn_scan
 
 // The whole block but for its matrix products: 200 tokens in two chunks
 MAAVO_TEST(prefill_gdn) {
-    PfLauncher O("prefill_ops");
+    Launcher O("prefill_ops");
     const auto cfg = small_cfg();
     constexpr int T = 200, T1 = 128;
     const float eps = cfg.rms_eps, sc = 1.f / std::sqrt(2048.f);
@@ -392,7 +392,7 @@ MAAVO_TEST(prefill_gdn) {
 
 // The scan against the recurrence in F64, and its rule: a run that is cut at a multiple of 64 positions gives the same bits as one in a piece
 MAAVO_TEST(prefill_gdn_scan) {
-    PfLauncher O("prefill_ops");
+    Launcher O("prefill_ops");
     constexpr int D = 128, TM = 300;
     for (const bool strong : {false, true}) {   // exponents of the decay in [-0.5, 0] and in [-5, 0], where most factors of a sub-chunk underflow
         auto u = rnd(std::size_t(TM) * HD, 7 + strong, 0.3f);
@@ -480,7 +480,7 @@ struct Int8Rows {   // the int8 layout of the KV cache: a scale for every row an
 
 // Random selections, which neighbouring tokens share only in part, at the first positions and far behind the limit of 512 blocks; odd and even first positions and numbers of tokens
 MAAVO_TEST(prefill_attention) {
-    PfLauncher O("prefill_ops");
+    Launcher O("prefill_ops");
     constexpr int top = 512, stride = 528, unions = 2 * 513;
     for (const int pos0 : {3, 5001, 5002, 5003}) {
         const int T = pos0 == 5002 ? 7 : 6, cells = pos0 + T;
@@ -533,7 +533,7 @@ MAAVO_TEST(prefill_attention) {
 }
 
 MAAVO_TEST(prefill_scores) {
-    PfLauncher O("prefill_ops");
+    Launcher O("prefill_ops");
     constexpr int top = 512;
     double worst = 0;
     for (const auto& [pos, T] : {std::pair{2044, 17}, {2051, 1}, {3023, 32}, {4092, 19}, {49152, 33}}) {
@@ -557,7 +557,7 @@ MAAVO_TEST(prefill_scores) {
 
 // The best 512 blocks, the lower one of equals
 MAAVO_TEST(prefill_topk) {
-    PfLauncher O("prefill_ops");
+    Launcher O("prefill_ops");
     constexpr int top = 512, stride = 32768, rows = 8;
     auto scores = rnd(rows * stride, 69);
     for (int i = 0; i < stride; ++i) {
@@ -588,7 +588,7 @@ MAAVO_TEST(prefill_topk) {
 // The whole block but for its matrix products: 2300 tokens in two chunks, the second one from an odd position on. Behind position 2050 the blocks are chosen by their scores, and rounding may choose
 // another one of nearly equals.
 MAAVO_TEST(prefill_qsa) {
-    PfLauncher O("prefill_ops");
+    Launcher O("prefill_ops");
     const auto cfg = small_cfg();
     constexpr int T = 2300, T1 = 1401, top = 512, stride = T / 4 + 16, SEL = 528, UB = 2 * 513;
     ref::Ctx ctx{pool(), cfg, nullptr, true};
@@ -646,7 +646,7 @@ MAAVO_TEST(prefill_qsa) {
 
 // Among equal scores the lower expert comes first
 MAAVO_TEST(prefill_router) {
-    PfLauncher G("prefill_gemm"), O("prefill_ops");
+    Launcher G("prefill_gemm"), O("prefill_ops");
     constexpr int T = 300;
     const auto a16 = halves(rnd(std::size_t(T) * E, 62));
     const auto a = floats(a16), gate = rnd(E, 63, 0.05f), wf = rnd(std::size_t(256) * E, 64, 0.05f);
@@ -680,7 +680,7 @@ namespace {
 struct Plan {
     int T, pairs, blocks, most;
     DeviceBuffer ids, hist, first, count, pair_tok, slot, tiles, ranges, where, bad, known;
-    Plan(const PfLauncher& O, const std::vector<int>& id, const maavo_pf::Away& away, const std::vector<unsigned long long>& table, const maavo_pk::PCacheRng* range, int layer = 0)
+    Plan(const Launcher& O, const std::vector<int>& id, const maavo_pf::Away& away, const std::vector<unsigned long long>& table, const maavo_pk::PCacheRng* range, int layer = 0)
         : T(int(id.size()) / 8), pairs(8 * T), blocks(div_up(pairs, 1024)), most(std::min(pairs, pairs / 128 + 256)), ids(up(id)), hist(blocks * 1024), first(blocks * 1024), count(1024), pair_tok(pairs * 4),
           slot(pairs * 4), tiles(most * sizeof(maavo_pf::Tile)), ranges(sizeof(maavo_pf::TileRanges)), where(up(std::vector<unsigned long long>(768))), bad(up(std::vector<unsigned>(4))), known(up(std::vector<unsigned>(1))) {
         const auto dt = up(table);
@@ -708,7 +708,7 @@ std::vector<int> random_routes(int T, int experts, int seed) {   // expert 1 is 
 } // namespace
 
 MAAVO_TEST(prefill_moe_plan) {
-    PfLauncher O("prefill_ops");
+    Launcher O("prefill_ops");
     constexpr int T = 300;   // 2400 pairs: three workgroups, the last one not full
     const auto ids = random_routes(T, 200, 21);
     maavo_pk::PCacheRng range{};
@@ -761,7 +761,7 @@ MAAVO_TEST(prefill_moe_plan) {
 
 // The products of the routed experts and the sum over the choices of a token. The experts lie in VRAM or in host memory; the down projection takes the columns in one pass or in two.
 MAAVO_TEST(prefill_experts) {
-    PfLauncher G("prefill_gemm"), O("prefill_ops");
+    Launcher G("prefill_gemm"), O("prefill_ops");
     constexpr int T = 40, NE = 12;
     const auto ids = random_routes(T, NE, 22);
     const auto a = rnd(std::size_t(T) * E, 23), shared = rnd(std::size_t(T) * E, 24), wts = pos_rnd(T * 8, 25, 0.f, 0.3f), gate = pos_rnd(T, 26, 0.f, 1.f);
@@ -825,7 +825,7 @@ MAAVO_TEST(prefill_experts) {
 }
 
 MAAVO_TEST(prefill_shared_expert) {
-    PfLauncher G("prefill_gemm");
+    Launcher G("prefill_gemm");
     constexpr int T = 150;
     const auto a = halves(rnd(std::size_t(T) * E, 27));
     const auto da = up_rows(a, E), h = room<half>(T, 512);
@@ -845,7 +845,7 @@ MAAVO_TEST(prefill_shared_expert) {
 
 // The feed: every expert it was asked for gets an address with the right bytes, in the staging memory while there is room, otherwise in host memory
 MAAVO_TEST(prefill_feed) {
-    PfLauncher O("prefill_ops");
+    Launcher O("prefill_ops");
     constexpr int stride = 71680, len = 70128, n = 90, guard = 4096;   // the last pieces are copied by several waves
     PinnedBuffer store(256 * std::size_t(stride)), order(256);
     std::mt19937_64 g(31);
