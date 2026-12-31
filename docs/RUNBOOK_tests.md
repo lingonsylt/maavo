@@ -10,7 +10,7 @@
 `gpu_quick` is ONE `maavo_gpu_tests` process with a curated, ordered subtest list (`MAAVO_GPU_QUICK_FILTER` in CMakeLists.txt). It has at least one GPU test per subsystem
 (gemv, moe, ops, prefill kernels, sampling, window, spec, backend, forward, cache). It is a smoke tier, not a replacement for `full`: run `full` once on the final build.
 
-Test engines that size themselves by the free VRAM leave room for the desktop, as `maavo start monitors` does (`tests/gpu_room.h`): what other programs hold plus 3072 MiB, at least 5120 MiB. They run on 52 workgroups. Tools that you start yourself need the same room as `--reserve`, or `--vram-room 3072`: with that the engine gives memory back when other programs need it. `MAAVO_TEST_RESERVE_MIB=512` and `MAAVO_TEST_WGS=60` test the headless settings, only for a card without a desktop: on 2026-12-29 a test without this room took the VRAM of the compositor, and the desktop session ended.
+Test engines that size themselves by the free VRAM leave room for the desktop, as `maavo start monitors` does (`tests/gpu_room.h`): what other programs hold plus 3072 MiB, at least 5120 MiB. They run on 52 workgroups. Tools that you start yourself need the same room as `--reserve`, or `--vram-room 3072`: with that the engine gives memory back when other programs need it. `MAAVO_TEST_RESERVE_MIB=512` and `MAAVO_TEST_WGS=60` test the headless settings, only for a card without a desktop. Using these settings on a display GPU can crash the compositor.
 
 When other programs need much RAM, run `ctest` in a unit without swap: `scripts/gpu_run.sh systemd-run --user --pipe --wait -q -p MemorySwapMax=0 --working-directory=$PWD ctest ...`. Otherwise the driver stops the queues while pages of the engine are swapped out, and tests that take a minute time out after 15.
 
@@ -65,7 +65,7 @@ A change still has to pass its tests on the card.
 
 ## When the GPU hangs
 
-A GPU reset may interrupt the desktop. Obtain permission before attempting recovery.
+A persistent kernel can hang the graphics card. A GPU reset can interrupt the desktop and other applications. Get authorization and verify which DRM device corresponds to the affected GPU before using the system recovery procedure.
 
 ## Sampled-speculation test settings
 
@@ -82,6 +82,12 @@ The `full` ctest entry `gpu_spec_sampling` sets the production values, N 1000 an
 Subtests get an engine from a one-slot pool keyed by the options. A request with the same options returns the open engine after `Engine::reset()` (exact since M7.4c); other options close it first.
 Two engines never coexist (VRAM, and RAM: a pinned expert store is 13 to 17 GB on a 30 GB machine). Subtests that test open/close or VMM cycles open their own engines through `gputest::open_engine`.
 Sharing the pinned store between engines (`MAAVO_STORE_SHARE=1`) is off: it hung in the kernel's KFD map step (see the report). Do not enable it.
+
+## Benchmark inputs
+
+The long-context corpus in `bench/long/long_corpus.txt` combines the multilingual parity text with model specifications and technical reports. The Qwen4 tokenizer counts 363,861 tokens with BOS and escape processing disabled. The agent replay benchmark reads the checkout's documentation, starting with `AGENTS.md`.
+
+Both inputs changed when the archived instructions were removed. For a comparison with an older build, run both builds against the same input files. Rerun the baseline if the original measurement used different inputs.
 
 ## Quick benchmark
 

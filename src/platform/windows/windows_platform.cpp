@@ -291,7 +291,6 @@ std::string exe_dir() {
     return slash == std::string::npos ? std::string() : s.substr(0, slash);
 }
 
-
 ProcessMemory process_memory() {   // M7.11: not implemented on this platform
     ProcessMemory out;
     out.error = "unavailable: process_memory is not implemented on this platform";

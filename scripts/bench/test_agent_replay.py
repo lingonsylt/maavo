@@ -13,6 +13,19 @@ else:
     import agent_replay as replay
 
 
+class SystemPromptTest(unittest.TestCase):
+    def test_all_project_documents_are_available(self):
+        prompt = replay.build_system(1_000_000)
+        for path in replay.DOC_FILES:
+            with self.subTest(path=path):
+                self.assertIn(f"===== {path} =====", prompt)
+
+    def test_missing_document_is_reported(self):
+        with patch.object(replay, "DOC_FILES", ["missing-replay-document.md"]):
+            with self.assertRaisesRegex(FileNotFoundError, "missing-replay-document"):
+                replay.build_system(1000)
+
+
 class StreamTest(unittest.TestCase):
     def events(self):
         def event(**values):
