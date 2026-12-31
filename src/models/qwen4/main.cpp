@@ -63,11 +63,6 @@ struct Args {
     std::string cache_profile;
     double cache_halflife = 125.0;
     // M9.3
-    std::string engram_advice = "normal";   // random | normal | keep
-    bool evict_engram_cache = true;
-    bool engram_prefetch = true;
-    std::string engram_read = "map";        // map | pread
-    std::string hip_sched = "default";      // default | spin | yield | blocking | auto
     // M10.4 concurrent scheduler (0 = off: one request at a time, the M10.2 behaviour)
     int concurrent = 0;
     int conc_pool_mib = 2048, conc_chunk = 1024;
@@ -111,11 +106,6 @@ void usage() {
         "                    (default 16; 0 = off: evicted sessions are dropped and re-prefill). With --sessions > 1 only.\n"
         "  --park-spill-dir D   directory of the spill files (default $XDG_CACHE_HOME/maavo/park, else ~/.cache/maavo/park; each run uses a subdirectory, removed at exit)\n"
         "  --park-spill-ckpts N must match --park-ckpts (inherited by default); --park-spill-threads N requests in flight (default 4)\n"
-        "  --keep-engram-cache    M10.2b: do not drop the page cache of the engram shard at open (default drops it, as M7.5; no measured prefill gain)\n"
-        "  --engram-advice random|normal|keep   read advice for the 11.5 GB engram table mapping (default normal; random makes the kernel evict its pages first)\n"
-        "  --engram-read pread|map  host reads of engram rows: copies from the model file mapping (default) or positional reads without read-ahead (M9.3: the kernel evicts pread pages first)\n"
-        "  --no-engram-prefetch  decode and prefill: do not start the reads of a gather's engram rows together before copying them (M9.3)\n"
-        "  --hip-sched default|spin|yield|blocking|auto   HIP device schedule flag (hipSetDeviceFlags) at open; default: not set\n"
         "  --concurrent N    M10.4: serve up to N (2..4) requests at once: their decode tokens share one window pass (continuous batching), prompts are prefilled in pieces\n"
         "                    between the passes. Needs --sessions >= N (N + 2 recommended), --prefix-reuse, --spec or --no-spec as usual. Default off (one request at a time).\n"
         "  --conc-pool-mib N    VRAM page pool of the decoding secondaries (default 2048; a 32K secondary takes 363 pages: 838 MiB F16, 476 MiB int8). The engine's\n"
@@ -177,19 +167,12 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--cache-reserve") { if (!next_int(a.cache_reserve)) return false; }
         else if (s == "--cache-profile") { if (!next(a.cache_profile)) return false; }
         else if (s == "--cache-halflife") { std::string t; if (!next(t)) return false; a.cache_halflife = std::atof(t.c_str()); }
-        else if (s == "--engram-advice") { if (!next(a.engram_advice) || (a.engram_advice != "random" && a.engram_advice != "normal" && a.engram_advice != "keep")) return false; }
-        else if (s == "--keep-engram-cache") a.evict_engram_cache = false;
-        else if (s == "--no-engram-prefetch") a.engram_prefetch = false;
-        else if (s == "--engram-read") { if (!next(a.engram_read) || (a.engram_read != "pread" && a.engram_read != "map")) return false; }
         else if (s == "--concurrent") { if (!next_int(a.concurrent) || a.concurrent < 0 || a.concurrent == 1 || a.concurrent > 4) return false; }
         else if (s == "--conc-pool-mib") { if (!next_int(a.conc_pool_mib) || a.conc_pool_mib < 64) return false; }
         else if (s == "--conc-chunk") { if (!next_int(a.conc_chunk) || a.conc_chunk < 2 || (a.conc_chunk & 1)) return false; }
         else if (s == "--conc-phi") { std::string t; if (!next(t)) return false; a.conc_phi = std::atof(t.c_str()); if (!(a.conc_phi > 0 && a.conc_phi <= 1)) return false; }
         else if (s == "--conc-prefill-wait-ms") { std::string t; if (!next(t)) return false; a.conc_prefill_wait_ms = std::atof(t.c_str()); if (a.conc_prefill_wait_ms < 0) return false; }
         else if (s == "--conc-no-batched-sampler") a.conc_batched_sampler = false;
-        else if (s == "--hip-sched") {
-            if (!next(a.hip_sched) || (a.hip_sched != "default" && a.hip_sched != "spin" && a.hip_sched != "yield" && a.hip_sched != "blocking" && a.hip_sched != "auto")) return false;
-        }
         else return false;
     }
     return a.fake != !a.model.empty();   // exactly one of --fake / --model
@@ -300,11 +283,6 @@ int main(int argc, char** argv) {
         eo.cache_profile = a.cache_profile;
         eo.cache_halflife = a.cache_halflife;
         if (a.prefix_reuse) { eo.prefix_cache_mib = a.prefix_cache_mib; eo.prefix_interval = a.prefix_interval; }
-        eo.engram_advice = a.engram_advice == "random" ? 2 : a.engram_advice == "normal" ? 1 : 0;
-        eo.engram_prefetch = a.engram_prefetch;
-        eo.evict_engram_cache = a.evict_engram_cache;
-        eo.engram_read = a.engram_read == "pread" ? 1 : 0;
-        eo.hip_sched = a.hip_sched == "spin" ? 1 : a.hip_sched == "yield" ? 2 : a.hip_sched == "blocking" ? 3 : a.hip_sched == "auto" ? 4 : 0;
         eng = engine::Engine::open(*file, eo, err);
         if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
         server::EngineBackendOptions bo;

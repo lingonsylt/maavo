@@ -82,23 +82,6 @@ struct EngineOptions {
     // prefix_interval positions, and at the end of every prefill() call. prefix_cache_mib is the host RAM budget (0: off). See Engine::prefix_restore().
     int prefix_cache_mib = 0;
     int prefix_interval = 2048;
-    // M9.3 production path
-    // Read advice for the engram table (per_layer_token_embd, 11.5 GB, rows of 72 bytes at hashed n-gram positions): 2 random (a page fault reads only its page), 1 normal (the OS
-    // reads around every fault: up to read_ahead_kb per 72-byte row), 0 leave the mapping as it is. Logged at open; a failure to apply it is an open error.
-    // Default normal (M9.3): with MADV_RANDOM the kernel's multi-gen LRU ignores the accessed bits of the mapping, so the engram pages are evicted first and a second agent session
-    // re-read most of its rows (agent replay, bench/results/m9.3/ab1).
-    int engram_advice = 1;
-    // Open drops the page cache of the model files before it pins the expert store (M7.5). M10.2b: false keeps the shard with the engram table (a restarted server starts with a
-    // partly warm table). Default true (M7.5): the kernel reclaimed 5-6 of the 6.4 GB anyway while the store was pinned, open took 0.6-1.0 s longer, and no prefill gain was measured.
-    bool evict_engram_cache = true;
-    // Window passes and batched prefill: start the reads of all engram rows of a gather together (platform::prefetch_mapped) before copying them, so cold rows cost about one read
-    // time per gather instead of one per row. Same bytes either way.
-    bool engram_prefetch = true;
-    // How the host reads engram rows: 0 copies them out of the model file's mapping, 1 reads them with positional reads on a descriptor with the OS read-ahead off
-    // (platform::read_at). Same bytes either way. Logged at open; a failure to open the reader is an open error.
-    int engram_read = 0;
-    // HIP device schedule flag set at open (hipSetDeviceFlags): 0 leave the runtime default, 1 spin, 2 yield, 3 blocking sync, 4 auto (explicit). Logged at open; a failure is an open error.
-    int hip_sched = 0;
     // Task V2, sampled speculative rounds: bit mask of the round-path changes (kRound* below). 0: off. MAAVO_ROUND_OPTS=<mask> in the environment overrides it at open (logged).
     // Supported: 0, 4, 8, 12, and 1036 for tests. Any other value, or one that is not a whole decimal number, is an open error.
     unsigned round_opts = 0;
@@ -160,8 +143,6 @@ struct EngineStats {
     std::uint64_t round_fused = 0, round_fallbacks = 0, round_ordinary = 0;
     double win_gather_ms = 0, win_wait_ms = 0, win_post_ms = 0, win_total_ms = 0;
     unsigned long long win_gather_major = 0, win_gather_minor = 0;
-    std::string engram_advice_applied;   // what open did with the engram mapping (logged)
-    std::string hip_sched_applied;       // what open did with the HIP schedule flag (logged)
 };
 
 class Engine {

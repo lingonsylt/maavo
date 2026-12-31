@@ -812,7 +812,7 @@ MAAVO_TEST(srv_m93_platform_faults_and_mapping) {
     const maavo::platform::CpuTime ct = maavo::platform::cpu_time();
     CHECK(ct.ok && ct.process_ns >= ct.thread_ns);
 
-    // a file mapping: range advice, prefetch hint and residency
+    // a file mapping: the hint that starts reads
     const std::string path = maavo::platform::temp_dir() + "/maavo_m93_map_" + std::to_string(maavo::platform::now_ns()) + ".bin";
     {
         FILE* f = std::fopen(path.c_str(), "wb");
@@ -825,19 +825,11 @@ MAAVO_TEST(srv_m93_platform_faults_and_mapping) {
     maavo::platform::MapResult mr = maavo::platform::map_file_readonly(path);
     CHECK(mr.ok);
     const auto* base = static_cast<const unsigned char*>(mr.file.data);
-    std::string err;
-    CHECK(maavo::platform::advise_mapped_range(mr.file, base + 100, 5000, maavo::platform::MapAdvice::Random, err));
-    CHECK(!maavo::platform::advise_mapped_range(mr.file, base + mr.file.size - 10, 5000, maavo::platform::MapAdvice::Random, err));   // outside the mapping: refused
-    CHECK(err.rfind("unavailable:", 0) == 0);
     const void* ptrs[3] = {base + 4096 * 3 + 5, base + 4096 * 100, base + 999999};
     maavo::platform::prefetch_mapped(mr.file, ptrs, 3, 72);
     unsigned acc = 0;
     for (const void* p : ptrs) acc += *static_cast<const unsigned char*>(p);   // the data is unchanged by the hints
     CHECK_EQ(acc, static_cast<unsigned>(static_cast<unsigned char>((4096 * 3 + 5) * 7)) + static_cast<unsigned char>(4096 * 100 * 7) + static_cast<unsigned char>(999999u * 7));
-    bool known = false;
-    const bool res = maavo::platform::mapped_resident(base + 4096 * 100, 72, known);
-    CHECK(known);
-    CHECK(res);   // just read
     maavo::platform::unmap_file(mr.file);
     std::string derr;
     maavo::platform::delete_file(path, derr);

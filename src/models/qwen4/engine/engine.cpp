@@ -304,31 +304,14 @@ struct Engine::Impl {
     void end_window(int n, ExpertCache::PassGuard& pg, const char* who);
     void abandon(ExpertCache::PassGuard& pg, const DecodeProgram& p) noexcept;
     // ---- the host's inputs of a window pass (PInputs) -----------------------------------------------------------------------------------
-    const platform::MappedFile* engram_map = nullptr;   // the shard mapping that holds the engram table (prefetch hints)
-    platform::RandomReader engram_rd;                    // engram_read = 1: positional reads of the shard that holds the table
-    std::uint64_t engram_foff = 0;                       // file offset of the table in that shard
-    void engram_row(std::int64_t row, std::uint8_t* dst) const {
-        if (engram_rd.handle) {
-            std::string err;
-            if (!platform::read_at(engram_rd, engram_foff + std::uint64_t(row) * engram_row_bytes, dst, engram_row_bytes, err)) throw std::runtime_error("engram row read: " + err);
-        } else {
-            std::memcpy(dst, engram->data + std::size_t(row) * engram_row_bytes, engram_row_bytes);
-        }
-    }
-    // starts the reads of the given rows together (a hint): read path or mapping
+    const platform::MappedFile* engram_map = nullptr;   // the mapping of the shard that holds the engram table
+    void engram_row(std::int64_t row, std::uint8_t* dst) const { std::memcpy(dst, engram->data + std::size_t(row) * engram_row_bytes, engram_row_bytes); }
+    // Starts the reads of the given rows together (a hint): rows that are not in memory then cost the time of one read, not of one each
     void engram_prefetch_rows(const std::int64_t* rows, int n) const {
-        if (n <= 0) return;
-        if (engram_rd.handle) {
-            std::uint64_t offs[16 * maavo_pk::kWMax];
-            const int m = std::min(n, 16 * maavo_pk::kWMax);
-            for (int i = 0; i < m; ++i) offs[i] = engram_foff + std::uint64_t(rows[i]) * engram_row_bytes;
-            platform::prefetch_at(engram_rd, offs, m, engram_row_bytes);
-        } else if (engram_map) {
-            const void* ptrs[16 * maavo_pk::kWMax];
-            const int m = std::min(n, 16 * maavo_pk::kWMax);
-            for (int i = 0; i < m; ++i) ptrs[i] = engram->data + std::size_t(rows[i]) * engram_row_bytes;
-            platform::prefetch_mapped(*engram_map, ptrs, m, engram_row_bytes);
-        }
+        const void* from[16 * maavo_pk::kWMax];
+        n = std::min(n, 16 * maavo_pk::kWMax);
+        for (int i = 0; i < n; ++i) from[i] = engram->data + std::size_t(rows[i]) * engram_row_bytes;
+        platform::prefetch_mapped(*engram_map, from, n, engram_row_bytes);
     }
     struct Position { std::int32_t tok, p1, p2; };   // a token and the two before it (-1: none): they choose its engram rows
     static Position before(const std::vector<std::int32_t>& sequence, int pos) {   // the one in front of position pos
@@ -481,7 +464,6 @@ struct Engine::Impl {
     void eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* argmax, float* host_logits, int keep = kNoLogits);
 
     ~Impl() {
-        platform::close_random_reader(engram_rd);
         if (blob_spare.valid()) delete[] blob_spare.get();
         if (stream) (void)hipStreamSynchronize(stream);
         pf.reset();      // these two wait for streams, the prefill for this one as well
@@ -1448,17 +1430,7 @@ void Engine::Impl::allocate(std::string&) {
     // Whatever touched the model before (a reference run, an earlier engine, an earlier process) leaves page-table entries and clean page cache that make the reclaim for the allocation below slow
     // (pinning took 28 to 37 s instead of 9 to 15 s); the pinned copy replaces the page cache copy anyway, so both go.
     if (!reuse && (mode == ExpertMode::Cache || mode == ExpertMode::HostPinned)) {
-        // M10.2b: the shard that holds the engram table (11.5 GB, not part of the pinned store) keeps its page cache, so a restarted server does not begin with a cold table
-        // (M9.3: 578K major faults in the first session). EngineOptions::evict_engram_cache (default true) keeps the M7.5 behaviour.
-        if (opt.evict_engram_cache || !engram) file->evict_cache();
-        else if (file->shards().size() == 1) {   // M12.1: a single-file model: "keep the engram table's shard" would keep the experts' page cache too, so drop everything around the table
-            const gguf::ShardInfo& sh = file->shards()[0];
-            const auto* m = static_cast<const std::uint8_t*>(sh.map.data);
-            const auto* eb = engram->data;
-            const auto* ee = engram->data + engram->n_bytes;
-            if (eb > m) file->evict_range(m, static_cast<std::uint64_t>(eb - m));
-            if (ee < m + sh.map.size) file->evict_range(ee, static_cast<std::uint64_t>(m + sh.map.size - ee));
-        } else file->evict_cache_except(engram->shard);
+        file->evict_cache();
         if (mtp_gguf) mtp_gguf->evict_cache();
     }
     const int n_pin = n_bind + head_far;   // the output matrix is the last
@@ -1745,50 +1717,15 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
             I.cfg.n_ff_exp != FF || I.cfg.ssm_d_state != 128 || I.cfg.head_dim != 256 || I.cfg.idx_head_dim != 128)
             throw std::runtime_error("unsupported: the engine kernels are fixed to the Qwen4-35B-A3B shapes");
         gpu::select_gfx1101();
-        {   // M9.3: HIP device schedule flag (before the first stream of this engine)
-            static const unsigned kFlag[5] = {0, hipDeviceScheduleSpin, hipDeviceScheduleYield, hipDeviceScheduleBlockingSync, hipDeviceScheduleAuto};
-            static const char* kName[5] = {"default", "spin", "yield", "blocking-sync", "auto"};
-            if (opt.hip_sched < 0 || opt.hip_sched > 4) throw std::runtime_error("hip_sched must be 0..4");
-            if (opt.hip_sched == 0) I.st.hip_sched_applied = "runtime default (hipSetDeviceFlags not called)";
-            else {
-                const hipError_t e = hipSetDeviceFlags(kFlag[opt.hip_sched]);
-                if (e != hipSuccess) throw std::runtime_error(std::string("hipSetDeviceFlags(") + kName[opt.hip_sched] + ") failed: " + hipGetErrorString(e));
-                unsigned got = 0;
-                const hipError_t e2 = hipGetDeviceFlags(&got);
-                I.st.hip_sched_applied = std::string(kName[opt.hip_sched]) + " (hipGetDeviceFlags " + (e2 == hipSuccess ? std::to_string(got) : std::string("unavailable: ") + hipGetErrorString(e2)) + ")";
-            }
-            if (opt.verbose) std::fprintf(stderr, "engine: HIP device schedule: %s\n", I.st.hip_sched_applied.c_str());
-        }
         MAAVO_HIP(hipStreamCreate(&I.stream));
         phase("config + device init");
         I.bind_all();
         phase("bind tensors");
-        {   // M9.3: read advice for the engram mapping
-            for (const gguf::ShardInfo& sh : f.shards()) {
-                const auto* m = static_cast<const std::uint8_t*>(sh.map.data);
-                if (m && I.engram->data >= m && I.engram->data + I.engram->n_bytes <= m + sh.map.size) I.engram_map = &sh.map;
-            }
-            if (opt.engram_advice < 0 || opt.engram_advice > 2) throw std::runtime_error("engram_advice must be 0..2");
-            if (opt.engram_read == 1) {
-                const gguf::ShardInfo* sh = nullptr;
-                for (const gguf::ShardInfo& s : f.shards()) if (&s.map == I.engram_map) sh = &s;
-                if (!sh || I.engram->file_offset == 0) throw std::runtime_error("engram read path: cannot locate the engram table in a shard file");
-                std::string err;
-                if (!platform::open_random_reader(sh->path, I.engram_rd, err)) throw std::runtime_error("engram read path: " + err);
-                I.engram_foff = I.engram->file_offset;
-            } else if (opt.engram_read != 0) throw std::runtime_error("engram_read must be 0 or 1");
-            if (opt.engram_advice == 0) I.st.engram_advice_applied = "unchanged (the mapping's own advice)";
-            else {
-                if (!I.engram_map) throw std::runtime_error("engram advice: the engram table is not inside a mapping of the model file");
-                std::string err;
-                if (!platform::advise_mapped_range(*I.engram_map, I.engram->data, I.engram->n_bytes, opt.engram_advice == 2 ? platform::MapAdvice::Random : platform::MapAdvice::Normal, err))
-                    throw std::runtime_error("engram advice: " + err);
-                I.st.engram_advice_applied = opt.engram_advice == 2 ? "random" : "normal";
-            }
-            if (opt.verbose) std::fprintf(stderr, "engine: engram table %.0f MiB, rows read by %s, mapping advice %s, row prefetch %s\n", I.engram->n_bytes / 1048576.0,
-                                          opt.engram_read == 1 ? "positional reads (no read-ahead)" : "copies from the mapping", I.st.engram_advice_applied.c_str(),
-                                          opt.engram_prefetch ? "on" : "off");
+        for (const gguf::ShardInfo& sh : f.shards()) {
+            const auto* m = static_cast<const std::uint8_t*>(sh.map.data);
+            if (m && I.engram->data >= m && I.engram->data + I.engram->n_bytes <= m + sh.map.size) I.engram_map = &sh.map;
         }
+        if (!I.engram_map) throw std::runtime_error("the engram table is not inside a mapping of the model file");
         I.gemv = std::make_unique<gpu::GemvKernels>();
         I.moe = std::make_unique<gpu::MoeKernels>();
         I.ops = std::make_unique<gpu::Launcher>("ops");
@@ -2873,7 +2810,7 @@ void Engine::Impl::put_engram(int slot, const Position* t, int n) {
         for (std::int64_t r : rows[i])
             if (r < 0 || static_cast<std::uint64_t>(r) >= engram->ne[1]) throw std::runtime_error("engram row out of range");
     }
-    if (opt.engram_prefetch) engram_prefetch_rows(rows[0], n * 16);   // starts all reads together: the copies wait for one read time, not one per row
+    engram_prefetch_rows(rows[0], n * 16);   // starts all reads together: the copies wait for one read time, not one per row
     for (int i = 0; i < n; ++i)
         for (int r = 0; r < 16; ++r) engram_row(rows[i][r], reinterpret_cast<std::uint8_t*>(in->engram[slot + i]) + std::size_t(r) * engram_row_bytes);
     const platform::FaultCounts f1 = platform::thread_faults();
