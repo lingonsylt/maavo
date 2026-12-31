@@ -91,7 +91,23 @@ __device__ __forceinline__ float sum32(float v) { v = sum16(v); return v + __bui
 // load() issues the global loads and nothing else, conv() does the arithmetic, so that the caller can put work in between. The types whose values come from tables in memory (kDeferred = false) do all
 // of it in load().
 __device__ __forceinline__ uint32_t byte_of(const uint32_t* w, int j) { return (w[j >> 2] >> (8 * (j & 3))) & 0xffu; }
-__device__ __forceinline__ uint32_t half_of(const uint32_t* w, int l) { return (w[l >> 2] >> (8 * (l & 3))) & 0xffffu; }   // l even
+
+// The types with packed integers are unpacked four values at a time, as the bytes of a word. The half 0x00uu is the subnormal F16 number u 2^-24, and an instruction that takes halves and gives a half calculates
+// exactly in between. So the last step, s u + c, is one instruction per value and rounds once.
+struct Line {
+    float s, c;
+    __device__ __forceinline__ Line(float scale, float offset) : s(scale * 0x1p24f), c(offset) {}
+    __device__ __forceinline__ void operator()(uint32_t u, uint32_t* o) const {   // four values
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const f16x2 h = __builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0u, u, i ? 0x0c030c02u : 0x0c010c00u));
+            o[i] = pack2(__builtin_fmaf((float)h.x, s, c), __builtin_fmaf((float)h.y, s, c));
+        }
+    }
+};
+__device__ __forceinline__ uint32_t choose(uint32_t mask, uint32_t a, uint32_t b) { return (a & mask) | (b & ~mask); }
+// The low four bits of the bytes of lo, and above them the bits of hi from position n on
+__device__ __forceinline__ uint32_t join(uint32_t lo, uint32_t hi, int n) { return choose(0x0F0F0F0Fu, lo, __builtin_amdgcn_alignbit(hi, hi, (uint32_t)(n - 4) & 31u)); }
 
 // The 16 bytes u as the halves 1024 + u: the half 0x6400 + u is that number. top: the upper bytes of the even and of the odd ones; 0xe4 for 0x64 makes it -1024 - u
 __device__ __forceinline__ void halves_of(u32x4 u, uint32_t* o, uint32_t top = 0x6464u) {
@@ -109,15 +125,11 @@ struct DQ_Q8_0 {
 #pragma unroll
         for (int i = 0; i < 8; ++i) r.q[i] = ld4(bp + 2 + 4 * i);
     }
-    // d q in F16: the halves 0x6400 + u are 1024 + u, with u = q + 128. The product of a byte and an F16 is exact in F32, so there is one rounding here as there
     __device__ static void conv(const Raw& r, int, uint32_t* o) {
-        const f16x2 d = __builtin_bit_cast(f16x2, r.h * 0x10001u), bias = {1152.0f16, 1152.0f16};
+        const float d = h2f(r.h);
+        const Line f(d, -128.0f * d);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint32_t u = r.q[i] ^ 0x80808080u;
-            o[2 * i] = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, u, 0x04010400u)) - bias) * d);
-            o[2 * i + 1] = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, u, 0x04030402u)) - bias) * d);
-        }
+        for (int i = 0; i < 8; ++i) f(r.q[i] ^ 0x80808080u, o + 2 * i);
     }
 };
 
@@ -145,13 +157,12 @@ struct DQ_K45 {
         int sc, mn;   // 6 bits each, the sub-blocks 4 .. 7 with their upper bits in the bytes of 0 .. 3
         if (s < 4) { sc = byte_of(r.sc, s) & 63; mn = byte_of(r.sc, s + 4) & 63; }
         else { sc = (byte_of(r.sc, s + 4) & 0xF) | ((byte_of(r.sc, s - 4) >> 6) << 4); mn = (byte_of(r.sc, s + 4) >> 4) | ((byte_of(r.sc, s) >> 6) << 4); }
-        const float d1 = d * (float)sc, m1 = dmin * (float)mn;
+        const Line f(d * (float)sc, -dmin * (float)mn);
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            uint32_t q = (r.qs[i] >> sh) & 0x0F0F0F0Fu;
-            if constexpr (Q5) q |= ((r.qh[i] >> s) & 0x01010101u) << 4;
-            o[2 * i] = pack2(d1 * (float)(q & 0xffu) - m1, d1 * (float)((q >> 8) & 0xffu) - m1);
-            o[2 * i + 1] = pack2(d1 * (float)((q >> 16) & 0xffu) - m1, d1 * (float)(q >> 24) - m1);
+            const uint32_t q = r.qs[i] >> sh;
+            if constexpr (Q5) f(join(q, r.qh[i], s) & 0x1F1F1F1Fu, o + 2 * i);
+            else f(q & 0x0F0F0F0Fu, o + 2 * i);
         }
     }
 };
@@ -173,26 +184,39 @@ struct DQ_Q6_K {
         r.sc = ld2(bp + 192 + 8 * n + 2 * m);   // two int8 scales, 16 elements each
     }
     __device__ static void conv(const Raw& r, int sb, uint32_t* o) {
-        const int m = sb & 3, shl = m >= 2 ? 4 : 0, shh = 2 * m;
-        const float d = h2f(r.d);
+        const int m = sb & 3;
+        const float d = h2f(r.d), s0 = d * (float)(int8_t)r.sc, s1 = d * (float)(int8_t)(r.sc >> 8);
+        const Line f[2] = {{s0, -32.0f * s0}, {s1, -32.0f * s1}};
 #pragma unroll
-        for (int l = 0; l < 32; l += 2) {
-            const uint32_t wl = half_of(r.ql, l), wh = half_of(r.qh, l);
-            const int q0 = (int)(((wl >> shl) & 15) | (((wh >> shh) & 3) << 4)) - 32;
-            const int q1 = (int)(((wl >> (8 + shl)) & 15) | (((wh >> (8 + shh)) & 3) << 4)) - 32;
-            const float s = d * (float)(int8_t)((r.sc >> (8 * (l >> 4))) & 0xff);
-            o[l >> 1] = pack2(s * (float)q0, s * (float)q1);
-        }
+        for (int i = 0; i < 8; ++i) f[i >> 2](join(r.ql[i] >> (m & 2 ? 4 : 0), r.qh[i], 2 * m) & 0x3F3F3F3Fu, o + 2 * i);
     }
 };
 
-__device__ __constant__ int8_t kv_iq4nl_c[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-__device__ __forceinline__ uint32_t iq4nl_lut4(uint32_t idx) {   // the same table in four registers: four indices, one per byte -> four entries
-    constexpr uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
-    const uint32_t sel = idx & 0x07070707u;
-    const uint32_t lo = __builtin_amdgcn_perm(t1, t0, sel), hi = __builtin_amdgcn_perm(t3, t2, sel);
-    const uint32_t m = ((idx >> 3) & 0x01010101u) * 0xFFu;
-    return (hi & m) | (lo & ~m);
+__device__ __constant__ constexpr int8_t kIq4Values[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+// A table of 16 bytes in four registers. v_perm_b32 picks each byte of its result out of eight. An index beyond them gives a constant: the sign of byte 1, 3, 5 or 7 in all bits for 8 .. 11, 0 for 12 and 0xff
+// from 13 on. So the entry i is entry(0, i) ^ entry(1, i ^ 8), if the constant that the one half gives is already in the entries of the other one.
+struct Table16 {
+    uint8_t t[2][8];
+    constexpr uint8_t entry(int half, int i) const { return i < 8 ? t[half][i] : i < 12 ? (t[half][2 * i - 15] & 0x80 ? 0xff : 0) : i == 12 ? 0 : 0xff; }
+    constexpr uint32_t word(int half, int w) const { return t[half][4 * w] | t[half][4 * w + 1] << 8 | t[half][4 * w + 2] << 16 | (uint32_t)t[half][4 * w + 3] << 24; }
+};
+constexpr Table16 iq4_table() {   // of the values + 128
+    Table16 x{};
+    for (int round = 0; round < 4; ++round)   // a constant depends on a sign in the other half, which depends on another constant
+        for (int i = 0; i < 16; ++i) x.t[i >> 3][i & 7] = (uint8_t)(kIq4Values[i] + 128) ^ x.entry(i >> 3 ^ 1, (i & 7) + 8);
+    return x;
+}
+constexpr bool right(const Table16& x) {
+    for (int i = 0; i < 16; ++i)
+        if ((x.entry(0, i) ^ x.entry(1, i ^ 8)) != kIq4Values[i] + 128) return false;
+    return true;
+}
+static_assert(right(iq4_table()));
+__device__ __forceinline__ uint32_t iq4_bytes(uint32_t idx) {   // four indices, one per byte -> the values + 128
+    constexpr Table16 x = iq4_table();
+    constexpr uint32_t a0 = x.word(0, 0), a1 = x.word(0, 1), b0 = x.word(1, 0), b1 = x.word(1, 1);
+    return __builtin_amdgcn_perm(a1, a0, idx) ^ __builtin_amdgcn_perm(b1, b0, idx ^ 0x08080808u);
 }
 
 struct DQ_IQ4_XS {
@@ -211,13 +235,11 @@ struct DQ_IQ4_XS {
         const int ib = sb & 7;
         const int ls = ((r.sbyte >> (4 * (ib & 1))) & 0xF) | (((r.hdr >> (16 + 2 * ib)) & 3) << 4);
         const float dl = h2f(r.hdr & 0xffffu) * (float)(ls - 32);
+        const Line f(dl, -128.0f * dl);
 #pragma unroll
         for (int w = 0; w < 4; ++w) {
-            const uint32_t l4 = iq4nl_lut4(r.q[w] & 0x0F0F0F0Fu), h4 = iq4nl_lut4((r.q[w] >> 4) & 0x0F0F0F0Fu);
-            o[2 * w] = pack2(dl * (float)(int8_t)(l4 & 0xff), dl * (float)(int8_t)((l4 >> 8) & 0xff));
-            o[2 * w + 1] = pack2(dl * (float)(int8_t)((l4 >> 16) & 0xff), dl * (float)(int8_t)(l4 >> 24));
-            o[8 + 2 * w] = pack2(dl * (float)(int8_t)(h4 & 0xff), dl * (float)(int8_t)((h4 >> 8) & 0xff));
-            o[8 + 2 * w + 1] = pack2(dl * (float)(int8_t)((h4 >> 16) & 0xff), dl * (float)(int8_t)(h4 >> 24));
+            f(iq4_bytes(r.q[w] & 0x0F0F0F0Fu), o + 2 * w);
+            f(iq4_bytes((r.q[w] >> 4) & 0x0F0F0F0Fu), o + 8 + 2 * w);
         }
     }
 };

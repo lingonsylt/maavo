@@ -61,7 +61,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_engram_deq(const uint8_t* r
     const float d = ldh(b);
     const uint8_t q = b[2 + (jj & 15)];
     const int nib = jj < 16 ? (q & 15) : (q >> 4);
-    const float v = d * (float)kv_iq4nl_c[nib];
+    const float v = d * (float)kIq4Values[nib];
     Eg[(size_t)t * row32(E) + idx] = v;
     Ebf[(size_t)t * row16(E) + idx] = f2bf_bits(v);
 }

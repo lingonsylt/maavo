@@ -36,7 +36,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_engram_deq_f16(const uint8_
     const int h = idx >> 7, j = idx & 127, blk = j >> 5, jj = j & 31;
     const uint8_t* b = rows + ((size_t)t * 16 + h) * row_bytes + blk * 18;
     const uint8_t q = b[2 + (jj & 15)];
-    const float v = ldh(b) * (float)kv_iq4nl_c[jj < 16 ? (q & 15) : (q >> 4)];
+    const float v = ldh(b) * (float)kIq4Values[jj < 16 ? (q & 15) : (q >> 4)];
     Eg[(size_t)t * maavo_pf::row32(2048) + idx] = v;
     E16[(size_t)t * maavo_pf::row16(2048) + idx] = f2h_bits(v);
 }
