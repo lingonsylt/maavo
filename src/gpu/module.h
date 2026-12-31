@@ -41,7 +41,7 @@ public:
     bool has_function(const char* kernel) const;
     // Size in bytes of a __device__ global (e.g. a lookup table) and its address.
     void* global(const char* symbol, std::size_t* bytes = nullptr) const;
-    bool has_global(const char* symbol) const;   // M7.11: false when the code object has no such __device__ global (no throw)
+    bool has_global(const char* symbol) const;   // false when the code object has no such __device__ global (no throw)
     const std::string& name() const { return name_; }
     std::vector<CodeFunction> functions(const std::string& prefix, const std::string& anchor) const { return code_functions(data_, size_, prefix, anchor); }
 
@@ -55,7 +55,7 @@ private:
     std::size_t size_ = 0;
 };
 
-// M7.11: KV overrun guard of a code object built with -DMAAVO_KV_GUARD=1 (src/kernels/hip/kv_guard.h). A code object without the guard has no `g_kvg` global: present() is false and the
+// KV overrun guard of a code object built with -DMAAVO_KV_GUARD=1 (src/kernels/hip/kv_guard.h). A code object without the guard has no `g_kvg` global: present() is false and the
 // other calls do nothing.
 struct KvGuardHit {
     int count = 0;    // violations since the last take()

@@ -1,5 +1,5 @@
 #pragma once
-// Ids of image tokens in a prompt (task M11.3a), for the server and the engine. An image token has no vocabulary id. It gets a negative one made from the image's content, so
+// Ids of image tokens in a prompt, for the server and the engine. An image token has no vocabulary id. It gets a negative one made from the image's content, so
 // that code that compares or hashes token histories (the prefix cache) recognises a repeated image and tells different images apart. -1 stays reserved ("no token").
 #include <cstdint>
 #include <cstring>

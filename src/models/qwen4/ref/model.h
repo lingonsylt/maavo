@@ -17,10 +17,10 @@ namespace maavo::cpu::ref {
 struct RefOptions {
     int n_threads = 0;       // 0: hardware_concurrency()
     bool kv_f16 = false;     // see Ctx::kv_f16
-    const gguf::GgufFile* mtp_file = nullptr;   // M5.4: source of the MTP block's tensors ("blk.<n_layer>.*"), must outlive the model; nullptr: the main file
+    const gguf::GgufFile* mtp_file = nullptr;   // source of the MTP block's tensors ("blk.<n_layer>.*"), must outlive the model; nullptr: the main file
 };
 
-// M11.3b: what differs from plain text for the tokens of one eval() call. A null array: like text.
+// What differs from plain text for the tokens of one eval() call. A null array: like text.
 struct RefInputs {
     const float* const* rows = nullptr;   // [n] input row (n_embd floats) that replaces the token embedding; null entries: the token's own. Tokens with a row may have an id below -1 (image_ids.h)
     const RopePos* rope = nullptr;        // [n] rotary positions; `positions` stay the ranks
@@ -62,14 +62,14 @@ public:
     // Drop the MTP cache cells (KV, indexer keys, pooled blocks) at positions >= n, as llama.cpp's
     // llama_memory_seq_rm does for rejected draft positions. n must be in [0, n_past_mtp()].
     void truncate_mtp(int n);
-    // The K, V and indexer rows of layer `il` (n_layer: the MTP block), as rotated and stored (M11.3b).
+    // The K, V and indexer rows of layer `il` (n_layer: the MTP block), as rotated and stored.
     const QsaState& qsa_state(int il) const;
 
     // The output head (shared by the trunk and the MTP block): tensor type name and bytes of one row.
     std::string output_type_name() const;
     std::size_t output_row_bytes() const;
 
-    // Shared pieces for drafters that borrow the target's embeddings and output head (task M8.1).
+    // Shared pieces for drafters that borrow the target's embeddings and output head.
     ThreadPool& pool();
     const Mat& token_embd_mat() const;  // [n_embd -> n_vocab], one row per token
     const Mat& output_mat() const;      // [n_embd -> n_vocab]

@@ -1,5 +1,5 @@
 #pragma once
-// The dashboard's history (task M13.1): one SQLite file with a row per request (kept for good) and GPU / memory samples (kept for 7 days). Numbers only.
+// The dashboard's history: one SQLite file with a row per request (kept for good) and GPU / memory samples (kept for 7 days). Numbers only.
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -74,7 +74,7 @@ public:
     bool set_profile(const RequestRow& r, std::string& error);
     // The runs that end at or after from_t, newest first. Each one is complete, also when it began before from_t.
     std::vector<Run> runs(double from_t);
-    // What the graphs need, as columns (task M13.3), from since_t on (0: everything); `part`: only the one of that name, "" for all three:
+    // What the graphs need, as columns, from since_t on (0: everything); `part`: only the one of that name, "" for all three:
     //   requests: the newest kGraphRequests replies that count for averages, oldest first; "build", "model" and "profile" are "" when not known; "total" counts all of them;
     //             "runs" has the start and end of the runs they are in, oldest first
     //   samples:  averages (and the highest temperatures, power and memory use) per "step" seconds, about 300 steps; samples only exist for 7 days.

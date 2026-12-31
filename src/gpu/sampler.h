@@ -1,5 +1,5 @@
 #pragma once
-// Host side of the GPU sampler (M5.3): launches kernels/hip/sampler.hip. Semantics: src/core/sampling.h. Owned by the engine (engine.cpp); one
+// Host side of the GPU sampler: launches kernels/hip/sampler.hip. Semantics: src/core/sampling.h. Owned by the engine (engine.cpp); one
 // instance per engine, used from one thread, on the engine's stream.
 #include <cstdint>
 #include <memory>
@@ -33,11 +33,11 @@ public:
 
     // Draws the token after the logits row `z` (n_vocab floats in device memory, penalised in place). hist[0..n_hist) = tokens the penalties look at. Synchronises.
     std::int32_t sample_row(float* z, const sampling::Params& p, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index);
-    // M10.4: draws from n (1..4) rows in ONE launch, each with its own parameters, penalty history, seed and RNG index (rows of different sessions of an eval_ms pass).
+    // Draws from n (1..4) rows in ONE launch, each with its own parameters, penalty history, seed and RNG index (rows of different sessions of an eval_ms pass).
     // out[i] equals sample_row(z[i], p[i], hist[i], n_hist[i], seed[i], index[i]). Synchronises.
     struct Row { float* z = nullptr; const sampling::Params* p = nullptr; const std::int32_t* hist = nullptr; int n_hist = 0; std::uint64_t seed = 0, index = 0; };
     void sample_rows(const Row* rows, int n, std::int32_t* out);
-    // V7: tokens gone[] lose their draft row, token id[i] gets row[i] (host side of the maps). Returns the device map token -> row, which the caller updates the same way.
+    // Tokens gone[] lose their draft row, token id[i] gets row[i] (host side of the maps). Returns the device map token -> row, which the caller updates the same way.
     // Not between a draft_step and the verify that uses it.
     std::int32_t* remap_rows(const int* gone, int n_gone, const int* id, const int* row, int n);
     long audit_rows(const std::int32_t* want);   // debug: entries of the map token -> row, host and device, that differ from want[n_vocab]
@@ -51,7 +51,7 @@ public:
     // Verify round: target logits rows z + j * n_vocab (j = 0..k), draft tokens d_tok[0..k) (host copy `drafts`), draft states of steps 0..k-1 of the last chain (a gated chain may have computed more).
     // hist[0..n_hist) = committed tokens including the pending one; row j also sees drafts[0..j). Synchronises.
     Verify verify(int k, float* z, const sampling::Params& p, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0);
-    // Device buffers of the draft distributions, for the kernels that draw and verify inside the round (engine.cpp, task V2). They hold what draft_step would have left there.
+    // Device buffers of the draft distributions, for the kernels that draw and verify inside the round (Engine::sampled_round). They hold what draft_step would have left there.
     struct DraftBuffers { maavo_smp::State* qst = nullptr; float* qbuf = nullptr; const int* inv = nullptr; };
     DraftBuffers draft_buffers() const;
     static void fill_params(const sampling::Params& p, maavo_smp::Prm& out);

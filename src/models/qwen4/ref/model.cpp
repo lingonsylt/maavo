@@ -18,7 +18,7 @@ namespace {
 struct Binder {
     const gguf::GgufFile& f;
     std::string err;
-    const gguf::GgufFile* mf = nullptr;   // M5.4: tensors whose name starts with mpre come from this file
+    const gguf::GgufFile* mf = nullptr;   // tensors whose name starts with mpre come from this file
     std::string mpre{};
 
     const gguf::TensorInfo* find(const std::string& name) {

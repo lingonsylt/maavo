@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summary of agent-replay sessions (task M9.3): one line per jsonl file written by scripts/bench/agent_replay.py.
+"""Summary of agent-replay sessions: one line per jsonl file written by scripts/bench/agent_replay.py.
 Totals over the turns of a session (all from the server's timing lines): new prompt tokens and prefill ms (and their ratio), generated tokens and
 decode ms (decode tok/s = sum(gen - 1) / sum(decode)), TTFT sum, host engram gather time in prefill (pf_prep_ms) and decode (dec_gather_ms), checkpoint time (pf_end_ckpt_ms +
 end), time outside prefill and decode (req_total - prefill - decode), major page faults of the whole process (setup + prefill + decode + end).

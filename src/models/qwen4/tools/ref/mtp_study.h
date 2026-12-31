@@ -1,5 +1,5 @@
 #pragma once
-// M5.1: MTP draft acceptance study on the CPU reference (maavo-ref --mtp-study).
+// MTP draft acceptance study on the CPU reference (maavo-ref --mtp-study).
 //
 // Two phases. Phase A runs the trunk (greedy generation from a prompt, or a teacher-forced pass over
 // given tokens) and records, for every position q: the token s[q], the trunk's h_nextn (the 4-stream

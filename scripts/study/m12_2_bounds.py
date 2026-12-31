@@ -8,7 +8,7 @@ D = sys.argv[1]
 SET = {'desktop': dict(T=20.404, miss=78.20, k=1.725, b=(39.3, 58.2), bud='119', wg=60 / 52),
        'headless': dict(T=15.826, miss=12.94, k=1.498, b=(49.5, 49.5), bud='188', wg=1.0)}
 GU, DN = (1674.4, 2118.8), (1464.2, 1871.2)      # MoE phases, us per pass at N=2, N=3, 60 workgroups, 160 slots (almost no misses), m7.21c/phase_160.log
-ELAST = (1 - (2035.2 + 1895.4) / (2314.9 + 2228.2)) / (1 - 909312 / 1703936)   # time saved per size saved, UD-IQ2_XXS (M3.8) against UD-IQ4_XS (M7.7), N=3, all hits
+ELAST = (1 - (2035.2 + 1895.4) / (2314.9 + 2228.2)) / (1 - 909312 / 1703936)   # time saved per size saved, UD-IQ2_XXS against UD-IQ4_XS, N=3, all hits
 CAL = math.log((47.66 / 2.696) / (78.25 / 2.725))                              # measured log ratio of misses per token, 143 against 119 slots
 sim = {}
 for t in ('corpus', 'agent'):

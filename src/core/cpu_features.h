@@ -1,5 +1,5 @@
 #pragma once
-// Decoding of raw CPUID words into ISA features (task 0.2c). Pure, shared,
+// Decoding of raw CPUID words into ISA features. Pure, shared,
 // platform-independent code. The platform layer only executes CPUID/XGETBV
 // and hands the raw registers here.
 //

@@ -101,7 +101,7 @@ bool name_matches_llm_patterns(const std::string& name,
 //  - otherwise -> Clean
 // RAM availability is reported but carries no threshold (none is defined in
 // the config); it appears in the quality block either way.
-// Every GPU is evaluated against the same thresholds (task 0.2c): VRAM in use
+// Every GPU is evaluated against the same thresholds: VRAM in use
 // and utilization on ANY card contaminate the run, and the reason names the
 // card (primary marked). The single-GPU overload is kept for old callers.
 ContentionResult evaluate_contention(const DoctorConfig& config,

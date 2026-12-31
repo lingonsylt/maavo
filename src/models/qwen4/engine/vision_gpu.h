@@ -1,6 +1,6 @@
 #pragma once
-// Vision encoder on the GPU (M11.2, docs/spec/qwen4exp_vision.md): preprocessed image in, image tokens in host memory out.
-// open() only reads the file: streams, code objects and pinned memory are created by the first encode() (M11.3b). The class owns no other device memory: every call works inside a block given by the caller, so that it can later run in the
+// Vision encoder on the GPU (docs/spec/qwen4exp_vision.md): preprocessed image in, image tokens in host memory out.
+// open() only reads the file: streams, code objects and pinned memory are created by the first encode(). The class owns no other device memory: every call works inside a block given by the caller, so that it can later run in the
 // expert-cache slots that the prefill borrows. The weights stay in the memory-mapped file; they pass through a pinned staging buffer into two weight
 // buffers inside the block, one is filled while the other is used. All writes into the block are made by shaders (the rule for cache slots).
 #include <cstddef>

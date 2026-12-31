@@ -1,4 +1,4 @@
-// Server tests (task M9.1): CPU only, fake backend, real loopback sockets. They never touch the GPU or a model.
+// Server tests: CPU only, fake backend, real loopback sockets. They never touch the GPU or a model.
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -612,7 +612,7 @@ MAAVO_TEST(srv_sampling_policy_is_explicit) {
     CHECK(!s.backend.last_options().sampling.needs_sampler());
     CHECK_EQ(s.post("/v1/chat/completions", "{" + msgs + "}").status, 200);
     CHECK(!s.backend.last_options().sampling.needs_sampler());
-    // sampled requests are passed to the backend (M5.3) with every parameter
+    // sampled requests are passed to the backend with every parameter
     Response r = s.post("/v1/chat/completions", "{" + msgs + R"(,"temperature":0.7,"top_p":0.95,"top_k":20,"min_p":0.05,"presence_penalty":1.5,"frequency_penalty":0.25,"repeat_penalty":1.1,"repeat_last_n":128,"seed":12345})");
     CHECK_EQ(r.status, 200);
     GenOptions go = s.backend.last_options();
@@ -804,7 +804,7 @@ MAAVO_TEST(srv_idle_work_yields_to_requests) {
     ticks.join();
 }
 
-// ---- M9.3: platform calls used by the request accounting and the engram mapping -----------------------------------------------------------------
+// ---- platform calls used by the request accounting and the engram mapping -----------------------------------------------------------------
 MAAVO_TEST(srv_m93_platform_faults_and_mapping) {
     const maavo::platform::FaultCounts a = maavo::platform::process_faults();
     const maavo::platform::FaultCounts ta = maavo::platform::thread_faults();

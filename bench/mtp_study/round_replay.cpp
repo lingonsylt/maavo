@@ -1,4 +1,4 @@
-// Task V2: paired A/B of sampled speculative decode rounds at agent-like depths (T = 1, top-k 20, top-p 0.95, adaptive draft length from the static cost table).
+// Paired A/B of sampled speculative decode rounds at agent-like depths (T = 1, top-k 20, top-p 0.95, adaptive draft length from the static cost table).
 // One engine; the arms are settings that can change between runs (--arms: a list of <round_opts>[:<miss lanes>[:<streamers>[:<depth>[:<MiB ahead>[:<1: all logits, no screened head>]]]]]), so all arms see the same cache policy, clocks and page cache. A run restores the prefix
 // checkpoint of its prompt's group, prefills the tail (as an agent turn does) and decodes N tokens with a fixed seed. Every arm must return the same tokens.
 // Prompts: bench/mtp_study/round_prompts.py. Run from the project root (the draft vocabulary and the cache profile are relative paths).

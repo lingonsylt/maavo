@@ -1,5 +1,5 @@
 #pragma once
-// Images of a chat request (task M11.3a): inline base64 -> PNG or JPEG file -> RGB8 -> the resized, normalised image the engine asks for (ChatFormat). CPU only.
+// Images of a chat request: inline base64 -> PNG or JPEG file -> RGB8 -> the resized, normalised image the engine asks for (ChatFormat). CPU only.
 // Nothing here fetches anything, and no message contains file content.
 #include <cstdint>
 #include <memory>

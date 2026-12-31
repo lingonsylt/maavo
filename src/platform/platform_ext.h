@@ -1,5 +1,5 @@
 #pragma once
-// Platform interface additions of task 0.2c (D11: one header, two
+// Platform interface additions (one header, two
 // implementations: linux/linux_platform_ext.cpp and
 // windows/windows_platform_ext.cpp). Everything the doctor needs for sysfs-
 // style device discovery, filesystem checks and explicit HIP library loading.

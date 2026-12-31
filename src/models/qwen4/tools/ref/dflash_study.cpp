@@ -52,7 +52,7 @@ struct Seq {
 };
 
 // Feature capture variants: 0 = the attention input of the target layer, after its hyper-connection mix and norm: what the drafter was trained on.
-// 1 = mean over the hc streams before the mix (llama.cpp's hc_stream_mean; wrong for this drafter, used by M8.1), 2 = stream 0, 3 = stream hc-1.
+// 1 = mean over the hc streams before the mix (llama.cpp's hc_stream_mean; wrong for this drafter), 2 = stream 0, 3 = stream hc-1.
 constexpr int kVariants = 4;
 
 // Teacher-forced trunk pass over ids[0..n) with the target layer inputs captured. out[v] is [n][NT*E].
@@ -137,10 +137,10 @@ int run_dflash_study(RefModel& model, DflashDrafter& dr, const std::vector<std::
         if (!opt.import_prefix.empty()) {
             if (!read_vec(opt.import_prefix + ".ids", S.ids) || !read_vec(opt.import_prefix + ".amax", S.amax) ||
                 !read_vec(opt.import_prefix + ".meta", meta) || meta.size() != 1 || S.amax.size() != S.ids.size()) {
-                std::fprintf(stderr, "unavailable: cannot read the M5.1 cache %s.{ids,amax,meta}\n", opt.import_prefix.c_str());
+                std::fprintf(stderr, "unavailable: cannot read the MTP study cache %s.{ids,amax,meta}\n", opt.import_prefix.c_str());
                 return 1;
             }
-            std::printf("phase A: imported %zu tokens from the M5.1 cache %s\n", S.ids.size(), opt.import_prefix.c_str());
+            std::printf("phase A: imported %zu tokens from the MTP study cache %s\n", S.ids.size(), opt.import_prefix.c_str());
         } else {
             // generate: greedy from the prompt with the trunk (slow: about 0.7 s/token with 6 threads on IQ2_XXS)
             const double t0 = now_s();
@@ -204,7 +204,7 @@ int run_dflash_study(RefModel& model, DflashDrafter& dr, const std::vector<std::
         struct Var { const char* name; int src; int shift; bool zero; };
         const Var vars[] = {
             {"correct: attention input after the hc mix and norm", 0, 0, false},
-            {"mean over the 4 hc streams of the layer inputs (llama.cpp hc_stream_mean, M8.1)", 1, 0, false},
+            {"mean over the 4 hc streams of the layer inputs (llama.cpp hc_stream_mean)", 1, 0, false},
             {"stream 0 only", 2, 0, false},
             {"stream 3 only", 3, 0, false},
             {"features shifted by one position (position q gets q-1)", 0, 1, false},

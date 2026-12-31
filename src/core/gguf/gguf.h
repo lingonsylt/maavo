@@ -140,7 +140,7 @@ public:
     void evict_cache() const { release_mapped_pages(); for (const ShardInfo& s : shards_) platform::evict_file_cache(s.path); }
     // Drops this process's page-table entries of every shard's mapping; the data stays readable
     void release_mapped_pages() const { for (const ShardInfo& s : shards_) platform::release_mapped_pages(s.map); }
-    // M7.11: drops the pages of one tensor (this process's mapping of them, then the clean page cache) after its bytes were copied somewhere else. Edge pages shared with a
+    // Drops the pages of one tensor (this process's mapping of them, then the clean page cache) after its bytes were copied somewhere else. Edge pages shared with a
     // neighbouring tensor stay. A hint; nothing is lost, a later access reads the file again.
     void evict_tensor(const TensorInfo& t) const {
         if (!t.data || !t.n_bytes || t.shard >= shards_.size()) return;
@@ -148,7 +148,7 @@ public:
         platform::release_mapped_range(s.map, t.data, t.n_bytes);
         platform::evict_file_range(s.path, t.file_offset, t.n_bytes);
     }
-    // M7.11: the same for a byte range given by a pointer into one of this file's mappings (a no-op for any other pointer, e.g. a converted host copy).
+    // The same for a byte range given by a pointer into one of this file's mappings (a no-op for any other pointer, e.g. a converted host copy).
     void evict_range(const void* p, std::uint64_t n) const {
         const auto* b = static_cast<const std::uint8_t*>(p);
         for (const ShardInfo& s : shards_) {

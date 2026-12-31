@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Paired, interleaved decode A/B over server configurations (task M9.3), inside ONE lock hold:
+# Paired, interleaved decode A/B over server configurations, inside ONE lock hold:
 #   scripts/gpu_run.sh scripts/bench/agent_replay_ab.sh OUTDIR BUILD_DIR REPS 'LABEL|extra server args' 'LABEL|extra server args' ...
 # For rep in 1..REPS, for each configuration in order: start maavo-server (production arguments of scripts/serve.sh, port 8091, plus the extra
 # args), run scripts/bench/agent_replay_decode.py (greedy, 6 fixed prompts; SAMPLED=1 adds a sampled pass), stop it. The configurations

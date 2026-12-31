@@ -1,23 +1,23 @@
-// maavo-long (task M7.1): long-context and prefix-cache measurements on the real engine.
+// maavo-long: long-context and prefix-cache measurements on the real engine.
 //   --mode depth    batched prefill of L corpus tokens, then plain and speculative decoding at that depth (tok/s, VRAM, cache hit rate)
 //   --mode needle   needle-in-a-haystack: a fact hidden at a relative depth in L tokens of corpus text, asked after the text
 //   --mode dump     teacher-forced logits of the last --dump-n positions of an L-token prompt to a file (parity F16 vs int8 KV); --dump-win W (1..5): those
-//                   positions go through the decode window kernel in windows of W tokens instead of the batched prefill (M7.3)
+//                   positions go through the decode window kernel in windows of W tokens instead of the batched prefill
 //   --mode cmp      compares two dump files: mean KL, top-1 agreement, max |logit error|
 //   --mode prefix   multi-turn agentic replay with and without prefix reuse
 //   --save-state FILE / --load-state FILE (depth mode, one --lens value): after the prefill of the first run the engine state (KV, GDN / conv states, positions, first token) is written to FILE;
-//                   with --load-state every run restores it instead of prefilling (M7.5; bit-exact, see --mode statecheck)
-//   --mode spillcheck  M10.6a: spill / restore times at depth --lens L1,L2 (from VRAM, from the pool, restore through staging and into the pool) and exactness (logits of 32 steps)
+//                   with --load-state every run restores it instead of prefilling (bit-exact, see --mode statecheck)
+//   --mode spillcheck  spill / restore times at depth --lens L1,L2 (from VRAM, from the pool, restore through staging and into the pool) and exactness (logits of 32 steps)
 //   --mode statecheck  prefill L tokens, save the state, decode 32 tokens and hash their logits; reset, load the state, decode again: the logits and tokens must be bit-identical
-//   --mode passes   M7.7: ms per window pass at fixed N (--ns 1,2,3,4,5) at depth --lens L, replaying the greedy continuation (all drafts "accepted"), with cache counters and, with --prof,
+//   --mode passes   ms per window pass at fixed N (--ns 1,2,3,4,5) at depth --lens L, replaying the greedy continuation (all drafts "accepted"), with cache counters and, with --prof,
 //                   the per-phase profile; --fixk K (1..4) in depth mode runs fixed-k speculation and prints draft / verify ms per round
 //   --mode ab       paired comparison of kernel builds in one process: --ab DIR[,DIR..] names directories with other builds of the decode objects; the word `full` in the list is the engine's own
 //                   build with the full output head, `stream:WORKGROUPS[:DEPTH[:MIB]]` the same build with that many streamers (Engine::debug_set_streamers).
 //                   Every pass of the replay runs once cold (its experts may be missing) and then once per build from the same state, in rotated order;
 //                   the draft chain likewise. The passes compute what a sampler with top_k = --top (default 20) needs. Prints the paired differences, with --prof per phase
 //                   (--wg-prof: per workgroup), and counts passes whose tokens (with --hash-logits, which takes the full head: logits) differ from the engine's own build
-//   --mode mspasses M10.3: ms per pass of the multi-session window (C=2 k=1, C=4 k=0) against the single-session window passes at depth --lens L (run_mspasses)
-//   --mode quick    M7.5: the quick benchmark in ONE engine process (scripts/bench/quick.sh): plain and adaptive-spec decode on short prompts, prefill, plain and spec decode at depth
+//   --mode mspasses ms per pass of the multi-session window (C=2 k=1, C=4 k=0) against the single-session window passes at depth --lens L (run_mspasses)
+//   --mode quick    the quick benchmark in ONE engine process (scripts/bench/quick.sh): plain and adaptive-spec decode on short prompts, prefill, plain and spec decode at depth
 // Corpus: --text FILE (default bench/long/long_corpus.txt, multilingual text, specifications and technical reports).
 #include <algorithm>
 #include <chrono>
@@ -253,7 +253,7 @@ int run_depth(Ctx& c) {
             for (int r = 0; r < a.runs; ++r) {
                 std::int32_t am = -1;
                 const double t0 = now_s();
-                if (!a.load_state.empty()) {   // M7.5: restore the prefilled sequence instead of prefilling it
+                if (!a.load_state.empty()) {   // restore the prefilled sequence instead of prefilling it
                     std::vector<std::int32_t> note;
                     if (!e.load_state(a.load_state, note, err)) { std::fprintf(stderr, "load-state: %s\n", err.c_str()); return 1; }
                     if (note.empty() || e.sequence() != prompt) { std::fprintf(stderr, "load-state: the state file does not hold this prompt (%d tokens, --lens %d, --text-off / corpus must match)\n", e.n_past(), L); return 1; }
@@ -292,7 +292,7 @@ int run_depth(Ctx& c) {
                 std::printf("  L=%d %s run %d: %s %.1f ms (%.1f tok/s), decode %.2f tok/s (%ld tokens in %.3f s; per 128 tokens: %s)%s", L, mode == 0 ? "plain" : "spec-adaptive", r + 1, a.load_state.empty() ? "prefill" : "state load", tp, L / (tp / 1000.0), tps,
                             o.n_generated, o.decode_s, win.c_str(), mode == 1 ? "" : "\n");
                 if (mode == 1) std::printf(", %.3f committed/round over %ld rounds, %s\n", ss.rounds ? double(ss.committed) / ss.rounds : 0.0, ss.rounds, ss.drafts().c_str());
-                if (mode == 1 && ss.rounds > 0) {   // M7.7: cost of a round split into the MTP draft and the verify window
+                if (mode == 1 && ss.rounds > 0) {   // cost of a round split into the MTP draft and the verify window
                     std::printf("    rounds: %ld, mean %.3f ms per round = draft %.3f + verify %.3f + rollback %.3f ms; verify by N:", ss.rounds, (ss.draft_ms + ss.verify_ms + ss.rollback_ms) / ss.rounds, ss.draft_ms / ss.rounds, ss.verify_ms / ss.rounds, ss.rollback_ms / ss.rounds);
                     for (const auto& kv : ss.verify_by_n) std::printf(" N=%d %.3f ms (x%ld)", kv.first, kv.second.first / kv.second.second, kv.second.second);
                     std::printf("; draft by (catch-up, k):");
@@ -396,7 +396,7 @@ int run_dump(Ctx& c) {
     std::int32_t first = -1;
     const double t0 = now_s();
     if (a.dump_win > 0) {
-        // M7.3: the last cnt positions teacher-forced through the decode (window) kernel in windows of dump_win tokens, logits of every position
+        // The last cnt positions teacher-forced through the decode (window) kernel in windows of dump_win tokens, logits of every position
         const int W = std::min(engine::kMaxWindow, a.dump_win);
         if (L - cnt > 0) e.prefill(prompt.data(), L - cnt, &first);
         std::vector<float> lg(std::size_t(W) * V);
@@ -683,7 +683,7 @@ int run_kvstat(Ctx& c) {
     return 0;
 }
 
-// ---- quick: the M7.5 quick benchmark (one engine process) ---------------------------------------------------------------------------------------------------------
+// ---- quick: the quick benchmark (one engine process) ---------------------------------------------------------------------------------------------------------
 // Short prompts (chat template, thinking on, like maavo-run): plain and adaptive-spec decode, run 0 is a warm-up and is not counted, runs 1..R are; the spec output must equal the
 // plain output. Then batched prefill at --qprefill tokens (R runs) and decode at depth --qdepth: the prompt is prefilled once up to its last token (prefix checkpoint), every later
 // run restores that checkpoint (Engine::prefix_restore) and prefills only the last token, so a depth run costs the decode only. Every run's first token and, in plain mode, the
@@ -707,7 +707,7 @@ std::vector<std::int32_t> quick_prompt_ids(Ctx& c, const std::string& path, std:
     return c.tk->encode(text, true, false);
 }
 
-// ---- passes (M7.7) --------------------------------------------------------------------------------------------------------------------------------------
+// ---- passes --------------------------------------------------------------------------------------------------------------------------------------
 // ms per window pass at fixed N at depth L. The continuation is generated once by plain greedy decoding (N=1) from the prefilled state; then, for every N, the state is restored and the
 // same tokens are replayed in windows of N (so every window is a fully accepted verify window with realistic routing). Timing is the host wall time of eval_window.
 int run_passes(Ctx& c) {
@@ -918,7 +918,7 @@ int run_quick(Ctx& c) {
         std::int32_t first = -1;
         {
             const double t0 = now_s();
-            e.prefill(prompt.data(), Ld - 2, nullptr);   // checkpoint at Ld - 2 (even: M6.3, the paired attention kernels need resumes at even positions)
+            e.prefill(prompt.data(), Ld - 2, nullptr);   // checkpoint at Ld - 2 (even: the paired attention kernels need resumes at even positions)
             e.prefill(prompt.data() + Ld - 2, 2, &first);
             dpre_ms = (now_s() - t0) * 1000.0;
         }
@@ -970,7 +970,7 @@ int run_quick(Ctx& c) {
     return exact_bad == 0 ? 0 : 3;
 }
 
-// ---- statecheck: Engine::save_state / load_state are exact (M7.5) ----------------------------------------------------------------------------------------------
+// ---- statecheck: Engine::save_state / load_state are exact ----------------------------------------------------------------------------------------------
 int run_statecheck(Ctx& c) {
     const Args& a = c.a;
     const int L = split_ints(a.lens).front();
@@ -1046,7 +1046,7 @@ int run_statecheck(Ctx& c) {
     return ok ? 0 : 3;
 }
 
-// ---- spillcheck: M10.6a spill tier at production depth ----------------------------------------------------------------------------------------------------
+// ---- spillcheck: the spill tier at production depth ----------------------------------------------------------------------------------------------------
 // Per L in --lens: prefill L tokens (with the end-of-prompt checkpoint), then --runs times each: spill the live sequence from VRAM, park it and spill the image from the pool, restore
 // through the staging slots, restore into the pool. Exactness: 32 plain decode steps after each kind of restore hash their full logits; they must equal those after the prefill.
 // --out DIR: the spill directory (files are removed afterwards). Needs --prefix-mib > 0 (parking needs the prefix cache).
@@ -1296,7 +1296,7 @@ int run_ab(Ctx& c) {
     return 0;
 }
 
-// ---- mspasses (M10.3) -----------------------------------------------------------------------------------------------------------------------------------
+// ---- mspasses -----------------------------------------------------------------------------------------------------------------------------------
 // ms per pass of the multi-session window (Engine::eval_ms, decode_window_ms1..4) against the single-session window passes, at depth --lens L, in ONE engine process.
 // Four sessions: chat prompts of exactly L tokens around different parts of the corpus (corpus offsets 0, 50000, 100000, 150000 + --text-off), each with its own
 // request (summary, review, program, explanation: different answers, so the cross-session expert union is not that of one formulaic opening). Each session decodes
@@ -1308,7 +1308,7 @@ int run_ab(Ctx& c) {
 //   C2k1          eval_ms, sessions 0 and 1, 2 tokens each (N=4)
 //   C2k1s         eval_ms, secondaries 1 and 2, 2 tokens each (N=4, no live sequence)
 //   C4k0          eval_ms, sessions 0..3, 1 token each (N=4)
-// Timing is the host wall time around the call (as --mode passes and M7.8). Also printed: the mean expert union per MoE layer and the cache misses per pass.
+// Timing is the host wall time around the call (as --mode passes). Also printed: the mean expert union per MoE layer and the cache misses per pass.
 const char* const kMsQuestion[4] = {
     kQuestion,
     "\n\nWrite a critical review of the text above: what is unclear, what is missing, and which claims would need evidence?",

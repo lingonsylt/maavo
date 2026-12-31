@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# M11.1: builds llama.cpp's vision encoder for the CPU from a private copy of the reference source (the reference tree itself is only read).
+# Builds llama.cpp's vision encoder for the CPU from a private copy of the reference source (the reference tree itself is only read).
 #   scripts/study/m11_1_build_mtmd.sh [LLAMA_SOURCE]     default: ref/llama.cpp of the main checkout
-# Results in build/m11_1_mtmd/out: mtmd_dump and image_logits (M11.3b)
+# Results in build/m11_1_mtmd/out: mtmd_dump and image_logits
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 src=${1:-$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")/ref/llama.cpp}

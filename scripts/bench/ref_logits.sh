@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M0.1 reference logits and greedy-generation reference from llama.cpp.
+# Reference logits and greedy-generation reference from llama.cpp.
 #
 # usage: ref_logits.sh <model.gguf> <outdir> [--backend hip|vulkan] [--n-cpu-moe N] [--config best_config.env]
 #                      [--cpu-only] [--chunks N] [--dry-run]

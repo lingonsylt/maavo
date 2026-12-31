@@ -1,5 +1,5 @@
 #pragma once
-// The only access to third_party/stb/stb_image.h (task M11.3a). PNG and JPEG from memory; every limit on the image itself is in image_input.cpp.
+// The only access to third_party/stb/stb_image.h. PNG and JPEG from memory; every limit on the image itself is in image_input.cpp.
 #include <cstddef>
 #include <memory>
 #include <string>

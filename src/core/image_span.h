@@ -1,5 +1,5 @@
 #pragma once
-// Images inside a token sequence (M11.3b): where they stand and which rotary positions the tokens get (docs/spec/qwen4exp_vision.md section 7.3). Shared by the engine, the
+// Images inside a token sequence: where they stand and which rotary positions the tokens get (docs/spec/qwen4exp_vision.md section 7.3). Shared by the engine, the
 // CPU reference tool and the tests; no HIP.
 //
 // Rank and position are two things. The rank is the index of a token in the sequence: it selects the KV row and the pooled block, orders causality and drives every recurrent state.

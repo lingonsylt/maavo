@@ -79,7 +79,7 @@ std::unique_ptr<engine::Engine> open_engine(const gguf::GgufFile& f, engine::Exp
     engine::EngineOptions eo;
     eo.miss_lanes = lanes;
     eo.cache_admit_margin = margin;
-    eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
+    eo.prefill_chunk = 0;   // batched prefill (default) is not under test here
     eo.max_ctx = 1024;
     eo.verbose = false;
     eo.exec = engine::ExecMode::Window;
@@ -103,7 +103,7 @@ std::string slurp(const std::string& p) {
 } // namespace
 
 MAAVO_TEST(cache_miss_lane_bit_exact) {
-    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
+    gputest::pool_close();   // this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_iq2_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
     std::string err;
@@ -147,7 +147,7 @@ MAAVO_TEST(cache_miss_lane_bit_exact) {
 }
 
 MAAVO_TEST(cache_spec_exact) {
-    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
+    gputest::pool_close();   // this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_iq2_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
     std::string err;

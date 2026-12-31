@@ -27,7 +27,7 @@ struct CheckFailure : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// M7.5: `filter` is a comma-separated list of name patterns: a substring of the name, or, with a leading '^', a prefix. The tests of the first item run first (in registration order), then those of the second that did not run yet, and so on:
+// `filter` is a comma-separated list of name patterns: a substring of the name, or, with a leading '^', a prefix. The tests of the first item run first (in registration order), then those of the second that did not run yet, and so on:
 // the list is also the order of a run, so a curated list can group the subtests that share an engine (tests/gpu_pool.h). Every test prints its wall time.
 inline std::vector<const TestCase*> select(const char* filter) {
     std::vector<const TestCase*> out;

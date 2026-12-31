@@ -1,4 +1,4 @@
-// maavo-spillbench (task M10.6a): the sequential direct-I/O write and read rates of a directory, measured through the platform spill layer (platform_spill.h) the
+// maavo-spillbench: the sequential direct-I/O write and read rates of a directory, measured through the platform spill layer (platform_spill.h) the
 // way the park spill tier uses it: one file, chunks of --chunk-mib written / read by --threads threads (thread t takes chunks t, t + T, ...), so T requests are in
 // flight. No root, no fio. The file is deleted at the end.
 //   maavo-spillbench --dir D [--mib 2048] [--chunk-mib 16] [--threads 4] [--reps 3]

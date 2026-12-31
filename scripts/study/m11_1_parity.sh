@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M11.1: vision parity between maavo-vision and llama.cpp's CPU encoder on the synthetic images.
+# Vision parity between maavo-vision and llama.cpp's CPU encoder on the synthetic images.
 #   scripts/study/m11_1_parity.sh MMPROJ.gguf [BUILD_DIR] [IMAGE_NAME...]     default build dir: build/cpu; default images: all of `maavo-vision gen`
 # Needs scripts/study/m11_1_build_mtmd.sh first. Results: bench/results/m11.1/parity.txt (or $LOG). Pairings per image:
 #   A  reference (F32)                       against llama.cpp as it runs by default (BF16 weights, flash attention)

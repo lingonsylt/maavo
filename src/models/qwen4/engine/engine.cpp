@@ -67,8 +67,8 @@ std::size_t mem_available_kb() {
     return 0;
 }
 
-// M7.11: MemAvailable headroom above the pinned store (plus the refusal floor of 4 GiB) below which open() prints a warning; value justified in docs/reports/task_m7.11_report.md
-constexpr std::size_t kOpenWarnHeadroom = 5ull << 30;   // 6 GiB in the M7.11 report; lowered so an idle target machine (22.7-23.1 GiB available) does not warn on every run
+// MemAvailable headroom above the pinned store (plus the refusal floor of 4 GiB) below which open() prints a warning; value justified in docs/reports/task_m7.11_report.md
+constexpr std::size_t kOpenWarnHeadroom = 5ull << 30;   // low enough that an idle machine (22.7-23.1 GiB available) does not warn on every run
 
 std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) / a * a; }
 
@@ -137,14 +137,14 @@ struct PrefixInfoState {
     long taken = 0, evicted = 0;
 };
 
-struct SpillStaging;  // M10.6a: pinned staging slots of the park spill tier (defined with Engine::spill_write)
-struct PinnedStore;   // M7.5: the pinned expert store of the cache mode, shared by the engines of one process that run the same model (defined below Impl)
+struct SpillStaging;  // pinned staging slots of the park spill tier (defined with Engine::spill_write)
+struct PinnedStore;   // the pinned expert store of the cache mode, shared by the engines of one process that run the same model (defined below Impl)
 
 struct Engine::Impl {
-    std::function<void(const char*)> ph_cb;   // M7.5: open-phase timer, set only during Engine::open
+    std::function<void(const char*)> ph_cb;   // open-phase timer, set only during Engine::open
     void ph(const char* n) { if (ph_cb) ph_cb(n); }
     const gguf::GgufFile* file = nullptr;
-    std::unique_ptr<gguf::GgufFile> mtp_gguf;   // M5.4: --mtp-file: source of the "blk.<n_layer>." tensors (kept open: tensors are mmap views)
+    std::unique_ptr<gguf::GgufFile> mtp_gguf;   // --mtp-file: source of the "blk.<n_layer>." tensors (kept open: tensors are mmap views)
     ModelConfig cfg;
     EngineOptions opt;
     EngineStats st;
@@ -166,15 +166,15 @@ struct Engine::Impl {
     const gguf::TensorInfo* engram = nullptr;
     quant::DequantFn embd_deq = nullptr, engram_deq = nullptr;
     std::size_t embd_row_bytes = 0, engram_row_bytes = 0;
-    bool ple_quant = false;     // M12.1: the PLE projections are quantized (AD-IQ4_XS), not BF16
+    bool ple_quant = false;     // the PLE projections are quantized (AD-IQ4_XS), not BF16
     std::unique_ptr<gpu::Launcher> evar;   // engram_var.co: the op of ExecMode::Ops that reads a Q4_1 engram table
     DeviceBuffer dense_arena, expert_vram, state, scratch, expert_tables;
     std::vector<void*> pinned;           // hipHostMalloc'd expert buffers (host-pinned mode; the cache mode's store is `store`)
-    std::shared_ptr<PinnedStore> store;  // M7.5: cache mode: the pinned store, shared with other engines of this process that run the same model
-    // M4.1 expert cache (ExpertMode::Cache)
+    std::shared_ptr<PinnedStore> store;  // cache mode: the pinned store, shared with other engines of this process that run the same model
+    // Expert cache (ExpertMode::Cache)
     struct CacheGeom { ExpertGeom g; void* host_cpu = nullptr; const std::uint8_t* host_dev = nullptr; };
     std::vector<CacheGeom> cgeom;        // per bound block: layout of the pinned expert-major store (one record per expert: gate | up | down)
-    gpu::VmmRegion slot_vmm;            // M7.2: the slot-major arena (2 MiB chunks, all mapped at open); its top chunks are also mapped into KV ranges (M7.4c)
+    gpu::VmmRegion slot_vmm;            // the slot-major arena (2 MiB chunks, all mapped at open); its top chunks are also mapped into KV ranges
     std::size_t cache_pitch = 0;        // bytes of one slot row
     std::size_t cache_head = 0;         // bytes of the MTP block's cells, in front of the rows
     int cache_lend = 0;                 // slots lent to the batched prefill
@@ -207,7 +207,7 @@ struct Engine::Impl {
     void kv_map_dedicated(int target);       // allocate(): reserve done; map the first chunks of every region to its own physical memory
     void kv_static_map();                    // open, after setup_cache(): extra dedicated chunks from the free VRAM, the rest aliased to the arena's top chunks
     void kv_ensure(int npos);                // the range check before any kernel touches KV: makes positions [0, npos) addressable (logical growth)
-    // M7.11 KV overrun guard. The KV ranges alias the top slot rows of the expert arena, so a position beyond kv_pos does not fault, it corrupts expert slots.
+    // KV overrun guard. The KV ranges alias the top slot rows of the expert arena, so a position beyond kv_pos does not fault, it corrupts expert slots.
     //  - kv_check: host assert at every launch site, independent of kv_ensure: the positions [first, first + n) must be addressable, and every arena chunk that an addressable KV chunk
     //    aliases must lie in a retired slot row. Always on (a few integer compares per pass).
     //  - device check: code objects built with MAAVO_KV_GUARD=1 compare every KV access with the limit kvg_push() keeps in their g_kvg; kvg_poll() throws after the pass.
@@ -224,13 +224,13 @@ struct Engine::Impl {
     int kv_alias_count(int n) const { return int(std::upper_bound(kv_alias_first.begin(), kv_alias_first.end(), n) - kv_alias_first.begin()); }
     int kv_rows_for(int alias_chunks) const;                // slot rows that must be retired so that the top `alias_chunks` arena chunks lie entirely in retired rows
     std::size_t kv_bytes_for(int target) const;
-    DeviceBuffer cache_rng;             // M4.1c: [n_bind] PCacheRng records (table pointer ranges), filled by the cache controller
+    DeviceBuffer cache_rng;             // [n_bind] PCacheRng records (table pointer ranges), filled by the cache controller
     std::unique_ptr<ExpertCache> cache;
     std::vector<std::vector<float>> converted;
     std::vector<std::vector<std::uint16_t>> routers;
     Recurrent rec;                      // of the live sequence, in `state`
     float* h_image = nullptr;           // pinned [fixed_bytes()]: a state image on its way to a checkpoint (image_buffer())
-    // M6.1 batched prefill
+    // Batched prefill
     std::unique_ptr<Prefiller> pf;
     Engine::PrefillInfo pf_info;
     void setup_prefill();
@@ -251,7 +251,7 @@ struct Engine::Impl {
     int n_past = 0;
     float theta_scale = 0;
 
-    // ---- images (M11.3b) --------------------------------------------------------------------------
+    // ---- images --------------------------------------------------------------------------
     std::unique_ptr<gguf::GgufFile> vision_file;
     std::unique_ptr<VisionGpu> vision;             // null: no images
     std::vector<ImageSpan> images;                 // of the live sequence: every image that starts before n_past
@@ -377,7 +377,7 @@ struct Engine::Impl {
     } mtp;
     const std::uint8_t* embedding_row(std::int32_t id) const { return tok_embd->data + static_cast<std::size_t>(id) * embd_row_bytes; }
     void mtp_request_rows(const std::int32_t* prompt, int n);
-    // ---- sampling (M5.3) ----
+    // ---- sampling ----
     std::unique_ptr<GpuSampler> smp;
     unsigned round_opts = 0;                       // task V2 (EngineOptions::round_opts)
     // Task V2 (kRoundChain): kernels and buffers of the fused sampled round, made at its first use
@@ -416,7 +416,7 @@ struct Engine::Impl {
     void place_matrix(maavo_pk::PTokenW& tk);
     void drop_matrix();
     void check_logits(const char* who, int row, const sampling::Params& sp) const;
-    bool win_was_ms = false;                       // M10.3: the last window pass was an eval_ms pass (rows are pass rows of several sessions: spec_verify refuses)
+    bool win_was_ms = false;                       // the last window pass was an eval_ms pass (rows are pass rows of several sessions: spec_verify refuses)
     GpuSampler& sampler();
     int mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist,
                            std::uint64_t seed, std::uint64_t index0, std::int32_t* drafts, const sampling::DraftGate* gate = nullptr, int* n_steps = nullptr);
@@ -441,7 +441,7 @@ struct Engine::Impl {
     void setup_cache();
     void check_bad_ptr(const maavo_pk::Ctl& c);
 
-    // ---- M10.3 multi-session window (Engine::ms_configure, eval_ms; definitions at the end of this file) --------------------------------------------------------
+    // ---- multi-session window (Engine::ms_configure, eval_ms; definitions at the end of this file) --------------------------------------------------------
     struct MsSess {
         bool used = false, pt_dirty = false;
         int n_past = 0, win_start = 0, mtp_n = 0;
@@ -470,10 +470,10 @@ struct Engine::Impl {
     void ms_pt_upload(int sid);
     void ms_copy_kv(int sid, int qi, int rows, bool to_sess);
     void ms_free_pages(int sid);
-    // M10.4: rows [r0, r1) of QSA layer qi between the live sequence's flat KV and secondary sid's pages (pooled keys: the groups of 4 those rows touch)
+    // Rows [r0, r1) of QSA layer qi between the live sequence's flat KV and secondary sid's pages (pooled keys: the groups of 4 those rows touch)
     void ms_copy_kv_range(int sid, int qi, int r0, int r1, bool to_sess);
-    const float* const* hsrc_ovr = nullptr;        // M10.4 mtp_catchup: hidden-state pointers of the catch-up rows (instead of hsel)
-    DeviceBuffer catch_h;                          // M10.4 mtp_catchup: device staging of kMaxCatch hidden rows
+    const float* const* hsrc_ovr = nullptr;        // mtp_catchup: hidden-state pointers of the catch-up rows (instead of hsel)
+    DeviceBuffer catch_h;                          // mtp_catchup: device staging of kMaxCatch hidden rows
     void eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* argmax, float* host_logits, int keep = kNoLogits);
 
     ~Impl() {
@@ -502,7 +502,7 @@ struct Engine::Impl {
             throw std::runtime_error("tensor " + t->name + " has an unexpected shape");
     }
     std::vector<Slot> plan;
-    // M7.11: pages of a model tensor that has been copied away are dropped from this process's mapping and from the page cache (MAAVO_KEEP_SOURCE_PAGES=1 keeps them, for A/B measurements)
+    // Pages of a model tensor that has been copied away are dropped from this process's mapping and from the page cache (MAAVO_KEEP_SOURCE_PAGES=1 keeps them, for A/B measurements)
     static bool keep_source_pages() { static const bool k = [] { const char* e = std::getenv("MAAVO_KEEP_SOURCE_PAGES"); return e && *e && *e != '0'; }(); return k; }
     void evict_range_any(const void* p, std::uint64_t n) const {
         if (keep_source_pages()) return;
@@ -526,7 +526,7 @@ struct Engine::Impl {
         if (t->n_elements() != n) throw std::runtime_error("tensor " + name + " has an unexpected size");
         if (t->type_id == 0) {
             plan.push_back({t->data, t->n_bytes, reinterpret_cast<const void**>(&dst)});
-        } else if (t->type_id == 1 || t->type_id == 30) {  // F16, BF16 (M12.1: ple_conv1d of the abliterated file) -> F32 on the host
+        } else if (t->type_id == 1 || t->type_id == 30) {  // F16, BF16 (ple_conv1d of the abliterated file) -> F32 on the host
             converted.emplace_back(n);
             quant::dequantize(t->type_id, t->data, converted.back().data(), n);
             plan.push_back({converted.back().data(), n * 4, reinterpret_cast<const void**>(&dst)});
@@ -833,7 +833,7 @@ struct Engine::Impl {
     void reset_state() {
         tail_pos = -1;
         tail_hash = 0;
-        kv_shrink();   // M7.4: a new context starts with the initial KV mapping and gets the retired slot rows back
+        kv_shrink();   // a new context starts with the initial KV mapping and gets the retired slot rows back
         MAAVO_HIP(hipMemsetAsync(state.data(), 0, state.size(), stream));
         MAAVO_HIP(hipStreamSynchronize(stream));
         rec.rebase(0);
@@ -932,18 +932,18 @@ struct Engine::Impl {
     }
     std::size_t fixed_bytes() const { return image_bytes() + kv_layer.size() * kv_buf_bytes(kRawKeys, 4); }
 
-    // ---- prefix cache (M7.1) -------------------------------------------------------------------------------------------------------------------
+    // ---- prefix cache -------------------------------------------------------------------------------------------------------------------
     struct Ckpt {
         int pos = 0;                                   // tokens evaluated; the snapshot is the recurrent state after position pos - 1
         std::uint64_t hash = 0;                        // FNV-1a of tokens[0..pos)
         std::unique_ptr<std::uint8_t[]> blob;
     };
     std::vector<Ckpt> ckpts;                           // sorted by pos
-    std::shared_ptr<ParkPool> park_pool;               // M10.2 (Engine::park_configure); null: parking unavailable
-    std::shared_ptr<SpillStaging> spill;               // M10.6a (Engine::spill_configure); null: no spill tier
+    std::shared_ptr<ParkPool> park_pool;               // Engine::park_configure; null: parking unavailable
+    std::shared_ptr<SpillStaging> spill;               // Engine::spill_configure; null: no spill tier
     // A prefill can go on from the live sequence: the MTP block has all its tokens, and no failed evaluation has lost its recurrent state
     bool can_continue() const { return (!mtp.on || mtp.n == n_past) && !rec.lost(); }
-    // M10.2: the decision of prefix_restore on any (history, n_past, can continue, checkpoints) set: returns kept, *best = the checkpoint to load (nullptr: continue or reset)
+    // The decision of prefix_restore on any (history, n_past, can continue, checkpoints) set: returns kept, *best = the checkpoint to load (nullptr: continue or reset)
     static int restore_plan(const std::vector<std::int32_t>& hist, int np, bool can_go_on, const std::vector<Ckpt>& ck, const std::int32_t* tokens, int n, const Ckpt** best,
                             const char** how, int* lcp_out) {
         const int cap = n - 1;
@@ -953,7 +953,7 @@ struct Engine::Impl {
         if (lcp_out) *lcp_out = lcp;
         *best = nullptr;
         *how = "reset";
-        // the whole timeline is a prefix of the prompt: continue it. Only from an even position (M6.3): the paired attention kernels make a run that starts on an odd position round
+        // the whole timeline is a prefix of the prompt: continue it. Only from an even position: the paired attention kernels make a run that starts on an odd position round
         // differently from one uninterrupted run; the checkpoint one token earlier (taken at the end of an odd-length prefill) serves instead.
         if (lcp == hs && hs == np && hs >= 1 && hs <= cap && (hs & 1) == 0 && can_go_on) { *how = "continue"; return hs; }
         const int lim = std::min(lcp, cap);
@@ -962,7 +962,7 @@ struct Engine::Impl {
         if (*best) { *how = "checkpoint"; return (*best)->pos; }
         return 0;
     }
-    // M10.2b: lowest position written since the live sequence was unpark-linked to an image (rows below it are the image's rows); lw_np for the main layers, lw_mtp for the MTP block
+    // Lowest position written since the live sequence was unpark-linked to an image (rows below it are the image's rows); lw_np for the main layers, lw_mtp for the MTP block
     std::uint64_t link_uid = 0;
     int lw_np = 0, lw_mtp = 0;
     // What a park of the live sequence does with a previous image: per region the bytes that stay (keep), the bytes of the sequence now, and the stream size afterwards.
@@ -1019,7 +1019,7 @@ struct Engine::Impl {
         for (int i = 0; i < n; ++i) { h ^= static_cast<std::uint32_t>(t[i]); h *= 1099511628211ull; }
         return h;
     }
-    // M7.5: identifies the model shapes and the quantization of a few tensors, so that a state file is not loaded into an engine of another model (a guard against mix-ups, not a hash of the weights)
+    // Identifies the model shapes and the quantization of a few tensors, so that a state file is not loaded into an engine of another model (a guard against mix-ups, not a hash of the weights)
     std::uint64_t state_fingerprint() const {
         std::uint64_t h = 1469598103934665603ull;
         auto mix = [&](std::uint64_t v) { h ^= v; h *= 1099511628211ull; };
@@ -1031,7 +1031,7 @@ struct Engine::Impl {
     }
     std::size_t ring_n() const { return use_ring() ? maavo_pk::kRing : 1; }
     std::vector<std::unique_ptr<std::uint8_t[]>> blob_pool;
-    // M9.3: one spare snapshot buffer, allocated and touched on a background thread after a take that found the pool empty, so that the first touch of fresh pages (7 ms to 288 ms
+    // One spare snapshot buffer, allocated and touched on a background thread after a take that found the pool empty, so that the first touch of fresh pages (7 ms to 288 ms
     // per 66 MiB measured in the agent replay, more under memory pressure) is not paid inside a request
     std::future<std::uint8_t*> blob_spare;
     std::unique_ptr<std::uint8_t[]> blob_take_fresh() {
@@ -1053,7 +1053,7 @@ struct Engine::Impl {
     // The prefill run that the running call belongs to
     PrefillCuts pf_cuts;                // where its chunks end
     int pf_end = 0;
-    int tail_pos = -1;                  // M6.6c: n_past at the end of the last prefill() when it was not a multiple of 64 (-1: none); tail_hash identifies the timeline
+    int tail_pos = -1;                  // n_past at the end of the last prefill() when it was not a multiple of 64 (-1: none); tail_hash identifies the timeline
     std::uint64_t tail_hash = 0;
     bool tail_dirty() const {   // the live state is the end of a prefill run at an unaligned position (no decode since): a prefill() resumed from it would round differently
         return tail_pos > 0 && tail_pos == n_past && (n_past & 63) != 0 && static_cast<int>(history.size()) == n_past && tail_hash == fnv(history.data(), n_past);
@@ -1124,7 +1124,7 @@ struct Engine::Impl {
     }
 };
 
-// M7.5: the pinned expert store of the cache mode. Read-only after it is built (the cache's seed and refills only read from it), so engines of one process that run the same model share one:
+// The pinned expert store of the cache mode. Read-only after it is built (the cache's seed and refills only read from it), so engines of one process that run the same model share one:
 // the registry holds weak references, an engine (or a test that keeps Engine::expert_store_handle()) keeps it alive. A store of another model is not found, a stale one is never returned.
 struct PinnedStore {
     std::vector<void*> bufs;         // one per block, and the output matrix if that is here too
@@ -1155,7 +1155,7 @@ void register_pinned_store(const std::string& key, const std::shared_ptr<PinnedS
 Engine::Engine() = default;
 Engine::~Engine() = default;
 
-// ---- static KV / indexer storage (M7.2, M7.4c) ----------------------------------------------------------------------------------------------------
+// ---- static KV / indexer storage ----------------------------------------------------------------------------------------------------
 // Buffer b of one QSA layer: 0 K, 1 V, 2 Ks, 3 Vs (int8 scales), 4 idxraw, 5 pooled keys. n positions.
 std::size_t Engine::Impl::kv_buf_bytes(int b, std::size_t n) const {
     switch (b) {
@@ -1297,7 +1297,7 @@ void Engine::Impl::kv_zero_active() {
         }
     if (any) MAAVO_HIP(hipStreamSynchronize(stream));
 }
-// Makes positions [0, npos) addressable in every KV / indexer region; the one range check before any kernel touches a KV address (throws beyond max_ctx). Purely logical since M7.4c: the
+// Makes positions [0, npos) addressable in every KV / indexer region; the one range check before any kernel touches a KV address (throws beyond max_ctx). Purely logical: the
 // memory is mapped. Growing hands slot rows to the KV (retire) and zeroes the chunks that come into use.
 void Engine::Impl::kv_ensure(int npos) {
     if (npos > opt.max_ctx) throw std::runtime_error("positions up to " + std::to_string(npos - 1) + " exceed max_ctx " + std::to_string(opt.max_ctx));
@@ -1357,7 +1357,7 @@ void Engine::Impl::kv_grow_to(int target) {
         std::fprintf(stderr, "engine: KV addressable for %d positions (%.0f MiB), expert cache slots per layer %d -> %d\n", target, st.kv_mapped_bytes / 1048576.0, slots_before, st.cache_slots);
 }
 
-// reset(): the context is gone, so the KV above the initial positions is handed back and every retired slot row returns to the cache. Purely logical (M7.4c). Nothing is in flight (the
+// reset(): the context is gone, so the KV above the initial positions is handed back and every retired slot row returns to the cache. Purely logical. Nothing is in flight (the
 // engine is between passes) and nothing is lent.
 void Engine::Impl::kv_shrink() {
     if (!kv_grow) return;
@@ -1400,7 +1400,7 @@ void Engine::Impl::allocate(std::string&) {
     for (const ExpertSrc& e : expert_src) exp_bytes += e.g->n_bytes + e.u->n_bytes + e.d->n_bytes;
     // state
     const int ring = static_cast<int>(ring_n());
-    const std::size_t state_b = Recurrent::bytes(n_gdn, ring, use_ring());   // the KV / indexer storage is separate (M7.2: VMM regions)
+    const std::size_t state_b = Recurrent::bytes(n_gdn, ring, use_ring());   // the KV / indexer storage is separate (VMM regions)
     st.vram_state_bytes = state_b;   // + the mapped KV (EngineStats::kv_mapped_bytes)
 
     std::size_t free_b = 0, total_b = 0;
@@ -1426,7 +1426,7 @@ void Engine::Impl::allocate(std::string&) {
     if (mode == ExpertMode::Vram && other + exp_bytes + head_room > free_b)
         throw std::runtime_error("unavailable: experts do not fit in VRAM (" + std::to_string((other + exp_bytes) >> 20) + " MiB needed, " +
                                  std::to_string(free_b >> 20) + " MiB free)");
-    // M7.5: an engine of this process that runs the same model and holds the (read-only) pinned store of the cache mode shares it: no allocation, no copy (9 to 15 s of pinning per open otherwise)
+    // An engine of this process that runs the same model and holds the (read-only) pinned store of the cache mode shares it: no allocation, no copy (9 to 15 s of pinning per open otherwise)
     std::string store_key;
     std::shared_ptr<PinnedStore> reuse;
     if (mode == ExpertMode::Cache) {
@@ -1442,7 +1442,7 @@ void Engine::Impl::allocate(std::string&) {
         if (!reuse && avail < pin_bytes + (4ull << 30))
             throw std::runtime_error("unavailable: pinning " + std::to_string(pin_bytes >> 20) + " MiB of weights would leave less than 4 GiB of RAM (MemAvailable " +
                                      std::to_string(avail >> 20) + " MiB)");
-        // M7.11: between the refusal above and this level the engine opens, but the kernel has to push other processes' pages to swap while the store is pinned and the rest of the run has
+        // Between the refusal above and this level the engine opens, but the kernel has to push other processes' pages to swap while the store is pinned and the rest of the run has
         // little page cache to work with (see docs/reports/task_m7.11_report.md; the same figure is used by scripts/memcheck.sh).
         if (!reuse && avail < pin_bytes + kOpenWarnHeadroom)
             std::fprintf(stderr, "engine: warning: MemAvailable is %zu MiB, below the %zu MiB this open wants (%zu MiB of pinned weights + %zu MiB headroom): expect swapping while they are pinned; "
@@ -1463,7 +1463,7 @@ void Engine::Impl::allocate(std::string&) {
         cg.g.stride = align_up(cg.g.off[2] + cg.g.len[2], 256);
         return cg;
     };
-    // M7.5: in cache mode EVERY pinned buffer is allocated before the first byte of the model is read. hipHostMalloc gets slow (350 MB/s instead of 17 GB/s, measured)
+    // In cache mode EVERY pinned buffer is allocated before the first byte of the model is read. hipHostMalloc gets slow (350 MB/s instead of 17 GB/s, measured)
     // once the page cache of the model file competes for the memory, which it does when the allocation of layer i follows the reads of layer i - 1.
     std::vector<void*> pre_pin;
     // Whatever touched the model before (a reference run, an earlier engine, an earlier process) leaves page-table entries and clean page cache that make the reclaim for the allocation below slow
@@ -1529,7 +1529,7 @@ void Engine::Impl::allocate(std::string&) {
     ph("allocate: checks, output matrix");
     dense_arena.alloc(dense + 4096);
     {
-        // M7.11: through a small pinned staging buffer, not hipMemcpy straight from the mapped model file. A hipMemcpy from pageable memory makes the HIP runtime pin the source pages for the
+        // Through a small pinned staging buffer, not hipMemcpy straight from the mapped model file. A hipMemcpy from pageable memory makes the HIP runtime pin the source pages for the
         // GPU (a userptr registration that outlives the copy): the 2 GB of dense tensors in the model file then stayed resident in this process, and the driver faulted them back in
         // within 0.5 s whenever they were dropped (measured: RssFile 344 MiB right after madvise, 2272 MiB 0.5 s later, docs/reports/task_m7.11_report.md). The bytes are the same.
         constexpr std::size_t kStage = std::size_t(32) << 20;
@@ -1606,7 +1606,7 @@ void Engine::Impl::allocate(std::string&) {
             }
             base = nullptr;
         } else {
-            void* p = pre_pin[il];   // (M7.5: allocated up front like the cache mode's store)
+            void* p = pre_pin[il];   // (allocated up front like the cache mode's store)
             st.host_pinned_bytes += sz[0] + sz[1] + sz[2];
             std::vector<std::thread> th;
             const std::size_t off3[3] = {0, sz[0], sz[0] + sz[1]};
@@ -1641,7 +1641,7 @@ void Engine::Impl::allocate(std::string&) {
             MAAVO_HIP(hipMemcpy(expert_tables.as<std::uint8_t>() + std::size_t(il) * 256 * sizeof(ExpertPtrsHost), tab.data(),
                                 256 * sizeof(ExpertPtrsHost), hipMemcpyHostToDevice));
         layers[il].experts = reinterpret_cast<const ExpertPtrsHost*>(expert_tables.as<std::uint8_t>() + std::size_t(il) * 256 * sizeof(ExpertPtrsHost));
-        // M7.11: the source bytes of this layer's experts are copied (pinned store or VRAM) and never read again: drop their pages now, so the page cache of the model file does not grow to
+        // The source bytes of this layer's experts are copied (pinned store or VRAM) and never read again: drop their pages now, so the page cache of the model file does not grow to
         // the size of the experts (17 GB) while the pinned store of the same size is being filled. Not for a shared store (nothing was read).
         if (!(mode == ExpertMode::Cache && reuse)) evict_source(e.g), evict_source(e.u), evict_source(e.d);
     }
@@ -1656,7 +1656,7 @@ void Engine::Impl::allocate(std::string&) {
     state.alloc(state_b);
     rec.place(state.data(), n_gdn, ring, use_ring());
     for (int il = 0, g = 0; il < n_bind; ++il) if (layers[il].gdn) layers[il].gdn_index = g++;
-    // KV / indexer regions (M7.2): virtual ranges for max_ctx positions, physical memory mapped for the first kv_init positions (all of max_ctx unless the cache can give memory back)
+    // KV / indexer regions: virtual ranges for max_ctx positions, physical memory mapped for the first kv_init positions (all of max_ctx unless the cache can give memory back)
     {
         const std::size_t g = gpu::VmmRegion::granularity();
         kvr.resize(std::size_t(n_qsa) * 6);
@@ -1715,7 +1715,7 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
     I.file = &f;
     I.opt = opt;
     I.mode = opt.experts;
-    // M7.2: int8 KV is explicit: on when asked for, off when forbidden, otherwise on iff the allocated context exceeds kv_int8_auto_ctx (window exec mode only)
+    // Int8 KV is explicit: on when asked for, off when forbidden, otherwise on iff the allocated context exceeds kv_int8_auto_ctx (window exec mode only)
     if (opt.kv_int8 < 0) {
         I.opt.kv_int8 = (opt.exec == ExecMode::Window && opt.max_ctx > opt.kv_int8_auto_ctx) ? 1 : 0;
         if (opt.verbose) std::fprintf(stderr, "engine: KV cache %s (auto: max_ctx %d %s %d%s)\n", I.opt.kv_int8 ? "int8" : "F16", opt.max_ctx, I.opt.kv_int8 ? ">" : "<=", opt.kv_int8_auto_ctx,
@@ -1735,11 +1735,11 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
     const auto t_open0 = std::chrono::steady_clock::now();
     auto t_ph = t_open0;
     const bool open_mem = [] { const char* e = std::getenv("MAAVO_OPEN_PROFILE"); return e && e[0] == '2'; }();
-    auto phase = [&](const char* name) {   // M7.5: open-phase timer (EngineStats::open_phases_ms; printed with verbose or MAAVO_OPEN_PROFILE=1)
+    auto phase = [&](const char* name) {   // open-phase timer (EngineStats::open_phases_ms; printed with verbose or MAAVO_OPEN_PROFILE=1)
         const auto t = std::chrono::steady_clock::now();
         I.st.open_phases_ms.emplace_back(name, std::chrono::duration<double, std::milli>(t - t_ph).count());
         t_ph = t;
-        if (open_mem) {   // M7.11: host memory of the process after every open phase (MAAVO_OPEN_PROFILE=2)
+        if (open_mem) {   // host memory of the process after every open phase (MAAVO_OPEN_PROFILE=2)
             const platform::ProcessMemory pm = platform::process_memory();
             if (pm.ok)
                 std::fprintf(stderr, "engine: mem after \"%s\": anon %.0f MiB, file %.0f MiB, shmem (pinned) %.0f MiB, swapped %.0f MiB\n", name, pm.rss_anon / 1048576.0, pm.rss_file / 1048576.0,
@@ -1792,7 +1792,7 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
         I.kvg_device = !I.kernels.empty() && gpu::kv_guard_present(I.window_kernel(1).module());   // built with MAAVO_KV_GUARD=1
         I.kvg_push();
         if (I.kvg_device && opt.verbose) std::fprintf(stderr, "engine: KV overrun guard: device checks are compiled in (MAAVO_KV_GUARD=1)\n");
-        for (const Slot& sl : I.plan) I.evict_range_any(sl.src, sl.bytes);   // M7.11: the dense tensors are on the GPU (and the rows of the draft head were copied by setup_mtp)
+        for (const Slot& sl : I.plan) I.evict_range_any(sl.src, sl.bytes);   // the dense tensors are on the GPU (and the rows of the draft head were copied by setup_mtp)
         I.converted.clear();
         I.converted.shrink_to_fit();
         I.routers.clear();
@@ -2439,7 +2439,7 @@ void Engine::mtp_keep_hidden(int i) {
 }
 void Engine::mtp_draft(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, std::int32_t* drafts) { impl_->mtp_draft(pos0, ctoks, hsel, ncatch, nd, drafts); }
 
-// ---- sampling (M5.3) -----------------------------------------------------------------------------------------------------------------------------
+// ---- sampling -----------------------------------------------------------------------------------------------------------------------------
 GpuSampler& Engine::Impl::sampler() {
     if (smp) return *smp;
     if (opt.exec != ExecMode::Window) throw std::runtime_error("unavailable: the GPU sampler needs the window exec mode");
@@ -3184,7 +3184,7 @@ void Engine::set_prefill_progress(std::function<void(int)> f) {
     impl_->on_progress = std::move(f);
 }
 
-// ---- images (M11.3b) -----------------------------------------------------------------------------------------------------------------------------
+// ---- images -----------------------------------------------------------------------------------------------------------------------------
 // Checks everything an image will need, so that a server that starts can also take one. Uses no device memory.
 void Engine::Impl::open_vision() {
     const std::string what = "unavailable: images (" + opt.mmproj + "): ";
@@ -3370,7 +3370,7 @@ int Engine::prefill_piece_len(int pos, int n, int rem, int run_pos0) const {
     return end > pos ? end - pos : std::min(rem, (pos & ~63) + 64 - pos);
 }
 
-// ---- prefix cache (M7.1) -------------------------------------------------------------------------------------------------------------------------
+// ---- prefix cache -------------------------------------------------------------------------------------------------------------------------
 bool Engine::prefix_cache_enabled() const { return impl_->opt.prefix_cache_mib > 0; }
 
 void Engine::limit_session_checkpoints(int keep) {
@@ -3384,7 +3384,7 @@ bool Engine::prefix_checkpoint() {
     if (I.opt.prefix_cache_mib <= 0 || I.n_past < 1) return false;
     if (I.mtp.on && I.mtp.n != I.n_past) return false;
     if (static_cast<int>(I.history.size()) != I.n_past) return false;
-    if (I.tail_dirty()) return false;   // M6.6c: the unaligned end of a prefill run is not a resume point (the checkpoint at the last multiple of 64 serves)
+    if (I.tail_dirty()) return false;   // the unaligned end of a prefill run is not a resume point (the checkpoint at the last multiple of 64 serves)
     I.ckpt_take(I.n_past);
     return true;
 }
@@ -3477,7 +3477,7 @@ std::vector<Engine::StateTensor> Engine::state_snapshot(bool mtp) const {
     return out;
 }
 
-// ---- save / restore of a prefilled sequence (M7.5) -------------------------------------------------------------------------------------------------------
+// ---- save / restore of a prefilled sequence -------------------------------------------------------------------------------------------------------
 namespace {
 constexpr char kStateMagic[8] = {'M', 'A', 'A', 'V', 'O', 'S', 'T', '1'};
 constexpr std::uint32_t kStateVersion = 2;   // 2: only the last raw keys of the indexer
@@ -3590,7 +3590,7 @@ bool Engine::load_state(const std::string& path, std::vector<std::int32_t>& note
     }
 }
 
-// ---- sessions: park / unpark (M10.2) ---------------------------------------------------------------------------------------------------------------------
+// ---- sessions: park / unpark ---------------------------------------------------------------------------------------------------------------------
 struct Engine::ParkedState {
     // image stream (bytes across `pages`): [fixed part, rewritten at every park][segments of KV rows, appended as parks add rows]. A segment is rows [dev_off, dev_off + len) of KV region reg,
     // stored at host_off; the live segments of a region are contiguous from 0 and cover its n_past (mtp_n) rows.
@@ -3882,13 +3882,13 @@ int Engine::park_probe(const ParkedState& s, const std::int32_t* tokens, int n, 
     return Impl::restore_plan(s.history, s.n_past, !I.mtp.on || s.mtp_n == s.n_past, s.ckpts, tokens, n, &best, &how, lcp);
 }
 
-// ---- M10.6a: NVMe tier of parked sessions ------------------------------------------------------------------------------------------------------------------
+// ---- NVMe tier of parked sessions ------------------------------------------------------------------------------------------------------------------
 // File: [header, padded to 4 KiB][image stream, chunks of 16 MiB (chunk k = pool page k), the last one padded to 4 KiB][checkpoints, each padded to 4 KiB, in pieces of 16 MiB].
 // Header: SpillHeader, then int32 history[n_hist], uint32 segs per region[n_regions], {dev_off, len, host_off} u64 x 3 [n_segs], {pos, hash} u64 x 2 [n_ckpt], {first, nx << 32 | ny, hash} u64 x 3
 // [n_images], u64 chunk hash[n_chunks].
 namespace {
 constexpr char kSpillMagic[8] = {'M', 'A', 'A', 'V', 'O', 'P', 'K', '1'};
-constexpr std::uint32_t kSpillVersion = 3;   // 3: images (M11.3b)
+constexpr std::uint32_t kSpillVersion = 3;   // 3: images
 constexpr std::size_t kSpillChunk = ParkPool::kPage;
 constexpr std::size_t kSpillAl = platform::kSpillAlignment;
 struct SpillHeader {
@@ -4563,7 +4563,7 @@ bool Engine::spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo
     }
 }
 
-// ---- M10.3: multi-session window ------------------------------------------------------------------------------------------------------------------------------------
+// ---- multi-session window ------------------------------------------------------------------------------------------------------------------------------------
 // Descriptor slot 0 is the live sequence: its recurrent state is the engine's (kRing slots) and its KV view is flat (the per-layer regions, row = position). Slots 1..S are the
 // secondaries: recurrent states with R slots in ms.rings, KV in pages of the pool. A page is [K 1024 rows | V 1024 rows | idx 1024 x 256 B | pooled 256 x 256 B] (rows of 512 x esz bytes;
 // the page size is a whole number of rows), the int8 scales of a K / V row live in two side arrays indexed by the row's pool-wide index (decode_params.h, PKv).

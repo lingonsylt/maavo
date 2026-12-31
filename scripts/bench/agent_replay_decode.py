@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Decode A/B driver (task M9.3): sends a fixed set of short prompts to a running maavo-server and reports the decode speed of each
+"""Decode A/B driver: sends a fixed set of short prompts to a running maavo-server and reports the decode speed of each
 from the server's own log ("[req N] ..." and "[req N] timing ..." lines), so that server configurations (e.g. --no-spec)
 can be compared request by request. Greedy (temperature 0) by default, so the generated text is the same in every configuration of one
 build (the script prints a hash of each output; a configuration that changes the text is reported). --sampled uses the server's default

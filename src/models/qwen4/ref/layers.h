@@ -29,7 +29,7 @@ struct RoutingTap {
     const float* weights = nullptr;      // [n][k] normalised weights
 };
 
-// Offline router-prediction experiment (task M2.3): the trunk layer `target` (= layer + 1) router applied
+// Offline router-prediction experiment: the trunk layer `target` (= layer + 1) router applied
 // to a hidden state that exists earlier than the true router input. Not part of the model's math.
 //   variant 0: the residual H at the END of `layer` (= the input of layer `layer`+1)
 //   variant 1: the residual H at the START of `layer` (= the output of layer `layer`-1, before the

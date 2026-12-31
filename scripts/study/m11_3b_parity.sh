@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M11.3b: next-token logits and rotated keys of prompts with and without images. From the repository root:
+# Next-token logits and rotated keys of prompts with and without images. From the repository root:
 #   scripts/gpu_run.sh scripts/study/m11_3b_parity.sh gpu   BUILD_DIR OUT_DIR MODEL MMPROJ PROFILE     engine against the F32 CPU reference (about 5 minutes)
 #   scripts/gpu_run.sh scripts/study/m11_3b_parity.sh llama BUILD_DIR OUT_DIR MODEL MMPROJ             llama.cpp (CPU, after m11_1_build_mtmd.sh) against the same reference
 # The prompts are in scripts/study/m11_3b_cases; their images are drawn first by m11_3b_images.py into bench/results/m11.3b/img. What the lines mean: src/models/qwen4/tools/vision/parity_main.cpp.

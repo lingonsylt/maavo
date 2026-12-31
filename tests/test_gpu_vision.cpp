@@ -1,4 +1,4 @@
-// Vision encoder on the GPU (M11.2) against the CPU reference, on small random models. No model file is needed.
+// Vision encoder on the GPU against the CPU reference, on small random models. No model file is needed.
 #include <algorithm>
 #include <cmath>
 #include <cstring>

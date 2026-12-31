@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds the draft vocabulary list (config/draft_vocab_agent.i32) from public text on this machine and text the model wrote (task V7).
+"""Builds the draft vocabulary list (config/draft_vocab_agent.i32) from public text on this machine and text the model wrote.
 
   draft_vocab_rank.py --tokenizer build/maavo-tokenize --model MODEL.gguf --out LIST.i32 [--replies FILE.jsonl ...] [--v 32768] [--held-out]
 

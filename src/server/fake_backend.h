@@ -24,7 +24,7 @@ public:
     int generate_calls() const { return calls_; }
     // Sleep per token (ms), so cancellation can be exercised.
     void set_token_delay_ms(int ms) { delay_ms_ = ms; }
-    // M13.1: pretend to prefill in chunks of `chunk` tokens that take `ms` each, with progress and cancellation between them (0: instant).
+    // Pretend to prefill in chunks of `chunk` tokens that take `ms` each, with progress and cancellation between them (0: instant).
     void set_prefill_delay(int chunk, int ms) { prefill_chunk_ = chunk; prefill_ms_ = ms; }
     StopReason last_stop() const { return static_cast<StopReason>(last_stop_.load()); }
     int max_concurrent() const { return max_concurrent_; }   // highest number of generate() calls seen running at once
@@ -32,7 +32,7 @@ public:
     GenOptions last_options() const { std::lock_guard<std::mutex> lk(mu_); return last_opt_; }
     void set_supports_sampling(bool v) { supports_sampling_ = v; }
     bool supports_sampling() const override { return supports_sampling_; }
-    // M11.3a: accept images. generate() then checks the contract of GenOptions::images (server/backend.h) and fails when it is broken. It does not look at the pictures.
+    // Accept images. generate() then checks the contract of GenOptions::images (server/backend.h) and fails when it is broken. It does not look at the pictures.
     void set_supports_images(bool v) { supports_images_ = v; }
     bool supports_images() const override { return supports_images_; }
     std::vector<std::int32_t> last_prompt_ids() const { std::lock_guard<std::mutex> lk(mu_); return last_ids_; }

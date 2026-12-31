@@ -1,6 +1,6 @@
 #pragma once
 // DflashDrafter: CPU reference (F32 math) of the Qwen4-35B-A3B "DFlash2" block drafter (RadixArk Dflash2,
-// Unsloth GGUF dflash-Qwen4-35B-A3B-*.gguf), task M8.1. Spec: docs/spec/dflash.md.
+// Unsloth GGUF dflash-Qwen4-35B-A3B-*.gguf). Spec: docs/spec/dflash.md.
 //
 // What it computes (llama.cpp src/models/dflash.cpp + dflash2.cpp, MIT, read as the specification):
 //  * Context: the target's features at `target_layers`, concatenated (the attention input of those layers after the

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M7.5 quick benchmark: ONE engine process (maavo-long --mode quick), UD-IQ4_XS + updated MTP + expert profile, about 3 to 5 minutes.
+# Quick benchmark: ONE engine process (maavo-long --mode quick), UD-IQ4_XS + updated MTP + expert profile, about 3 to 5 minutes.
 #   scripts/bench/quick.sh <build dir> [tag]
 # Measures: plain and adaptive-speculative decode on chat_1 / code_1 / math_1 (run 0 is a warm-up, 2 counted runs, the spec output must equal the plain output),
 # batched prefill at 16K, plain and adaptive-spec decode at 32K depth (the 32K prompt is prefilled once; later runs restore its prefix checkpoint, so they cost the decode only).
@@ -19,7 +19,7 @@ MODEL=${MODEL:-$(ls $HOME/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-
 MTP=${MTP_FILE:-$HOME/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf}
 PROFILE=config/expert_profile_iq4xs.bin
 [ -x "$B/maavo-long" ] || { echo "quick.sh: $B/maavo-long not found (build it first)"; exit 2; }
-# M7.11: MemAvailable and swap use at the start, with a warning when too little memory is available for an engine open (never refuses; scripts/memcheck.sh)
+# MemAvailable and swap use at the start, with a warning when too little memory is available for an engine open (never refuses; scripts/memcheck.sh)
 source scripts/memcheck.sh; maavo_memcheck "quick.sh start" 2>&1 | tee -a "$OUT/info.txt"
 
 { echo "build $B  commit $(git rev-parse --short HEAD 2>/dev/null)  tag $TAG  $(date)"; echo "model $MODEL"; free -m | sed -n 2p; } > "$OUT/info.txt"

@@ -1,4 +1,4 @@
-// CPU reference of the vision path (task M11.1): preprocessing, positions, token counts and a tiny synthetic encoder.
+// CPU reference of the vision path: preprocessing, positions, token counts and a tiny synthetic encoder.
 // No model file is needed; the comparison with llama.cpp on the real file is scripts/study/m11_1_parity.sh.
 #include <cmath>
 #include <cstdint>

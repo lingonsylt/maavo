@@ -177,7 +177,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     std::vector<std::int32_t> hist;   // prompt + delivered tokens (the view of the penalties and of the copied drafts)
     const bool keep_hist = sampled || copies;
     if (keep_hist) hist = prompt;
-    if (gp.resume) o.n_generated = gp.resume_done;   // M10.4: `first` and the tokens before it were delivered already (hist includes them: the caller passes prompt + delivered)
+    if (gp.resume) o.n_generated = gp.resume_done;   // `first` and the tokens before it were delivered already (hist includes them: the caller passes prompt + delivered)
     bool skip_emit = gp.resume;
     // Delivers one token; returns true when the generation ends with the stop reason in o.stop.
     auto emit = [&](std::int32_t x) -> bool {
@@ -226,7 +226,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     SpecStats& st = stats ? *stats : local;
     DraftController ctl_local(*spec);
     DraftController& ctl = gp.ctl ? *gp.ctl : ctl_local;
-    const sampling::DraftGate gate = !sampled || sp.greedy() || !spec->adaptive ? sampling::DraftGate{} : spec->gate.on() ? spec->gate : env_draft_gate();   // V1
+    const sampling::DraftGate gate = !sampled || sp.greedy() || !spec->adaptive ? sampling::DraftGate{} : spec->gate.on() ? spec->gate : env_draft_gate();
     std::int32_t pend = first;
     // catch-up list of the next MTP call
     std::int32_t ctoks[8];
@@ -235,9 +235,9 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     ctoks[0] = pend;
     hsel[0] = -1;
     if (!skip_emit && emit(pend)) return finish();
-    // V7: before the first draft and never again in this call. A resumed request passes prompt + delivered tokens; only its prompt counts, so it drafts as without the pause.
+    // Before the first draft and never again in this call. A resumed request passes prompt + delivered tokens; only its prompt counts, so it drafts as without the pause.
     e.mtp_request_rows(prompt.data(), static_cast<int>(prompt.size() - (gp.resume ? std::min<std::size_t>(prompt.size(), static_cast<std::size_t>(gp.resume_done)) : 0)));
-    // M9.5b: leaves the engine where plain decode would be when the request ends at the token that sits at position tgt (that token is not evaluated), with the MTP cache in step.
+    // Leaves the engine where plain decode would be when the request ends at the token that sits at position tgt (that token is not evaluated), with the MTP cache in step.
     // Without this, a request ending mid-window leaves evaluated positions the plain run does not have, and the MTP cache lags: the next turn then cannot continue the live state
     // (and the end-of-turn checkpoint is declined), so it re-prefills the previous turn's tokens from an older checkpoint and sees prefill-computed KV rows where plain decode has
     // decode-computed ones. The catch-up list (cpos0, ctoks, hsel, nc) must already describe the positions [cpos0, P + 1) of the round that ended.
@@ -350,7 +350,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         vs.first += t2 - t1; ++vs.second;
         {
             static const bool r_trace = [] { const char* tv = std::getenv("MAAVO_M95B_ROUNDS"); return tv && *tv == '1'; }();
-            if (r_trace) std::fprintf(stderr, "M95R P=%d k=%d m=%d nc=%d steps=%d draft_ms=%.4f verify_ms=%.4f\n", P, k, m, nc, steps, t1 - t0, t2 - t1);   // M9.5b: per-round cost data for the static cost table
+            if (r_trace) std::fprintf(stderr, "M95R P=%d k=%d m=%d nc=%d steps=%d draft_ms=%.4f verify_ms=%.4f\n", P, k, m, nc, steps, t1 - t0, t2 - t1);   // per-round cost data for the static cost table
         }
         if (!copied) ctl.update(k, m, t1 - t0, t2 - t1);   // the controller learns how good the drafts of the MTP block are
         // next MTP call: positions P + 1 .. P + m + 1 with the true hidden states of window slots 0..m (position P was done with h_{P-1} by the previous call)

@@ -1,4 +1,4 @@
-// Activation quantization for the integer GEMV paths: F32 x[n][cols] -> two int8 terms per 32-block (M2.4).
+// Activation quantization for the integer GEMV paths: F32 x[n][cols] -> two int8 terms per 32-block.
 //   term 0 (hi): d1 = amax/127 (F32), q1 = rint(x * (127/amax))
 //   term 1 (lo): r = x - q1*d1 (F32, product rounded first), d2 = rmax/127, q2 = rint(r * (127/rmax))
 // plus, for each term, the sums of q over each 16-element half. Term t of token n goes to virtual token 2n+t

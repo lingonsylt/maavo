@@ -1,5 +1,5 @@
-// Speculative greedy decoding with the native MTP block (M5.2) must reproduce plain greedy decoding token for token: 9 maavo-run prompts
-// (bench/prompts) plus 3 multilingual prompts of the M5.1 study, chat template with thinking on, every fixed number of drafts and an adaptive one.
+// Speculative greedy decoding with the native MTP block must reproduce plain greedy decoding token for token: 9 maavo-run prompts
+// (bench/prompts) plus 3 multilingual prompts of the MTP study, chat template with thinking on, every fixed number of drafts and an adaptive one.
 // A second case runs the full-vocabulary draft head (one launch per draft step). Skips with a reason when the model file is missing.
 #include <algorithm>
 #include <cstdio>
@@ -31,7 +31,7 @@ std::string find_model() {
     return fs::exists(c, ec) ? c.string() : std::string();
 }
 
-// UD-IQ4_XS: its MTP block (block 40) stores every dense weight, including hc_attn_up / hc_ffn_up / nextn.hc_head_up, as Q5_K (M4.1b).
+// UD-IQ4_XS: its MTP block (block 40) stores every dense weight, including hc_attn_up / hc_ffn_up / nextn.hc_head_up, as Q5_K.
 std::string find_iq4xs_model() {
     if (const char* e = std::getenv("MAAVO_IQ4XS_MODEL")) return e;
     const char* home = std::getenv("HOME");
@@ -59,7 +59,7 @@ const char* kPrompts[] = {"bench/prompts/chat_1.txt", "bench/prompts/chat_2.txt"
                           "bench/prompts/math_1.txt", "bench/prompts/math_2.txt", "bench/prompts/math_3.txt", "bench/mtp_study/prompts/ml_de.txt", "bench/mtp_study/prompts/ml_zh.txt",
                           "bench/mtp_study/prompts/ml_sv.txt"};
 
-// M7.5: the engine comes from the shared pool (gpu_pool.h): a subtest asking for the same model and options as the previous one reuses the open engine after reset().
+// The engine comes from the shared pool (gpu_pool.h): a subtest asking for the same model and options as the previous one reuses the open engine after reset().
 struct Fx {
     gguf::GgufFile* file = nullptr;
     tok::Tokenizer* tk = nullptr;
@@ -69,7 +69,7 @@ struct Fx {
 bool open_fx(Fx& f, int mtp_vocab, std::string& err, bool iq4xs = false) {
     const std::string path = iq4xs ? find_iq4xs_model() : find_model();
     if (path.empty()) { std::printf("SKIPPED: %s model missing (set %s)\n", iq4xs ? "UD-IQ4_XS" : "UD-IQ2_XXS", iq4xs ? "MAAVO_IQ4XS_MODEL" : "MAAVO_IQ2_MODEL"); return false; }
-    const engine::EngineOptions eo = gputest::iq2w_options(mtp_vocab);   // M7.5: canonical options, so that the reduced-head test shares its engine with the window and spec-sampling tests
+    const engine::EngineOptions eo = gputest::iq2w_options(mtp_vocab);   // canonical options, so that the reduced-head test shares its engine with the window and spec-sampling tests
     f.eng = gputest::pool_engine(path, eo, err);
     if (!f.eng) return false;
     f.file = gputest::pool().file.get();
@@ -163,7 +163,7 @@ MAAVO_TEST(spec_exact) {
     CHECK(bad == 0);
 }
 
-// The Q5_K hc up path of the window / MTP kernels (M4.1b): the draft runs block 40 of UD-IQ4_XS with Q5_K up projections. A wrong up projection would not change
+// The Q5_K hc up path of the window / MTP kernels: the draft runs block 40 of UD-IQ4_XS with Q5_K up projections. A wrong up projection would not change
 // the verified output (the verify pass decides), so besides exactness the test requires that the drafts are mostly right: with a broken block the
 // first draft is accepted in far fewer rounds.
 MAAVO_TEST(spec_iq4xs_q5k_hc_up) {
@@ -188,7 +188,7 @@ MAAVO_TEST(spec_iq4xs_q5k_hc_up) {
     CHECK(st.accepted[1] * 10 >= st.reached[1] * 3);
 }
 
-// Quick tier only (M7.5; not part of the gpu_spec ctest entry, whose prefix is spec_): the same exactness property on 3 prompts, fixed k = 2 and adaptive k, 64 tokens, on the shared engine.
+// Quick tier only (not part of the gpu_spec ctest entry, whose prefix is spec_): the same exactness property on 3 prompts, fixed k = 2 and adaptive k, 64 tokens, on the shared engine.
 // spec_exact covers 12 prompts, every k and adaptive with 192 tokens each.
 MAAVO_TEST(quick_spec_exact) {
     Fx f;
@@ -220,7 +220,7 @@ MAAVO_TEST(quick_spec_exact) {
     CHECK(bad == 0);
 }
 
-// M9.5b: a speculative request that ends mid-window must leave the engine where plain decode of the same request leaves it: the same n_past (the last delivered token is not evaluated)
+// A speculative request that ends mid-window must leave the engine where plain decode of the same request leaves it: the same n_past (the last delivered token is not evaluated)
 // and the MTP cache in step with it. Otherwise the next turn cannot continue the live state and re-prefills the previous turn's tokens, so its KV rows (and tokens) differ from plain.
 // max_new 17..28 ends the request at every offset of the 4-token windows, fixed k = 3 and adaptive.
 MAAVO_TEST(quick_spec_end_state) {
@@ -356,7 +356,7 @@ static std::vector<sampling::Params> round_settings() {
     return sps;
 }
 
-// Task V2: every EngineOptions::round_opts mask must give the tokens of mask 0, greedy and sampled (same seed), for several filter settings and draft lengths, and leave the same end state.
+// Every EngineOptions::round_opts mask must give the tokens of mask 0, greedy and sampled (same seed), for several filter settings and draft lengths, and leave the same end state.
 MAAVO_TEST(quick_spec_round_opts) {
     Fx f;
     std::string err;

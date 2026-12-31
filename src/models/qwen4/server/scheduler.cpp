@@ -26,7 +26,7 @@ void add_t(GenResult& r, const char* k, double v) {   // summed when recorded mo
     for (auto& kv : r.timing) if (kv.first == k) { kv.second += v; return; }
     r.timing.emplace_back(k, v);
 }
-constexpr int kQsaPages = 11;   // pages a secondary takes per 1024 positions: 10 trunk QSA layers + the MTP block's (M10.3 report section 7)
+constexpr int kQsaPages = 11;   // pages a secondary takes per 1024 positions: 10 trunk QSA layers + the MTP block's (docs/reports/task_m10.3_report.md, section 7)
 }   // namespace
 
 struct ConcurrentBackend::Job {
@@ -408,7 +408,7 @@ void ConcurrentBackend::admit(Job& j) {
             if (mine) { materialize_resident(i); break; }
         }
         const bool resumed = j.run_set;
-        be_.route(*j.prompt, j.opt.session, r);   // M10.2: the request's session is live afterwards
+        be_.route(*j.prompt, j.opt.session, r);   // the request's session is live afterwards
         const int start = e_.prefix_restore(j.prompt->data(), j.n_prompt);
         const engine::Engine::PrefixInfo pi = e_.prefix_info();
         r.restore = pi.how;
@@ -722,7 +722,7 @@ void ConcurrentBackend::finish(Job& j, StopReason why) {
         residents_.push_back(std::move(rs));
         n_residents_ = static_cast<int>(residents_.size());
     }
-    // accounting (M9.3-style fields plus the scheduler's)
+    // accounting (the fields of EngineBackend plus the scheduler's)
     T("conc_passes", static_cast<double>(j.passes));
     T("conc_mean_c", j.passes ? static_cast<double>(j.sum_c) / static_cast<double>(j.passes) : 0.0);
     T("conc_pass_ms", j.pass_ms);

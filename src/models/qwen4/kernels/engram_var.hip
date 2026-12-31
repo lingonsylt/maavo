@@ -1,4 +1,4 @@
-// M12.1: engram table rows in Q4_1 (4 blocks of 20 B = 80 B per 128-element row: half d, half m, 16 bytes of nibbles; value = q * d + m, as
+// Engram table rows in Q4_1 (4 blocks of 20 B = 80 B per 128-element row: half d, half m, 16 bytes of nibbles; value = q * d + m, as
 // src/core/quant/dequant.cpp deq_q4_1). An object of its own: ops.co and prefill_ops.co (IQ4_NL rows) are unchanged.
 #include <hip/hip_runtime.h>
 #include <stdint.h>

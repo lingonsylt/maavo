@@ -1,4 +1,4 @@
-// maavo-vision: the CPU reference of the vision path as a command (task M11.1).
+// maavo-vision: the CPU reference of the vision path as a command.
 //
 //   maavo-vision gen DIR                                  write the synthetic test images (PPM) into DIR
 //   maavo-vision info -m MMPROJ [-i IMAGE.ppm | --size WxH]   configuration, resized size and token count (no encoder run)

@@ -1,5 +1,5 @@
 #pragma once
-// Decision logic for the NVMe I/O test (task 0.2c). Pure and unit-tested:
+// Decision logic for the NVMe I/O test. Pure and unit-tested:
 // which filesystems may host the scratch file, /proc/self/mountinfo parsing,
 // mapping a mount to its backing disk and PCI device, and the plausibility
 // check of the measured numbers.

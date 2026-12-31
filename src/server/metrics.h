@@ -1,5 +1,5 @@
 #pragma once
-// Live and recent request numbers of the server for GET /metrics (task M13.1), read by maavo-dashboard. Counts and times only: no prompt, reply or tool text ever gets here.
+// Live and recent request numbers of the server for GET /metrics, read by maavo-dashboard. Counts and times only: no prompt, reply or tool text ever gets here.
 // Cost while nobody asks: one relaxed atomic add per token and one short lock at the start and end of a request.
 #include <atomic>
 #include <cstdint>
@@ -49,7 +49,7 @@ public:
 
     // The running requests and those that finished with a sequence number above `since`.
     mj::Value json(std::uint64_t since) const;
-    // POST /cancel (task M13.2): ask running request `id` to stop. false: it is not running.
+    // POST /cancel: ask running request `id` to stop. false: it is not running.
     bool cancel(std::uint64_t id);
 
 private:

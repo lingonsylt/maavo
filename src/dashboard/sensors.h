@@ -1,5 +1,5 @@
 #pragma once
-// GPU and memory readings for the dashboard (task M13.1). Read-only sysfs through the SysFs interface; never talks to the GPU runtime.
+// GPU and memory readings for the dashboard. Read-only sysfs through the SysFs interface; never talks to the GPU runtime.
 // A reading that cannot be had stays empty and `note` says why.
 #include <optional>
 #include <string>

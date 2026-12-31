@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Agent-replay benchmark (task M9.3): drives a running maavo-server through a synthetic multi-turn coding-agent session.
+"""Agent-replay benchmark: drives a running maavo-server through a synthetic multi-turn coding-agent session.
 
 The session is built from this repository's own files, so it is the same on every run:
   * a system prompt of about --sys-tokens tokens (agent instructions, tool definitions, project documents);
@@ -18,7 +18,7 @@ generated text. With --server-log the server's "[req N] ..." and "[req N] timing
 the full time accounting, page faults per phase). Output: one JSON object per turn in --out (jsonl) and a summary table on stdout.
 For a single agent, MAAVO_M95B_ROUNDS=1 on the server adds the first eight draft and verification timings to the record.
 
-Multi-agent mode (task M10.2): --agents N (2..4) runs N such sessions against one server. Agent 0 is the single-agent session above; agent i > 0
+Multi-agent mode: --agents N (2..4) runs N such sessions against one server. Agent 0 is the single-agent session above; agent i > 0
 gets its own first task and its own tool-result file sequence (RNG seeded with --seed + 7919 * i), and the same system prompt (several instances of
 one agent tool share it) unless --agent-salt gives each its own. Turns are interleaved round robin (agent 0 turn 0, agent 1 turn 0, agent 0 turn 1, ...),
 or with --concurrent every agent runs in its own thread and sends its next request as soon as its previous one finished (requests then queue in the
@@ -246,7 +246,7 @@ def main():
     ap.add_argument("--tool-max", type=int, default=8000)
     ap.add_argument("--tool-image", help="attach a local PNG/JPEG after the first tool result and require a repeat in history (requires vision)")
     ap.add_argument("--max-tokens", type=int, default=512, help="max_tokens per assistant turn")
-    ap.add_argument("--temperature", type=float, default=None, help="M9.5: send this temperature (0 = greedy); default: send nothing (server default sampling)")
+    ap.add_argument("--temperature", type=float, default=None, help="send this temperature (0 = greedy); default: send nothing (server default sampling)")
     ap.add_argument("--presence-penalty", type=float, help="send an explicit presence penalty")
     ap.add_argument("--penalty-last-n", type=int, help="penalty history window (-1 for full history, 0 to disable)")
     ap.add_argument("--thinking", choices=["on", "off", "server"], default="server", help="server: send nothing (the server default)")
@@ -256,10 +256,10 @@ def main():
     ap.add_argument("--drop-cache", nargs="*", default=[], help="files whose page cache is dropped before the session")
     ap.add_argument("--timeout", type=float, default=900)
     ap.add_argument("--label", default="")
-    ap.add_argument("--agents", type=int, default=1, help="M10.2: agents (1..4) interleaved against one server")
-    ap.add_argument("--concurrent", action="store_true", help="M10.2: every agent in its own thread (requests overlap and queue)")
-    ap.add_argument("--agent-salt", action="store_true", help="M10.2: agents get different system prompts (no shared prefix)")
-    ap.add_argument("--session-header", action="store_true", help="M10.2: send X-Maavo-Session: agent<i> (default: the server routes by prefix)")
+    ap.add_argument("--agents", type=int, default=1, help="agents (1..4) interleaved against one server")
+    ap.add_argument("--concurrent", action="store_true", help="every agent in its own thread (requests overlap and queue)")
+    ap.add_argument("--agent-salt", action="store_true", help="agents get different system prompts (no shared prefix)")
+    ap.add_argument("--session-header", action="store_true", help="send X-Maavo-Session: agent<i> (default: the server routes by prefix)")
     ap.add_argument("--salt", default="", help="text put at the very start of the system prompt: a session with another salt shares no prefix with this one "
                                                  "(same token sequence otherwise, so the same engram rows: a warm page cache without prefix reuse)")
     a = ap.parse_args()
@@ -436,7 +436,7 @@ def summarize_switches(turns):
         row = [r["req"], r["agent"], r["turn"], int(r.get("switch", False)), s.get("prompt"), new, None if r["ttft_s"] is None else round(r["ttft_s"], 3),
                None if tm.get("prefill") is None else round(tm["prefill"], 1), tm.get("route"), tm.get("restore"),
                None if tm.get("park_ms") is None else round(tm["park_ms"], 2), None if tm.get("unpark_ms") is None else round(tm["unpark_ms"], 2),
-               None if tm.get("spill_ms") is None else round(tm["spill_ms"], 2), None if tm.get("spill_restore_ms") is None else round(tm["spill_restore_ms"], 2),  # M10.6a
+               None if tm.get("spill_ms") is None else round(tm["spill_ms"], 2), None if tm.get("spill_restore_ms") is None else round(tm["spill_restore_ms"], 2),
                None if tm.get("queue") is None else round(tm["queue"], 1)]
         print(" ".join(f"{str(x):>10}" for x in row))
     for sw in (True, False):

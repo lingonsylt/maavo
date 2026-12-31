@@ -1,4 +1,4 @@
-// M11.3b: runs the cases of maavo-image-parity through llama.cpp (libllama and libmtmd, MIT, public API only, CPU) and writes files that `maavo-image-parity ref` reads in place of the
+// Runs the cases of maavo-image-parity through llama.cpp (libllama and libmtmd, MIT, public API only, CPU) and writes files that `maavo-image-parity ref` reads in place of the
 // engine's: the token ids, the image tokens of llama.cpp's encoder, the logits of the scored positions, and the rotated keys of every QSA layer (evaluation callback).
 //
 //   image_logits MODEL MMPROJ OUT_DIR THREADS CASE...

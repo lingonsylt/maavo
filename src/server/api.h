@@ -1,5 +1,5 @@
 #pragma once
-// HTTP API of the maavo server (task M9.1): OpenAI /v1/models, /v1/chat/completions, /v1/completions and Anthropic
+// HTTP API of the maavo server: OpenAI /v1/models, /v1/chat/completions, /v1/completions and Anthropic
 // /v1/messages (+ /v1/messages/count_tokens), plus /health. Translates requests to the Qwen4 chat template, drives a
 // GenerateBackend, and formats the result (JSON or SSE). One generation runs at a time; other requests wait in FIFO order.
 #include <atomic>
@@ -26,7 +26,7 @@ struct ServerOptions {
     // false, e.g. the engine is not in window mode), such a request is refused with 400 unless this is set; when set, it runs greedy and the
     // response says so (X-Maavo-Notes header, "maavo" object in JSON bodies).
     bool allow_greedy_fallback = false;
-    // M9.2: sampling parameters for requests that do not give them (each parameter the request omits takes the value here). Used only when set_default_sampling
+    // Sampling parameters for requests that do not give them (each parameter the request omits takes the value here). Used only when set_default_sampling
     // is true (the server sets it from the GGUF's general.sampling.* keys); `default_sampling_source` is reported in X-Maavo-Notes when the defaults were applied.
     bool use_default_sampling = false;
     sampling::Params default_sampling;
@@ -63,7 +63,7 @@ private:
     std::atomic<int> waiting_{0};
     std::atomic<bool> shutting_down_{false};
     std::atomic<std::uint64_t> request_counter_{0};
-    Metrics metrics_;   // M13.1: GET /metrics
+    Metrics metrics_;   // GET /metrics
     ImageReuse image_reuse_;   // server-wide when enabled. Accessed under the decode lock in load_images()
 };
 

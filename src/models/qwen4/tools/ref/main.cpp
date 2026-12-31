@@ -22,7 +22,7 @@
 //   --dump-limit N
 //   --routing PREFIX     per-layer router logits, selected experts and weights: PREFIX.bin + PREFIX.json
 //   --routing-no-logits  (--routing) leave the router logits out of PREFIX.bin (records hold ids and weights only)
-//   --predict PREFIX     router-prediction experiment (task M2.3): PREFIX.bin + PREFIX.json, for every trunk layer L < 39 and
+//   --predict PREFIX     router-prediction experiment: PREFIX.bin + PREFIX.json, for every trunk layer L < 39 and
 //                        every token the top-16 expert ids that layer L+1's router predicts from the residual at the end of
 //                        layer L (variant 0) and at the start of layer L (variant 1); definition in layers.h (PredictTap)
 //   --write-base FILE    write a llama-perplexity --kl-divergence-base file from OUR logits (the F32 oracle). Tokens and
@@ -40,7 +40,7 @@
 //   --emulate-maavo-quant2 DIAGNOSTIC: as above with a second int8 term for the residual (about 15 bits per activation)
 //   --emulate-act-quant  DIAGNOSTIC: round-trip matmul inputs through llama.cpp's CPU activation formats (Q8_K/Q8_0/F16/BF16)
 //   --bind-only          open the model, bind and validate every tensor (shape/type), then exit; reads no weights
-//   --mtp-study MODE     (--tokens) M5.1 MTP acceptance study, MODE gen (greedy generation from the prompt ids, then
+//   --mtp-study MODE     (--tokens) MTP acceptance study, MODE gen (greedy generation from the prompt ids, then
 //                        draft at every generated position) or tf (teacher-forced over the ids); see src/models/qwen4/tools/ref/mtp_study.h
 //     --study-n N          gen: tokens to generate (stops early at an end-of-generation token)
 //     --study-k K          drafts per round (default 4)
@@ -53,7 +53,7 @@
 //     --study-lattice FILE dflash: per position the selector candidates and pair scores (sampled drafting, scored offline)
 //     --study-selfcheck    instead of the study: check that truncate_mtp rolls the MTP cache back bit-exactly
 //     --study-ablate N     instead of the study: compare h pairing conventions over N positions
-//   --dflash-study MODE  (--dflash DRAFTER.gguf --study-cache PREFIX [--study-import M5.1PREFIX | --tokens]) M8.1 DFlash2 drafter
+//   --dflash-study MODE  (--dflash DRAFTER.gguf --study-cache PREFIX [--study-import MTP_PREFIX | --tokens]) DFlash2 drafter
 //                        acceptance study (gen or tf), see src/models/qwen4/tools/ref/dflash_study.h; options --study-block B, --study-stride S,
 //                        --study-v LIST, --study-rank FILE, --study-skip N, --study-max-pos N, --study-tsv FILE,
 //                        --study-ablate-features (--study-ablate N positions) instead of the study
@@ -130,7 +130,7 @@ bool parse_args(int argc, char** argv, Args& a) {
         else if (s == "--write-base") { if (!next(a.write_base)) return false; }
         else if (s == "--ctx") { if (!next_int(a.ctx)) return false; }
         else if (s == "--mtp-study") { if (!next(a.mtp_study)) return false; }
-        else if (s == "--mtp-file") { if (!next(a.mtp_file)) return false; }   // M5.4: MTP block from this GGUF
+        else if (s == "--mtp-file") { if (!next(a.mtp_file)) return false; }   // MTP block from this GGUF
         else if (s == "--dflash-study") { if (!next(a.dflash_study)) return false; }
         else if (s == "--dflash") { if (!next(a.dflash_model)) return false; }
         else if (s == "--study-import") { if (!next(a.study_import)) return false; }
@@ -409,7 +409,7 @@ int main(int argc, char** argv) {
         so.mode = a.dflash_study; so.n_gen = a.study_n; so.cache_prefix = a.study_cache; so.import_prefix = a.study_import; so.lattice_out = a.study_lattice; so.rank_file = a.study_rank;
         so.block = a.study_block; so.skip_first = a.study_skip; so.max_positions = a.study_max_pos; so.stride = a.study_stride; so.tsv_out = a.study_tsv;
         so.batch = 128; so.ablate_features = a.study_ablate_features; so.ablate_positions = a.study_ablate > 0 ? a.study_ablate : 300;
-        so.eog = {248044, 248046, 248063, 248064, 248065};  // as in the M5.1 study
+        so.eog = {248044, 248046, 248063, 248064, 248065};  // as in the MTP study
         {
             std::istringstream is(a.study_v);
             std::string item;

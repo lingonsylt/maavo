@@ -1,4 +1,4 @@
-// maavo-headscreen-dump (task M7.15, CPU only): runs the CPU reference forward pass and saves the input of
+// maavo-headscreen-dump (CPU only): runs the CPU reference forward pass and saves the input of
 // the output head ("result_norm", n_embd floats per position) for a head-screening study, and evaluates
 // router screening inline on the router inputs ("hc_mixed_ffn").
 //

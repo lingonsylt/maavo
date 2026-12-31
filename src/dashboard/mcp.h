@@ -1,5 +1,5 @@
 #pragma once
-// The engine's controls for agents (task M13.4): an MCP server at POST /mcp of maavo-dashboard, "Streamable HTTP" without sessions or streams: one JSON-RPC message in, one JSON
+// The engine's controls for agents: an MCP server at POST /mcp of maavo-dashboard, "Streamable HTTP" without sessions or streams: one JSON-RPC message in, one JSON
 // answer out. Tools: engine_status, engine_start, engine_restart, engine_stop. The rules are those of the page (dashboard/control.h, scripts/maavo.sh), plus one: an engine that
 // was used in the last kInUseS seconds is not stopped, restarted or switched without "interrupt", because an agent between two replies has no running request.
 // Only for programs on this PC: no web page, no other machine of the tailnet.

@@ -1,4 +1,4 @@
-// M10.4: the concurrent scheduler of maavo-server (src/models/qwen4/server/scheduler.{h,cpp}) and the engine support it uses.
+// The concurrent scheduler of maavo-server (src/models/qwen4/server/scheduler.{h,cpp}) and the engine support it uses.
 //   sched_prefill_part_exact      Engine::prefill_part: a prefill run cut into pieces (even offsets from the run start, an odd and an even run start) gives the state, the last
 //                                 token and the prefix checkpoint positions of one prefill() call of the run, bit for bit
 //   sched_extend_catchup_exact    Engine::ms_load_extend + mtp_catchup: a session stored into a secondary, decoded there in eval_ms passes, then made live again on top of its
@@ -86,8 +86,8 @@ MAAVO_TEST(sched_prefill_part_exact) {
     std::printf("       prompt %zu tokens\n", p.size());
     CHECK(p.size() > 1400 && p.size() < 2600);
     struct Case { int pre; int piece; const char* what; int dec = 0; };
-    // dec: tokens decoded one by one after the earlier prefill: the run then starts at pre + dec without the rollback to a multiple of 64 (M6.6c), so an odd start stays odd.
-    // M9.17: starts 361 and 364 have their chunk ends at 320 + k * 256, not at multiples of 256.
+    // dec: tokens decoded one by one after the earlier prefill: the run then starts at pre + dec without the rollback to a multiple of 64, so an odd start stays odd.
+    // Starts 361 and 364 have their chunk ends at 320 + k * 256, not at multiples of 256.
     // pre: tokens evaluated by an earlier prefill() call (the run starts there); piece: piece length (the last one takes the rest)
     const Case cases[] = {{0, 128, "run start 0, pieces 128"}, {0, 1024, "run start 0, pieces 1024"}, {301, 200, "run start 301 (odd), pieces 200"},
                           {300, 366, "run start 300, pieces 366"}, {0, 2, "run start 0, first piece 2 then 1024"},
@@ -476,7 +476,7 @@ MAAVO_TEST(sched_concurrent_exact) {
     std::printf("       sched_concurrent_exact: %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
-// V1: the scheduler with the confidence gate (MAAVO_SPEC_GATE is read once per process, so this needs a process of its own: ctest entry gpu_gated_sessions).
+// The scheduler with the confidence gate (MAAVO_SPEC_GATE is read once per process, so this needs a process of its own: ctest entry gpu_gated_sessions).
 //   0, 1  --spec-static-cost: a sampled agent never shares a pass, it decodes in gated solo rounds, in 0 interrupted after every round. Tokens equal the agent alone.
 //   2     the default options: sampled agents alternate between shared passes (plain) and gated solo decoding. top_k 1 leaves one possible token, so every mixture must give greedy output.
 //   3     the default options at T 0.8: the realization depends on the interleaving, so only completion and the use of both paths are checked.
@@ -520,7 +520,7 @@ MAAVO_TEST(gated_sessions_concurrent) {
         else CHECK(c.passes > 0 && c.pass_rows > c.passes && c.solo_rounds_calls > 0);
         for (const auto& a : conc) { CHECK(a.size() == 3); for (const auto& t : a) CHECK(!t.empty()); }
         CHECK(c.ckpts_lost == 0);
-        if (v.e->round_opts() & engine::kRoundChain) {   // task V2, MAAVO_ROUND_OPTS=12: the gated solo rounds are fused rounds
+        if (v.e->round_opts() & engine::kRoundChain) {   // the gated solo rounds are fused rounds
             const engine::EngineStats& es = v.e->stats();
             std::printf("       %s: fused rounds so far %llu (%llu repeated on the ordinary path), sampled rounds on the ordinary path %llu\n", what, static_cast<unsigned long long>(es.round_fused),
                         static_cast<unsigned long long>(es.round_fallbacks), static_cast<unsigned long long>(es.round_ordinary));
@@ -707,7 +707,7 @@ MAAVO_TEST(sched_logical_context) {
     e->reset();
 }
 
-// Review of task V2 (vp26/r2): requests that end inside a fused round, followed at once by the next request on the live state, and two sessions that change places after every few rounds.
+// Requests that end inside a fused round, followed at once by the next request on the live state, and two sessions that change places after every few rounds.
 // Reference: the same requests with every round option off. Compared bit for bit: the tokens, the round statistics, what prefix_restore kept, and the whole engine state (trunk and MTP block).
 namespace {
 struct R2Turn {

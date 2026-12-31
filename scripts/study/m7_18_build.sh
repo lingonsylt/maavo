@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M7.18: build the study binaries into <outdir> (default bench/results/m7.18/b). CPU only, no GPU needed.
+# Build the study binaries into <outdir> (default bench/results/m7.18/b). CPU only, no GPU needed.
 set -eu
 cd "$(dirname "$0")/../.."
 R=${MAAVO_ROCM:-$HOME/.local/opt/rocm-sdk-7.13}; O=${1:-bench/results/m7.18/b}; mkdir -p "$O"

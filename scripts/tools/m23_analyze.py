@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Task M2.3 analysis: expert-routing skew, cache simulation, router prediction, miss cost.
+"""Expert-routing skew, cache simulation, router prediction, miss cost.
 
 Run with:  python3 -I scripts/tools/m23_analyze.py STAGE [--dir bench/results/m2.3] [--jobs 10]
 Stages (each reads the previous stages' JSON/NPZ from --dir):
@@ -34,7 +34,7 @@ COVER_S = [64, 128, 170, 200]
 LRU_EXTRA = 32
 LFU_HALF_LIVES = [32, 64, 125, 250, 1000, 4000, 16000]
 S_DETAIL = 180
-# lane costs, microseconds per expert (docs/archive/MASTER_PLAN.md 6.2 and D5; M0.2 spike)
+# lane costs, microseconds per expert (docs/archive/MASTER_PLAN.md 6.2 and D5)
 COST_ZEROCOPY = 63.0
 COST_COPY = 72.5
 COST_CPU_READ = 29.0

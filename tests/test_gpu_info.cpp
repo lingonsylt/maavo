@@ -1,5 +1,5 @@
 // Unit tests for GPU discovery, KFD parsing, primary selection and the PCI
-// chain walk (task 0.2c). The fake sysfs is populated from the real captures
+// chain walk. The fake sysfs is populated from the real captures
 // in tests/fixtures/linux_real/ (test system: card0 = Raphael iGPU, card1 = RX
 // 7800 XT). Items that were NOT captured are marked SYNTHETIC below.
 #include <cmath>

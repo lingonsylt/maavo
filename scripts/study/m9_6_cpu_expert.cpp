@@ -2,7 +2,7 @@
 // the real UD-IQ4_XS model file. Measures GB/s of expert weights consumed and microseconds per expert, correctness against the fp32 reference, the DDR5
 // streaming-read ceiling and the spin-barrier cost. Build: scripts/study/m9_6_build.sh. Run under scripts/gpu_run.sh (memory-bandwidth heavy).
 //
-// Arithmetic (the same scheme the GPU kernels use, M2.4): activations are quantized per 32-element block to int8 in `terms` terms (terms = 2: x ~ q1*d1 + q2*d2,
+// Arithmetic (the same scheme the GPU kernels use): activations are quantized per 32-element block to int8 in `terms` terms (terms = 2: x ~ q1*d1 + q2*d2,
 // term 2 quantises the residual), every weight block is dequantized once and dotted against all (token, term) vectors with VNNI vpdpbusd (u8 weight x s8 activation).
 //   IQ4_XS: weights are the nibble table values + 128 (u8); the 128*sum(x) offset is removed by initialising the int32 accumulator with -128*sum(x) per 32-block.
 //   Q4_K:   weights are the raw nibbles (u8); the per-block minimum is applied in fp32 from the block sums of the activation.

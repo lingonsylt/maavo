@@ -78,31 +78,31 @@ using EogFn = std::function<bool(std::int32_t)>;
 
 struct GenParams {
     int max_new = 256;                 // tokens to generate at most (end-of-generation tokens are not counted or delivered)
-    sampling::Params sampling;         // default: greedy without penalties (the M5.2 path)
+    sampling::Params sampling;         // default: greedy without penalties (the path of generate_plain and generate_spec)
     std::uint64_t seed = 0;            // RNG seed of sampled decoding
     int ctx_limit = 0;                 // > 0: stop with context_limited when the next pass would need positions beyond this
-    // M10.4 resume: `first` was delivered already (by an earlier decode call or the concurrent scheduler) and is the next token to evaluate; resume_done tokens were delivered in
+    // Resume: `first` was delivered already (by an earlier decode call or the concurrent scheduler) and is the next token to evaluate; resume_done tokens were delivered in
     // all (they count for max_new and the RNG index); `prompt` must then be the prompt plus the delivered tokens (the penalties' view). The engine is where plain decode would be.
     bool resume = false;
     long resume_done = 0;
-    // M10.4: the draft controller to use (non-null: it carries its acceptance history across decode calls of one request, so that a request that yields and resumes chooses
+    // The draft controller to use (non-null: it carries its acceptance history across decode calls of one request, so that a request that yields and resumes chooses
     // the same draft lengths as one uninterrupted call; it must have been made from the same SpecConfig). Null: a controller of this call.
     DraftController* ctl = nullptr;
 };
-// Yield (M10.4): GenHooks::yield returned true; the engine is where plain decode would be (speculative rounds settled), GenOutcome::pending was delivered and is not evaluated yet.
+// Yield: GenHooks::yield returned true; the engine is where plain decode would be (speculative rounds settled), GenOutcome::pending was delivered and is not evaluated yet.
 enum class GenStop { Eog, MaxTokens, Callback, Cancelled, Yield };
 struct GenOutcome {
     GenStop stop = GenStop::MaxTokens;
     bool context_limited = false;
     long n_generated = 0;              // tokens delivered
     double decode_s = 0;               // from the end of the prefill (the first token comes from it) to the last token
-    double callback_ms = 0;            // M9.3: part of decode_s spent inside GenHooks::on_token (the caller's per-token work, e.g. the server's parsing and stream writes)
-    std::int32_t pending = -1;         // M10.4: GenStop::Yield: the delivered token that is evaluated next
+    double callback_ms = 0;            // part of decode_s spent inside GenHooks::on_token (the caller's per-token work, e.g. the server's parsing and stream writes)
+    std::int32_t pending = -1;         // GenStop::Yield: the delivered token that is evaluated next
 };
 struct GenHooks {
     std::function<bool(std::int32_t)> on_token;   // every generated token in order (EOG excluded); false stops the generation (GenStop::Callback)
     std::function<bool()> cancel;                 // polled before every pass / round; true stops the generation (GenStop::Cancelled)
-    std::function<bool()> yield;                  // M10.4: polled after every delivered token batch (before the next pass / round); true returns GenStop::Yield
+    std::function<bool()> yield;                  // polled after every delivered token batch (before the next pass / round); true returns GenStop::Yield
 };
 
 // Teacher-forced prefill of prompt[start..) in windows of up to 4 positions, on top of the first `start` positions already in the engine (the window pass with
@@ -124,7 +124,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
 GenOutcome generate(Engine& e, const std::vector<std::int32_t>& prompt, const GenParams& gp, const EogFn& is_eog, const SpecConfig* spec, SpecStats* stats, const GenHooks& hooks,
                     std::vector<std::int32_t>* out);
 
-// M5.2 interfaces (greedy; thin wrappers over generate): plain greedy decoding with N = 1 window passes (the reference) and greedy speculative decoding.
+// Greedy interfaces (thin wrappers over generate): plain greedy decoding with N = 1 window passes (the reference) and greedy speculative decoding.
 // decode_s: wall time from the end of the prefill to the last token.
 std::vector<std::int32_t> generate_plain(Engine& e, const std::vector<std::int32_t>& prompt, int max_new, const EogFn& is_eog, double* decode_s = nullptr);
 std::vector<std::int32_t> generate_spec(Engine& e, const std::vector<std::int32_t>& prompt, int max_new, const EogFn& is_eog, const SpecConfig& cfg, SpecStats& stats,

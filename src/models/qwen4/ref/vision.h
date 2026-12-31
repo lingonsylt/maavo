@@ -1,5 +1,5 @@
 #pragma once
-// CPU reference of the vision path (task M11.1): image preprocessing, the ViT encoder with its merger, and the
+// CPU reference of the vision path: image preprocessing, the ViT encoder with its merger, and the
 // positions of the image tokens in the text model. Specification: docs/spec/qwen4exp_vision.md.
 // F32 activations, weights dequantized per row, no HIP, no image-file decoding (raw RGB8 in).
 #include <array>
@@ -43,7 +43,7 @@ bool load_vision_config(const gguf::GgufFile& f, VisionConfig& cfg, std::string&
 
 using maavo::ImageSize;
 using maavo::PreprocessedImage;
-using maavo::check_aspect_ratio;   // 200:1 is the vendor's limit (plan, entry M11.1)
+using maavo::check_aspect_ratio;   // 200:1 is the vendor's limit
 
 struct PixelLimits {
     std::int64_t min_pixels = 0, max_pixels = 0;
@@ -53,7 +53,7 @@ struct PixelLimits {
     }
     static PixelLimits llama_cpp(const VisionConfig& c) { return from_tokens(c, 8, 46 * 46); }   // spec section 3.1
     static PixelLimits vendor(const VisionConfig& c) { return from_tokens(c, 64, 16384); }       // preprocessor_config.json
-    static PixelLimits product(const VisionConfig& c) { return from_tokens(c, 64, 46 * 46); }    // plan, entry M11.1: vendor's minimum, llama.cpp's maximum
+    static PixelLimits product(const VisionConfig& c) { return from_tokens(c, 64, 46 * 46); }    // vendor's minimum, llama.cpp's maximum
 };
 
 // Size after the resize: both sides multiples of `align`, area inside the limits, aspect ratio kept approximately.

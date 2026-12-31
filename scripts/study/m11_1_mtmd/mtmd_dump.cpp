@@ -1,4 +1,4 @@
-// M11.1: runs llama.cpp's own preprocessing and vision encoder (libmtmd, MIT) on one PPM image and writes its results, for the
+// Runs llama.cpp's own preprocessing and vision encoder (libmtmd, MIT) on one PPM image and writes its results, for the
 // comparison with maavo-vision. It uses libmtmd's internal headers, because the public API needs the text model's vocabulary to
 // produce an image chunk. No encoder code is changed.
 //

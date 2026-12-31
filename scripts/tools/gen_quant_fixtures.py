@@ -56,7 +56,7 @@ f = rng.standard_normal(n).astype("<f4")
 f.tofile(os.path.join(outdir, "F32.blocks")); f.tofile(os.path.join(outdir, "F32.f32"))
 print("F16/BF16/F32 elements=%d" % n)
 
-# IQ2_XS and IQ2_S (needed by the UD-IQ2_XXS files, task M2.2): a separate generator so the fixtures above stay unchanged.
+# IQ2_XS and IQ2_S (needed by the UD-IQ2_XXS files): a separate generator so the fixtures above stay unchanged.
 rng2 = np.random.default_rng(20261212)
 for name, (qt, offs) in {"IQ2_XS": (Q.IQ2_XS, [0]), "IQ2_S": (Q.IQ2_S, [0])}.items():
     bs, ts = quants.GGML_QUANT_SIZES[qt]
@@ -70,7 +70,7 @@ for name, (qt, offs) in {"IQ2_XS": (Q.IQ2_XS, [0]), "IQ2_S": (Q.IQ2_S, [0])}.ite
     out.reshape(-1).astype("<f4").tofile(os.path.join(outdir, name + ".f32"))
     print("%-8s block_elems=%d block_bytes=%d blocks=%d" % (name, bs, ts, NB))
 
-# IQ3_S (needed by the UD-IQ3_XXS files, task M4.1): again a separate generator so the fixtures above stay unchanged.
+# IQ3_S (needed by the UD-IQ3_XXS files): again a separate generator so the fixtures above stay unchanged.
 rng3 = np.random.default_rng(20261213)
 for name, (qt, offs) in {"IQ3_S": (Q.IQ3_S, [0])}.items():
     bs, ts = quants.GGML_QUANT_SIZES[qt]
@@ -84,7 +84,7 @@ for name, (qt, offs) in {"IQ3_S": (Q.IQ3_S, [0])}.items():
     out.reshape(-1).astype("<f4").tofile(os.path.join(outdir, name + ".f32"))
     print("%-8s block_elems=%d block_bytes=%d blocks=%d" % (name, bs, ts, NB))
 
-# Q4_1 (the engram table of the abliterated file, task M12.1): again a separate generator so the fixtures above stay unchanged.
+# Q4_1 (the engram table of the abliterated file): again a separate generator so the fixtures above stay unchanged.
 rng4 = np.random.default_rng(20261222)
 for name, (qt, offs) in {"Q4_1": (Q.Q4_1, [0, 2])}.items():
     bs, ts = quants.GGML_QUANT_SIZES[qt]

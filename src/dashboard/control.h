@@ -1,5 +1,5 @@
 #pragma once
-// Starting and stopping maavo-server from the page (task M13.2). All decisions stay in scripts/maavo.sh (mode, memory reserve, the refusal of headless mode while a monitor
+// Starting and stopping maavo-server from the page. All decisions stay in scripts/maavo.sh (mode, memory reserve, the refusal of headless mode while a monitor
 // is connected): this only runs it and keeps its last answer.
 #include <mutex>
 #include <optional>

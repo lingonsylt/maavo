@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M9.6: build the CPU expert microbenchmark and the GPU zero-copy streamer (standalone; no CMake target, no production code touched).
+# Build the CPU expert microbenchmark and the GPU zero-copy streamer (standalone; no CMake target, no production code touched).
 #   scripts/study/m9_6_build.sh <outdir>
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

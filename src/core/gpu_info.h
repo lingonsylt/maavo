@@ -1,5 +1,5 @@
 #pragma once
-// GPU discovery and identity from sysfs and the KFD topology (task 0.2c).
+// GPU discovery and identity from sysfs and the KFD topology.
 // Pure logic on top of the SysFs interface: every amdgpu DRM card is
 // enumerated, matched to its KFD node by PCI location, and the primary GPU is
 // the one with the largest VRAM (or the --gpu override). Anything a file does
@@ -159,7 +159,7 @@ GpuSelection select_primary_gpu(const std::vector<GpuCard>& cards,
 const char* pci_id_table_name(unsigned vendor, unsigned device);
 const char* pci_id_table_gfx(unsigned vendor, unsigned device);
 
-// RX 7800 XT / gfx1101 target test on a card (plan section 3).
+// RX 7800 XT / gfx1101 target test on a card.
 struct TargetMatch {
     bool match = false;
     std::string reason;

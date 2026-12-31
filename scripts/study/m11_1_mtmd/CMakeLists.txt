@@ -1,4 +1,4 @@
-# M11.1: llama.cpp's vision encoder (libmtmd, CPU only, static) and the dump program, outside the maavo build.
+# Llama.cpp's vision encoder (libmtmd, CPU only, static) and the dump program, outside the maavo build.
 # LLAMA_SRC is a private copy of the reference source, see ../m11_1_build_mtmd.sh.
 cmake_minimum_required(VERSION 3.20)
 project(m11_1_mtmd_dump C CXX)
@@ -17,6 +17,6 @@ add_subdirectory(${LLAMA_SRC} llama)
 add_executable(mtmd_dump mtmd_dump.cpp)
 target_include_directories(mtmd_dump PRIVATE ${LLAMA_SRC}/tools/mtmd)
 target_link_libraries(mtmd_dump PRIVATE mtmd llama)
-# M11.3b: whole prompts with images through llama.cpp
+# Whole prompts with images through llama.cpp
 add_executable(image_logits EXCLUDE_FROM_ALL image_logits.cpp)
 target_link_libraries(image_logits PRIVATE mtmd llama)

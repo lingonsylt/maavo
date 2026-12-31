@@ -1,4 +1,4 @@
-// GPU decode GEMV tests (M3.1). Every kernel is compared with an F64 reference built from the CPU
+// GPU decode GEMV tests. Every kernel is compared with an F64 reference built from the CPU
 // dequantizer (src/core/quant, read-only) on random blocks and on real UD-IQ4_XS tensors.
 // The error of llama.cpp's CPU path (activation quantization to Q8_K / Q8_0) is emulated beside it as a yardstick.
 #include <cstdio>
@@ -162,7 +162,7 @@ MAAVO_TEST(gemv_quantize_x) {
 }
 
 MAAVO_TEST(gemv_single_term_flag) {
-    // The runtime A/B switch: terms = 1 must reproduce the single-term (M3.1) numerics, i.e. be close to
+    // The runtime A/B switch: terms = 1 must reproduce the single-term numerics, i.e. be close to
     // llama.cpp-style quantization error and clearly worse than the two-term path.
     GemvKernels& K = kernels();
     const int rows = 512, cols = 2048;

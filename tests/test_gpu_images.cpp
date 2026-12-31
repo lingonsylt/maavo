@@ -1,4 +1,4 @@
-// Images in the engine and the backend (M11.3b), with the real model (UD-IQ4_XS, expert cache as in production) and the real vision file. Skips with a reason when one is missing.
+// Images in the engine and the backend, with the real model (UD-IQ4_XS, expert cache as in production) and the real vision file. Skips with a reason when one is missing.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

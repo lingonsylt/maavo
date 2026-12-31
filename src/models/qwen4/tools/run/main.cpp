@@ -1,4 +1,4 @@
-// maavo-run: greedy generation and KL parity on the GPU engine (M2.2).
+// maavo-run: greedy generation and KL parity on the GPU engine.
 //
 //   maavo-run --model <gguf shard1> --prompt TEXT [--n 64] [--raw] [--no-think]   greedy generation (chat template by default)
 //   maavo-run --model <gguf shard1> --tokens FILE [--n 64]                          prompt token ids (whitespace separated)
@@ -56,12 +56,12 @@ double now_s() {
 struct Args {
     std::string model, prompt, tokens, kl_base, report, kld_out, compare_ref, experts = "auto", exec = "ops";
     std::string spec, study, mtp_list = "config/draft_vocab_corpus.i32", mtp_file;
-    std::string prefill = "batched";   // M6.2: batched (Engine::prefill, the default) | teacher (one token at a time through the decode kernel)
-    int kv_int8 = -1;   // M7.2: 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
+    std::string prefill = "batched";   // batched (Engine::prefill, the default) | teacher (one token at a time through the decode kernel)
+    int kv_int8 = -1;   // 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
     int kl_window = 1;                 // KL mode with --prefill teacher: tokens per decode pass (1..5)
     int prefill_chunk = 4096;
-    bool cmp_state = false;            // M6.2: final state after the prompt, batched vs teacher-forced prefill, per layer; then --n greedy tokens from both with the top-2 logit gaps
-    int cmp_prefill = 0;               // M6.1 debug: compare the residual after every layer of N corpus tokens, teacher-forced vs batched (ops exec)
+    bool cmp_state = false;            // final state after the prompt, batched vs teacher-forced prefill, per layer; then --n greedy tokens from both with the top-2 logit gaps
+    int cmp_prefill = 0;               // debug: compare the residual after every layer of N corpus tokens, teacher-forced vs batched (ops exec)
     bool prefill_prof = false;
     std::string prefill_bench;         // comma list of prompt lengths: speed of the batched prefill (prefill_bench())
     int prefill_incr = 0;              // the prompts follow a prefix of so many tokens, whose state is restored before every run
@@ -75,7 +75,7 @@ struct Args {
     std::string cache_profile;
     bool cache_audit = false;
     int n = 64, ctx = 4096, chunks = -1, chunk_start = 0, wgs = 0;
-    // M5.3 sampling (with --spec: sampled plain vs sampled speculative instead of the greedy exactness comparison)
+    // Sampling (with --spec: sampled plain vs sampled speculative instead of the greedy exactness comparison)
     float temp = 0.f, top_p = 1.f, min_p = 0.f, presence = 0.f, frequency = 0.f, repeat = 1.f;
     int top_k = 0, repeat_last_n = 64;
     unsigned long long seed = 1;
@@ -122,7 +122,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--incr-state") { if (!next(a.incr_state)) return false; }
         else if (s == "--bench-text") { if (!next(a.bench_text)) return false; }
         else if (s == "--wgs") { if (!next_int(a.wgs)) return false; }
-        else if (s == "--cache-slots") { if (!next_int(a.cache_slots)) return false; }       // M4.1: expert cache slots per layer (0: from the free VRAM)
+        else if (s == "--cache-slots") { if (!next_int(a.cache_slots)) return false; }       // expert cache slots per layer (0: from the free VRAM)
         else if (s == "--cache-reserve") { if (!next_int(a.cache_reserve)) return false; }   // MiB of VRAM left free
         else if (s == "--vram-room") { if (!next_int(a.vram_room)) return false; }           // EngineOptions::vram_room_mib
         else if (s == "--cache-profile") { if (!next(a.cache_profile)) return false; }
@@ -137,16 +137,16 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--repeat") { std::string t; if (!next(t)) return false; a.repeat = static_cast<float>(std::atof(t.c_str())); }
         else if (s == "--repeat-last-n") { if (!next_int(a.repeat_last_n)) return false; }
         else if (s == "--seed") { std::string t; if (!next(t)) return false; a.seed = std::strtoull(t.c_str(), nullptr, 10); }
-        else if (s == "--spec") { if (!next(a.spec)) return false; }          // M5.2: comma list of fixed k (1..4) and "a" (adaptive), e.g. 1,2,3,a
-        else if (s == "--mtp-study") { if (!next(a.study)) return false; }   // M5.2: teacher-forced MTP acceptance over a token file (int32 little endian), scored from --study-from
+        else if (s == "--spec") { if (!next(a.spec)) return false; }          // comma list of fixed k (1..4) and "a" (adaptive), e.g. 1,2,3,a
+        else if (s == "--mtp-study") { if (!next(a.study)) return false; }   // teacher-forced MTP acceptance over a token file (int32 little endian), scored from --study-from
         else if (s == "--study-from") { if (!next_int(a.study_from)) return false; }
         else if (s == "--mtp-vocab") { if (!next_int(a.mtp_vocab)) return false; }
         else if (s == "--mtp-request-rows") { if (!next_int(a.mtp_request_rows)) return false; }
         else if (s == "--mtp-list") { if (!next(a.mtp_list)) return false; }
-        else if (s == "--mtp-file") { if (!next(a.mtp_file)) return false; }   // M5.4: block 40 from this GGUF
+        else if (s == "--mtp-file") { if (!next(a.mtp_file)) return false; }   // block 40 from this GGUF
         else if (s == "--runs") { if (!next_int(a.runs)) return false; }
         else if (s == "--prof") a.prof = true;
-        else if (s == "--hash-logits") a.hash_logits = true;   // M3.5: with --bench-window, FNV-1a hash of the logits of replay positions 0..83 (same set for N = 1..4)
+        else if (s == "--hash-logits") a.hash_logits = true;   // with --bench-window, FNV-1a hash of the logits of replay positions 0..83 (same set for N = 1..4)
         else if (s == "--bench-window") { if (!next_int(a.bench_window)) return false; }
         else if (s == "--n") { if (!next_int(a.n)) return false; }
         else if (s == "--ctx") { if (!next_int(a.ctx)) return false; }
@@ -187,7 +187,7 @@ engine::ExpertMode mode_of(const std::string& s, bool& ok) {
     return engine::ExpertMode::Auto;
 }
 
-// M4.1: expert cache counters (nothing printed without the cache)
+// Expert cache counters (nothing printed without the cache)
 void print_cache_stats(engine::Engine& e, const char* label) {
     if (!e.has_expert_cache()) return;
     e.cache_sync();
@@ -357,7 +357,7 @@ int main(int argc, char** argv) {
                 if (kld_out.is_open())
                     kld_out << ci << '\t' << pos << '\t' << toks[pos + 1] << '\t' << m.kld << '\t' << (m.same_top ? 1 : 0) << '\t' << m.nll << '\t' << m.nll_base << '\n';
             };
-            if (batched) {   // M6.1: the whole chunk through Engine::prefill, logits of the scored positions through the callback
+            if (batched) {   // the whole chunk through Engine::prefill, logits of the scored positions through the callback
                 engine::Engine::PrefillLogits want;
                 want.lo = first;
                 want.hi = n_ctx - 1;
@@ -420,7 +420,7 @@ int main(int argc, char** argv) {
         return prefill_bench(a, eo, *file, *tk);
     }
 
-    // ---- teacher-forced vs batched prefill: residual after every layer, then the logits and a few greedy tokens after the prompt (M6.1 debug) ----------------------------------
+    // ---- teacher-forced vs batched prefill: residual after every layer, then the logits and a few greedy tokens after the prompt (debug) ----------------------------------
     if (a.cmp_prefill > 0) {
         std::vector<std::int32_t> corpus;
         if (!a.tokens.empty()) {
@@ -609,7 +609,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // ---- MTP study mode (M5.2): teacher-forced acceptance of the GPU draft, the counterpart of the M5.1 CPU study --------------------------
+    // ---- MTP study mode: teacher-forced acceptance of the GPU draft, the counterpart of the CPU study (maavo-ref --mtp-study) --------------------------
     if (!a.study.empty()) {
         std::ifstream f(a.study, std::ios::binary);
         std::vector<std::int32_t> ids;
@@ -679,7 +679,7 @@ int main(int argc, char** argv) {
     if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
     if (!a.quiet) std::fprintf(stderr, "prompt: %zu tokens\n", prompt_ids.size());
 
-    // ---- M6.2: teacher-forced vs batched prefill of the prompt: final state per layer, logits, then greedy tokens from both states with the top-2 logit gaps ----------------------
+    // ---- teacher-forced vs batched prefill of the prompt: final state per layer, logits, then greedy tokens from both states with the top-2 logit gaps ----------------------
     if (a.cmp_state) {
         if (!eng->prefill_available()) { std::fprintf(stderr, "--cmp-state needs --prefill batched\n"); return 2; }
         const int N = static_cast<int>(prompt_ids.size());
@@ -757,7 +757,7 @@ int main(int argc, char** argv) {
         sp.temperature = a.temp; sp.top_p = a.top_p; sp.top_k = a.top_k; sp.min_p = a.min_p; sp.presence_penalty = a.presence;
         sp.frequency_penalty = a.frequency; sp.repeat_penalty = a.repeat; sp.penalty_last_n = a.repeat_last_n;
         if (sp.needs_sampler()) {
-            // M5.3: sampled decoding. Run r (0 = warm-up) uses seed a.seed + r in both modes; the outputs differ by design (exactness is a distribution
+            // Sampled decoding. Run r (0 = warm-up) uses seed a.seed + r in both modes; the outputs differ by design (exactness is a distribution
             // property, tested in tests/test_gpu_spec_sampling.cpp), so only speed and acceptance are measured.
             auto medv = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : v[v.size() / 2]; };
             std::printf("sampling: temperature %g top_p %g top_k %d min_p %g presence %g frequency %g repeat %g (last %d) seed %llu\n", sp.temperature, sp.top_p, sp.top_k, sp.min_p, sp.presence_penalty,

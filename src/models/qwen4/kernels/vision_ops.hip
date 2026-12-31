@@ -1,4 +1,4 @@
-// Vision encoder kernels (M11.2, docs/spec/qwen4exp_vision.md). One code object of its own; no text kernel uses it.
+// Vision encoder kernels (docs/spec/qwen4exp_vision.md). One code object of its own; no text kernel uses it.
 // Wave32. Matrix products are F16 WMMA with F32 accumulation; the hidden state h stays F32 [N][E] (N patches).
 // WMMA fragments (as in prefill_gemm.hip): lane l holds row (l & 15) of A / column (l & 15) of B, 16 consecutive k; accumulator element i of
 // lane l is C[2 i + (l >> 4)][l & 15].

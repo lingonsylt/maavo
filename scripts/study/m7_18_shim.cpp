@@ -1,4 +1,4 @@
-// M7.18: LD_PRELOAD shim that logs every AQL packet the HIP runtime submits (raw 64 bytes + queue id + index) at doorbell time.
+// LD_PRELOAD shim that logs every AQL packet the HIP runtime submits (raw 64 bytes + queue id + index) at doorbell time.
 //   M718_SHIM_OUT=<file> LD_PRELOAD=libm718shim.so <hip program>;  decode with scripts/study/m7_18_pkts.py
 // It only reads the queue ring; it changes no packet and no timing beyond the copy (one memcpy of 64 bytes per packet).
 #include <hsa/hsa.h>

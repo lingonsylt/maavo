@@ -6,7 +6,7 @@ add_library(maavo_qwen4_text STATIC
     src/models/qwen4/chat_template.cpp)
 target_link_libraries(maavo_qwen4_text PUBLIC maavo_formats maavo_tokenizer)
 
-# CPU reference forward pass (M2.1): the F32 oracle.
+# CPU reference forward pass: the F32 oracle.
 add_library(maavo_qwen4_ref STATIC
     src/models/qwen4/ref/layers.cpp
     src/models/qwen4/ref/model.cpp
@@ -20,15 +20,15 @@ target_link_libraries(maavo_qwen4_chat PUBLIC maavo_server maavo_qwen4_ref maavo
 
 add_executable(maavo-ref src/models/qwen4/tools/ref/main.cpp src/models/qwen4/tools/ref/mtp_study.cpp src/models/qwen4/tools/ref/dflash_study.cpp)
 target_link_libraries(maavo-ref PRIVATE maavo_qwen4_ref)
-add_executable(maavo-headscreen-dump src/models/qwen4/tools/headscreen/dump.cpp)   # M7.15 study
+add_executable(maavo-headscreen-dump src/models/qwen4/tools/headscreen/dump.cpp)   # what the output head sees, for the study of a screened head
 target_link_libraries(maavo-headscreen-dump PRIVATE maavo_qwen4_ref)
-add_executable(maavo-vision src/models/qwen4/tools/vision/main.cpp)   # M11.1: CPU reference of the vision encoder
+add_executable(maavo-vision src/models/qwen4/tools/vision/main.cpp)   # CPU reference of the vision encoder
 target_link_libraries(maavo-vision PRIVATE maavo_qwen4_ref)
 
 # maavo-server: --fake works everywhere, --model needs the GPU build. The release and the installer know this program by its name.
 add_executable(maavo-server src/models/qwen4/main.cpp)
 target_link_libraries(maavo-server PRIVATE maavo_qwen4_chat)
-add_executable(maavo-image src/models/qwen4/tools/image/main.cpp)   # M11.3a: the server's image decoder and resizer on files
+add_executable(maavo-image src/models/qwen4/tools/image/main.cpp)   # the server's image decoder and resizer on files
 target_link_libraries(maavo-image PRIVATE maavo_qwen4_chat)
 
 if(MSVC)
@@ -92,16 +92,16 @@ if(MAAVO_GPU)
 
     add_executable(maavo-run src/models/qwen4/tools/run/main.cpp)
     target_link_libraries(maavo-run PRIVATE maavo_qwen4_engine maavo_tokenizer)
-    add_executable(maavo-long src/models/qwen4/tools/long/main.cpp)   # M7.1: long-context / prefix-cache measurements
+    add_executable(maavo-long src/models/qwen4/tools/long/main.cpp)   # long-context / prefix-cache measurements
     target_link_libraries(maavo-long PRIVATE maavo_qwen4_engine maavo_tokenizer)
-    add_executable(maavo-vision-gpu src/models/qwen4/tools/vision/gpu_main.cpp)   # M11.2: the vision encoder on the GPU, standalone
+    add_executable(maavo-vision-gpu src/models/qwen4/tools/vision/gpu_main.cpp)   # the vision encoder on the GPU, standalone
     target_link_libraries(maavo-vision-gpu PRIVATE maavo_qwen4_engine)
-    add_executable(maavo-image-parity src/models/qwen4/tools/vision/parity_main.cpp)   # M11.3b: prompts with images, GPU engine against the CPU reference
+    add_executable(maavo-image-parity src/models/qwen4/tools/vision/parity_main.cpp)   # prompts with images, GPU engine against the CPU reference
     target_link_libraries(maavo-image-parity PRIVATE maavo_qwen4_engine maavo_tokenizer)
     foreach(tgt maavo-run maavo-long maavo-vision-gpu maavo-image-parity)
         target_compile_options(${tgt} PRIVATE -O2 -Wall -Wextra)
     endforeach()
-    add_executable(maavo-round-replay EXCLUDE_FROM_ALL bench/mtp_study/round_replay.cpp)   # task V2: paired A/B of sampled decode rounds at 20K-40K
+    add_executable(maavo-round-replay EXCLUDE_FROM_ALL bench/mtp_study/round_replay.cpp)   # paired A/B of sampled decode rounds at 20K-40K
     target_link_libraries(maavo-round-replay PRIVATE maavo_qwen4_engine maavo_tokenizer)
 
     # GPU tests of the shared kernels (gemv, sampler, vmm) and of this engine
@@ -120,14 +120,14 @@ if(MAAVO_GPU)
         tests/test_gpu_prefill.cpp
         tests/test_gpu_vision.cpp
         tests/test_gpu_variant.cpp
-        tests/test_gpu_backend.cpp         # M5.5: EngineBackend (prefill cancellation)
-        tests/test_gpu_scheduler.cpp       # M10.4: the concurrent scheduler (exactness against agents served alone)
-        tests/test_gpu_images.cpp          # M11.3b: images in the engine and in EngineBackend
+        tests/test_gpu_backend.cpp         # EngineBackend (prefill cancellation)
+        tests/test_gpu_scheduler.cpp       # the concurrent scheduler (exactness against agents served alone)
+        tests/test_gpu_images.cpp          # images in the engine and in EngineBackend
         tests/test_gpu_sampling.cpp
         tests/test_gpu_spec_sampling.cpp)
     target_link_libraries(maavo_gpu_tests PRIVATE maavo_qwen4_server maavo_qwen4_engine maavo_tokenizer)
     target_compile_options(maavo_gpu_tests PRIVATE -Wall -Wextra -Wpedantic -O2)
-    # One ctest entry per area. A leading ^ in the filter means a prefix match (M7.5), so that an area does not also run the tests whose names merely contain its prefix.
+    # One ctest entry per area. A leading ^ in the filter means a prefix match, so that an area does not also run the tests whose names merely contain its prefix.
     # Each skips with a reason when no free gfx1101 is present.
     set(_areas gemv:gemv_ moe:moe_ ops:ops_ forward:forward_ window:window_ spec:spec_ cache:cache_ prefill:prefill_ vision:vision_ variant:variant_
                backend:backend_ scheduler:sched_ gated_sessions:gated_sessions_ images:image_ sampling:smpgpu_ spec_sampling:specsmp_)
@@ -141,7 +141,7 @@ if(MAAVO_GPU)
     endforeach()
     # V1: the scheduler with the confidence gate; MAAVO_SPEC_GATE is read once per process
     set_tests_properties(gpu_gated_sessions PROPERTIES ENVIRONMENT "MAAVO_SPEC_GATE=1")
-    # Full tier, production configuration (task M7.13): 1000 runs per set and the production MTP draft head of 32768 rows. The quick tier does not run this entry;
+    # Full tier, production configuration: 1000 runs per set and the production MTP draft head of 32768 rows. The quick tier does not run this entry;
     # its one specsmp subtest (specsmp_window_rows_follow_the_model) keeps the test's own defaults, 500 and 8192 rows (tests/test_gpu_spec_sampling.cpp).
     set_tests_properties(gpu_spec_sampling PROPERTIES ENVIRONMENT "MAAVO_SPECSMP_N=1000;MAAVO_SPECSMP_VOCAB=32768")
 endif()

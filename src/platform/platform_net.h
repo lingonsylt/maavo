@@ -1,5 +1,5 @@
 #pragma once
-// Platform interface: TCP sockets for the HTTP server (task M9.1, plan D11). Two implementations:
+// Platform interface: TCP sockets for the HTTP server. Two implementations:
 // src/platform/linux/linux_platform_net.cpp (POSIX sockets) and src/platform/windows/windows_platform_net.cpp
 // (a stub: every call fails with "unavailable: ..." until the Windows port implements it).
 // Shared code includes only this header and never touches socket headers or OS ifdefs.

@@ -82,7 +82,7 @@ struct ChatRequest {
 // writes media in another way replaces them in its renderer.
 bool parse_chat_request(std::string_view json_text, ChatRequest& out, std::string& error);
 
-// Where an image part ended up in the rendered prompt (M11.3a).
+// Where an image part ended up in the rendered prompt.
 struct ImageSlot {
     std::size_t offset = 0;   // byte offset of its "<|image_pad|>" (kImagePad)
     int image = 0;            // number of the image part, counted over ChatRequest::messages in order

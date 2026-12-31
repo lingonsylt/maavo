@@ -25,7 +25,7 @@ struct HipError : std::runtime_error {
 
 } // namespace maavo::gpu
 
-// Throws maavo::gpu::HipError on failure. No silent fallbacks (plan rule 7).
+// Throws maavo::gpu::HipError on failure. No silent fallbacks.
 #define MAAVO_HIP(call)                                                            \
     do {                                                                           \
         hipError_t maavo_e_ = (call);                                              \

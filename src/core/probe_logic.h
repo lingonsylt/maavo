@@ -1,6 +1,6 @@
 #pragma once
-// Pure planning and decision logic for the doctor's memory probes (task 0.2c
-// and 0.2d): pinned-memory stepping and stop rules, host<->GPU transfer
+// Pure planning and decision logic for the doctor's memory
+// probes: pinned-memory stepping and stop rules, host<->GPU transfer
 // sweeps, RAM-bandwidth sizing. No OS or HIP calls here, so every rule is
 // unit-tested; the doctor wires them to the real calls.
 #include <cstddef>

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Agent-replay batch (task M9.3): runs scripts/bench/agent_replay.py against fresh maavo-server instances, one per configuration, in order.
+# Agent-replay batch: runs scripts/bench/agent_replay.py against fresh maavo-server instances, one per configuration, in order.
 # Run the whole batch under the GPU lock (it starts the servers directly, so it must NOT be nested in another gpu_run.sh):
 #   scripts/gpu_run.sh scripts/bench/agent_replay.sh OUTDIR BUILD_DIR 'LABEL|cold|extra server args' 'LABEL|warm|extra server args|VAR=value ...' ...
 #   (the optional fourth field sets environment variables for that server only; the optional fifth field is another build dir for that run, e.g. a HEAD build for an A/B)
@@ -8,7 +8,7 @@
 # Each server uses UD-IQ4_XS, cache, ctx 131344, adaptive spec and prefix reuse on port 8091.
 # Pass --sessions 4 and the launcher's reserve, workgroup, park and vision options explicitly to reproduce desktop mode.
 # Env: TOOLMIN / TOOLMAX (1000 / 8000 tokens per tool result), TURNS (16), MAXTOK (512), SEED (9300), SYS_TOKENS (20000), PORT (8091), SESSIONS (1): sessions per server, each with its own --salt (no shared prefix);
-# M10.2: AGENTS (1): agents per session (agent_replay.py --agents), CONCURRENT=1 (--concurrent), AGENT_SALT=1 (--agent-salt), SESSION_HEADER=1 (--session-header).
+# AGENTS (1): agents per session (agent_replay.py --agents), CONCURRENT=1 (--concurrent), AGENT_SALT=1 (--agent-salt), SESSION_HEADER=1 (--session-header).
 # session 1 starts with the page cache the engine open left (open evicts the model files' page cache, engram shard included), later ones find the rows the earlier ones read.
 # Logs uptime and MemAvailable at the start and end of the batch and around every run (rule of 2026-12-15).
 # ARM_START_LOAD (optional): allow up to 120 s for load to settle before each fresh server. Keep all load samples, including those after shutdown.
@@ -23,7 +23,7 @@ AGENTS=${AGENTS:-1}; MA=(--agents "$AGENTS")
 [ "${CONCURRENT:-0}" = 1 ] && MA+=(--concurrent)
 [ "${AGENT_SALT:-0}" = 1 ] && MA+=(--agent-salt)
 [ "${SESSION_HEADER:-0}" = 1 ] && MA+=(--session-header)
-# M9.5: NOSPEC=1 starts the server with --no-spec (the server default is speculation ON), NOPREFIX=1 without prefix reuse
+# NOSPEC=1 starts the server with --no-spec (the server default is speculation ON), NOPREFIX=1 without prefix reuse
 SPECARGS="${SPECARGS-"--spec 3 --spec-adaptive --mtp-vocab 32768 --mtp-list config/draft_vocab_corpus.i32"}"; [ "${NOSPEC:-0}" = 1 ] && SPECARGS="--no-spec"
 PREFIXARGS="--prefix-reuse"; [ "${NOPREFIX:-0}" = 1 ] && PREFIXARGS=""
 mkdir -p "$OUT"

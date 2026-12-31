@@ -1,4 +1,4 @@
-// CPU tests of the sampling reference (M5.3, src/core/sampling.h): the distribution against a naive sort-based implementation of the documented semantics,
+// CPU tests of the sampling reference (src/core/sampling.h): the distribution against a naive sort-based implementation of the documented semantics,
 // penalties, greedy ties, the counter-based RNG, and the exactness of the speculative acceptance / residual arithmetic on synthetic distributions.
 #include <algorithm>
 #include <cmath>

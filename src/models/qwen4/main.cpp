@@ -1,4 +1,4 @@
-// maavo-server: OpenAI / Anthropic compatible HTTP server (task M9.1). See docs/RUNBOOK_server.md.
+// maavo-server: OpenAI / Anthropic compatible HTTP server. See docs/RUNBOOK_server.md.
 //
 //   maavo-server --fake [--port 8081]                      scripted backend, no model, no GPU (protocol checks)
 //   maavo-server --model <gguf shard1> [engine options]   the real engine (GPU build only)
@@ -29,8 +29,8 @@ struct Args {
     server::ServeOptions serve;
     std::string model;
     bool fake = false;
-    bool fake_images = false; // M11.3a: --fake that accepts images
-    bool fake_slow = false;   // M13.1: --fake that takes its time (for trying out maavo-dashboard)
+    bool fake_images = false; // --fake that accepts images
+    bool fake_slow = false;   // --fake that takes its time (for trying out maavo-dashboard)
     // engine
     int ctx = 4096;
     std::string experts = "auto", exec = "window";
@@ -40,30 +40,29 @@ struct Args {
     bool spec_clock_cost = false;     // M7.21b
     bool spec_adaptive = false;
     int mtp_vocab = 32768;
-    int mtp_request_rows = 0;         // V7
+    int mtp_request_rows = 0;         // rows of the draft head that follow the request
     std::string mtp_list, mtp_file;
-    std::string mmproj;                // M11.3b: vision encoder; empty: requests with images are refused
-    bool spec_set = false, no_spec = false;   // M5.5: speculative decoding is on by default (adaptive, --exec window); --spec K sets it explicitly, --no-spec / --spec 0 turn it off
-    bool no_mtp_file = false;          // M5.5: do not look for the default updated MTP file
-    std::string prefill = "batched";   // M9.2: batched (Engine::prefill) | teacher
+    std::string mmproj;                // vision encoder; empty: requests with images are refused
+    bool spec_set = false, no_spec = false;   // speculative decoding is on by default (adaptive, --exec window); --spec K sets it explicitly, --no-spec / --spec 0 turn it off
+    bool no_mtp_file = false;          // do not look for the default updated MTP file
+    std::string prefill = "batched";   // batched (Engine::prefill) | teacher
     int prefill_chunk = 4096;
     bool prefix_reuse = false;
-    int prefix_cache_mib = 1536;   // M7.1: host RAM for the engine's prefix-cache checkpoints (--prefix-reuse)
+    int prefix_cache_mib = 1536;   // host RAM for the engine's prefix-cache checkpoints (--prefix-reuse)
     int prefix_interval = 2048;
-    int sessions = 1;              // M10.2: max sessions (1 = off); park pool budget and checkpoints per parked session
+    int sessions = 1;              // max sessions (1 = off); park pool budget and checkpoints per parked session
     int park_mib = 4096, park_ckpts = 3;
     bool park_prealloc = false, evict_lru = false, park_full = false;
-    int spill_gib = 16, spill_ckpts = -1, spill_threads = 4;   // M10.6a NVMe tier of parked sessions (0 GiB = off)
+    int spill_gib = 16, spill_ckpts = -1, spill_threads = 4;   // NVMe tier of parked sessions (0 GiB = off)
     std::string spill_dir;
     bool spill_explicit = false;
     int wgs = 0, miss_lanes = 8;
     bool screened_head = true;
-    int kv_int8 = -1;   // M7.2: 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
+    int kv_int8 = -1;   // 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
     int cache_slots = 0, cache_reserve = 512, vram_room = 0;
     std::string cache_profile;
     double cache_halflife = 125.0;
-    // M9.3
-    // M10.4 concurrent scheduler (0 = off: one request at a time, the M10.2 behaviour)
+    // concurrent scheduler (0 = off: one request at a time)
     int concurrent = 0;
     int conc_pool_mib = 2048, conc_chunk = 1024;
     double conc_phi = 0.5, conc_prefill_wait_ms = 1000;
@@ -84,31 +83,31 @@ void usage() {
         "                    DEFAULT (--exec window): adaptive, up to 3 drafts, with --mtp-list config/draft_vocab_corpus.i32 (relative to the working directory); --no-spec turns it off\n"
         "                    speculative rejection sampling (--mtp-vocab 32768)\n"
         "  --spec-static-cost  reproducible sampled output: a sampled request never shares its passes with other requests\n"
-        "  --spec-clock-cost  adaptive draft length from measured round times instead of the static cost table (the default before M7.21b)\n"
+        "  --spec-clock-cost  adaptive draft length from measured round times instead of the static cost table\n"
         "  --spec-sampled-k N  sampled requests use a fixed draft length N (1..K) instead of the adaptive one; makes sampled output reproducible (a sampled request then never shares its passes). Greedy requests are unaffected\n"
         "  --spec-adaptive   choose the draft length per round, 1..K (engine::DraftController)\n"
         "  --mmproj FILE     accept images: the vision encoder of the model (mmproj-BF16.gguf); it uses no memory before the first image. Not with --concurrent\n"
         "  --mtp-vocab V (32768)  --mtp-list FILE  --mtp-file GGUF (block 40 from this file instead of the model)\n"
         "  --mtp-request-rows N (0)  this many of the V draft rows follow the request: they go to tokens of its prompt that the list leaves out\n"
-        "  --no-mtp-file     with --spec and no --mtp-file: do not use ~/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf (the updated MTP block, M5.4) even\n"
+        "  --no-mtp-file     with --spec and no --mtp-file: do not use ~/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf (the updated MTP block) even\n"
         "                    when it exists; by default it is used when it exists and the model's own block 40 is not already Q4_K (logged at start)\n"
         "  --cache-slots N  --cache-reserve MiB  --cache-profile FILE  --cache-halflife X     (expert cache, --experts cache)\n"
         "  --vram-room MiB   the expert cache takes all VRAM but this much, whoever holds the rest, and follows what other programs do: it gives memory back when they need it and takes it\n"
         "                    again when they are done. --cache-reserve (by default the cache keeps the size it got at the start) then counts only if the driver has no counter for it\n"
         "  --prefill batched|teacher (batched)  --prefill-chunk N (4096)   batched prefill (Engine::prefill) or teacher-forced windows\n"
-        "  --prefix-reuse    keep the engine state between requests: the longest common token prefix is reused, recurrent state from host checkpoints (M7.1)\n"
+        "  --prefix-reuse    keep the engine state between requests: the longest common token prefix is reused, recurrent state from host checkpoints\n"
         "  --prefix-cache-mib N  host RAM for the checkpoints (default 1536; one is about 66 MiB); --prefix-interval N positions between grid checkpoints (default 2048)\n"
-        "  --sessions N      M10.2: up to N conversation histories (default 1 = off; needs --prefix-reuse). The live one runs in the engine, the others are parked in pinned host RAM;\n"
+        "  --sessions N      up to N conversation histories (default 1 = off; needs --prefix-reuse). The live one runs in the engine, the others are parked in pinned host RAM;\n"
         "                    requests are routed by longest prefix match or the X-Maavo-Session header\n"
-        "  --park-full       every park copies the whole image (the M10.2 behaviour); default: incremental park of a session that was parked before\n"
+        "  --park-full       every park copies the whole image ; default: incremental park of a session that was parked before\n"
         "  --evict-policy P  session eviction when the park pool or the session count is full: predict (default; next use from the request gaps) or lru\n"
         "  --park-mib N      pinned budget of the park pool (default 4096; allocated in blocks of 64 MiB, ahead of the need when the server is idle; --park-prealloc: at startup)\n"
         "  --park-ckpts N    prefix checkpoints a parked session keeps (minimum 2, default 3, about 63 MiB each, pageable)\n"
-        "  --park-spill-gib N   M10.6a: a session evicted from the park pool is written to a spill file (O_DIRECT) and read back when its next request comes; N GiB of disk at most\n"
+        "  --park-spill-gib N   a session evicted from the park pool is written to a spill file (O_DIRECT) and read back when its next request comes; N GiB of disk at most\n"
         "                    (default 16; 0 = off: evicted sessions are dropped and re-prefill). With --sessions > 1 only.\n"
         "  --park-spill-dir D   directory of the spill files (default $XDG_CACHE_HOME/maavo/park, else ~/.cache/maavo/park; each run uses a subdirectory, removed at exit)\n"
         "  --park-spill-ckpts N must match --park-ckpts (inherited by default); --park-spill-threads N requests in flight (default 4)\n"
-        "  --concurrent N    M10.4: serve up to N (2..4) requests at once: their decode tokens share one window pass (continuous batching), prompts are prefilled in pieces\n"
+        "  --concurrent N    serve up to N (2..4) requests at once: their decode tokens share one window pass (continuous batching), prompts are prefilled in pieces\n"
         "                    between the passes. Needs --sessions >= N (N + 2 recommended), --prefix-reuse, --spec or --no-spec as usual. Default off (one request at a time).\n"
         "  --conc-pool-mib N    VRAM page pool of the decoding secondaries (default 2048; a 32K secondary takes 363 pages: 838 MiB F16, 476 MiB int8). The engine's\n"
         "                    --cache-reserve is raised by this pool + the secondaries' recurrent states N x 80 MiB + 64 MiB, which the expert cache gives up.\n"
@@ -195,7 +194,7 @@ int main(int argc, char** argv) {
     if (a.fake && a.no_spec) { std::fprintf(stderr, "--no-spec does nothing with --fake: refusing to ignore it\n"); return 2; }
     if (!a.fake && a.no_spec && a.spec_set && a.spec > 0) { std::fprintf(stderr, "--no-spec contradicts --spec %d\n", a.spec); return 2; }
     if (!a.fake && !a.spec_set && !a.no_spec && a.exec == "window") {
-        // M5.5 default: adaptive speculative decoding (measured: docs/reports/task_m5.5_report.md). Explicit and logged; every precondition that fails is an error, not a silent fallback.
+        // The default: adaptive speculative decoding (measured: docs/reports/task_m5.5_report.md). Explicit and logged; every precondition that fails is an error, not a silent fallback.
         a.spec = maavo::engine::kUsualDrafts;
         a.spec_adaptive = true;
         if (a.mtp_list.empty()) a.mtp_list = "config/draft_vocab_corpus.i32";
@@ -210,7 +209,7 @@ int main(int argc, char** argv) {
     if (!platform::net_available(reason)) { std::fprintf(stderr, "sockets %s\n", reason.c_str()); return 1; }
 
     std::unique_ptr<server::GenerateBackend> backend;
-    std::unique_ptr<server::GenerateBackend> conc;   // M10.4: wraps *backend (destroyed first)
+    std::unique_ptr<server::GenerateBackend> conc;   // wraps *backend (destroyed first)
 #ifdef MAAVO_SERVER_WITH_ENGINE
     std::unique_ptr<gguf::GgufFile> file;
     std::unique_ptr<tok::Tokenizer> tokenizer;
@@ -250,7 +249,7 @@ int main(int argc, char** argv) {
             if (a.spec > maavo::engine::kMaxDrafts) { std::fprintf(stderr, "--spec must be 1..%d\n", maavo::engine::kMaxDrafts); return 2; }
             if (a.mtp_list.empty()) { std::fprintf(stderr, "--spec needs --mtp-list (config/draft_vocab_*.i32)\n"); return 2; }
             if (a.mtp_file.empty() && !a.no_mtp_file) {
-                // M5.5: explicit lookup of the updated MTP block (M5.4). Only for a model whose own block 40 has other experts than Q4_K (the IQ2_XXS file already has the updated block).
+                // Explicit lookup of the updated MTP block. Only for a model whose own block 40 has other experts than Q4_K (the IQ2_XXS file already has the updated block).
                 const char* home = std::getenv("HOME");
                 const std::string def = std::string(home ? home : "") + "/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf";
                 const gguf::TensorInfo* up = file->find_tensor("blk.40.ffn_up_exps.weight");
@@ -267,7 +266,7 @@ int main(int argc, char** argv) {
             eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file;
         }
         if (a.prefill == "batched") eo.prefill_chunk = a.prefill_chunk;
-        else if (a.prefill == "teacher") eo.prefill_chunk = 0;   // M6.2: the engine default is now batched (chunk 4096 since M6.3)
+        else if (a.prefill == "teacher") eo.prefill_chunk = 0;   // the engine's default is the batched prefill, 4096 tokens at a time
         else if (a.prefill != "teacher") { std::fprintf(stderr, "unknown --prefill %s (batched or teacher)\n", a.prefill.c_str()); return 2; }
         if (!a.mmproj.empty() && a.concurrent > 1) { std::fprintf(stderr, "--mmproj does not work with --concurrent: the concurrent scheduler has no images. Leave one of them out\n"); return 2; }
         eo.mmproj = a.mmproj;
@@ -278,7 +277,7 @@ int main(int argc, char** argv) {
         eo.cache_slots = a.cache_slots;
         eo.cache_reserve_mib = a.cache_reserve;
         eo.vram_room_mib = a.vram_room;
-        if (a.concurrent > 1) {   // M10.4: the secondaries' recurrent states (77.6 MiB each) and page pool are allocated after the open, from the VRAM the expert cache leaves free
+        if (a.concurrent > 1) {   // the secondaries' recurrent states (77.6 MiB each) and page pool are allocated after the open, from the VRAM the expert cache leaves free
             const int extra = a.conc_pool_mib + a.concurrent * 80 + 64;
             eo.cache_reserve_mib = a.cache_reserve + extra;
             std::fprintf(stderr, "concurrent: --cache-reserve raised from %d to %d MiB (page pool %d MiB, recurrent states of %d secondaries, 64 MiB headroom)\n", a.cache_reserve, eo.cache_reserve_mib,
@@ -316,7 +315,7 @@ int main(int argc, char** argv) {
         if (!a.serve.model_id.empty()) bo.model_name = a.serve.model_id;
         backend = server::EngineBackend::create(*eng, *tokenizer, bo, err);
         if (!backend) { std::fprintf(stderr, "backend: %s\n", err.c_str()); return 2; }
-        if (a.sessions > 1) {   // M10.2
+        if (a.sessions > 1) {
             const engine::Engine::ParkPoolInfo pi = eng->park_pool_info();
             std::fprintf(stderr, "sessions: up to %d, park pool budget %zu MiB, %zu MiB pinned at start (%.0f ms), %d checkpoints per parked session\n", a.sessions, pi.budget >> 20, pi.allocated >> 20,
                          pi.alloc_ms_total, a.park_ckpts);
@@ -326,7 +325,7 @@ int main(int argc, char** argv) {
             else std::fprintf(stderr, "park spill: up to %d GiB in %s (%s), %d checkpoint(s) per session, %d threads\n", a.spill_gib, eb->spill_dir().c_str(), eb->spill_note().c_str(), a.park_ckpts,
                               a.spill_threads);
         }
-        if (a.concurrent > 1) {   // M10.4
+        if (a.concurrent > 1) {
             server::ConcurrencyOptions co;
             co.max_active = a.concurrent;
             co.pool_mib = static_cast<std::size_t>(a.conc_pool_mib);

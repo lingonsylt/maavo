@@ -1,4 +1,4 @@
-// maavo-image-parity: prompts with images through the GPU engine and through the CPU reference (task M11.3b). Built only with MAAVO_GPU.
+// maavo-image-parity: prompts with images through the GPU engine and through the CPU reference. Built only with MAAVO_GPU.
 //
 //   maavo-image-parity gpu -m MODEL --mmproj MMPROJ -d DIR [options] CASE...     runs every case, writes DIR/<case>.bin
 //   maavo-image-parity ref -m MODEL -d DIR [--mtp] [--emulate] [--control] [-t THREADS] CASE...          the same tokens, image rows and positions through the reference; compares
@@ -182,7 +182,7 @@ void run_gpu(const Args& a, const gguf::GgufFile& f) {
             q += m;
         }
         out.seekp(rows_at);
-        if (!p.images.empty()) {   // the engine does not hand its rows out: encode again (M11.2: the encoder repeats its output bit by bit)
+        if (!p.images.empty()) {   // the engine does not hand its rows out: encode again (the encoder repeats its output bit by bit)
             const auto vf = gguf::GgufFile::open(a.mmproj, err);
             const auto v = vf ? engine::VisionGpu::open(*vf, {}, err) : nullptr;
             if (!v) throw std::runtime_error(err);

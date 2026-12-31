@@ -1,5 +1,5 @@
 #pragma once
-// The one background thread of maavo-dashboard (task M13.1): asks maavo-server for its numbers, reads the sensors, writes the history and keeps the current state as JSON for the pages.
+// The one background thread of maavo-dashboard: asks maavo-server for its numbers, reads the sensors, writes the history and keeps the current state as JSON for the pages.
 // With no page open it only records: the server is asked every 5 s and a sample is stored every 10 s. With a page open it asks once per second, twice while a request runs.
 #include <condition_variable>
 #include <cstdint>

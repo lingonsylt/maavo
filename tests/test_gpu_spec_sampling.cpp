@@ -1,4 +1,4 @@
-// Exactness of sampled speculative decoding (M5.3), end to end on the real model: for a fixed prompt, N seeded runs of plain sampling and N seeded runs of
+// Exactness of sampled speculative decoding, end to end on the real model: for a fixed prompt, N seeded runs of plain sampling and N seeded runs of
 // speculative sampling (exact rejection sampling against the MTP draft head, V = 32768) must produce the same distribution of the generated tokens at every
 // position. Test: two-sample chi-square homogeneity per position (bins with fewer than 10 pooled observations are merged into one) and on the joint of the
 // first two tokens; the statistic is turned into a z-score with the Wilson-Hilferty approximation, a comparison fails at z > 3.5 (p ~ 2e-4 each). A
@@ -38,14 +38,14 @@ std::string find_model() {
 
 constexpr int kNew = 4;   // tokens per run (positions 0..3)
 
-// M7.5: both tests share one pooled engine (Engine::reset() between them).
+// Both tests share one pooled engine (Engine::reset() between them).
 struct Fx {
     gguf::GgufFile* file = nullptr;
     tok::Tokenizer* tk = nullptr;
     engine::Engine* eng = nullptr;
 };
 
-// MAAVO_SPECSMP_VOCAB: rows of the MTP draft head. Default 8192 (the quick settings, M7.5); the full ctest entry sets 32768, the production default.
+// MAAVO_SPECSMP_VOCAB: rows of the MTP draft head. Default 8192 (the quick settings); the full ctest entry sets 32768, the production default.
 int draft_vocab() {
     if (const char* e = std::getenv("MAAVO_SPECSMP_VOCAB")) return std::atoi(e);
     return 8192;
@@ -131,7 +131,7 @@ std::vector<long long> pair01(const Sample& s) {
 
 int sample_count() {
     if (const char* e = std::getenv("MAAVO_SPECSMP_N")) return std::max(100, std::atoi(e));
-    // M7.5: 500 runs per set (was 1000; MAAVO_SPECSMP_N=1000 restores it). The M5.3 negative control (T 1.0 vs 0.8) had z +17.6 at 1000; the sensitivity to small distribution errors falls by sqrt(2)
+    // 500 runs per set (was 1000; MAAVO_SPECSMP_N=1000 restores it). The negative control (T 1.0 vs 0.8) had z +17.6 at 1000; the sensitivity to small distribution errors falls by sqrt(2)
     // (the pass threshold z < 3.5 and so the false-alarm rate are unchanged). 5 sets of ~75 ms runs: 190 s instead of 380 s.
     return 500;
 }
@@ -221,9 +221,9 @@ MAAVO_TEST(specsmp_spec_distribution_equals_plain) {
     CHECK(zc > 3.5);
 }
 
-// V1: the confidence gate (SpecConfig::gate) leaves the distribution alone. The thresholds are low, because the draft distributions of this prompt are flat, so that rounds of every
+// The confidence gate (SpecConfig::gate) leaves the distribution alone. The thresholds are low, because the draft distributions of this prompt are flat, so that rounds of every
 // length occur. Negative control at the end: a rule that decides after looking at the drawn token must be rejected.
-// fused (task V2): the same test with the gate inside the fused round (EngineOptions::round_opts). That round exists only with a top-k and without penalties, so it has a setting of its own, and the
+// fused: the same test with the gate inside the fused round (EngineOptions::round_opts). That round exists only with a top-k and without penalties, so it has a setting of its own, and the
 // test fails when a round ran on the ordinary path. The controls keep the ordinary path.
 static void gate_distribution_case(bool fused) {
     Fx f;
@@ -336,10 +336,10 @@ static void gate_distribution_case(bool fused) {
 MAAVO_TEST(specsmp_gate_distribution) { gate_distribution_case(false); }
 MAAVO_TEST(specsmp_gate_fused_distribution) { gate_distribution_case(true); }
 
-// V1: a gated round must be the ungated round of the same length. Every decode runs twice with the same seed: gated, recording how many drafts each round kept, then with
+// A gated round must be the ungated round of the same length. Every decode runs twice with the same seed: gated, recording how many drafts each round kept, then with
 // mtp_draft_sampled at exactly those lengths. Drafts, accept counts and final tokens must be identical in every round, which fails if a computed and dropped draft leaves anything
 // behind (sampler states, MTP cache rows, catch-up, penalty history, the RNG). Also: a context limit cuts the gated round, and the request ends where plain sampling ends.
-// fused (task V2): the gated decode runs in fused rounds (the kernel decides), the ungated one on the ordinary path without any round option, so the two also check the fused round itself.
+// fused: the gated decode runs in fused rounds (the kernel decides), the ungated one on the ordinary path without any round option, so the two also check the fused round itself.
 // Every other fused decode has streamers: fewer workgroups compute then than verify.
 static void gate_replays_ungated_case(bool fused) {
     Fx f;

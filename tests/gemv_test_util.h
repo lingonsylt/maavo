@@ -1,5 +1,5 @@
 #pragma once
-// Shared helpers of the GPU GEMV / MoE tests (M3.1): random quantized weights, the F64 reference,
+// Shared helpers of the GPU GEMV / MoE tests: random quantized weights, the F64 reference,
 // and an emulation of llama.cpp's CPU activation quantization (Q8_K / Q8_0) as an error yardstick.
 #include <algorithm>
 #include <cmath>

@@ -1,4 +1,4 @@
-// GPU sampler (M5.3): the kernel against the CPU reference of src/core/sampling.h. Needs no model: random logits, a synthetic draft vocabulary.
+// GPU sampler: the kernel against the CPU reference of src/core/sampling.h. Needs no model: random logits, a synthetic draft vocabulary.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -98,7 +98,7 @@ MAAVO_TEST(smpgpu_sample_matches_cpu_reference) {
     CHECK(mism == 0);
 }
 
-// M10.4: sample_rows draws from up to 4 rows in one launch with per-row parameters, histories, seeds and indices (rows of different sessions of one eval_ms pass):
+// Sample_rows draws from up to 4 rows in one launch with per-row parameters, histories, seeds and indices (rows of different sessions of one eval_ms pass):
 // every draw equals sample_row on that row alone and the CPU reference, for row counts 1..4, mixed parameters (greedy rows among sampled ones, rows with and without
 // top-k / top-p / penalties).
 MAAVO_TEST(smpgpu_sample_rows_batched) {

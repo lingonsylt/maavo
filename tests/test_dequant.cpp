@@ -51,7 +51,7 @@ MAAVO_TEST(dequant_q8_0_matches_gguf_py) { check_type("Q8_0"); }
 MAAVO_TEST(dequant_q4_k_matches_gguf_py) { check_type("Q4_K"); }
 MAAVO_TEST(dequant_q5_k_matches_gguf_py) { check_type("Q5_K"); }
 MAAVO_TEST(dequant_q6_k_matches_gguf_py) { check_type("Q6_K"); }
-MAAVO_TEST(dequant_q4_1_matches_gguf_py) { check_type("Q4_1"); }   // M12.1
+MAAVO_TEST(dequant_q4_1_matches_gguf_py) { check_type("Q4_1"); }
 MAAVO_TEST(dequant_iq4_nl_matches_gguf_py) { check_type("IQ4_NL"); }
 MAAVO_TEST(dequant_iq4_xs_matches_gguf_py) { check_type("IQ4_XS"); }
 MAAVO_TEST(dequant_iq3_xxs_matches_gguf_py) { check_type("IQ3_XXS"); }

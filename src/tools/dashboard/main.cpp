@@ -1,4 +1,4 @@
-// maavo-dashboard (task M13.1): a small web page with the numbers of the running maavo-server, and their history. No GPU code, no model.
+// maavo-dashboard: a small web page with the numbers of the running maavo-server, and their history. No GPU code, no model.
 //   maavo-dashboard --db <file> [--port 8090]              serve the page (docs/RUNBOOK_dashboard.md; scripts/dashboard.sh installs it)
 //   journalctl ... -o short-unix | maavo-dashboard --db <file> --import-log     add the requests of old server logs to the history
 #include <atomic>

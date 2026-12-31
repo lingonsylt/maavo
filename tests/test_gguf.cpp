@@ -504,7 +504,7 @@ MAAVO_TEST(gguf_real_ud_iq4_xs_matches_recorded_tensor_list) {
         ++rows;
     }
     CHECK_EQ(rows, 912u);
-    CHECK_EQ(total, 32025533952ull);  // 32.03 GB (plan 4.2)
+    CHECK_EQ(total, 32025533952ull);  // 32.03 GB
 
     // Per-class totals of plan section 4.2.
     std::vector<std::string> names;

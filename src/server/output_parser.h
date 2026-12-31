@@ -1,5 +1,5 @@
 #pragma once
-// Text-stream helpers between the token stream and the API formatters (task M9.1):
+// Text-stream helpers between the token stream and the API formatters:
 //   Utf8Holder     bytes -> valid UTF-8 text (an incomplete trailing sequence is held back; invalid bytes become U+FFFD)
 //   StopMatcher    stop sequences on a text stream (holds back a possible partial match)
 //   OutputParser   splits the model's text into reasoning / content / tool calls; the syntax belongs to the engine

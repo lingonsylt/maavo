@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared helpers for the M0.1 baseline scripts (sourced, not executed).
+# Shared helpers for the llama.cpp baseline scripts (sourced, not executed).
 # Linux-only tooling (it reads sysfs); lives under scripts/bench, outside the engine's shared code.
 
 BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

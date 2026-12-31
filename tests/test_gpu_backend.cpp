@@ -1,4 +1,4 @@
-// EngineBackend (M5.5): a cancel (client disconnect) aborts a long batched prefill between chunks; the next request is exact. Skips with a reason when the model is missing.
+// EngineBackend: a cancel (client disconnect) aborts a long batched prefill between chunks; the next request is exact. Skips with a reason when the model is missing.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,7 +32,7 @@ std::string find_model() {
 } // namespace
 
 MAAVO_TEST(backend_prefill_cancel) {
-    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
+    gputest::pool_close();   // this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
     std::string err;
@@ -98,7 +98,7 @@ void run_controller(const std::vector<double>& accept, int (&counts)[engine::kMa
         CHECK(k >= 1 && k <= engine::kMaxDrafts);
         int m = 0;
         while (m < k && u() < accept[static_cast<std::size_t>(m)]) ++m;
-        const double slow = table && r < 25 ? 5 : 1;   // M7.21b: the rounds after a prefill are slow; the table must not care
+        const double slow = table && r < 25 ? 5 : 1;   // the rounds after a prefill are slow; the table must not care
         ctl.update(k, m, slow * td[k], slow * tv[k]);
         if (r >= 100) ++counts[k];
     }
@@ -125,7 +125,7 @@ MAAVO_TEST(backend_draft_controller_settles) {
     CHECK(f.choose() == 2);
 }
 
-// M10.2 sessions: park -> unpark -> continue is bit-identical to running without the park.
+// Sessions: park -> unpark -> continue is bit-identical to running without the park.
 //  (1) engine level: the state after unpark (KV / indexer / pooled rows, GDN and conv state, PLE history, checkpoint positions) equals the state before the park, after another
 //      sequence ran in between;
 //  (2) backend level: two agents (sharing a 600-token "system prompt") interleaved through one session-enabled backend give the same tokens per turn as each agent run without
@@ -197,7 +197,7 @@ MAAVO_TEST(backend_session_park_exact) {
         const auto s2 = eng->state_snapshot();
         CHECK(gputest::state_diff(s1, s2) == 0);
 
-        // (1b) M10.2b incremental park: unpark with link, extend the sequence (and, second round, roll it back to an earlier checkpoint and rewrite the tail), park into the same image
+        // (1b) incremental park: unpark with link, extend the sequence (and, second round, roll it back to an earlier checkpoint and rewrite the tail), park into the same image
         // (only the new rows + the fixed state are copied), run another sequence, unpark: the state is byte-identical to the one before the incremental park.
         std::string tx;
         for (int i = 0; i < 24; ++i) tx += "Follow-up question number " + std::to_string(i) + ": continue the list of rules.\n";
@@ -343,7 +343,7 @@ MAAVO_TEST(backend_session_park_exact) {
     }
 }
 
-// M10.6a NVMe tier: spill -> restore -> continue is bit-identical to never evicting, and every failure falls back cleanly.
+// NVMe tier: spill -> restore -> continue is bit-identical to never evicting, and every failure falls back cleanly.
 //  (1) engine level: the live sequence written from VRAM, and a parked image written from the pool, are restored after another sequence ran in between: the state snapshot, the
 //      history, mtp_past and the checkpoint positions are byte-identical; a restore into the pool returns an image linked for an incremental park.
 //  (2) failures: a write that fails (as a full disk) removes its file; a read error, a corrupted chunk, a file of another build and a file of another session (tag) are refused and
@@ -722,7 +722,7 @@ MAAVO_TEST(backend_session_spill_exact) {
         std::map<std::string, double> tm;
         run(256, 4, order, flt, &tm);
         CHECK(flt.size() == 6);
-        // a dropped or re-prefilled session is not required to give the reference tokens (its earlier replies are re-prefilled instead of coming from the decode windows, M10.2 report)
+        // a dropped or re-prefilled session is not required to give the reference tokens (its earlier replies are re-prefilled instead of coming from the decode windows, docs/reports/task_m10.2_report.md)
         int same = 0;
         for (std::size_t i = 0; i < flt.size() && i < ref.size(); ++i) same += flt[i].out == ref[i].out;
         std::printf("fault run %s: %d of %zu turns equal the reference\n", order, same, flt.size());

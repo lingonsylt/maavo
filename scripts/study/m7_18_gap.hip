@@ -1,4 +1,4 @@
-// M7.18: GPU-side gap between back-to-back dependent kernels on one HIP stream, measured with in-kernel wall-clock stamps.
+// GPU-side gap between back-to-back dependent kernels on one HIP stream, measured with in-kernel wall-clock stamps.
 //   m7_18_gap --co k.co --M 200 --reps 20 --rounds 3 [--cfg api:kernel:wgs:spin_us ...]
 // api: modk modcoop hipk hipcoop extk extany extmod graph graphcoop   kernel: k_base k_pad256 k_pad1024 k_pad3000 k_lds k_vgpr k_scratch k_big k_gbar
 // One line per config (rounds interleave the configs, ABAB..). Gaps are ticks of the 100 MHz wall clock converted to us.

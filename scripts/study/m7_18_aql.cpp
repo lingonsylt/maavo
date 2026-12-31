@@ -1,4 +1,4 @@
-// M7.18: direct AQL dispatch through the ROCr (HSA) API, user level. Same in-kernel stamps as m7_18_gap.hip, but the AQL packet header
+// Direct AQL dispatch through the ROCr (HSA) API, user level. Same in-kernel stamps as m7_18_gap.hip, but the AQL packet header
 // (barrier bit, acquire / release fence scope), the doorbell policy and the completion signal are chosen here.
 //   m7_18_aql --co k.co --M 200 --reps 20 --rounds 3 --cfg kernel:wgs:spin_us:acq:rel:bar:db[:sigmode]
 //   acq / rel: 0 none, 1 agent, 2 system.  bar: barrier bit 0/1.  db: b = one doorbell write after all M packets, e = one per packet.

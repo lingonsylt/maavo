@@ -8,9 +8,9 @@
 #define _DEFAULT_SOURCE 1
 #endif
 
-// Linux platform implementation (plan D11). Compiles clean under -Wall
-// -Wextra -Wpedantic with gcc 16.2.1 and clang 23.1.5 on the CachyOS target
-// (task 0.2). Every failure path reports "unavailable: <reason>" rather than
+// Linux platform implementation. Compiles clean under -Wall
+// -Wextra -Wpedantic with gcc 16.2.1 and clang 23.1.5.
+// Every failure path reports "unavailable: <reason>" rather than
 // guessing. Measurements on this machine are only meaningful with the model
 // server stopped; see AGENTS.md.
 #include "platform/platform.h"
@@ -482,7 +482,7 @@ GpuSysInfo gpu_sys_info() {
 
     // Display status lives on the card's connectors
     // (/sys/class/drm/cardN-<connector>/status); /sys/class/drm/cardN/status
-    // does not exist on real Linux (verified against the target, task 0.2).
+    // does not exist on real Linux (verified against the target).
     // Any connected connector of this card counts as display attached.
     {
         const std::string card_name = card.substr(card.find_last_of('/') + 1);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M7.11: prints MemAvailable, MemFree and swap use, and a warning when MemAvailable is too low for an engine open. Never refuses (always exits 0).
+# Prints MemAvailable, MemFree and swap use, and a warning when MemAvailable is too low for an engine open. Never refuses (always exits 0).
 #   scripts/memcheck.sh [label]          run it,
 #   source scripts/memcheck.sh; maavo_memcheck [label]     or call the function.
 # Threshold (MiB, override with MAAVO_MEM_WARN_MIB): MAAVO_PINNED_MIB (the weights of UD-IQ4_XS that stay in pinned host memory: experts, output matrix, embeddings of the draft vocabulary; 17514 MiB, measured: EngineStats::host_pinned_bytes)

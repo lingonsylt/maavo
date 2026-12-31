@@ -1,4 +1,4 @@
-// ModelConfig: from_gguf on synthetic and real files, validate() on the supported layout (task M2.1).
+// ModelConfig: from_gguf on synthetic and real files, validate() on the supported layout.
 #include <cstdlib>
 #include <filesystem>
 #include <string>

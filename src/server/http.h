@@ -1,5 +1,5 @@
 #pragma once
-// Minimal HTTP/1.1 server (task M9.1): thread per connection, keep-alive, Content-Length and chunked request bodies,
+// Minimal HTTP/1.1 server: thread per connection, keep-alive, Content-Length and chunked request bodies,
 // "Expect: 100-continue", chunked responses for SSE. No TLS, no HTTP/2, no compression: the server is meant for
 // localhost or a trusted LAN (bind address and optional API key are in the server options). Sockets come from the
 // platform layer (platform/platform_net.h); this file has no OS code.
@@ -26,7 +26,7 @@ struct HttpRequest {
     std::map<std::string, std::string> headers;   // keys lower case
     std::string body;
     std::string peer;
-    // M9.3: platform::now_ns() when the request head was complete and when the body was complete (request timing in the log line)
+    // Platform::now_ns() when the request head was complete and when the body was complete (request timing in the log line)
     std::uint64_t t_head_ns = 0, t_body_ns = 0;
     std::string header(const std::string& lower_name) const {
         auto it = headers.find(lower_name);

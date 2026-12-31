@@ -1,5 +1,5 @@
-// M7.4: growable KV (HIP virtual memory) (no settle wait):
-//  * cache_vmm_multi_engine: engines opened and destroyed one after the other in ONE process (the M7.2 "Page not present" fault showed up in the second to fourth engine of
+// Growable KV (HIP virtual memory) (no settle wait):
+//  * cache_vmm_multi_engine: engines opened and destroyed one after the other in ONE process (a "Page not present" fault showed up in the second to fourth engine of
 //    maavo_gpu_tests spec_, whose third engine is UD-IQ4_XS; that engine is left out here because with the IQ2 file still mapped it swaps on this 32 GB machine), alternating all-resident and cache mode; every engine must give bit-identical logits and ids for the same short greedy trace.
 //  * cache_vmm_reset_returns_slots: the KV grows past what the free VRAM holds (auto slot count, so every growth retires cache slot rows), then reset() gives the retired slot rows
 //    and the KV memory back, and the outputs after the reset are bit-identical to a fresh engine's (and to the same engine's before the growth).
@@ -104,7 +104,7 @@ engine::EngineOptions base_opts(engine::ExpertMode m) {
 } // namespace
 
 MAAVO_TEST(cache_vmm_multi_engine) {
-    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
+    gputest::pool_close();   // this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_iq2_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
     std::string err;
@@ -133,7 +133,7 @@ MAAVO_TEST(cache_vmm_multi_engine) {
 }
 
 MAAVO_TEST(cache_vmm_reset_returns_slots) {
-    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
+    gputest::pool_close();   // this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_iq4xs_model();   // the batched prefill needs uniform expert record sizes (not the IQ2 model)
     if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing (set MAAVO_IQ4XS_MODEL)\n"); return; }
     std::string err;
@@ -198,11 +198,11 @@ MAAVO_TEST(cache_vmm_reset_returns_slots) {
     CHECK(pd_new == 0);
 }
 
-// M7.4b / M7.4c regression test: reset -> unretire -> grow (retire) -> grow (retire) -> prefill, several cycles with the 128K-capable configuration (the path on which M7.3 saw the batched
-// prefill return the invalid argmax 0x7fffffff, "token id outside the vocabulary", in 13 of 30 runs; M7.4c made retire / unretire logical so that the driver is never called). Every prefill
+// Regression test: reset -> unretire -> grow (retire) -> grow (retire) -> prefill, several cycles with the 128K-capable configuration (the path on which the batched
+// prefill once returned the invalid argmax 0x7fffffff, "token id outside the vocabulary", in 13 of 30 runs; since then retire / unretire are logical and the driver is never called). Every prefill
 // must return a valid token, and the first token of the same prompt must be the same after every reset.
 MAAVO_TEST(cache_vmm_regrow_cycles) {
-    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
+    gputest::pool_close();   // this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_iq4xs_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing (set MAAVO_IQ4XS_MODEL)\n"); return; }
     std::string err;
@@ -246,7 +246,7 @@ MAAVO_TEST(cache_vmm_regrow_cycles) {
     CHECK(bad == 0);
 }
 
-// M7.11 KV overrun guard. The KV ranges alias the top slot rows of the expert cache arena (M7.4c), so a KV position beyond the grown range would corrupt expert slots silently. This test provokes
+// KV overrun guard. The KV ranges alias the top slot rows of the expert cache arena, so a KV position beyond the grown range would corrupt expert slots silently. This test provokes
 // overruns on the real UD-IQ4_XS cache-mode engine and expects the guard to fire:
 //  1. host: debug_kv_check on a position beyond the addressable range throws "KV overrun guard";
 //  2. host, launch paths: with kv_ensure disabled (debug_skip_kv_ensure: a path that forgot its range check) the batched prefill past the initial positions and a window pass at the end of the

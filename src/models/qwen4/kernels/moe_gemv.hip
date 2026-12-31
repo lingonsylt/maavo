@@ -1,4 +1,4 @@
-// MoE expert kernels for decode / verify windows (M3.1).
+// MoE expert kernels for decode / verify windows.
 //
 // Per layer, token n picks 8 experts ids[n*8+k] with routing weights wts[n*8+k] (spec 3.7):
 //   h_e = silu(gate_e . x) * (up_e . x)      (2048 -> 512, fused gate+up, one pass over both)

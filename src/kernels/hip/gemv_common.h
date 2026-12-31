@@ -1,4 +1,4 @@
-// Decode-path quantized GEMV: shared device code (M3.1).
+// Decode-path quantized GEMV: shared device code.
 //
 //   y[n][row] = sum_col W[row][col] * x[n][col],   n < N <= 8 tokens, F32 accumulation, F32 output.
 //
@@ -8,13 +8,13 @@
 // docs/reports/task_m3.1_report.md).
 //
 // Activation format (written by quantize_x.hip, per token): x is quantized per 32-element block
-// to TWO int8 terms (M2.4): hi = rint(x/d1), d1 = amax/127; residual r = x - hi*d1,
+// to TWO int8 terms: hi = rint(x/d1), d1 = amax/127; residual r = x - hi*d1,
 // lo = rint(r/d2), d2 = rmax/127 (about 15 bits in total). Each term has its own scale and the
 // integer sums of its first and second 16 elements (needed by the K-quant "min" terms and the
 // Q6_K -32 offset). Term t of token n is stored as "virtual token" 2n+t of the xq / xm arrays.
 // dot = d_w * (d1*dot4(w,hi) + d2*dot4(w,lo)), exact int32 accumulation inside each term; the
 // integer path uses v_dot4_i32_iu8 (__builtin_amdgcn_sudot4). `terms` = 1 reads only the hi
-// terms (the single-term M3.1 format, kept as a runtime A/B switch); the lo array is then unused.
+// terms (the single-term format, kept as a runtime A/B switch); the lo array is then unused.
 //
 // Lane mapping: a "row slot" of LROW lanes works on one row; LPB lanes share one weight block;
 // a wave holds 32/LROW row slots; each slot processes RPW rows with the same x registers;
@@ -36,7 +36,7 @@ typedef unsigned u32u __attribute__((aligned(1), may_alias));
 typedef unsigned short u16u __attribute__((aligned(1), may_alias));
 
 __device__ __forceinline__ u32x4 ld16(const void* p) { return *reinterpret_cast<const u32x4*>(p); }
-// activation loads (M3.5): the activation arrays are 16 byte (data) / 8 byte (XMeta) aligned, so these can be single b128 / b64 accesses
+// activation loads: the activation arrays are 16 byte (data) / 8 byte (XMeta) aligned, so these can be single b128 / b64 accesses
 // also from LDS (ds_read_b128); the weight loads above stay byte-aligned.
 typedef unsigned u32x4a __attribute__((ext_vector_type(4), aligned(16), may_alias));
 typedef unsigned u32x2a __attribute__((ext_vector_type(2), aligned(8), may_alias));

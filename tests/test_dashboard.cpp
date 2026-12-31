@@ -1,4 +1,4 @@
-// maavo-dashboard (task M13.1): CPU only, fake engine, loopback sockets, history in a temp file.
+// maavo-dashboard: CPU only, fake engine, loopback sockets, history in a temp file.
 #include <filesystem>
 #include <fstream>
 #include <map>

@@ -1,11 +1,11 @@
 #pragma once
-// M7.5: one open engine shared by the subtests of a maavo_gpu_tests process.
+// One open engine shared by the subtests of a maavo_gpu_tests process.
 //
 // Opening an engine costs 35 to 123 s (pinned expert store, expert-cache seeding, module loads), so subtests that use the same model and the same options must not open
 // their own. pool_engine() keeps ONE engine (and its GgufFile) alive; a request with the same model and options returns it after Engine::reset(), a request with other
 // model or options closes it first (two engines never coexist: the cache takes the free VRAM, and two mapped models make this 32 GB host swap).
 //
-// Order independence: Engine::reset() restores the sequence state exactly (M7.4c: bit-identical to a fresh engine); what survives is the expert-cache residency and policy
+// Order independence: Engine::reset() restores the sequence state exactly (bit-identical to a fresh engine); what survives is the expert-cache residency and policy
 // history, which only change timing and hit counters, never results (cache_miss_lane_bit_exact). A subtest that reads cache or prefix counters calls
 // cache_reset_stats() itself. The pool also clears the debug hook, the prefill tap and the cancel callback, so a subtest cannot leak those into the next one.
 // A subtest that needs a fresh engine (open / close behaviour, VMM cycles) simply opens its own and must call pool_close() first so that two engines never coexist.
@@ -57,7 +57,7 @@ inline void draft_head_env(maavo::engine::EngineOptions& eo) {
 
 inline maavo::engine::EngineOptions iq2w_options(int mtp_vocab = 8192) {
     maavo::engine::EngineOptions eo;
-    eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
+    eo.prefill_chunk = 0;   // batched prefill (default) is not under test here
     eo.max_ctx = 2304;      // the long-context window test needs this; the other tests only use short sequences (KV is addressed by position, the capacity changes nothing they compute)
     eo.verbose = false;
     eo.exec = maavo::engine::ExecMode::Window;

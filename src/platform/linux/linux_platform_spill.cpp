@@ -1,4 +1,4 @@
-// Linux implementation of platform_spill.h (task M10.6a): O_DIRECT files with pread / pwrite, fallocate, btrfs NOCOW directories.
+// Linux implementation of platform_spill.h: O_DIRECT files with pread / pwrite, fallocate, btrfs NOCOW directories.
 #include "platform/platform_spill.h"
 
 #include <cerrno>

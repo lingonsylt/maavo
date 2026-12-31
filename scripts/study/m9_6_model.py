@@ -17,7 +17,7 @@ for r in META["records"]:
     n, p0 = r["n"], r["sequence"] * 4096 + r["pos0"]   # 10 independent 4096-token texts (KL chunks)
     ids[r["layer"], p0:p0 + n] = BIN[r["ids_offset"]: r["ids_offset"] + n * K * 4].view(np.int32).reshape(n, K)
 
-PCIE_US = 1703936 / 28.4e9 * 1e6        # 60.0 us per expert record at 28.4 GB/s (M0.2: 256 MiB H2D at 28.4 GB/s; zero-copy 63 us per 1.7 MB expert)
+PCIE_US = 1703936 / 28.4e9 * 1e6        # 60.0 us per expert record at 28.4 GB/s (256 MiB H2D at 28.4 GB/s; zero-copy 63 us per 1.7 MB expert)
 HALF = 20480
 
 def parse_cpu(path, threads=6):

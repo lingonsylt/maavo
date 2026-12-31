@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M7.15: CPU-only dumps of head inputs (and inline router screening) for the head-screening study.
+# CPU-only dumps of head inputs (and inline router screening) for the head-screening study.
 # Teacher-forced: first 1400 tokens of each corpus file; greedy generation: 128 tokens for each of the 12 benchmark prompts
 # (chat template, thinking on, as maavo-run's default). 4 threads. Output: bench/results/m7.15/dump/
 # The CPU reference maps the whole model (about 16 GB RSS), so every batch runs under the GPU lock at idle priority

@@ -339,7 +339,7 @@ MAAVO_TEST(cpu_features_real_cpuid_agrees_with_proc_cpuinfo) {
 }
 
 // ---------------------------------------------------------------------------
-// Real captures from the test system (tests/fixtures/linux_real/, task 0.2).
+// Real captures from the test system (tests/fixtures/linux_real/).
 // Static hardware fields are valid; load/memory-in-use values reflect the
 // example workload and are only checked for shape, never
 // for exact numbers.

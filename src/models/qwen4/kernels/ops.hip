@@ -1,4 +1,4 @@
-// Non-GEMV device ops of the first correct GPU forward pass (M2.2). Decode / one token at a time (N = 1).
+// Non-GEMV device ops of the first correct GPU forward pass. Decode / one token at a time (N = 1).
 // Launch-per-op and simple on purpose: speed comes later. Each op mirrors the matching function of
 // src/cpu/ref (layers.cpp, ops.cpp) and spec docs/spec/qwen4exp_model.md section 3.
 //

@@ -1,4 +1,4 @@
-// CPU reference: per-op unit tests against tiny hand-computed cases (task M2.1 item 7).
+// CPU reference: per-op unit tests against tiny hand-computed cases.
 #include <atomic>
 #include <cmath>
 #include <cstring>

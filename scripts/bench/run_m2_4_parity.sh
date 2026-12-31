@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M2.4: tok/s (3 runs each) and 10-chunk KL parity for UD-IQ4_XS (host-pinned experts) and UD-IQ2_XXS (VRAM experts).
+# Tok/s (3 runs each) and 10-chunk KL parity for UD-IQ4_XS (host-pinned experts) and UD-IQ2_XXS (VRAM experts).
 # Needs an idle GPU. usage: scripts/bench/run_m2_4_parity.sh [build-dir]
 set -u
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"

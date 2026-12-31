@@ -25,7 +25,7 @@ using gputest::find_iq2_model;
 const std::vector<std::int32_t> kPrompt = {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 814, 20139, 1204, 264,
                                            5010, 1898, 13325, 264, 869, 11, 2583, 45776, 321, 799, 2526, 3010, 13, 248046, 198, 248045, 74455, 198, 248068};
 
-// M7.5: the three window tests share one pooled engine (they used to open four). max_ctx 2304 serves all of them: the long-context test needs it, the others only use positions < 256
+// The three window tests share one pooled engine (they used to open four). max_ctx 2304 serves all of them: the long-context test needs it, the others only use positions < 256
 // (the KV is addressed by position, so the capacity does not change what a short sequence computes).
 struct Fx {
     gguf::GgufFile* file = nullptr;
@@ -324,7 +324,7 @@ MAAVO_TEST(window_long_context_topk) {
     if (!open_fx(f, err)) { CHECK(err.empty()); return; }
     const int P = 2042, G = 14;   // window tokens at positions 2042 .. 2055
     auto tok = [&](int i) { return static_cast<std::int32_t>((std::int64_t(i) * 7919 + 13) % 200000 + 100); };
-    // M7.5: the 2042-position context is built by window passes once (about 9 s) and saved with Engine::save_state; every later fill() restores that state (20 ms). The restored state
+    // The 2042-position context is built by window passes once (about 9 s) and saved with Engine::save_state; every later fill() restores that state (20 ms). The restored state
     // is bit-identical to the filled one (window_state_roundtrip), so every comparison below starts from the same state as before; the fill used to run 6 times.
     const std::string state_file = (fs::temp_directory_path() / ("maavo_window_topk_" + std::to_string(P) + ".state")).string();
     bool filled = false;
@@ -393,7 +393,7 @@ MAAVO_TEST(window_long_context_topk) {
     std::remove(state_file.c_str());
 }
 
-// Engine::save_state / load_state (M7.5) are exact: after 40 window-pass positions of a deterministic sequence the state is saved; the logits of 8 further sequential steps are recorded, the
+// Engine::save_state / load_state are exact: after 40 window-pass positions of a deterministic sequence the state is saved; the logits of 8 further sequential steps are recorded, the
 // engine is reset (and used for something else), the state is loaded, and the same 8 steps must give bit-identical logits and ids; so must a window pass and a rollback from the loaded state.
 MAAVO_TEST(window_state_roundtrip) {
     Fx f;

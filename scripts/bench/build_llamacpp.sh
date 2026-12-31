@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduce the M0.1 llama.cpp builds under ref/ (user-level only, no system install, at most 4 jobs).
+# Reproduce the llama.cpp builds of the baseline under ref/ (user-level only, no system install, at most 4 jobs).
 # usage: build_llamacpp.sh [--dry-run]     (builds both trees; run once, outputs are git-ignored)
 # What it records: the exact commands used for ref/BUILD_INFO.md. Source = a copy of ~/.unsloth/llama.cpp (Unsloth
 # fork, build number 13042, commit 68f578885) without its build directory.

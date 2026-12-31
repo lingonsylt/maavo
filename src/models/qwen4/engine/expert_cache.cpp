@@ -19,7 +19,7 @@ namespace {
 constexpr int kE = 256;                  // experts per layer
 constexpr int kFree = -1, kOff = -2;     // ExpertCache::owner_: no expert; the row is lent or retired
 constexpr int kMaxCopies = 64;           // refill copies in flight
-constexpr int kCopyWgs = 8;              // workgroups of a refill copy: enough for the whole link, and a wider copy slows the pass beside it more (task V3)
+constexpr int kCopyWgs = 8;              // workgroups of a refill copy: enough for the whole link, and a wider copy slows the pass beside it more
 constexpr int kSpare = 32, kSpareMtp = 4;   // free cells of the trunk without landing and of the MTP block, so that refill copies can start at once
 constexpr std::size_t kTableBytes = kE * sizeof(gpu::ExpertPtrsHost);
 static_assert(sizeof(gpu::ExpertPtrsHost) == 24);
