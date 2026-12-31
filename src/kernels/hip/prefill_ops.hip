@@ -22,97 +22,44 @@ __device__ __forceinline__ float dpp_xm(float v) {   // the value of lane l ^ M,
 }
 
 // ---- hyper-connections (spec 3.4) --------------------------------------------------------------------------------------------------------------------------
-// The residual H [T][4 streams][2048], F32. xn16 = f16(rmsnorm(H[t][s]) gamma[s]), rs [T][4] the scales of the norm. One wave per row of 2048: grid = ceil(4 T / 8).
-extern "C" __global__ __launch_bounds__(256) void pf_hc_norm(const float* H, const float* gamma, f16* xn16, float eps, int nrows, float* rs) {
+// The passes over the residual H [T][4 streams][2048] F32 between two blocks are in prefill_gemm.hip.
+
+// rs[t][s] = 1 / rms(H[t][s]), for a hyper-connection without a block in front of it. One wave per row of 2048: grid = ceil(4 T / 8).
+extern "C" __global__ __launch_bounds__(256) void pf_hc_scale(const float* H, float eps, int nrows, float* rs) {
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5), l = threadIdx.x & 31;
     if (row >= nrows) return;
-    const int t = row >> 2, s = row & 3;
-    const float* x = H + (size_t)t * HD + s * E;
-    const float* gm = gamma + s * E;
-    float4 xv[16], gv[16];
-#pragma unroll
-    for (int j = 0; j < 16; ++j) xv[j] = *reinterpret_cast<const float4*>(x + j * 128 + l * 4);
-#pragma unroll
-    for (int j = 0; j < 16; ++j) gv[j] = *reinterpret_cast<const float4*>(gm + j * 128 + l * 4);
+    const f32x4* x = reinterpret_cast<const f32x4*>(H + (size_t)row * E) + l;
     float ss = 0.f;
 #pragma unroll
-    for (int j = 0; j < 16; ++j) ss += xv[j].x * xv[j].x + xv[j].y * xv[j].y + xv[j].z * xv[j].z + xv[j].w * xv[j].w;
+    for (int j = 0; j < 16; ++j) { const f32x4 v = x[j * 32]; ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w; }
     for (int m = 16; m > 0; m >>= 1) ss += __shfl_xor(ss, m);
-    const float scale = 1.0f / sqrtf(ss / (float)E + eps);
-    if (l == 0) rs[row] = scale;
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const float4 g = gv[j];
-        f16 o[4] = {(f16)(xv[j].x * scale * g.x), (f16)(xv[j].y * scale * g.y), (f16)(xv[j].z * scale * g.z), (f16)(xv[j].w * scale * g.w)};
-        *reinterpret_cast<uint2*>(xn16 + (size_t)t * HD + s * E + j * 128 + l * 4) = *reinterpret_cast<const uint2*>(o);
-    }
+    if (l == 0) rs[row] = 1.0f / sqrtf(ss / (float)E + eps);
 }
 
-// Behind the down projection: z is the sum of nsplit partial sums [T][ldz], pstride elements apart. lo16[t][k] = f16(silu(z / 4)) for k < 256, inj[t][s] = z[256 + s] / 4. grid = T.
-extern "C" __global__ __launch_bounds__(256) void pf_hc_lo(const float* z, int ldz, int nz, f16* lo16, float* inj, int nsplit, unsigned long long pstride) {
+// Behind the down projection: z is the sum of the parts of the four streams [T][ldz], which are pitch elements apart. lo16[t][k] = f16(silu(z / 4)) for k < 256, inj[t][s] = z[256 + s] / 4, if there are
+// more than 256 values. grid = T.
+extern "C" __global__ __launch_bounds__(256) void pf_hc_lo(const float* z, int ldz, int nz, unsigned long long pitch, f16* lo16, float* inj) {
     const int t = blockIdx.x, k = threadIdx.x;
-    float v = z[(size_t)t * ldz + k];
-    for (int p = 1; p < nsplit; ++p) v += z[(size_t)p * pstride + (size_t)t * ldz + k];
-    lo16[(size_t)t * 256 + k] = (f16)silu_f(v * 0.25f);
-    if (nz > 256 && k < nz - 256) {
-        float w = z[(size_t)t * ldz + 256 + k];
-        for (int p = 1; p < nsplit; ++p) w += z[(size_t)p * pstride + (size_t)t * ldz + 256 + k];
-        inj[t * 4 + k] = w * 0.25f;
-    }
+    const auto sum = [&](int i) { const float* p = z + (size_t)t * ldz + i; return p[0] + p[pitch] + p[2 * pitch] + p[3 * pitch]; };
+    lo16[(size_t)t * 256 + k] = (f16)silu_f(sum(k) * 0.25f);
+    if (k < nz - 256) inj[t * 4 + k] = sum(256 + k) * 0.25f;
 }
 
-// H[t][s] += y[t] * 2 sigmoid(inj[t][s]). grid = T.
+// H[t][s] += y[t] 2 sigmoid(inj[t][s]), for a block that has no hyper-connection behind it. grid = T.
 extern "C" __global__ __launch_bounds__(256) void pf_combine(float* H, const float* y, const float* inj) {
     const int t = blockIdx.x;
-    for (int i = threadIdx.x; i < E; i += 256) {
-        const float yv = y[(size_t)t * E + i];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = j * 1024 + threadIdx.x * 4;
+        const f32x4 v = *reinterpret_cast<const f32x4*>(y + (size_t)t * E + i);
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
-            const float w = sigm(inj[t * 4 + s]) * 2.0f;
-            H[(size_t)t * HD + s * E + i] = yv * w + H[(size_t)t * HD + s * E + i];
-        }
-    }
-}
-
-// pf_combine and, in the same pass over H, the norm of the hyper-connection that follows (gamma, xn16 and rs as in pf_hc_norm). grid = T.
-extern "C" __global__ __launch_bounds__(256) void pf_combine_norm(float* H, const float* y, const float* inj, const float* gamma, f16* xn16, float* rs, float eps) {
-    __shared__ float sh4[4][8];
-    const int t = blockIdx.x, tid = threadIdx.x, w = tid >> 5, l = tid & 31;
-    float4 hv[4][2];
-    float ss[4];
+            f32x4* const h = reinterpret_cast<f32x4*>(H + (size_t)t * HD + s * E + i);
+            const float w = 2.0f * sigm(inj[t * 4 + s]);
+            f32x4 x = *h;
 #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        const float wg = sigm(inj[t * 4 + s]) * 2.0f;
-        float a = 0.f;
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const size_t o = (size_t)t * HD + s * E + j * 1024 + tid * 4;
-            const float4 yv = *reinterpret_cast<const float4*>(y + (size_t)t * E + j * 1024 + tid * 4), h = *reinterpret_cast<const float4*>(H + o);
-            const float4 r = make_float4(yv.x * wg + h.x, yv.y * wg + h.y, yv.z * wg + h.z, yv.w * wg + h.w);
-            *reinterpret_cast<float4*>(H + o) = r;
-            hv[s][j] = r;
-            a += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
-        }
-        for (int m = 16; m > 0; m >>= 1) a += __shfl_xor(a, m);
-        ss[s] = a;
-    }
-    if (l == 0) {
-#pragma unroll
-        for (int s = 0; s < 4; ++s) sh4[s][w] = ss[s];
-    }
-    __syncthreads();
-#pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        float a = 0.f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) a += sh4[s][i];
-        const float scale = 1.0f / sqrtf(a / (float)E + eps);
-        if (tid == 0) rs[t * 4 + s] = scale;
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const float4 g = *reinterpret_cast<const float4*>(gamma + s * E + j * 1024 + tid * 4), x = hv[s][j];
-            f16 o[4] = {(f16)(x.x * scale * g.x), (f16)(x.y * scale * g.y), (f16)(x.z * scale * g.z), (f16)(x.w * scale * g.w)};
-            *reinterpret_cast<uint2*>(xn16 + (size_t)t * HD + s * E + j * 1024 + tid * 4) = *reinterpret_cast<const uint2*>(o);
+            for (int e = 0; e < 4; ++e) x[e] = __builtin_fmaf(v[e], w, x[e]);
+            *h = x;
         }
     }
 }
@@ -993,191 +940,60 @@ __device__ __forceinline__ float xor_f(float v, int m) {
 }
 __device__ __forceinline__ int xor_i(int v, int m) { return __float_as_int(xor_f(__int_as_float(v), m)); }
 
-__device__ __forceinline__ void route_token(const float (&lg)[8], const float* ar, const float* gate_w, int tk, int l, int* ids, float* wts, float* sgate) {
-    float mx = lg[0];
+// The routes of the tokens: ids [T][8] the experts with the highest probabilities, wts [T][8] these probabilities over their sum, sgate [T] = sigmoid(a gate_w) for the shared expert. One wave per token:
+// grid = ceil(T / 8).
+extern "C" __global__ __launch_bounds__(256) void pf_route(const float* logits, const float* gate_w, const f16* a16, int T, int* ids, float* wts, float* sgate) {
+    const int t = blockIdx.x * 8 + (threadIdx.x >> 5), l = threadIdx.x & 31;
+    if (t >= T) return;
+    // of the experts, the lane has 32 j + l
+    float p[8], mx = -INFINITY, sum = 0.f;
 #pragma unroll
-    for (int j = 1; j < 8; ++j) mx = fmaxf(mx, lg[j]);
+    for (int j = 0; j < 8; ++j) { p[j] = logits[(size_t)t * 256 + 32 * j + l]; mx = fmaxf(mx, p[j]); }
 #pragma unroll
     for (int m = 16; m > 0; m >>= 1) mx = fmaxf(mx, xor_f(mx, m));
-    float e[8], S[8];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) { e[j] = expf(lg[j] - mx); S[j] = e[j]; }
+    for (int j = 0; j < 8; ++j) { p[j] = expf(p[j] - mx); sum += p[j]; }
 #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
+    for (int m = 16; m > 0; m >>= 1) sum += xor_f(sum, m);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) S[j] += xor_f(S[j], m);
-    }
-    float sum = 0.f;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) sum += S[j];
-    float p[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) p[j] = e[j] * (1.0f / sum);
-    unsigned taken = 0u;
-    int pid[8];
-    float pw[8];
+    for (int j = 0; j < 8; ++j) p[j] *= 1.0f / sum;
+    int id[8];
+    float w[8];
+    double all = 0.0;
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
-        float v = (taken & 1u) ? -1.f : p[0];
-        int ix = l;
+        float v = p[0];
+        int e = l;
 #pragma unroll
-        for (int j = 1; j < 8; ++j) {
-            const float ov = ((taken >> j) & 1u) ? -1.f : p[j];
-            if (ov > v) { v = ov; ix = 32 * j + l; }   // ids of one lane ascend with j: ties keep the lower id
-        }
+        for (int j = 1; j < 8; ++j)
+            if (p[j] > v) { v = p[j]; e = 32 * j + l; }   // of equal ones the first
 #pragma unroll
         for (int m = 16; m > 0; m >>= 1) {
             const float ov = xor_f(v, m);
-            const int oi = xor_i(ix, m);
-            if (ov > v || (ov == v && oi < ix)) { v = ov; ix = oi; }
+            const int oe = xor_i(e, m);
+            if (ov > v || (ov == v && oe < e)) { v = ov; e = oe; }
         }
-        pid[r] = ix;
-        pw[r] = v;
-        if ((ix & 31) == l) taken |= 1u << (ix >> 5);
+        id[r] = e;
+        w[r] = v;
+        all += (double)v;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) p[j] = e == 32 * j + l ? -1.f : p[j];
     }
-    float d[8];
+    float s = 0.f;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        float s = 0.f;
+    for (int q = 0; q < 8; ++q) {
+        const int i = q * 256 + l * 8;
+        const f16x4* const a = reinterpret_cast<const f16x4*>(a16 + (size_t)t * E + i);
+        const f32x4* const g = reinterpret_cast<const f32x4*>(gate_w + i);
 #pragma unroll
-        for (int q = 0; q < 8; ++q) { const int i = 32 * j + l + 256 * q; s += gate_w[i] * ar[i]; }
-        d[j] = s;
+        for (int e = 0; e < 8; ++e) s = __builtin_fmaf((float)a[e >> 2][e & 3], g[e >> 2][e & 3], s);
     }
 #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
+    for (int m = 16; m > 0; m >>= 1) s += xor_f(s, m);
+    if (l != 0) return;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) d[j] += xor_f(d[j], m);
-    }
-    float dd = 0.f;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) dd += d[j];
-    if (l == 0) {
-        double s = 0.0;
-#pragma unroll
-        for (int r = 0; r < 8; ++r) s += (double)pw[r];
-        const float sf = fmaxf((float)s, 6.103515625e-5f);
-#pragma unroll
-        for (int r = 0; r < 8; ++r) { ids[tk * 8 + r] = pid[r]; wts[tk * 8 + r] = pw[r] / sf; }
-        sgate[tk] = sigm(dd);
-    }
-}
-
-// Block: TM tokens x NEX = 256 / EQ experts (slice blockIdx.y). Thread (ex = tid % EXG, tg = tid / EXG) owns EPT consecutive experts of the slice and the TMt tokens tg * TMt ..; tg is the same in a wave.
-// A logit is one chain of fused multiply-adds in the order of k. W goes through LDS, the rows of A come by scalar loads. EQ = 1: the choice of the experts follows in the same kernel; EQ > 1: the logits go to
-// rlog, for pf_route_w.
-template <int TM, int KT, int EQ>
-__device__ __forceinline__ void router_gemm(const float* __restrict__ A, const unsigned short* __restrict__ W, const float* __restrict__ gate_w, int T, int* ids, float* wts, float* sgate, float* rlog) {
-    constexpr int K = 2048, NE = 256, NEX = NE / EQ, EPT = EQ == 1 ? 4 : 2, EXG = NEX / EPT, TGN = 256 / EXG, TMt = TM / TGN;
-    constexpr int PW = NEX + 4, KV = KT / 4, WV = NEX * KT / 4 / 256, TH = TM < 16 ? TM : 16;   // TH: tokens per logit staging pass of the tail
-    constexpr int SM = KT * PW > TH * (NE + 1) ? KT * PW : TH * (NE + 1);
-    static_assert(EXG >= 32 && TMt >= 1 && WV >= 1, "tile shape");
-    __shared__ __attribute__((aligned(16))) float Ws[SM];
-    const int tid = threadIdx.x, ex = tid % EXG, tg = tid / EXG, m0 = blockIdx.x * TM, n0 = blockIdx.y * NEX;
-    const int tgu = __builtin_amdgcn_readfirstlane(tg);
-    const float* arow[TMt];
-#pragma unroll
-    for (int i = 0; i < TMt; ++i) arow[i] = A + (size_t)min(m0 + tgu * TMt + i, T - 1) * K;   // rows past T: valid memory, outputs never stored
-    float acc[TMt][EPT];
-#pragma unroll
-    for (int i = 0; i < TMt; ++i)
-#pragma unroll
-        for (int j = 0; j < EPT; ++j) acc[i][j] = 0.f;
-    uint2 rw[WV];   // four BF16 each
-    auto fetch = [&](int k0) {
-#pragma unroll
-        for (int r = 0; r < WV; ++r) {
-            const int v = tid + 256 * r, row = v / KV, kc = (v % KV) * 4;
-            rw[r] = *reinterpret_cast<const uint2*>(W + (size_t)(n0 + row) * K + k0 + kc);
-        }
-    };
-    fetch(0);
-    for (int k0 = 0; k0 < K; k0 += KT) {
-#pragma unroll
-        for (int r = 0; r < WV; ++r) {
-            const int v = tid + 256 * r, row = v / KV, kc = (v % KV) * 4;
-            unsigned* const to = reinterpret_cast<unsigned*>(Ws) + kc * PW + row;
-            to[0] = rw[r].x << 16; to[PW] = rw[r].x & 0xffff0000u; to[2 * PW] = rw[r].y << 16; to[3 * PW] = rw[r].y & 0xffff0000u;
-        }
-        __syncthreads();
-        if (k0 + KT < K) fetch(k0 + KT);
-#pragma unroll
-        for (int kq = 0; kq < KT; kq += 4) {
-            float4 a4[TMt];
-#pragma unroll
-            for (int i = 0; i < TMt; ++i) a4[i] = *reinterpret_cast<const float4*>(arow[i] + k0 + kq);
-#pragma unroll
-            for (int kk = 0; kk < 4; ++kk) {
-                float bv[EPT];
-                if constexpr (EPT == 4) {
-                    const float4 b = *reinterpret_cast<const float4*>(Ws + (kq + kk) * PW + ex * 4);
-                    bv[0] = b.x; bv[1] = b.y; bv[2] = b.z; bv[3] = b.w;
-                } else {
-                    const float2 b = *reinterpret_cast<const float2*>(Ws + (kq + kk) * PW + ex * 2);
-                    bv[0] = b.x; bv[1] = b.y;
-                }
-#pragma unroll
-                for (int i = 0; i < TMt; ++i) {
-                    const float av = kk == 0 ? a4[i].x : kk == 1 ? a4[i].y : kk == 2 ? a4[i].z : a4[i].w;
-#pragma unroll
-                    for (int j = 0; j < EPT; ++j) acc[i][j] = fmaf(av, bv[j], acc[i][j]);
-                }
-            }
-        }
-        __syncthreads();
-    }
-    if constexpr (EQ > 1) {
-#pragma unroll
-        for (int i = 0; i < TMt; ++i)
-#pragma unroll
-            for (int j = 0; j < EPT; ++j) {
-                const int tl = tg * TMt + i;
-                if (m0 + tl < T) rlog[(size_t)(m0 + tl) * NE + n0 + ex * EPT + j] = acc[i][j];
-            }
-    }
-    if constexpr (EQ == 1) {   // tail, in passes of TH tokens staged through LDS (the W tile is free after the last barrier)
-        float* Ls = Ws;
-        const int w = tid >> 5, l = tid & 31;
-#pragma unroll
-        for (int h0 = 0; h0 < TM; h0 += TH) {
-            if (h0) __syncthreads();
-#pragma unroll
-            for (int i = 0; i < TMt; ++i) {
-                const int tl = tg * TMt + i;
-                if (tl >= h0 && tl < h0 + TH)
-#pragma unroll
-                    for (int j = 0; j < EPT; ++j) Ls[(tl - h0) * (NE + 1) + ex * EPT + j] = acc[i][j];
-            }
-            __syncthreads();
-            for (int tq = w; tq < TH; tq += 8) {
-                const int tk = m0 + h0 + tq;
-                if (tk >= T) break;
-                float lg[8];
-#pragma unroll
-                for (int j = 0; j < 8; ++j) lg[j] = Ls[tq * (NE + 1) + 32 * j + l];
-                route_token(lg, A + (size_t)tk * K, gate_w, tk, l, ids, wts, sgate);
-            }
-        }
-    }
-}
-// grid = ceil(T / 32 or 16)
-extern "C" __global__ __launch_bounds__(256) void pf_router_topk32(const float* A, const unsigned short* W, const float* gate_w, int T, int* ids, float* wts, float* sgate) {
-    router_gemm<32, 16, 1>(A, W, gate_w, T, ids, wts, sgate, nullptr);
-}
-extern "C" __global__ __launch_bounds__(256) void pf_router_topk16(const float* A, const unsigned short* W, const float* gate_w, int T, int* ids, float* wts, float* sgate) {
-    router_gemm<16, 16, 1>(A, W, gate_w, T, ids, wts, sgate, nullptr);
-}
-// For short chunks, 4 times the blocks: the logits of a quarter of the experts, then the tail on its own. grid = (ceil(T / 16), 4)
-extern "C" __global__ __launch_bounds__(256) void pf_router_lg16(const float* A, const unsigned short* W, int T, float* rlog) {
-    router_gemm<16, 64, 4>(A, W, nullptr, T, nullptr, nullptr, nullptr, rlog);
-}
-// grid = ceil(T / 8)
-extern "C" __global__ __launch_bounds__(256) void pf_route_w(const float* logits, const float* gate_w, const float* a, int T, int* ids, float* wts, float* sgate) {
-    const int tk = blockIdx.x * 8 + (threadIdx.x >> 5), l = threadIdx.x & 31;
-    if (tk >= T) return;
-    float lg[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) lg[j] = logits[(size_t)tk * 256 + 32 * j + l];
-    route_token(lg, a + (size_t)tk * 2048, gate_w, tk, l, ids, wts, sgate);
+    for (int r = 0; r < 8; ++r) { ids[t * 8 + r] = id[r]; wts[t * 8 + r] = w[r] / fmaxf((float)all, 6.103515625e-5f); }
+    sgate[t] = sigm(s);
 }
 
 // The pairs (token, choice), sorted by expert and stable, 1024 at a time: hist[b][e] = pairs of expert e in block b. grid = blocks nb = ceil(8 T / 1024).

@@ -82,8 +82,8 @@ struct Shape {
 struct Scratch {
     int cap, slice, stride, head_rows;      // of the shape; tokens whose scores are computed at a time, and the blocks in a row of them; positions whose logits are computed at a time
     std::uint8_t* stage[2];                 // experts for the layers with even and with odd numbers
-    float *H, *z, *rs, *inj, *a32, *y;      // residual [cap][4][E]; [4][cap][kZ]; scales of its norm [cap][4]; gates of the block's output [cap][4]; input and output of the block [cap][E]
-    half *xn, *lo, *a16, *abf;              // normed residual [cap][4][E]; [cap][256]; a32 as F16 and as BF16
+    float *H, *z, *rs, *inj, *y;            // residual [cap][4][E]; [4][cap][kZ]; scales of its norm [cap][4]; gates of the block's output [cap][4]; output of the block [cap][E]
+    half *lo, *a16, *abf;                   // [cap][256]; the input of the block [cap][E], as F16 and as BF16
     float* emb;                             // embeddings for the MTP block [cap][E]
     std::uint8_t* gram;                     // engram rows [cap][kGram][row]
     int *ids, *rope;                        // routes [layer][cap][8]; rotary positions [cap + 3][3], with images
@@ -172,7 +172,7 @@ struct Prefiller::Impl {
     PrefillStats* stats = nullptr;
     int end = 0;                                     // position behind it
     int saved = 0;                                   // tokens of the running chunk in front of the position whose state goes to b.image; 0: none
-    bool normed = false;                             // s.xn and s.rs belong to the current residual and the next hyper-connection
+    bool summed = false;                             // the first half of the next hyper-connection is done
     bool with_images = false;                        // an image stands in the running chunk or in front of it: the rotary positions come from s.rope
 
     std::function<bool()> cancel;
@@ -225,7 +225,7 @@ struct Prefiller::Impl {
         std::set<std::string> need;
         const auto connection = [&](const HcW& w) {
             if (w.down.cols != HD || w.up.cols != 256 || w.up.rows != HD) refuse("needs hyper-connections of width 256");
-            need.insert(kernel_for("pf_hc_down_", w.down));
+            need.insert(kernel_for("pf_hc_in_", w.down));
             need.insert(kernel_for("pf_hc_upmix_", w.up));
         };
         const auto dense = [&](std::initializer_list<const Lin*> ws) { for (const Lin* w : ws) need.insert(kernel_for("pf_gemm_", *w)); };
@@ -272,12 +272,10 @@ struct Prefiller::Impl {
         s.cap = z.cap;
         for (auto& p : s.stage) p = m.take<std::uint8_t>(z.stage);
         s.H = m.take<float>(T * HD);
-        s.xn = m.take<half>(T * HD);
         s.z = m.take<float>(4 * T * kZ);
         s.rs = m.take<float>(T * 4);
         s.lo = m.take<half>(T * 256);
         s.inj = m.take<float>(T * 4);
-        s.a32 = m.take<float>(T * E);
         s.a16 = m.take<half>(T * E);
         s.abf = m.take<half>(T * E);
         s.y = m.take<float>(T * E);
@@ -414,25 +412,28 @@ struct Prefiller::Impl {
     // C [M][w.rows] = A [M][w.cols] w^T. A is BF16 for a BF16 matrix, otherwise F16
     void product(const Lin& w, const half* A, int lda, int M, float* C, int ldc) {
         const bool small = div_up(M, 128) * div_up(w.rows, 128) < 200;   // too few of the large tiles for the whole GPU
-        gemm.launch((kernel_for("pf_gemm_", w) + (small ? "_s" : "")).c_str(), dim3(div_up(M, small ? 64 : 128), div_up(w.rows, 128)), 256, st, A, lda, w.w, M, w.rows, w.cols, C, ldc);
+        gemm.launch((kernel_for("pf_gemm_", w) + (small ? "_s" : "")).c_str(), dim3(div_up(w.rows, 128), div_up(M, small ? 64 : 128)), 256, st, A, lda, w.w, M, w.rows, w.cols, C, ldc);
     }
 
     // ---- the blocks ------------------------------------------------------------------------------------------------------------------------------------------
 
-    // The hyper-connection: mixes the four streams of the residual H into the input of a block, a32, a16 and, unless it is null, bf. s.inj: the gates of the block's output
-    void mix(const HcW& w, const float* H, int T, half* bf) {
-        if (!std::exchange(normed, false)) op("pf_hc_norm", dim3(div_up(4 * T, 8)), 256, H, w.norm, s.xn, eps, 4 * T, s.rs);
-        const unsigned long long part = static_cast<unsigned long long>(T) * kZ;
-        gemm.launch(kernel_for("pf_hc_down_", w.down).c_str(), dim3(div_up(w.down.rows, 128), div_up(T, 64), 4), 256, st, s.xn, w.down.w, T, w.down.rows, w.down.cols, s.z, kZ, part);
-        op("pf_hc_lo", dim3(T), 256, s.z, kZ, w.down.rows, s.lo, s.inj, 4, part);
-        gemm.launch(kernel_for("pf_hc_upmix_", w.up).c_str(), dim3(E / 32, div_up(T, 128)), 256, st, s.lo, w.up.w, T, H, w.norm, s.rs, s.a32, s.a16, bf);
+    // A hyper-connection: mixes the four streams of the residual H into the input of a block, a16 and, unless it is null, bf. s.inj: the gates of the block's output. Its first half, up to the down
+    // projection, is done already if add_output came just before.
+    void mix(const HcW& w, float* H, int T, half* bf) {
+        if (!std::exchange(summed, false)) {
+            op("pf_hc_scale", dim3(div_up(4 * T, 8)), 256, H, eps, 4 * T, s.rs);
+            gemm.launch(kernel_for("pf_hc_first_", w.down).c_str(), dim3(4, div_up(T, 64)), 256, st, H, w.norm, w.down.w, w.down.rows, s.z, kZ, part(), s.rs, eps);
+        }
+        op("pf_hc_lo", dim3(T), 256, s.z, kZ, w.down.rows, part(), s.lo, s.inj);
+        gemm.launch(kernel_for("pf_hc_upmix_", w.up).c_str(), dim3(E / 32, div_up(T, 128)), 256, st, s.lo, w.up.w, T, H, w.norm, s.rs, s.a16, bf);
         tick("hyper-connections");
     }
-    // Adds the output of a block to the residual. next: the norm of the hyper-connection that comes at once, which is done on the way; null: something else comes
-    void add_output(int T, const float* next) {
-        if (next) op("pf_combine_norm", dim3(T), 256, s.H, s.y, s.inj, next, s.xn, s.rs, eps);
+    unsigned long long part() const { return static_cast<unsigned long long>(s.cap) * kZ; }
+    // Adds the output of a block to the residual. next: the hyper-connection that comes at once, whose first half is done on the way; null: something else comes
+    void add_output(int T, const HcW* next) {
+        if (next) gemm.launch(kernel_for("pf_hc_in_", next->down).c_str(), dim3(4, div_up(T, 64)), 256, st, s.H, s.y, s.inj, next->norm, next->down.w, next->down.rows, s.z, kZ, part(), s.rs, eps);
         else op("pf_combine", dim3(T), 256, s.H, s.y, s.inj);
-        normed = next != nullptr;
+        summed = next != nullptr;
         tick("hyper-connections");
     }
 
@@ -451,7 +452,7 @@ struct Prefiller::Impl {
         op("pf_ple_conv", dim3(HD / 256, T), 256, s.H, p.G, p.N, s.hist, L.ple_conv);
         op("pf_ple_hist", dim3(HD / 256, 9), 256, p.N, s.hist, b.state->history(b.state->slot(pos0 + T - 1)), T);
         if (saved > 0) op("pf_ple_hist", dim3(HD / 256, 9), 256, p.N, s.hist, b.image + StateImage::history(b.state->blocks()), saved);
-        normed = false;
+        summed = false;
         tick("ple");
     }
 
@@ -556,13 +557,8 @@ struct Prefiller::Impl {
         auto& x = s.moe;
         const int pairs = 8 * T, nb = div_up(pairs, 1024), gone = n_away[l];
         int* const ids = s.ids + l * static_cast<std::size_t>(s.cap) * 8;
-        if (T >= 900) {   // enough tiles for all workgroups
-            const int tile = T >= 1536 ? 32 : 16;
-            op(tile == 32 ? "pf_router_topk32" : "pf_router_topk16", dim3(div_up(T, tile)), 256, s.a32, L.router.w, L.shexp_gate, T, ids, x.wts, x.gate);
-        } else {
-            op("pf_router_lg16", dim3(div_up(T, 16), 4), 256, s.a32, L.router.w, T, x.logits);
-            op("pf_route_w", dim3(div_up(T, 8)), 256, x.logits, L.shexp_gate, s.a32, T, ids, x.wts, x.gate);
-        }
+        gemm.launch("pf_gemm_router", dim3(kExperts / 128, div_up(T, 64)), 256, st, s.a16, E, L.router.w, T, kExperts, E, x.logits, kExperts);
+        op("pf_route", dim3(div_up(T, 8)), 256, x.logits, L.shexp_gate, s.a16, T, ids, x.wts, x.gate);
         tick("router");
         op("pf_sort_count", dim3(nb), 256, ids, pairs, x.hist);
         op("pf_moe_plan", dim3(1), 256, x.hist, nb, away[l], L.experts, cache ? b.ranges + il : nullptr, il, tab.pairs + l * kExperts, x.first, x.tiles, x.ranges, where(il), tab.bad, tab.known + l, epoch);
@@ -606,11 +602,11 @@ struct Prefiller::Impl {
         mix(L.hc_attn, s.H, T, L.gdn ? nullptr : s.abf);   // the BF16 copy is for the indexer
         if (L.gdn) gdn(L, T, pos0);
         else qsa(L, T, pos0);
-        add_output(T, L.hc_ffn.norm);
+        add_output(T, &L.hc_ffn);
         mix(L.hc_ffn, s.H, T, nullptr);
         moe(L, il, T);
         const LayerW* next = il + 1 < n_layer ? &L + 1 : nullptr;
-        add_output(T, next && !next->has_ple ? next->hc_attn.norm : nullptr);
+        add_output(T, next && !next->has_ple ? &next->hc_attn : nullptr);
         if (tap) {
             std::vector<float> h(static_cast<std::size_t>(T) * HD);
             MAAVO_HIP(hipStreamSynchronize(st));
@@ -627,7 +623,7 @@ struct Prefiller::Impl {
         if (saved > 0) copy(b.image + StateImage::size(b.state->blocks()), s.H + std::size_t(saved - 1) * HD, HD * 4);
         copy(b.mtp_hprev, s.H + std::size_t(T - 1) * HD, HD * 4);
         product(b.mtp_eh, X, 2 * E, 4 * T, s.H, E);
-        normed = false;
+        summed = false;
         mix(L.hc_attn, s.H, T, s.abf);
         product(L.k, s.a16, E, T, s.qsa.K, 512);
         product(L.v, s.a16, E, T, s.qsa.V, 512);
@@ -707,7 +703,7 @@ struct Prefiller::Impl {
 
     // Logits and greedy tokens behind n rows of the residual
     void head(int row, int n) {
-        normed = false;
+        summed = false;
         mix(b.head_hc, s.H + static_cast<std::size_t>(row) * HD, n, nullptr);
         product(b.output, s.a16, E, n, s.head.logits, n_vocab);
         op("pf_argmax_rows", dim3(n), 1024, s.head.logits, n_vocab, s.head.tok);
@@ -788,7 +784,7 @@ struct Prefiller::Impl {
             }
             place_images(T, pos0);
             op("pf_embed", dim3(T), 256, x.emb.dev<float>(), s.H, b.mtp_hprev ? s.emb : nullptr);
-            normed = false;
+            summed = false;
             tick("input");
             for (int il = 0; il < n_layer; ++il) {
                 if (k == 0 && layers[static_cast<std::size_t>(il)].has_ple) { Timer g(stats->prep_ms); gather_engrams(x, pos0, T); }   // while the GPU works on the layers in front of it

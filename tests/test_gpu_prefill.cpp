@@ -164,10 +164,11 @@ MAAVO_TEST(prefill_products) {
         std::vector<float> C;
         for (const bool small : {false, true}) {
             const auto dC = up(std::vector<float>(std::size_t(M) * LDC, -7.f));
-            G.launch(("pf_gemm_" + type + (small ? "_s" : "")).c_str(), dim3(div_up(M, small ? 64 : 128), div_up(N, 128)), 256, nullptr, dA.as<half>(), LDA, dW.as<std::uint8_t>(), M, N, K,
-                     dC.as<float>(), LDC);
+            if (type == "router" && !small) continue;
+            G.launch(("pf_gemm_" + type + (small && type != "router" ? "_s" : "")).c_str(), dim3(div_up(N, 128), div_up(M, small ? 64 : 128)), 256, nullptr, dA.as<half>(), LDA, dW.as<std::uint8_t>(), M,
+                     N, K, dC.as<float>(), LDC);
             const auto got = down<float>(dC, std::size_t(M) * LDC);
-            if (small) CHECK(got == C);   // the size of the tiles does not change the sums
+            if (!C.empty()) CHECK(got == C);   // the size of the tiles does not change the sums
             C = got;
         }
         std::vector<float> rows;
@@ -187,49 +188,61 @@ MAAVO_TEST(prefill_products) {
     std::vector<half> wb(wf.size());
     std::transform(wf.begin(), wf.end(), wb.begin(), f2bf);
     run("bf16", true, ref::Mat::make(wb.data(), kBF16, K, N), 1e-5);
+    run("router", false, ref::Mat::make(wb.data(), kBF16, K, N), 1e-5);
 }
 
 // ---- hyper-connections -------------------------------------------------------------------------------------------------------------------------------------------
 
 // The way from the residual to the input of a block and the gates of its output, then the way back
+// Into a block, out of it and into the next one. The way out is a step of its own or, in one pass, the first half of the next connection.
 MAAVO_TEST(prefill_hyper_connections) {
     PfLauncher G("prefill_gemm"), O("prefill_ops");
     const auto cfg = small_cfg();
-    constexpr int T = 150, R = 260, Z = 272;
-    constexpr unsigned long long part = T * Z;
+    constexpr int T = 150, cap = 192, R = 260, Z = 272;   // the kernels want room for a multiple of 64 tokens
+    constexpr unsigned long long part = cap * Z;
     const float eps = cfg.rms_eps;
     ref::Ctx ctx{pool(), cfg, nullptr, false};
-    const auto H = rnd(std::size_t(T) * HD, 1, 2.f, 0.1f), y = rnd(std::size_t(T) * E, 5), next = pos_rnd(HD, 3, 0.5f, 1.5f);
-    const auto dH = up(H), dy = up(y), dnext = up(next);
-    DeviceBuffer xn(std::size_t(T) * HD * 2), rs(T * 16), z(4 * part * 4), lo(T * 512), inj(T * 16), a32(std::size_t(T) * E * 4), a16(std::size_t(T) * E * 2), abf(std::size_t(T) * E * 2);
+    const auto H = rnd(std::size_t(T) * HD, 1, 2.f, 0.1f), y = rnd(std::size_t(T) * E, 5);
+    const auto room = [&](std::vector<float> v, std::size_t width) { v.resize(cap * width); return up(v); };
+    const auto dy = room(y, E);
+    DeviceBuffer rs(cap * 16), z(4 * part * 4), lo(cap * 512), inj(cap * 16), a16(std::size_t(cap) * E * 2), abf(std::size_t(cap) * E * 2);
     for (const WType t : {WType::Q8_0, WType::Q6_K, WType::Q5_K, WType::Q4_K}) {
         const std::string type = wtype_info(t).name;
-        const bytes wd = rand_weights(t, R, HD, 11, 0.03f), wu = rand_weights(t, HD, 256, 12, 0.04f);
-        const ref::HcWeights w{pos_rnd(HD, 2, 0.5f, 1.5f), mat(t, wd.data(), HD, R), mat(t, wu.data(), 256, HD)};
-        std::vector<float> a(std::size_t(T) * E), gates(T * 4), Hw = H;
-        ref::hc_mix(ctx, w, H.data(), T, a.data(), gates.data());
-        ref::hc_combine(ctx, Hw.data(), y.data(), gates.data(), T);
-        const auto dnorm = up(w.norm), dwd = up(wd), dwu = up(wu);
-        O.launch("pf_hc_norm", dim3(div_up(4 * T, 8)), 256, nullptr, dH.as<float>(), dnorm.as<float>(), xn.as<half>(), eps, 4 * T, rs.as<float>());
-        G.launch(("pf_hc_down_" + type).c_str(), dim3(div_up(R, 128), div_up(T, 64), 4), 256, nullptr, xn.as<half>(), dwd.as<std::uint8_t>(), T, R, HD, z.as<float>(), Z, part);
-        O.launch("pf_hc_lo", dim3(T), 256, nullptr, z.as<float>(), Z, R, lo.as<half>(), inj.as<float>(), 4, part);
-        G.launch(("pf_hc_upmix_" + type).c_str(), dim3(E / 32, div_up(T, 128)), 256, nullptr, lo.as<half>(), dwu.as<std::uint8_t>(), T, dH.as<float>(), dnorm.as<float>(), rs.as<float>(), a32.as<float>(),
-                 a16.as<half>(), abf.as<half>());
-        const auto ga = down<float>(a32, a.size()), gi = down<float>(inj, gates.size());
-        const auto ga16 = down<half>(a16, a.size()), gabf = down<half>(abf, a.size());
-        for (std::size_t i = 0; i < a.size(); ++i) CHECK(ga16[i] == f2h(ga[i]) && gabf[i] == f2bf(ga[i]));
-
-        // back: the two forms, without and with the norm of the next connection
-        const auto dgates = up(gates);
-        std::vector<float> xw(H.size()), sw(T * 4);
-        for (int r = 0; r < 4 * T; ++r) ref::rmsnorm(&Hw[std::size_t(r) * E], &next[(r & 3) * E], &xw[std::size_t(r) * E], E, eps);
-        const auto H1 = up(H), H2 = up(H);
-        O.launch("pf_combine", dim3(T), 256, nullptr, H1.as<float>(), dy.as<float>(), dgates.as<float>());
-        O.launch("pf_combine_norm", dim3(T), 256, nullptr, H2.as<float>(), dy.as<float>(), dgates.as<float>(), dnext.as<float>(), xn.as<half>(), rs.as<float>(), eps);
-        const double e[] = {rms_rel(ga, a), rms_rel(gi, gates), rms_rel(down<float>(H1, H.size()), Hw), rms_rel(down<float>(H2, H.size()), Hw), rms_rel(floats(down<half>(xn, H.size())), xw)};
-        std::printf("  %-5s input %.2e gates %.2e; residual %.2e %.2e, normed %.2e\n", type.c_str(), e[0], e[1], e[2], e[3], e[4]);
-        CHECK(e[0] < 1e-3 && e[1] < 1e-3);
-        CHECK(e[2] < 1e-6 && e[3] < 1e-6 && e[4] < 5e-4);
+        std::printf("  %-5s", type.c_str());
+        const auto dH = room(H, HD), alone = room(H, HD);
+        std::vector<float> Hw = H, gates;   // the residual, and the gates of the block before
+        for (unsigned i = 0; i < 2; ++i) {
+            const bytes wd = rand_weights(t, R, HD, 11 + 10 * i, 0.03f), wu = rand_weights(t, HD, 256, 12 + 10 * i, 0.04f);
+            const ref::HcWeights w{pos_rnd(HD, 2 + 10 * i, 0.5f, 1.5f), mat(t, wd.data(), HD, R), mat(t, wu.data(), 256, HD)};
+            const auto dnorm = up(w.norm), dwd = up(wd), dwu = up(wu);
+            if (i > 0) {
+                ref::hc_combine(ctx, Hw.data(), y.data(), gates.data(), T);
+                const auto dg = room(gates, 4);
+                O.launch("pf_combine", dim3(T), 256, nullptr, alone.as<float>(), dy.as<float>(), dg.as<float>());
+                G.launch(("pf_hc_in_" + type).c_str(), dim3(4, cap / 64), 256, nullptr, dH.as<float>(), dy.as<float>(), dg.as<float>(), dnorm.as<float>(), dwd.as<std::uint8_t>(), R, z.as<float>(), Z, part,
+                         rs.as<float>(), eps);
+                const auto got = down<float>(dH, H.size());
+                const double e = rms_rel(got, Hw);
+                std::printf("; residual %.2e", e);
+                CHECK(e < 1e-6 && got == down<float>(alone, H.size()));
+            } else {
+                O.launch("pf_hc_scale", dim3(div_up(4 * T, 8)), 256, nullptr, dH.as<float>(), eps, 4 * T, rs.as<float>());
+                G.launch(("pf_hc_first_" + type).c_str(), dim3(4, cap / 64), 256, nullptr, dH.as<float>(), dnorm.as<float>(), dwd.as<std::uint8_t>(), R, z.as<float>(), Z, part, rs.as<float>(), eps);
+            }
+            O.launch("pf_hc_lo", dim3(T), 256, nullptr, z.as<float>(), Z, R, part, lo.as<half>(), inj.as<float>());
+            G.launch(("pf_hc_upmix_" + type).c_str(), dim3(E / 32, div_up(T, 128)), 256, nullptr, lo.as<half>(), dwu.as<std::uint8_t>(), T, dH.as<float>(), dnorm.as<float>(), rs.as<float>(), a16.as<half>(),
+                     abf.as<half>());
+            std::vector<float> a(std::size_t(T) * E);
+            gates.resize(T * 4);
+            ref::hc_mix(ctx, w, Hw.data(), T, a.data(), gates.data());
+            const auto ga = floats(down<half>(a16, a.size()));
+            std::vector<float> gb;
+            for (const half b : down<half>(abf, a.size())) gb.push_back(bf2f(b));
+            const double e[] = {rms_rel(ga, a), rms_rel(gb, a), rms_rel(down<float>(inj, gates.size()), gates)};
+            std::printf("; input %.2e, in BF16 %.2e, gates %.2e", e[0], e[1], e[2]);
+            CHECK(e[0] < 1e-3 && e[1] < 5e-3 && e[2] < 1e-3);
+        }
+        std::printf("\n");
     }
 }
 
@@ -583,46 +596,35 @@ MAAVO_TEST(prefill_qsa) {
 
 // ---- experts ---------------------------------------------------------------------------------------------------------------------------------------------------
 
-// The three forms of the router give the same bits, and the choices of the reference
+// Among equal scores the lower expert comes first
 MAAVO_TEST(prefill_router) {
-    PfLauncher O("prefill_ops");
+    PfLauncher G("prefill_gemm"), O("prefill_ops");
     constexpr int T = 300;
-    const auto a = rnd(std::size_t(T) * E, 62), gate = rnd(E, 63, 0.05f), wf = rnd(std::size_t(256) * E, 64, 0.05f);
+    const auto a16 = halves(rnd(std::size_t(T) * E, 62));
+    const auto a = floats(a16), gate = rnd(E, 63, 0.05f), wf = rnd(std::size_t(256) * E, 64, 0.05f);
     std::vector<half> W(wf.size());
     std::transform(wf.begin(), wf.end(), W.begin(), f2bf);
-    const auto dW = up(W), da = up(a), dg = up(gate);
+    std::mt19937 g(61);
+    std::vector<float> ties(T * 256);
+    for (float& v : ties) v = float(g() % 30) * 0.25f;
+    const auto dW = up(W), da = up(a16), dg = up(gate), dt = up(ties);
     DeviceBuffer ids(T * 32), wts(T * 32), sg(T * 4), logits(T * 1024);
-    struct Routes { std::vector<int> ids; std::vector<float> wts, gate; bool operator==(const Routes&) const = default; };
-    const auto result = [&] { return Routes{down<int>(ids, T * 8), down<float>(wts, T * 8), down<float>(sg, T)}; };
-    const auto want = [&](const std::vector<float>& z) {
-        Routes r{std::vector<int>(T * 8), std::vector<float>(T * 8), std::vector<float>(T)};
+    G.launch("pf_gemm_router", dim3(2, div_up(T, 64)), 256, nullptr, da.as<half>(), E, dW.as<std::uint8_t>(), T, 256, E, logits.as<float>(), 256);
+    const auto compare = [&](const char* what, const DeviceBuffer& scores, const std::vector<float>& z) {
+        O.launch("pf_route", dim3(div_up(T, 8)), 256, nullptr, scores.as<float>(), dg.as<float>(), da.as<half>(), T, ids.as<int>(), wts.as<float>(), sg.as<float>());
+        std::vector<int> id(T * 8);
+        std::vector<float> wt(T * 8), sh(T);
         for (int t = 0; t < T; ++t) {
-            ref::moe_route(&z[t * 256], 256, 8, &r.ids[t * 8], &r.wts[t * 8]);
-            r.gate[t] = ref::sigmoid(float(std::inner_product(gate.begin(), gate.end(), &a[std::size_t(t) * E], 0.0)));
+            ref::moe_route(&z[t * 256], 256, 8, &id[t * 8], &wt[t * 8]);
+            sh[t] = ref::sigmoid(float(std::inner_product(gate.begin(), gate.end(), &a[std::size_t(t) * E], 0.0)));
         }
-        return r;
-    };
-    const auto compare = [&](const char* what, const Routes& got, const Routes& r) {
-        const double e = rms_rel(got.wts, r.wts), eg = rms_rel(got.gate, r.gate);
-        std::printf("  %-14s weights %.2e, gate %.2e\n", what, e, eg);
-        CHECK(got.ids == r.ids);
+        const double e = rms_rel(down<float>(wts, T * 8), wt), eg = rms_rel(down<float>(sg, T), sh);
+        std::printf("  %-12s weights %.2e, gate %.2e\n", what, e, eg);
+        CHECK(down<int>(ids, T * 8) == id);
         CHECK(e < 1e-5 && eg < 1e-6);
     };
-    const Routes r = want(times(ref::Mat::make(W.data(), kBF16, E, 256), a, T));
-    O.launch("pf_router_topk32", dim3(div_up(T, 32)), 256, nullptr, da.as<float>(), dW.as<half>(), dg.as<float>(), T, ids.as<int>(), wts.as<float>(), sg.as<float>());
-    const Routes first = result();
-    compare("32 tokens", first, r);
-    O.launch("pf_router_topk16", dim3(div_up(T, 16)), 256, nullptr, da.as<float>(), dW.as<half>(), dg.as<float>(), T, ids.as<int>(), wts.as<float>(), sg.as<float>());
-    CHECK(result() == first);
-    O.launch("pf_router_lg16", dim3(div_up(T, 16), 4), 256, nullptr, da.as<float>(), dW.as<half>(), T, logits.as<float>());
-    O.launch("pf_route_w", dim3(div_up(T, 8)), 256, nullptr, logits.as<float>(), dg.as<float>(), da.as<float>(), T, ids.as<int>(), wts.as<float>(), sg.as<float>());
-    CHECK(result() == first);
-    std::mt19937 g(61);
-    std::vector<float> ties(T * 256);   // the lower one of equals
-    for (float& v : ties) v = float(g() % 30) * 0.25f;
-    const auto dt = up(ties);
-    O.launch("pf_route_w", dim3(div_up(T, 8)), 256, nullptr, dt.as<float>(), dg.as<float>(), da.as<float>(), T, ids.as<int>(), wts.as<float>(), sg.as<float>());
-    compare("equal scores", result(), want(ties));
+    compare("router", logits, times(ref::Mat::make(W.data(), kBF16, E, 256), a, T));
+    compare("equal scores", dt, ties);
 }
 
 namespace {

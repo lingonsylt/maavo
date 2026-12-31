@@ -12,11 +12,15 @@ typedef _Float16 f16;
 typedef _Float16 half16 __attribute__((ext_vector_type(16)));
 typedef short short16 __attribute__((ext_vector_type(16)));
 typedef float float8 __attribute__((ext_vector_type(8)));
-typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));   // for arrays of 16-byte values: a uint4 that is only copied can end up in scratch memory
+typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));   // for arrays of 16-byte values: a uint4 or a float4 that is only copied can end up in scratch memory
+typedef float f32x4 __attribute__((ext_vector_type(4)));
+typedef f16 f16x2 __attribute__((ext_vector_type(2)));
+typedef f16 f16x4 __attribute__((ext_vector_type(4)));
 struct u4x2 { uint4 a, b; };   // 32 bytes
 
-__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
-__device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
+// With the exponential and the reciprocal of the hardware, which are right to one unit in the last place
+__device__ __forceinline__ float sigm(float x) { return __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(x * -1.44269504f)); }
+__device__ __forceinline__ float silu_f(float x) { return x * sigm(x); }
 
 __device__ __forceinline__ float h2f(uint32_t h) { return (float)__builtin_bit_cast(f16, (unsigned short)h); }
 __device__ __forceinline__ unsigned short f2h_bits(float x) { return __builtin_bit_cast(unsigned short, (f16)x); }
@@ -56,12 +60,14 @@ struct DQ_Q8_0 {
 #pragma unroll
         for (int i = 0; i < 8; ++i) r.q[i] = ld4(bp + 2 + 4 * i);
     }
+    // d q in F16: the halves 0x6400 + u are 1024 + u, with u = q + 128. The product of a byte and an F16 is exact in F32, so there is one rounding here as there
     __device__ static void conv(const Raw& r, int, uint32_t* o) {
-        const float d = h2f(r.h);
+        const f16x2 d = __builtin_bit_cast(f16x2, r.h * 0x10001u), bias = {1152.0f16, 1152.0f16};
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const uint32_t w = half_of(r.q, 2 * i);
-            o[i] = pack2(d * (float)(int8_t)(w & 0xff), d * (float)(int8_t)(w >> 8));
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t u = r.q[i] ^ 0x80808080u;
+            o[2 * i] = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, u, 0x04010400u)) - bias) * d);
+            o[2 * i + 1] = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(f16x2, __builtin_amdgcn_perm(0x64646464u, u, 0x04030402u)) - bias) * d);
         }
     }
 };
