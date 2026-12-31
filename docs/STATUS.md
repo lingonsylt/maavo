@@ -29,7 +29,7 @@ Since then (the table was not measured again):
 - Two workgroups read weights ahead into the Infinity Cache, activations in 16 bits, a recurrent state that takes 229 MiB less: 16.4% less time per token, 220 → 263 tokens/s on the same prompts with two seeds (`docs/reports/task_read_ahead_report.md`).
 - Routers in 16 bits, the sketch also for the draft head, two attention phases that overlap with their neighbours, and a draft gate with four thresholds: 2 to 5% less time per pass, 20% less per chain of three drafts, 264 → 272 tokens/s on the same prompts with one seed (`docs/reports/task_shorter_rounds_report.md`).
 
-Prompts: a third less time since 2026-12-31. 36,864 tokens take 6.5 s instead of 10.2 s (3622 → 5628 tokens/s), 200 new tokens behind 30,000 take 143 ms instead of 202 ms (`docs/reports/task_prefill_speed_report.md`).
+Prompts: a third less time since 2026-12-31. 36,864 tokens take 6.5 s instead of 10.2 s (3622 → 5628 tokens/s), 200 new tokens behind 30,000 take 143 ms instead of 202 ms. A second step on the same day took another 4.1% off long prompts, 5646 → 5889 tokens/s for 36,864 tokens (`docs/reports/task_prefill_speed_report.md`).
 
 The original target was a median of 180 tokens/s on short prompts. Short prompts were not measured again since December; the 8 long prompts above are past it.
 
@@ -84,6 +84,7 @@ Do not retry these without a new reason.
 | Holding refills after a prefill, permanent scratch rows | help only very short replies | `pi_refill_after_loan.md` |
 | Block verification, engram prestaging, plain launches | below the bar or slower | `round_2026-12.md` |
 | Overlapping the experts' two phases; a longer read-ahead in quiet phases; weights read ahead between the launches of a round | slower, or less than 0.3% | `task_shorter_rounds_report.md` |
+| Prefill: products in BF16, the output of a block added inside the second product of the hyper-connection, the residual in blocks | no difference at the card's power limit, or at most 1% in the benchmark | `task_prefill_speed_report.md` |
 | Missing experts fetched ahead by a forecast of the next block's routes | +0.02 to +0.12 ms per round; a perfect forecast would save 0.28 of 8 ms | `task_expert_forecast_report.md`, branch `parked/expert-forecast` |
 
 Reports are in `docs/reports/`.

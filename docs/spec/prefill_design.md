@@ -81,16 +81,18 @@ A trace of 8192 tokens on 2026-12-31, the regular model with the settings for mo
 
 | | ms |
 |---|---|
-| product for q, k, v and the gate of the GDN layers (Q5_K) | 127.5 |
-| the other dense products | 105.5 |
-| experts: gate and up | 142.6 |
-| experts: down | 71.5 |
-| experts: router, plan, sums, shared expert | 33.8 |
-| hyper-connections | 109.3 |
-| attention without its products | 64.8 |
-| GDN without its products | 36.6 |
+| product for q, k, v and the gate of the GDN layers (Q5_K) | 127.8 |
+| the other dense products | 106.2 |
+| experts: gate and up | 134.6 |
+| experts: down | 70.7 |
+| experts: router, plan, sums, shared expert | 34.8 |
+| hyper-connections | 85.4 |
+| attention without its products | 65.2 |
+| GDN without its products | 37.6 |
 | embedding, PLE, copies | 4.0 |
-| sum of the kernels | 695.6 |
-| from the start to the end of a chunk | 721.2 |
+| sum of the kernels | 666.4 |
+| from the start to the end of a chunk | 694.3 |
 
-The feed ran for 434.0 ms of that beside them.
+The feed ran for 414.9 ms of that beside them.
+
+**The power limit sets the clock.** The card draws its 212 W during the whole prefill and runs at 2129 MHz (median) instead of 2430 MHz and more, so work that is saved counts even where it did not hold anything up: it is energy that the rest can use. Compare two variants of a kernel on a warm card, with each of them running for seconds. The products need 22.6 TFLOP per 4096 tokens. A loop of nothing but WMMAs would take 361 to 379 ms for that at the power limit.

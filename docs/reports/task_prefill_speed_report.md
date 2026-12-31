@@ -62,6 +62,27 @@ The first token behind 8192 tokens of the test prompt is another one than before
 - the build with checks on every address of the KV cache (`docs/RUNBOOK_tests.md`);
 - power and noise.
 
+## A second step
+
+2026-12-31, branch `prefill-next`, commits `d467d34` and `f10d6b4`. Before: the merged build of above (`main` at `67ae0e9`). One block A B B A per line, two pairs.
+
+| prompt | before | after | change |
+|---|---|---|---|
+| 8192 tokens | 1428.5 ms, 5734.5 tokens/s | 1369.8 ms, 5980.4 tokens/s | -4.11% [-5.22, -3.00] |
+| 36864 tokens | 6529.6 ms, 5645.7 tokens/s | 6259.8 ms, 5889.1 tokens/s | -4.13% [-5.32, -2.94] |
+| 40 tokens behind 30000 | 69.8 ms | 71.3 ms | +2.21% [-31.23, +35.66] |
+| 200 tokens behind 30000 | 138.4 ms | 143.0 ms | +3.49% [-54.89, +61.86] |
+| 600 tokens behind 30000 | 241.4 ms | 240.6 ms | -0.35% [-7.95, +7.25] |
+| 1500 tokens behind 30000 | 338.2 ms | 333.8 ms | -1.32% [-1.51, -1.12] |
+
+- **One launch between two blocks.** Adding the output of a block, the first product, the sum of the streams, the second product and the mix were three launches, which read the residual from VRAM twice. Now one launch runs the parts in an order that finds the residual in the Infinity Cache the second time: 106.8 → 83.6 ms per 4096 tokens.
+- **Weights are unpacked four at a time.** The bytes of four weights are looked up, scaled and packed together instead of one after the other. The results are the same bits for all five formats. Experts' gate and up 142.6 → 134.6 ms. At the power limit the product of a Q6_K matrix takes 734 instead of 807 µs and IQ4_XS 706 instead of 742 µs; Q8_0, Q5_K and Q4_K change by less than 2%.
+- **What limits it now is the power limit of the card**, see section 8 of `docs/spec/prefill_design.md`.
+
+Tried without gain: BF16 instead of F16 for the large products (no difference at the power limit), adding the output of a block later, inside the second product (no faster than the right order), and a residual laid out in blocks (1% in the benchmark).
+
+Checks: the 20 GPU tests of the prefill pass and the KL gate gives the same numbers as before (0.012477, 97.5134%) with a build from before the last clean-up, which changed constants and comments only; 5 of the tests were run again on the final one.
+
 ## What is left
 
-From the trace of the final build, 721 ms per 4096 tokens (`docs/spec/prefill_design.md`, section 8): the products alone would take about 360 ms at the rate that a loop of nothing but WMMAs reaches. Chunks of 8192 tokens were 4.33% faster at 32768 tokens [-6.28, -2.38], but borrow up to 30 instead of 20 rows of the expert cache.
+From the trace of the last build, 694 ms per 4096 tokens: the products alone would take about 360 ms at the rate that a loop of nothing but WMMAs reaches. Chunks of 8192 tokens were 4.33% faster at 32768 tokens [-6.28, -2.38], but borrow up to 30 instead of 20 rows of the expert cache.
