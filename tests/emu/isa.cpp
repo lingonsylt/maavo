@@ -866,6 +866,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             {"ds_store_2addr_b32", MEM(ds_store<1, 2>, 4)}, {"ds_store_2addr_b64", MEM(ds_store<2, 2>, 8)}, {"ds_store_2addr_stride64_b32", MEM(ds_store<1, 2>, 64 * 4)}, {"ds_store_2addr_stride64_b64", MEM(ds_store<2, 2>, 64 * 8)},
             {"ds_load_u8", MEM(ds_load_small<u8, 0>)}, {"ds_load_i8", MEM(ds_load_small<std::int8_t, 0>)}, {"ds_load_u16", MEM(ds_load_small<u16, 0>)}, {"ds_load_i16", MEM(ds_load_small<i16, 0>)},
             {"ds_load_u16_d16", MEM(ds_load_small<u16, 1>)}, {"ds_load_u16_d16_hi", MEM(ds_load_small<u16, 2>)},
+            {"ds_load_u8_d16", MEM(ds_load_small<u8, 1>)}, {"ds_load_u8_d16_hi", MEM(ds_load_small<u8, 2>)}, {"ds_load_i8_d16", MEM(ds_load_small<std::int8_t, 1>)}, {"ds_load_i8_d16_hi", MEM(ds_load_small<std::int8_t, 2>)},
             {"ds_store_b8", MEM(ds_store_small<u8, 0>)}, {"ds_store_b16", MEM(ds_store_small<u16, 0>)}, {"ds_store_b16_d16_hi", MEM(ds_store_small<u16, 16>)},
             {"ds_add_u32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a + b; }, false>)}, {"ds_add_rtn_u32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a + b; }, true>)},
             {"ds_add_u64", MEM(ds_atomic<u64, [](u64 a, u64 b) { return a + b; }, false>)}, {"ds_max_u32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a > b ? a : b; }, false>)},

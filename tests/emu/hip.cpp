@@ -1,15 +1,22 @@
-// The part of the HIP runtime that the engine and its tests use, for the emulated device. Everything is finished when a call returns, so streams and events only keep order and time.
+// The part of the HIP runtime that the engine and its tests use, for the emulated device. The device works beside the host, on a thread of its own: launches, asynchronous copies and events one after
+// the other, in the order of the calls. That is one of the orders in which the hardware may do it, whatever the streams. A blocking call waits for all of it first, as the null stream does.
 #include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <set>
+#include <thread>
 #include <vector>
 
 #ifndef __HIP_PLATFORM_AMD__
@@ -20,6 +27,48 @@
 #include "emu.h"
 
 namespace {
+
+class Device {
+public:
+    // Returns the number of the job
+    emu::u64 add(std::function<void()> job) {
+        const std::lock_guard lock(m_);
+        if (!thread_.joinable()) thread_ = std::thread([this] { work(); });
+        jobs_.push_back(std::move(job));
+        more_.notify_one();
+        return ++asked_;
+    }
+    bool ended(emu::u64 job) const { return done_ >= job; }
+    void wait(emu::u64 job) {
+        std::unique_lock lock(m_);
+        idle_.wait(lock, [&] { return ended(job); });
+    }
+    void drain() {
+        std::unique_lock lock(m_);
+        idle_.wait(lock, [&] { return ended(asked_); });
+    }
+
+private:
+    void work() {
+        for (std::unique_lock lock(m_);;) {
+            more_.wait(lock, [&] { return !jobs_.empty(); });
+            const std::function<void()> job = std::move(jobs_.front());
+            jobs_.pop_front();
+            lock.unlock();
+            job();
+            lock.lock();
+            ++done_;
+            idle_.notify_all();
+        }
+    }
+    std::mutex m_;
+    std::condition_variable more_, idle_;
+    std::deque<std::function<void()>> jobs_;
+    emu::u64 asked_ = 0;
+    std::atomic<emu::u64> done_{0};
+    std::thread thread_;
+};
+Device& device() { static auto* d = new Device; return *d; }   // never destroyed: its thread runs to the end of the process
 
 constexpr std::size_t kPage = 4096, kGranule = std::size_t(2) << 20;
 std::size_t round_up(std::size_t n, std::size_t to) { return (n + to - 1) / to * to; }
@@ -54,6 +103,7 @@ hipError_t allocate(void** out, std::size_t n, bool device) {
 }
 hipError_t release(void* p) {
     if (!p) return hipSuccess;
+    device().drain();
     const std::lock_guard lock(g_mutex);
     const auto b = blocks().find(p);
     if (b == blocks().end()) return hipErrorInvalidValue;
@@ -105,8 +155,31 @@ hipError_t fill(void* to, int value, std::size_t n) {
     return hipSuccess;
 }
 
-struct Event { std::chrono::steady_clock::time_point at{}; bool recorded = false; };
-struct Stream { int unused = 0; };
+struct Event { std::chrono::steady_clock::time_point at{}; emu::u64 job = 0; };   // job 0: not recorded
+struct Stream { emu::u64 last = 0; };
+std::set<Stream*>& streams() { static std::set<Stream*> s; return s; }
+// The stream behind a handle. The runtime answers with an error when it has been destroyed, and nobody looks at the errors of a destructor
+Stream& stream_of(hipStream_t s) {
+    const std::lock_guard lock(g_mutex);
+    const auto p = streams().find(reinterpret_cast<Stream*>(s));
+    if (p != streams().end()) return **p;
+    std::fprintf(stderr, "emulated device: a call for a stream that does not exist (any more)\n");
+    std::abort();
+}
+void queue(hipStream_t s, std::function<void()> job) {
+    Stream* const x = s ? &stream_of(s) : nullptr;
+    const emu::u64 n = device().add(std::move(job));
+    if (x) x->last = n;
+}
+hipError_t copy_now(void* to, const void* from, std::size_t n) {
+    device().drain();
+    return copy(to, from, n);
+}
+hipError_t fill_now(void* to, int value, std::size_t n) {
+    device().drain();
+    return fill(to, value, n);
+}
+bool ours(const void* p) { const auto a = reinterpret_cast<emu::u64>(p); return emu::ranges().has(a, a + 1); }
 
 template <class To, class From> To as(From p) { return reinterpret_cast<To>(p); }
 
@@ -121,11 +194,11 @@ hipError_t hipSetDevice(int d) { return d == 0 ? hipSuccess : hipErrorInvalidDev
 static std::atomic<unsigned> g_flags{0};
 hipError_t hipSetDeviceFlags(unsigned f) { g_flags = f; return hipSuccess; }
 hipError_t hipGetDeviceFlags(unsigned* f) { *f = g_flags; return hipSuccess; }
-hipError_t hipDeviceSynchronize() { return hipSuccess; }
+hipError_t hipDeviceSynchronize() { device().drain(); return hipSuccess; }
 hipError_t hipDeviceGetStreamPriorityRange(int* least, int* greatest) { *least = 1; *greatest = -1; return hipSuccess; }
 hipError_t hipDeviceGetAttribute(int* v, hipDeviceAttribute_t a, int) {
     if (a == hipDeviceAttributeCooperativeLaunch) *v = 1;
-    else if (a == hipDeviceAttributeWallClockRate) *v = 100000;
+    if (a == hipDeviceAttributeWallClockRate) *v = 100000;
     else return hipErrorInvalidValue;
     return hipSuccess;
 }
@@ -206,6 +279,7 @@ hipError_t hipMemRelease(hipMemGenericAllocationHandle_t h) {   // the memory li
     return hipSuccess;
 }
 hipError_t hipMemMap(void* at, std::size_t n, std::size_t offset, hipMemGenericAllocationHandle_t h, unsigned long long) {
+    device().drain();
     const std::lock_guard lock(g_mutex);
     auto* const r = reserved_at(at);
     if (!r) return hipErrorInvalidValue;
@@ -218,6 +292,7 @@ hipError_t hipMemMap(void* at, std::size_t n, std::size_t offset, hipMemGenericA
 }
 hipError_t hipMemSetAccess(void*, std::size_t, const hipMemAccessDesc*, std::size_t) { return hipSuccess; }
 hipError_t hipMemUnmap(void* at, std::size_t n) {
+    device().drain();
     const std::lock_guard lock(g_mutex);
     auto* const r = reserved_at(at);
     if (!r) return hipErrorInvalidValue;
@@ -230,35 +305,62 @@ hipError_t hipMemUnmap(void* at, std::size_t n) {
     return hipSuccess;
 }
 
-hipError_t hipMemcpy(void* to, const void* from, std::size_t n, hipMemcpyKind) { return copy(to, from, n); }
-hipError_t hipMemcpyAsync(void* to, const void* from, std::size_t n, hipMemcpyKind, hipStream_t) { return copy(to, from, n); }
-hipError_t hipMemcpyHtoD(hipDeviceptr_t to, const void* from, std::size_t n) { return copy(to, from, n); }
-hipError_t hipMemcpyDtoH(void* to, hipDeviceptr_t from, std::size_t n) { return copy(to, from, n); }
-hipError_t hipMemset(void* to, int value, std::size_t n) { return fill(to, value, n); }
-hipError_t hipMemsetAsync(void* to, int value, std::size_t n, hipStream_t) { return fill(to, value, n); }
-hipError_t hipMemsetD32Async(hipDeviceptr_t to, int value, std::size_t count, hipStream_t) {
+hipError_t hipMemcpy(void* to, const void* from, std::size_t n, hipMemcpyKind) { return copy_now(to, from, n); }
+hipError_t hipMemcpyAsync(void* to, const void* from, std::size_t n, hipMemcpyKind, hipStream_t s) {
+    if (!ours(to) || !ours(from)) return copy_now(to, from, n);   // memory that is not pinned: the caller may do with it what it likes when the call returns
+    if (!fits(to, n) || !fits(from, n)) return hipErrorInvalidValue;
+    queue(s, [=] { std::memmove(to, from, n); });
+    return hipSuccess;
+}
+hipError_t hipMemcpyHtoD(hipDeviceptr_t to, const void* from, std::size_t n) { return copy_now(to, from, n); }
+hipError_t hipMemcpyDtoH(void* to, hipDeviceptr_t from, std::size_t n) { return copy_now(to, from, n); }
+hipError_t hipMemset(void* to, int value, std::size_t n) { return fill_now(to, value, n); }
+hipError_t hipMemsetAsync(void* to, int value, std::size_t n, hipStream_t s) {
+    if (!fits(to, n)) return hipErrorInvalidValue;
+    queue(s, [=] { std::memset(to, value, n); });
+    return hipSuccess;
+}
+hipError_t hipMemsetD32Async(hipDeviceptr_t to, int value, std::size_t count, hipStream_t s) {
     if (!fits(to, 4 * count)) return hipErrorInvalidValue;
-    std::fill_n(static_cast<int*>(to), count, value);
+    queue(s, [=] { std::fill_n(static_cast<int*>(to), count, value); });
     return hipSuccess;
 }
 
 // ---- streams and events
-hipError_t hipStreamCreate(hipStream_t* s) { *s = as<hipStream_t>(new Stream); return hipSuccess; }
+hipError_t hipStreamCreate(hipStream_t* s) {
+    const std::lock_guard lock(g_mutex);
+    *s = as<hipStream_t>(*streams().insert(new Stream).first);
+    return hipSuccess;
+}
 hipError_t hipStreamCreateWithFlags(hipStream_t* s, unsigned) { return hipStreamCreate(s); }
 hipError_t hipStreamCreateWithPriority(hipStream_t* s, unsigned, int) { return hipStreamCreate(s); }
-hipError_t hipStreamDestroy(hipStream_t s) { delete as<Stream*>(s); return hipSuccess; }
-hipError_t hipStreamSynchronize(hipStream_t) { return hipSuccess; }
-hipError_t hipStreamQuery(hipStream_t) { return hipSuccess; }
-hipError_t hipStreamWaitEvent(hipStream_t, hipEvent_t, unsigned) { return hipSuccess; }
+hipError_t hipStreamDestroy(hipStream_t s) {
+    Stream* const x = &stream_of(s);
+    device().drain();
+    const std::lock_guard lock(g_mutex);
+    streams().erase(x);
+    delete x;
+    return hipSuccess;
+}
+hipError_t hipStreamSynchronize(hipStream_t s) { if (s) device().wait(stream_of(s).last); else device().drain(); return hipSuccess; }
+hipError_t hipStreamQuery(hipStream_t s) { return device().ended(stream_of(s).last) ? hipSuccess : hipErrorNotReady; }
+hipError_t hipStreamWaitEvent(hipStream_t, hipEvent_t, unsigned) { return hipSuccess; }   // what was recorded before runs before
 hipError_t hipEventCreate(hipEvent_t* e) { *e = as<hipEvent_t>(new Event); return hipSuccess; }
 hipError_t hipEventCreateWithFlags(hipEvent_t* e, unsigned) { return hipEventCreate(e); }
-hipError_t hipEventDestroy(hipEvent_t e) { delete as<Event*>(e); return hipSuccess; }
-hipError_t hipEventRecord(hipEvent_t e, hipStream_t) { *as<Event*>(e) = {std::chrono::steady_clock::now(), true}; return hipSuccess; }
-hipError_t hipEventQuery(hipEvent_t) { return hipSuccess; }
-hipError_t hipEventSynchronize(hipEvent_t) { return hipSuccess; }
+hipError_t hipEventDestroy(hipEvent_t e) { device().wait(as<Event*>(e)->job); delete as<Event*>(e); return hipSuccess; }
+hipError_t hipEventRecord(hipEvent_t e, hipStream_t s) {
+    Event* const x = as<Event*>(e);
+    device().wait(x->job);
+    x->job = device().add([x] { x->at = std::chrono::steady_clock::now(); });
+    if (s) stream_of(s).last = x->job;
+    return hipSuccess;
+}
+hipError_t hipEventQuery(hipEvent_t e) { return device().ended(as<Event*>(e)->job) ? hipSuccess : hipErrorNotReady; }
+hipError_t hipEventSynchronize(hipEvent_t e) { device().wait(as<Event*>(e)->job); return hipSuccess; }
 hipError_t hipEventElapsedTime(float* ms, hipEvent_t a, hipEvent_t b) {
     const Event &x = *as<Event*>(a), &y = *as<Event*>(b);
-    if (!x.recorded || !y.recorded) return hipErrorInvalidHandle;
+    if (!x.job || !y.job) return hipErrorInvalidHandle;
+    if (!device().ended(x.job) || !device().ended(y.job)) return hipErrorNotReady;
     *ms = std::chrono::duration<float, std::milli>(y.at - x.at).count();
     return hipSuccess;
 }
@@ -273,7 +375,7 @@ hipError_t hipModuleLoadData(hipModule_t* m, const void* image) {
         return hipErrorInvalidImage;
     }
 }
-hipError_t hipModuleUnload(hipModule_t m) { delete as<emu::Program*>(m); return hipSuccess; }
+hipError_t hipModuleUnload(hipModule_t m) { device().drain(); delete as<emu::Program*>(m); return hipSuccess; }
 hipError_t hipModuleGetFunction(hipFunction_t* f, hipModule_t m, const char* name) {
     const emu::Kernel* const k = as<emu::Program*>(m)->kernel(name);
     *f = as<hipFunction_t>(const_cast<emu::Kernel*>(k));
@@ -295,16 +397,25 @@ hipError_t hipModuleGetGlobal(hipDeviceptr_t* p, std::size_t* n, hipModule_t m, 
     if (n) *n = bytes;
     return s ? hipSuccess : hipErrorNotFound;
 }
-static hipError_t start(hipFunction_t f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, void** args, bool together) {
+hipError_t hipModuleLaunchKernel(hipFunction_t f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned, hipStream_t s, void** args, void**) {
     if (!f || gx * gy * gz == 0 || bx * by * bz == 0 || bx * by * bz > 1024) return hipErrorInvalidValue;
-    emu::launch(*as<const emu::Kernel*>(f), {gx, gy, gz}, {bx, by, bz}, args, together);
+    const emu::Kernel& k = *as<const emu::Kernel*>(f);
+    struct Args { std::vector<std::vector<char>> bytes; std::vector<void*> at; };
+    const auto a = std::make_shared<Args>();
+    for (const emu::Kernel::Arg& p : k.args) {
+        if (p.kind.starts_with("hidden_")) continue;
+        const char* const from = static_cast<const char*>(args[a->bytes.size()]);
+        a->bytes.emplace_back(from, from + p.size);
+    }
+    for (auto& b : a->bytes) a->at.push_back(b.data());
+    queue(s, [=, &k] {
+        constexpr unsigned kTogether = 64;   // workgroups that surely fit on the card at once: they may wait for each other
+        emu::launch(k, {gx, gy, gz}, {bx, by, bz}, a->at.data(), gx * gy * gz <= kTogether);
+    });
     return hipSuccess;
 }
-hipError_t hipModuleLaunchKernel(hipFunction_t f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned, hipStream_t, void** args, void**) {
-    return start(f, gx, gy, gz, bx, by, bz, args, false);
-}
-hipError_t hipModuleLaunchCooperativeKernel(hipFunction_t f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned, hipStream_t, void** args) {
-    return start(f, gx, gy, gz, bx, by, bz, args, true);
+hipError_t hipModuleLaunchCooperativeKernel(hipFunction_t f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned flags, hipStream_t s, void** args) {
+    return hipModuleLaunchKernel(f, gx, gy, gz, bx, by, bz, flags, s, args, nullptr);
 }
 
 } // extern "C"
