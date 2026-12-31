@@ -20,7 +20,7 @@ double mean(const std::vector<double>& values);
 // Minimum and maximum; empty input returns NaN for both.
 void min_max(const std::vector<double>& values, double& out_min, double& out_max);
 
-// One shared summary of a sample set (task 0.2d): n, min, median (p50), p90,
+// One shared summary of a sample set: n, min, median (p50), p90,
 // p99, max, mean. Every doctor measurement reports through this helper.
 // Empty input gives n == 0 and NaN for every statistic.
 struct Summary {

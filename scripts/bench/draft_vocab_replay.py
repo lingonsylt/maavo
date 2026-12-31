@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Long-reply sessions on varied public text, for draft vocabulary work (task V7).
+"""Long-reply sessions on varied public text, for draft vocabulary work.
 
 Drives a running maavo-server through sessions of about 15K to 40K tokens. Every session has its own project: a system prompt built from that project's files,
 a task, then per turn the reply of the model and one more file as the tool result (chosen by the seeded RNG, not by what the model asked for).

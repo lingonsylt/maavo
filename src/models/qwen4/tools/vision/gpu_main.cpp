@@ -1,4 +1,4 @@
-// maavo-vision-gpu: the vision encoder on the GPU for single images (task M11.2). Built only with MAAVO_GPU.
+// maavo-vision-gpu: the vision encoder on the GPU for single images. Built only with MAAVO_GPU.
 //
 //   maavo-vision-gpu encode-gpu -m MMPROJ -i IMAGE.ppm [-i ...] [options]
 //

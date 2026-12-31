@@ -40,6 +40,13 @@ std::string check_images(const std::vector<std::int32_t>& prompt, const std::vec
 }
 } // namespace
 
+bool FakeBackend::idle() {
+    if (idle_left_ <= 0) return false;
+    ++idle_calls_;
+    std::this_thread::sleep_for(std::chrono::milliseconds(idle_ms_));
+    return --idle_left_ > 0;
+}
+
 GenResult FakeBackend::generate(const std::vector<std::int32_t>& prompt, const GenOptions& opt, const TokenCallback& on_token,
                                 const CancelFn& cancel) {
     const int now = ++running_;

@@ -1,4 +1,4 @@
-// Images in the engine and the backend (M11.3b), with the real model (UD-IQ4_XS, expert cache as in production) and the real vision file. Skips with a reason when one is missing.
+// Images in the engine and the backend, with the real model (UD-IQ4_XS, expert cache as in production) and the real vision file. Skips with a reason when one is missing.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -127,7 +127,7 @@ MAAVO_TEST(image_session_reuse_exact) {
     server::EngineBackendOptions bo;
     bo.ctx = 8192;
     bo.speculative = true;
-    bo.spec_adaptive = true;
+    bo.spec = engine::SpecConfig::usual();
     bo.prefix_reuse = true;
     auto be = server::EngineBackend::create(*e, *tk, bo, err);
     CHECK(be && be->supports_images());
@@ -333,8 +333,7 @@ MAAVO_TEST(image_keys_match_reference) {
     }
     const auto state = e->state_snapshot(true);
     const std::string model = gputest::find_iq4xs_model(), mmproj = find_mmproj(model);
-    gputest::pool_close();
-    gputest::pool_release_store();   // the reference needs the host memory
+    gputest::pool_close();   // the reference needs the host memory
 
     const auto vf = gguf::GgufFile::open(mmproj, err);
     const auto enc = vf ? cpu::ref::VisionEncoder::open(*vf, {}, err) : nullptr;

@@ -8,13 +8,13 @@
 #include <exception>
 #include <stdexcept>
 
+#include "core/clock.h"
 #include "core/sampling.h"
 #include "models/qwen4/engine/spec.h"
 
 namespace maavo::server {
 
 namespace {
-double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 double mib(std::size_t b) { return static_cast<double>(b) / 1048576.0; }
 int lcp_of(const std::vector<std::int32_t>& a, const std::vector<std::int32_t>& b) {
     const std::size_t n = std::min(a.size(), b.size());
@@ -26,7 +26,7 @@ void add_t(GenResult& r, const char* k, double v) {   // summed when recorded mo
     for (auto& kv : r.timing) if (kv.first == k) { kv.second += v; return; }
     r.timing.emplace_back(k, v);
 }
-constexpr int kQsaPages = 11;   // pages a secondary takes per 1024 positions: 10 trunk QSA layers + the MTP block's (M10.3 report section 7)
+constexpr int kQsaPages = 11;   // pages a secondary takes per 1024 positions: 10 trunk QSA layers + the MTP block's (docs/reports/task_m10.3_report.md, section 7)
 }   // namespace
 
 struct ConcurrentBackend::Job {
@@ -175,7 +175,7 @@ void ConcurrentBackend::loop() {
         {
             std::unique_lock<std::mutex> lk(mu_);
             if (stop_) break;
-            if (jobs_.empty() && arrivals_.empty() && (residents_.empty() || live_job_)) cv_.wait_for(lk, std::chrono::milliseconds(200), [&] { return stop_ || !arrivals_.empty(); });
+            if (jobs_.empty() && arrivals_.empty() && (residents_.empty() || live_job_)) cv_.wait_for(lk, std::chrono::milliseconds(100), [&] { return stop_ || !arrivals_.empty(); });
             if (stop_) break;
         }
         try {
@@ -219,6 +219,7 @@ int ConcurrentBackend::free_slot() const {
 }
 
 void ConcurrentBackend::step() {
+    e_.follow_vram();
     {
         std::lock_guard<std::mutex> lk(mu_);
         while (!arrivals_.empty()) { jobs_.push_back(arrivals_.front()); arrivals_.pop_front(); }
@@ -372,7 +373,7 @@ void ConcurrentBackend::step() {
 
 bool ConcurrentBackend::is_bound(const Job& j) const {
     const EngineBackendOptions& bo = be_.opt_;
-    return bo.speculative && j.opt.sampling.needs_sampler() && (bo.spec_sampled_k > 0 || bo.spec_static_cost);
+    return bo.speculative && j.opt.sampling.needs_sampler() && bo.sampled_alone;
 }
 
 void ConcurrentBackend::make_live(Job& j) {
@@ -407,16 +408,14 @@ void ConcurrentBackend::admit(Job& j) {
             if (mine) { materialize_resident(i); break; }
         }
         const bool resumed = j.run_set;
-        be_.route(*j.prompt, j.opt.session, r);   // M10.2: the request's session is live afterwards
-        int start = e_.prefix_restore(j.prompt->data(), j.n_prompt);
-        be_.fed_.assign(j.prompt->begin(), j.prompt->begin() + start);
+        be_.route(*j.prompt, j.opt.session, r);   // the request's session is live afterwards
+        const int start = e_.prefix_restore(j.prompt->data(), j.n_prompt);
         const engine::Engine::PrefixInfo pi = e_.prefix_info();
         r.restore = pi.how;
         T("restore_ms", pi.restore_ms);
         T("restore_lcp", pi.lcp);
         T("restore_kept", pi.kept);
         T("ckpts", pi.n_ckpt);
-        if (start == 0) be_.fed_.clear();
         if (!resumed || start < j.run.pos0 || ((start - j.run.pos0) & 1) != 0) {
             if (resumed) r.tags.emplace_back("conc_note", "\"resumed prefill restarted at " + std::to_string(start) + " (run start " + std::to_string(j.run.pos0) + ")\"");
             j.run.pos0 = start;
@@ -434,7 +433,6 @@ void ConcurrentBackend::admit(Job& j) {
         ++cnt_.admitted;
     } catch (const std::exception& ex) {
         r.error = ex.what();
-        be_.fed_.clear();
         try { e_.reset(); } catch (...) {}
         if (be_.sessions_.count(be_.active_)) be_.sessions_.erase(be_.active_);
         be_.active_.clear();
@@ -460,16 +458,9 @@ void ConcurrentBackend::prefill_piece(Job& j, int max_tokens, bool pause_on_arri
         return pause_on_arrival && arrival_flag_.load();
     });
     std::int32_t first = -1;
-    std::vector<float> row;
-    engine::Engine::PrefillLogits want;
-    if (final_piece && sampled) {
-        want.lo = j.n_prompt - 1;
-        want.hi = j.n_prompt;
-        want.fn = [&row, this](int, const float* lg) { row.assign(lg, lg + e_.n_vocab()); };
-    }
     j.pf_wait_ms += now_ms() - j.t_last_piece_end;
     const double t0 = now_ms();
-    const int done = e_.prefill_part(prompt.data() + pos, n, j.run, final_piece && !sampled ? &first : nullptr, final_piece && sampled ? &want : nullptr);
+    const int done = e_.prefill_part(prompt.data() + pos, n, j.run, final_piece && !sampled ? &first : nullptr);
     const double t1 = now_ms();
     j.t_last_piece_end = t1;
     ++j.pieces;
@@ -493,13 +484,7 @@ void ConcurrentBackend::prefill_piece(Job& j, int max_tokens, bool pause_on_arri
         return;
     }
     if (done < n || pos + done < j.n_prompt) return;   // paused (another request arrived) or more pieces to go
-    if (sampled) {
-        if (row.empty()) throw std::runtime_error("batched prefill returned no logits for the last position");
-        std::vector<sampling::Entry> ent;
-        sampling::build_entries(prompt.data(), j.n_prompt, j.opt.sampling.penalty_last_n, e_.n_vocab(), ent);
-        const sampling::Dist d = sampling::process(row.data(), e_.n_vocab(), j.opt.sampling, ent.data(), static_cast<int>(ent.size()));
-        first = d.sample(sampling::rng64(j.opt.seed, 0, 0));
-    }
+    if (sampled) first = e_.first_token(j.opt.sampling, prompt.data(), j.n_prompt, j.opt.seed, 0);
     finish_prefill(j, first);
 }
 
@@ -507,7 +492,6 @@ void ConcurrentBackend::finish_prefill(Job& j, std::int32_t first) {
     if (first < 0) throw std::runtime_error("prefill produced no token");
     j.t_end_pf = now_ms();
     j.r.prefill_ms = j.t_end_pf - j.t_admitted;
-    be_.fed_.assign(j.prompt->begin(), j.prompt->end());
     if (j.opt.max_tokens <= 0) { finish(j, StopReason::MaxTokens); return; }
     j.phase = Job::Phase::Decode;
     j.pending = first;
@@ -553,18 +537,11 @@ void ConcurrentBackend::solo_decode(Job& j, bool one_round, double deadline_ms) 
     hooks.cancel = [&]() { return *j.cancel && (*j.cancel)(); };
     int checks = 0;
     hooks.yield = [&]() { return one_round ? checks++ > 0 : arrival_flag_.load() || (deadline_ms > 0 && now_ms() >= deadline_ms); };   // one_round: the first check comes before the first round (spec) or token (plain resume)
-    const bool sampled_now = j.opt.sampling.needs_sampler();
-    engine::SpecConfig sc;
-    sc.k = bo.spec_k;
-    sc.kmax = bo.spec_k;
-    sc.adaptive = bo.spec_adaptive;
-    sc.static_cost = bo.spec_static_cost || bo.spec_table_cost;
-    if (sampled_now && bo.spec_sampled_k > 0) { sc.adaptive = false; sc.k = sc.kmax = std::min(bo.spec_sampled_k, bo.spec_k); }
-    if (bo.speculative && !j.ctl) j.ctl = std::make_unique<engine::DraftController>(sc);   // carried across this request's decode calls (same draft lengths as one call)
+    if (bo.speculative && !j.ctl) j.ctl = std::make_unique<engine::DraftController>(bo.spec);   // carried across this request's decode calls (same draft lengths as one call)
     gp.ctl = j.ctl.get();
     const std::vector<std::int32_t> prompt_ext = j.pending_emitted ? j.hist : *j.prompt;
     const double t0 = now_ms();
-    const engine::GenOutcome o = engine::decode(e_, prompt_ext, j.pending, gp, [this](std::int32_t id) { return be_.is_eog(id); }, bo.speculative ? &sc : nullptr, &j.ss, hooks, nullptr);
+    const engine::GenOutcome o = engine::decode(e_, prompt_ext, j.pending, gp, [this](std::int32_t id) { return be_.is_eog(id); }, bo.speculative ? &bo.spec : nullptr, &j.ss, hooks, nullptr);
     j.solo_ms += now_ms() - t0;
     j.callback_ms += o.callback_ms;
     ++j.solo_calls;
@@ -658,7 +635,7 @@ int ConcurrentBackend::shared_pass(std::vector<Job*>& ds) {
         next[i] = am[i];
         if (j.opt.sampling.needs_sampler()) srow[ns++] = static_cast<int>(i);
     }
-    if (ns >= 2 && opt_.batched_sampler) {
+    if (ns >= 2) {
         // one sampler launch for the sampled rows, each with its session's parameters, history, seed and RNG index (the draws equal per-row sample_row calls)
         const sampling::Params* sp[4];
         const std::int32_t* hp[4];
@@ -738,7 +715,7 @@ void ConcurrentBackend::finish(Job& j, StopReason why) {
         residents_.push_back(std::move(rs));
         n_residents_ = static_cast<int>(residents_.size());
     }
-    // accounting (M9.3-style fields plus the scheduler's)
+    // accounting (the fields of EngineBackend plus the scheduler's)
     T("conc_passes", static_cast<double>(j.passes));
     T("conc_mean_c", j.passes ? static_cast<double>(j.sum_c) / static_cast<double>(j.passes) : 0.0);
     T("conc_pass_ms", j.pass_ms);

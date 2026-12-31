@@ -6,22 +6,19 @@
 #pragma once
 #include "decode_head.h"
 #include "decode_hc.h"
-#include "round_params.h"
+#include "decode_input.h"
 #include "small_sampler.h"
 
-__shared__ PTokenM s_draft;      // argument of the launch
-
-__device__ __forceinline__ const PMtp* mtp_of(const PGlobalW* G) { return CONST_MEM(PMtp, G->mtp); }
 // The draft that the head of a step produces
-__device__ __forceinline__ int draft_of(int step) { return step - (uniform(s_draft.ncatch) - 1); }
-// Steps before this one end when their rows are stored
-__device__ __forceinline__ int full_steps(const PTokenM& tk) { return tk.cut_catch ? tk.ncatch - (tk.nd > 0) : 0; }
-__device__ __forceinline__ int full_steps() { return uniform(full_steps(s_draft)); }
-__device__ __forceinline__ bool sampled() { return uniform((int)(s_draft.ds.mail != nullptr)) != 0; }
+__device__ __forceinline__ int draft_of(int step) { return step - (uniform(s_tok.ncatch) - 1); }
+// Steps before this one end when their K, V and indexer rows are stored: nobody reads the hidden state of a catch-up step in front of the first head. They log no experts
+__device__ __forceinline__ int full_steps(const PTokenM& tk) { return tk.ncatch - (tk.nd > 0); }
+__device__ __forceinline__ int full_steps() { return uniform(full_steps(s_tok)); }
+__device__ __forceinline__ bool sampled() { return uniform((int)(s_tok.ds.mail != nullptr)) != 0; }
 
 // Where the head of a step leaves its logits; null: nobody wants them. Those of a greedy chain are needed until its next step
 __device__ __forceinline__ float PK_AS* draft_logits(const PGlobalW* G, int step) {
-    float PK_AS* const z = s_draft.logits;
+    float PK_AS* const z = s_tok.logits;
     return z ? z + (size_t)(sampled() ? draft_of(step) : 0) * G->n_vocab : nullptr;
 }
 
@@ -37,7 +34,7 @@ __device__ __forceinline__ void put_draft(const PMtp* M, int di, int row) {
 // The gate looks at the weight sums W of the distributions only (sampling::DraftGate::more, same double arithmetic), never at the drawn token: that would bias the output.
 __device__ __forceinline__ int draw_draft(const PGlobalW* G, const PMtp* M, int di, bool publish, bool fin, const Here& me) {
     static_assert(sizeof(small_smp::Lds) <= kXBytes);
-    const maavo_rnd::DraftSample& D = s_draft.ds;
+    const maavo_rnd::DraftSample& D = s_tok.ds;
     small_smp::Lds* L = reinterpret_cast<small_smp::Lds*>(s_x);
     maavo_rnd::CandList* C = D.cand + di;
     const small_smp::Cut c = small_smp::cand_cut(C, D.prm, M->n_rows, me.t, L);
@@ -46,12 +43,14 @@ __device__ __forceinline__ int draw_draft(const PGlobalW* G, const PMtp* M, int 
     bool last = fin;
     if (!fin && D.gate) {
         const auto qmax = [](unsigned long long W) { return W <= 1 ? 1.0 : 17592186044416.0 / (double)W; };   // 2^44 / W
-        last = !(di == 0 ? qmax(c.W) >= D.first : qmax(D.qst[di - 1].W) * qmax(c.W) >= D.second);
+        double sure = qmax(di ? D.qst[0].W : c.W);
+        for (int i = 1; i <= di; ++i) sure *= qmax(i < di ? D.qst[i].W : c.W);
+        last = !(sure >= D.compute[di]);
     }
     if (publish && me.t == 0) {
         put_draft(M, di, row);
         maavo_smp::State* st = D.qst + di;
-        st->z = (const float*)(s_draft.logits + (size_t)di * M->n_rows); st->n = M->n_rows; st->zarg = c.zarg; st->zmax = c.zmax; st->invT = D.prm.invT; st->min_p = D.prm.min_p;
+        st->z = (const float*)(s_tok.logits + (size_t)di * M->n_rows); st->n = M->n_rows; st->zarg = c.zarg; st->zmax = c.zmax; st->invT = D.prm.invT; st->min_p = D.prm.min_p;
         st->kappa = c.kappa; st->tlast = D.prm.tlast; st->greedy = 0; st->W = c.W;
         C->stop = last;
         maavo_rnd::DraftMail* m = D.mail->draft + di;
@@ -75,10 +74,10 @@ __device__ __forceinline__ int next_draft(const PGlobalW* G, const PMtp* M, int 
 
 // Candidates of the sampler: every workgroup scans a slice of the logits
 __device__ __forceinline__ void phase_draft_cand(const PGlobalW* G, int step, const Here& me) {
-    const maavo_rnd::DraftSample& D = s_draft.ds;
+    const maavo_rnd::DraftSample& D = s_tok.ds;
     const int di = draft_of(step), n = mtp_of(G)->n_rows, per = ((n >> 2) + me.nwg - 1) / me.nwg * 4, lo = min(n, me.wg * per), hi = min(n, lo + per);
     const float bound = small_smp::cand_bound((const float*)G->cand_v, me.nwg, D.prm.top_k, me.t, reinterpret_cast<small_smp::Lds*>(s_x));
-    small_smp::cand_scan((const float*)s_draft.logits + (size_t)di * n, lo, hi, bound, me.t, D.cand + di);
+    small_smp::cand_scan((const float*)s_tok.logits + (size_t)di * n, lo, hi, bound, me.t, D.cand + di);
 }
 // The last draft: no step follows whose input phase would take it
 __device__ __forceinline__ void phase_draft_last(const PGlobalW* G, int step, const Here& me) {
@@ -88,34 +87,6 @@ __device__ __forceinline__ void phase_draft_last(const PGlobalW* G, int step, co
 // ---------------------------------------------------------------------------------------------
 // Input of a step
 
-// Elements ch[] of a row of token embeddings, bit for bit what the host's dequantizer gives (src/core/quant/dequant.cpp: no fma)
-template <int N>
-__device__ __forceinline__ void embedding(int type, const uint8_t PK_AS* row, const int (&ch)[N], float (&v)[N]) {
-#pragma clang fp contract(off)
-    if (type == 13) {          // Q5_K
-#pragma unroll
-        for (int m = 0; m < N; ++m) {
-            const uint8_t PK_AS* b = row + (ch[m] >> 8) * PolQ5_K::BB;
-            const int i = ch[m] & 255, sub = i >> 5, l = i & 31;
-            float sc, mn;
-            sub_scales(*(const u32x4 PK_AS*)b, sub, sc, mn);
-            v[m] = sc * (float)(((b[48 + (i >> 6) * 32 + l] >> (4 * (sub & 1))) & 15) + 16 * ((b[16 + l] >> sub) & 1)) - mn;
-        }
-    } else if (type == 8) {    // Q8_0
-#pragma unroll
-        for (int m = 0; m < N; ++m) {
-            const uint8_t PK_AS* b = row + (ch[m] >> 5) * 34;
-            v[m] = (float)(int8_t)b[2 + (ch[m] & 31)] * h2f(*(const uint16_t PK_AS*)b);
-        }
-    } else {                   // IQ4_NL
-#pragma unroll
-        for (int m = 0; m < N; ++m) {
-            const uint8_t PK_AS* b = row + (ch[m] >> 5) * 18;
-            const int l = ch[m] & 31;
-            v[m] = h2f(*(const uint16_t PK_AS*)b) * (float)kIQ4NL[(b[2 + (l & 15)] >> (l < 16 ? 0 : 4)) & 15];
-        }
-    }
-}
 // The vectors of a step's input, quantized: 0 is rms_norm(embedding of the token) * enorm, 1..4 are the streams of rms_norm(hidden state) * hnorm. A unit, one workgroup, makes 512 channels of
 // one of them; those of vector 0 find out the token first. cur: the half of Hb with the block's own hidden state.
 constexpr int kInVecs = 1 + kHC, kInParts = 4, kInBlocks = kE / (kInParts * 256);
@@ -123,7 +94,7 @@ __device__ __forceinline__ void phase_draft_emb(const PGlobalW* G, int step, int
     const PMtp* M = mtp_of(G);
     const int di = draft_of(step), t = me.t;
     const bool chained = di > 0;                 // the token is draft di - 1
-    if (me.wg == me.nwg - 1 && t == 0 && di >= 0 && sampled()) s_draft.ds.cand[di].n = 0;   // the draw of this phase reads the list of di - 1
+    if (me.wg == me.nwg - 1 && t == 0 && di >= 0 && sampled()) s_tok.ds.cand[di].n = 0;   // the draw of this phase reads the list of di - 1
     for (int u = me.wg; u < kInVecs * kInParts; u += me.nwg) {
         const int vec = u / kInParts, part = u % kInParts;
         float x[kInBlocks], sq = 0.f;            // channels part * 512 + 256 * m + t of the vector
@@ -134,8 +105,8 @@ __device__ __forceinline__ void phase_draft_emb(const PGlobalW* G, int step, int
             if (chained) {
                 row = next_draft(G, M, di - 1, u == 0, false, me);
                 if (row < 0) return;             // the gate ended the chain: all leave behind the next barrier
-            } else if (s_draft.chain_row) row = *s_draft.chain_row;
-            else emb = s_draft.emb_cat + (size_t)step * kE;
+            } else if (s_tok.chain_row) row = *s_tok.chain_row;
+            else emb = s_tok.emb_cat + (size_t)step * kE;
             float v[kE / 256];
             if (emb) {
 #pragma unroll
@@ -153,7 +124,7 @@ __device__ __forceinline__ void phase_draft_emb(const PGlobalW* G, int step, int
             }
             norm = M->enorm;
         } else {
-            const float PK_AS* h = chained ? G->Hb + (size_t)cur * kWMax * kHD : s_draft.hsrc[step];
+            const float PK_AS* h = chained ? G->Hb + (size_t)cur * kWMax * kHD : s_tok.hsrc[step];
             float4 a[kHD / 1024];
 #pragma unroll
             for (int m = 0; m < kHD / 1024; ++m) a[m] = ((const float4 PK_AS*)h)[t + 256 * m];
@@ -201,6 +172,6 @@ template <class T>
 __device__ __forceinline__ bool phase_draft_in(const PGlobalW* G, int step, int cur, const Here& me, Gate& gate) {
     const PMtp* M = mtp_of(G);
     const int di = draft_of(step);
-    const unsigned PK_AS* stop = di > 0 && sampled() ? (const unsigned PK_AS*)&s_draft.ds.cand[di - 1].stop : nullptr;   // written by the phase before
+    const unsigned PK_AS* stop = di > 0 && sampled() ? (const unsigned PK_AS*)&s_tok.ds.cand[di - 1].stop : nullptr;   // written by the phase before
     return sweep<T, 2 * kE, kHC, 5, 2, StreamsX<T>>(M->eh_proj, M->xq, M->xm, G->Hb + (size_t)cur * kWMax * kHD, kE, me, gate, [&] { return stop ? *stop : 0u; });
 }

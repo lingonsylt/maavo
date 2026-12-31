@@ -1,5 +1,5 @@
-// M7.4: growable KV (HIP virtual memory) (no settle wait):
-//  * cache_vmm_multi_engine: engines opened and destroyed one after the other in ONE process (the M7.2 "Page not present" fault showed up in the second to fourth engine of
+// Growable KV (HIP virtual memory) (no settle wait):
+//  * cache_vmm_multi_engine: engines opened and destroyed one after the other in ONE process (a "Page not present" fault showed up in the second to fourth engine of
 //    maavo_gpu_tests spec_, whose third engine is UD-IQ4_XS; that engine is left out here because with the IQ2 file still mapped it swaps on this 32 GB machine), alternating all-resident and cache mode; every engine must give bit-identical logits and ids for the same short greedy trace.
 //  * cache_vmm_reset_returns_slots: the KV grows past what the free VRAM holds (auto slot count, so every growth retires cache slot rows), then reset() gives the retired slot rows
 //    and the KV memory back, and the outputs after the reset are bit-identical to a fresh engine's (and to the same engine's before the growth).
@@ -104,7 +104,7 @@ engine::EngineOptions base_opts(engine::ExpertMode m) {
 } // namespace
 
 MAAVO_TEST(cache_vmm_multi_engine) {
-    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
+    gputest::pool_close();   // this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_iq2_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
     std::string err;
@@ -133,7 +133,7 @@ MAAVO_TEST(cache_vmm_multi_engine) {
 }
 
 MAAVO_TEST(cache_vmm_reset_returns_slots) {
-    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
+    gputest::pool_close();   // this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_iq4xs_model();   // the batched prefill needs uniform expert record sizes (not the IQ2 model)
     if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing (set MAAVO_IQ4XS_MODEL)\n"); return; }
     std::string err;
@@ -156,11 +156,21 @@ MAAVO_TEST(cache_vmm_reset_returns_slots) {
         // a long synthetic context (cyclic prompt tokens) through the batched prefill: the KV grows to 36K positions
         std::vector<std::int32_t> long_ids;
         for (int i = 0; i < 36000; ++i) long_ids.push_back(kPrompt[std::size_t(i) % (kPrompt.size() - 1)]);
+        // A pass that computes all logits has the output matrix copied into rows of the cache. The growing KV cache wants them, and so does the reset
+        std::vector<float> all(e->config().n_vocab);
+        const auto borrow = [&] {
+            const int copies = e->stats().head_copies;
+            e->eval(kPrompt[0], e->n_past(), all.data(), nullptr);
+            return e->stats().head_copies - copies;
+        };
+        e->reset();
+        CHECK(borrow() == 1 && borrow() == 0);
         e->reset();
         const int done = e->prefill(long_ids.data(), static_cast<int>(long_ids.size()));
         CHECK(done == static_cast<int>(long_ids.size()));
         slots_grown = e->stats().cache_slots;
         kv_grown = e->stats().kv_mapped_bytes;
+        CHECK(borrow() == 1);
         e->reset();
         slots_reset = e->stats().cache_slots;
         kv_reset = e->stats().kv_mapped_bytes;
@@ -188,11 +198,11 @@ MAAVO_TEST(cache_vmm_reset_returns_slots) {
     CHECK(pd_new == 0);
 }
 
-// M7.4b / M7.4c regression test: reset -> unretire -> grow (retire) -> grow (retire) -> prefill, several cycles with the 128K-capable configuration (the path on which M7.3 saw the batched
-// prefill return the invalid argmax 0x7fffffff, "token id outside the vocabulary", in 13 of 30 runs; M7.4c made retire / unretire logical so that the driver is never called). Every prefill
+// Regression test: reset -> unretire -> grow (retire) -> grow (retire) -> prefill, several cycles with the 128K-capable configuration (the path on which the batched
+// prefill once returned the invalid argmax 0x7fffffff, "token id outside the vocabulary", in 13 of 30 runs; since then retire / unretire are logical and the driver is never called). Every prefill
 // must return a valid token, and the first token of the same prompt must be the same after every reset.
 MAAVO_TEST(cache_vmm_regrow_cycles) {
-    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
+    gputest::pool_close();   // this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_iq4xs_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ4_XS model missing (set MAAVO_IQ4XS_MODEL)\n"); return; }
     std::string err;
@@ -236,7 +246,7 @@ MAAVO_TEST(cache_vmm_regrow_cycles) {
     CHECK(bad == 0);
 }
 
-// M7.11 KV overrun guard. The KV ranges alias the top slot rows of the expert cache arena (M7.4c), so a KV position beyond the grown range would corrupt expert slots silently. This test provokes
+// KV overrun guard. The KV ranges alias the top slot rows of the expert cache arena, so a KV position beyond the grown range would corrupt expert slots silently. This test provokes
 // overruns on the real UD-IQ4_XS cache-mode engine and expects the guard to fire:
 //  1. host: debug_kv_check on a position beyond the addressable range throws "KV overrun guard";
 //  2. host, launch paths: with kv_ensure disabled (debug_skip_kv_ensure: a path that forgot its range check) the batched prefill past the initial positions and a window pass at the end of the
@@ -306,4 +316,67 @@ MAAVO_TEST(cache_vmm_kvguard) {
     } else {
         std::printf("  device checks not run (this build has no -DMAAVO_KV_GUARD=1 code objects)\n");
     }
+}
+
+// The raw keys of the indexer lie in a ring of 8192 positions (Engine::Impl::kRawKeys). A checkpoint or a parked session whose last block of four positions is incomplete still needs up to three of
+// them, and brings them back after the ring has gone round: the tokens behind it get the same logits and leave the same state.
+MAAVO_TEST(cache_vmm_raw_key_ring) {
+    const std::string path = find_iq2_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
+    engine::EngineOptions eo = base_opts(engine::ExpertMode::Cache);
+    eo.kv_int8 = 1;
+    eo.mtp = false;   // its cache would lag behind the single tokens, and a checkpoint needs it
+    eo.max_ctx = 20480;
+    eo.prefill_chunk = 1024;
+    eo.prefix_cache_mib = 1024;
+    std::string err;
+    engine::Engine* e = gputest::pool_engine(path, eo, err);
+    if (!e) { std::printf("failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
+    CHECK(e->park_configure(std::size_t(1) << 30, false, err));
+    const std::size_t V = e->config().n_vocab;
+    std::vector<std::int32_t> text;
+    for (std::size_t i = 0; i < 17000; ++i) text.push_back(kPrompt[i % 97 % (kPrompt.size() - 1)]);
+    constexpr int kFrom = 8192 + 64, kGo = 6;
+    struct After { std::vector<float> logits; std::vector<engine::Engine::StateTensor> state; };
+    const auto go_on = [&](int at) {   // kGo tokens from position `at` on
+        After a;
+        a.logits.resize(kGo * V);
+        for (int i = 0; i < kGo; ++i) e->eval(text[std::size_t(at + i)], at + i, a.logits.data() + std::size_t(i) * V, nullptr);
+        a.state = e->state_snapshot();
+        return a;
+    };
+    const auto same = [&](const After& a, const After& b, const char* what) {
+        std::size_t d = 0;
+        for (std::size_t i = 0; i < a.logits.size(); ++i) d += std::memcmp(&a.logits[i], &b.logits[i], 4) != 0;
+        std::printf("%s: %zu logits differ\n", what, d);
+        CHECK(d == 0);
+        CHECK(gputest::state_diff(a.state, b.state, what) == 0);
+    };
+    e->reset();
+    CHECK(e->prefill(text.data(), kFrom, nullptr) == kFrom);
+    std::vector<After> want;
+    for (int r = 1; r <= 3; ++r) {
+        const int at = kFrom + 16 * r + r;
+        while (e->n_past() < at) e->eval(text[std::size_t(e->n_past())], e->n_past(), nullptr, nullptr);
+        CHECK(e->prefix_checkpoint());
+        want.push_back(go_on(at));
+    }
+    const auto round = [&] {   // the ring goes round once
+        const int n = 8192 + 100;
+        CHECK(e->prefill(text.data() + e->n_past(), n, nullptr) == n);
+    };
+    round();
+    for (int r = 3; r >= 1; --r) {
+        const int at = kFrom + 16 * r + r;
+        CHECK(e->prefix_restore(text.data(), at + 1) == at);
+        same(want[std::size_t(r - 1)], go_on(at), "from a checkpoint");
+        CHECK(e->prefix_restore(text.data(), at + 1) == at);
+        engine::Engine::ParkIo io;
+        engine::Engine::ParkedPtr img = e->park(false, 8, io, err);
+        CHECK(img != nullptr);
+        round();
+        CHECK(e->unpark(*img, false, io, err));
+        same(want[std::size_t(r - 1)], go_on(at), "from a parked session");
+    }
+    gputest::pool_close();   // its engine has a park pool now
 }

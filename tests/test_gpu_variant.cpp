@@ -1,4 +1,4 @@
-// M12.1: the engram_var kernels (Q4_1 table rows, F16 copy for quantized PLE projections) against the CPU dequantizer, bit for bit,
+// The engram_var kernels (Q4_1 table rows, F16 copy for quantized PLE projections) against the CPU dequantizer, bit for bit,
 // and the batched prefill of the abliterated file with a completely filled chunk.
 #include <algorithm>
 #include <cmath>

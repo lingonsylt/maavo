@@ -1,0 +1,11 @@
+<|im_start|>user
+@image bench/results/vision/img/shapes256.ppm
+Describe this picture. Which shapes do you see, how many of each colour, and where are they?<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+The picture shows six simple shapes on a white background. In the upper half there are three red circles in a row: one on the left, one in the middle and one on the right. In the lower left there are two blue squares next to each other. In the lower right there is one green triangle that points up.
+
+So in total there are three circles, two squares and one triangle. The red shapes are all in the upper half, and the blue and green shapes are in the lower half of the picture.<|im_end|>

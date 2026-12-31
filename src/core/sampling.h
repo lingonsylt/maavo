@@ -1,5 +1,5 @@
 #pragma once
-// Token sampling (M5.3): parameters, the counter-based RNG and the CPU REFERENCE of the sampling distribution. The GPU sampler
+// Token sampling: parameters, the counter-based RNG and the CPU REFERENCE of the sampling distribution. The GPU sampler
 // (src/kernels/hip/sampler.hip, src/gpu/sampler.cpp) implements exactly the semantics defined here; the tests compare the two, and the
 // CPU reference is validated against a naive sort-based implementation in tests/test_sampling.cpp.
 //
@@ -24,6 +24,7 @@
 // 0 elsewhere) is accepted with probability min(1, p(x) / q(x)); on rejection the token is drawn from norm(max(0, p - q)); if all k drafts are accepted
 // the bonus token is drawn from p. p(x) / q(x) are the integer-weight ratios above; the residual weights are floor(max(0, P - Q) * 2^52) with
 // P = wp / Wp, Q = wq / Wq in double precision.
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -51,19 +52,34 @@ struct Params {
     std::string validate() const;
 };
 
+constexpr int kMaxDrafts = 4;      // of a speculative round
+
 // Confidence gate of a sampled draft chain: how many drafts of a round are computed and how many of them are verified, decided step by step from the largest probability q_j of every draft
-// distribution (after the filters). Draft 1 is always verified. Draft 2 is computed when q_1 >= first, draft 3 when also q_1 q_2 >= second. The last of two computed drafts is verified when
-// q_1 q_2 >= two, the last of three when q_1 q_2 q_3 >= three; the drafts before it always are.
+// distribution (after the filters). Draft 1 is always computed and verified. Draft n + 1 is computed when q_1 .. q_n is at least `compute`. The last of n > 1 computed drafts is verified when
+// q_1 .. q_n is at least `verify`; the drafts before it always are.
 // Exactness: whether draft j is verified depends on q_1..q_j as distributions, that is on the drafts before j, never on draft j itself or on anything computed from it, such as q_(j+1).
 // A rule that breaks this biases the output (docs/reports/task_v1_report.md, section 3).
 struct DraftGate {
-    double first = 0, second = 0, two = 0, three = 0;
-    bool on() const { return first > 0 || second > 0; }
-    // q[0..n): largest probabilities of the n drafts computed so far. True: compute draft n + 1 (n = 1 or 2; the caller has its own maximum).
-    bool more(int n, const double* q) const { return n == 1 ? q[0] >= first : q[0] * q[1] >= second; }
+    using Levels = std::array<double, kMaxDrafts - 1>;   // [i]: of draft i + 2
+    Levels compute{}, verify{};
+    constexpr DraftGate() = default;                     // off: every draft is computed and verified
+    constexpr DraftGate(const Levels& c, const Levels& v) : compute(c), verify(v) {}
+    // "0": off, "1": kUsualGate, or the levels c2,c3[,c4],v2,v3[,v4] from 0 to 1; without c4 and v4 there is never a fourth draft. False: s is none of these.
+    static bool parse(const std::string& s, DraftGate& out);
+    std::string describe() const;
+    bool on() const { return compute[0] > 0 || compute[1] > 0; }
+    // q[0..n): largest probabilities of the n drafts computed so far
+    static double all_right(int n, const double* q) {
+        double p = q[0];
+        for (int i = 1; i < n; ++i) p *= q[i];
+        return p;
+    }
+    // True: compute draft n + 1 (n < kMaxDrafts; the caller has its own maximum)
+    bool more(int n, const double* q) const { return all_right(n, q) >= compute[static_cast<std::size_t>(n - 1)]; }
     // Drafts to verify when the chain has stopped with n computed
-    int keep(int n, const double* q) const { return n < 2 ? n : (n == 2 ? q[0] * q[1] >= two : q[0] * q[1] * q[2] >= three) ? n : n - 1; }
+    int keep(int n, const double* q) const { return n < 2 || all_right(n, q) >= verify[static_cast<std::size_t>(n - 2)] ? n : n - 1; }
 };
+inline constexpr DraftGate kUsualGate{{0.8, 0.8, 0.9}, {0.5, 0.5, 0.8}};   // the server's default, from simulations on recorded replies (docs/reports/task_elastic_cache_report.md)
 
 struct Entry { std::int32_t idx; std::int32_t count; };   // penalised logit index and its occurrence count in the window
 

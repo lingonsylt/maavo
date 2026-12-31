@@ -1,4 +1,4 @@
-// Unit tests for the I/O test policy (task 0.2c bug 3 and item 10):
+// Unit tests for the I/O test policy:
 // filesystem refusal, mountinfo parsing on the real capture, backing-device
 // resolution, and the NVMe plausibility check.
 #include <chrono>
@@ -169,7 +169,7 @@ MAAVO_TEST(io_plausibility_latency_floor) {
     CHECK(both.summary().find("suspect:") == 0);
 }
 
-// make_directories must create every missing ancestor (M10.6a found the Linux
+// make_directories must create every missing ancestor (a review found the Linux
 // walk dropped the separators, so "/a/b/c" became "/a", "/ab", ...).
 MAAVO_TEST(platform_make_directories_nested) {
     namespace fs = std::filesystem;

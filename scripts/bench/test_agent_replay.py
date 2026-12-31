@@ -91,7 +91,7 @@ class StreamTest(unittest.TestCase):
     def test_round_zero_is_included_and_counts_must_match(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "server.log"
-            rounds = "".join(f"M95R P={i} k=3 m=0 nc=1 draft_ms={i} verify_ms=2.5\n" for i in range(9))
+            rounds = "".join(f"round P={i} k=3 m=0 nc=1 draft_ms={i} verify_ms=2.5\n" for i in range(9))
             path.write_text(rounds + "[req 1] timing dec_rounds=9\n[req 2] timing dec_rounds=0\n")
             timings = replay.parse_server_log(path, capture_rounds=True)[1]
             self.assertEqual([r["draft_ms"] for r in timings[1]["first_rounds"]], list(range(8)))

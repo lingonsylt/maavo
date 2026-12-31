@@ -1,4 +1,4 @@
-# maavo-dashboard (task M13): the web page with the server's numbers and their history. CPU only, no GPU headers. Needs SQLite's development files;
+# maavo-dashboard: the web page with the server's numbers and their history. CPU only, no GPU headers. Needs SQLite's development files;
 # without them it is left out with a message and everything else builds as before. Included after cmake/maavo_server.cmake.
 find_package(SQLite3 QUIET)
 if(NOT SQLite3_FOUND)

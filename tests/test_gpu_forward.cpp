@@ -1,4 +1,4 @@
-// GPU forward pass vs the CPU reference on the real UD-IQ4_XS model (M2.2): per-layer residual agreement and logits for a
+// GPU forward pass vs the CPU reference on the real UD-IQ4_XS model: per-layer residual agreement and logits for a
 // short prompt. A sanity gate, not the parity gate: the parity numbers (KL, top-1) come from `maavo-run --kl-base`.
 // Skips with a reason when the model file is missing.
 #include <cmath>
@@ -28,7 +28,7 @@ std::string find_model() {
     }
     return {};
 }
-// M12.1: the abliterated AD-IQ4_XS file (Q4_1 engram table, Q8_0 PLE projections, Q5_K layers beside IQ4_XS ones)
+// The abliterated AD-IQ4_XS file (Q4_1 engram table, Q8_0 PLE projections, Q5_K layers beside IQ4_XS ones)
 std::string find_ad_model() {
     if (const char* e = std::getenv("MAAVO_AD_MODEL")) return e;
     const char* home = std::getenv("HOME");
@@ -39,8 +39,7 @@ std::string find_ad_model() {
 }
 
 void forward_vs_ref(const std::string& path) {
-    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
-    gputest::pool_release_store();   // the CPU reference model and this test's host-pinned engine need the host memory that a store of an earlier subtest holds
+    gputest::pool_close();   // this test opens engines of its own, and the CPU reference model needs the host memory
     std::string err;
     auto file = gguf::GgufFile::open(path, err);
     CHECK(file != nullptr);
@@ -61,7 +60,7 @@ void forward_vs_ref(const std::string& path) {
     rm->eval(toks.data(), pos.data(), T, want.data(), &ref_logits);
 
     engine::EngineOptions eo;
-    eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
+    eo.prefill_chunk = 0;   // batched prefill (default) is not under test here
     eo.max_ctx = 64;
     eo.verbose = false;
     auto eng = gputest::open_engine(*file, eo, err);
@@ -97,7 +96,7 @@ void forward_vs_ref(const std::string& path) {
     for (int il = 0; il < int(cfg.n_layer); ++il) worst_layer = std::max(worst_layer, std::sqrt(d2[il] / r2[il]));
     std::printf("       worst layer rel-rms %.4f, worst logits rel-rms %.4f, argmax equal %d/%d, %llu launches per token\n", worst_layer, worst_logit, same, T,
                 static_cast<unsigned long long>(eng->stats().launches_last_eval));
-    CHECK(worst_layer < 0.12);   // two-term activations (M2.4); single-term gave 0.177
+    CHECK(worst_layer < 0.12);   // two-term activations; single-term gave 0.177
     CHECK(worst_logit < 0.25);   // single-term gave 0.243
     CHECK(same >= T - 3);
 }

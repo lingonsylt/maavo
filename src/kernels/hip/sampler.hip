@@ -1,5 +1,5 @@
-// GPU sampler (M5.3): temperature / top-k / top-p / min-p / penalties over a full-vocabulary logits row, seeded sampling, and the exact speculative
-// rejection step. One cooperative launch (all workgroups co-resident, hand-written counter barrier like the window kernel's) evaluates the
+// GPU sampler: temperature / top-k / top-p / min-p / penalties over a full-vocabulary logits row, seeded sampling, and the exact speculative
+// rejection step. One launch of workgroups that wait for each other (all of them fit on the card; hand-written counter barrier like the window kernel's) evaluates the
 // distribution of up to kMaxRows rows in parallel and then draws a token (mode 0) or runs a verify round (mode 1). The semantics are those of the CPU
 // reference in src/core/sampling.h; every sum is an exact 64-bit integer sum, so the result does not depend on the reduction order.
 //
@@ -227,7 +227,7 @@ extern "C" __global__ __launch_bounds__(256) void smp_run(SmpArgs A) {
     const int r = (wg / G < nr) ? wg / G : -1;
     const int g = wg % G;
     const Prm& P0 = A.prm;
-    // M10.4: with per_row (mode 0) every row has its own parameters; P is this workgroup's row's set. The barrier sequence must be the same in every workgroup, so the stages
+    // With per_row (mode 0) every row has its own parameters; P is this workgroup's row's set. The barrier sequence must be the same in every workgroup, so the stages
     // run when any row needs them and a row that does not discards their result.
     const bool per_row = A.mode == 0 && A.per_row;
     const Prm& P = per_row && r >= 0 ? A.rows[r].prm : P0;

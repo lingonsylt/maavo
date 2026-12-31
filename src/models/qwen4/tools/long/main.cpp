@@ -1,23 +1,23 @@
-// maavo-long (task M7.1): long-context and prefix-cache measurements on the real engine.
+// maavo-long: long-context and prefix-cache measurements on the real engine.
 //   --mode depth    batched prefill of L corpus tokens, then plain and speculative decoding at that depth (tok/s, VRAM, cache hit rate)
 //   --mode needle   needle-in-a-haystack: a fact hidden at a relative depth in L tokens of corpus text, asked after the text
-//   --mode dump     teacher-forced logits of the last --dump-n positions of an L-token prompt to a file (parity F16 vs int8 KV); --dump-win W (1..4): those
-//                   positions go through the decode window kernel in windows of W tokens instead of the batched prefill (M7.3)
+//   --mode dump     teacher-forced logits of the last --dump-n positions of an L-token prompt to a file (parity F16 vs int8 KV); --dump-win W (1..5): those
+//                   positions go through the decode window kernel in windows of W tokens instead of the batched prefill
 //   --mode cmp      compares two dump files: mean KL, top-1 agreement, max |logit error|
 //   --mode prefix   multi-turn agentic replay with and without prefix reuse
 //   --save-state FILE / --load-state FILE (depth mode, one --lens value): after the prefill of the first run the engine state (KV, GDN / conv states, positions, first token) is written to FILE;
-//                   with --load-state every run restores it instead of prefilling (M7.5; bit-exact, see --mode statecheck)
-//   --mode spillcheck  M10.6a: spill / restore times at depth --lens L1,L2 (from VRAM, from the pool, restore through staging and into the pool) and exactness (logits of 32 steps)
+//                   with --load-state every run restores it instead of prefilling (bit-exact, see --mode statecheck)
+//   --mode spillcheck  spill / restore times at depth --lens L1,L2 (from VRAM, from the pool, restore through staging and into the pool) and exactness (logits of 32 steps)
 //   --mode statecheck  prefill L tokens, save the state, decode 32 tokens and hash their logits; reset, load the state, decode again: the logits and tokens must be bit-identical
-//   --mode passes   M7.7: ms per window pass at fixed N (--ns 1,2,3,4) at depth --lens L, replaying the greedy continuation (all drafts "accepted"), with cache counters and, with --prof,
-//                   the per-phase profile; --fixk K (1..3) in depth mode runs fixed-k speculation and prints draft / verify ms per round
+//   --mode passes   ms per window pass at fixed N (--ns 1,2,3,4,5) at depth --lens L, replaying the greedy continuation (all drafts "accepted"), with cache counters and, with --prof,
+//                   the per-phase profile; --fixk K (1..4) in depth mode runs fixed-k speculation and prints draft / verify ms per round
 //   --mode ab       paired comparison of kernel builds in one process: --ab DIR[,DIR..] names directories with other builds of the decode objects; the word `full` in the list is the engine's own
 //                   build with the full output head, `stream:WORKGROUPS[:DEPTH[:MIB]]` the same build with that many streamers (Engine::debug_set_streamers).
 //                   Every pass of the replay runs once cold (its experts may be missing) and then once per build from the same state, in rotated order;
 //                   the draft chain likewise. The passes compute what a sampler with top_k = --top (default 20) needs. Prints the paired differences, with --prof per phase
 //                   (--wg-prof: per workgroup), and counts passes whose tokens (with --hash-logits, which takes the full head: logits) differ from the engine's own build
-//   --mode mspasses M10.3: ms per pass of the multi-session window (C=2 k=1, C=4 k=0) against the single-session window passes at depth --lens L (run_mspasses)
-//   --mode quick    M7.5: the quick benchmark in ONE engine process (scripts/bench/quick.sh): plain and adaptive-spec decode on short prompts, prefill, plain and spec decode at depth
+//   --mode mspasses ms per pass of the multi-session window (C=2 k=1, C=4 k=0) against the single-session window passes at depth --lens L (run_mspasses)
+//   --mode quick    the quick benchmark in ONE engine process (scripts/bench/quick.sh): plain and adaptive-spec decode on short prompts, prefill, plain and spec decode at depth
 // Corpus: --text FILE (default bench/long/long_corpus.txt, multilingual text, specifications and technical reports).
 #include <algorithm>
 #include <chrono>
@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "core/args.h"
 #include "core/gguf/gguf.h"
 #include "core/sampling.h"
 #include "models/qwen4/chat_template.h"
@@ -48,73 +49,81 @@ namespace {
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 struct Args {
-    std::string model, mode = "depth", text = "bench/long/long_corpus.txt", cache_profile, mtp_file, mtp_list = "config/draft_vocab_corpus.i32";
+    std::string model, mode = "depth", text = "bench/long/long_corpus.txt", cache_profile, mtp_file, mtp_list = "config/draft_vocab_agent.i32";
     std::string save_state, load_state, state_dir, qprompts = "bench/prompts/chat_1.txt,bench/prompts/code_1.txt,bench/prompts/math_1.txt", summary_file;
     std::string ns = "1,2,3,4", lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script, ab;
     double halflife = 125.0;
-    int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, dump_win = 0, wgs = 0, top = 20, qprefill = 16384, qdepth = 32768;
-    bool spec = true, plain = true, mtp = true, prof = false, wg_prof = false, hash_logits = false;
+    int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, vram_room = 0, dump_win = 0, wgs = 0, top = 20, qprefill = 16384, qdepth = 32768;
+    int turns = 5, tool_chars = 12000, sys_chars = 6000;
+    bool spec = true, plain = true, mtp = true, prof = false, wg_prof = false, hash_logits = false, extend = false;
     engine::Streamers streamers;
 };
 
 bool parse(int argc, char** argv, Args& a) {
-    for (int i = 1; i < argc; ++i) {
-        const std::string s = argv[i];
-        auto nx = [&](std::string& v) { if (i + 1 >= argc) return false; v = argv[++i]; return true; };
-        auto ni = [&](int& v) { if (i + 1 >= argc) return false; v = std::atoi(argv[++i]); return true; };
-        if (s == "--model") { if (!nx(a.model)) return false; }
-        else if (s == "--mode") { if (!nx(a.mode)) return false; }
-        else if (s == "--text") { if (!nx(a.text)) return false; }
-        else if (s == "--text-off") { if (!ni(a.text_off)) return false; }
-        else if (s == "--cache-profile") { if (!nx(a.cache_profile)) return false; }
-        else if (s == "--mtp-file") { if (!nx(a.mtp_file)) return false; }
-        else if (s == "--mtp-list") { if (!nx(a.mtp_list)) return false; }
-        else if (s == "--save-state") { if (!nx(a.save_state)) return false; }
-        else if (s == "--load-state") { if (!nx(a.load_state)) return false; }
-        else if (s == "--state-dir") { if (!nx(a.state_dir)) return false; }
-        else if (s == "--qprompts") { if (!nx(a.qprompts)) return false; }
-        else if (s == "--summary-file") { if (!nx(a.summary_file)) return false; }
-        else if (s == "--qprefill") { if (!ni(a.qprefill)) return false; }
-        else if (s == "--qdepth") { if (!ni(a.qdepth)) return false; }
-        else if (s == "--cache-halflife") { std::string t; if (!nx(t)) return false; a.halflife = std::atof(t.c_str()); }
-        else if (s == "--ns") { if (!nx(a.ns)) return false; }
-        else if (s == "--ab") { if (!nx(a.ab)) return false; }
-        else if (s == "--top") { if (!ni(a.top)) return false; }
-        else if (s == "--fixk") { if (!ni(a.fixk)) return false; }
-        else if (s == "--warm") { if (!ni(a.warm)) return false; }
-        else if (s == "--lens") { if (!nx(a.lens)) return false; }
-        else if (s == "--out") { if (!nx(a.out)) return false; }
-        else if (s == "--in1") { if (!nx(a.in1)) return false; }
-        else if (s == "--in2") { if (!nx(a.in2)) return false; }
-        else if (s == "--vram-file") { if (!nx(a.vram_file)) return false; }
-        else if (s == "--positions") { if (!nx(a.positions)) return false; }
-        else if (s == "--script") { if (!nx(a.script)) return false; }
-        else if (s == "--n") { if (!ni(a.n)) return false; }
-        else if (s == "--runs") { if (!ni(a.runs)) return false; }
-        else if (s == "--ctx") { if (!ni(a.ctx)) return false; }
-        else if (s == "--cache-slots") { if (!ni(a.cache_slots)) return false; }
-        else if (s == "--wgs") { if (!ni(a.wgs)) return false; }     // workgroups of the window kernel (0: the engine default)
+    ArgReader r(argc, argv);
+    while (r.next()) {
+        const std::string& s = r.option;
+        if (s == "--model") r.text(a.model);
+        else if (s == "--mode") r.text(a.mode);
+        else if (s == "--text") r.text(a.text);
+        else if (s == "--text-off") r.number(a.text_off);
+        else if (s == "--cache-profile") r.text(a.cache_profile);
+        else if (s == "--mtp-file") r.text(a.mtp_file);
+        else if (s == "--mtp-list") r.text(a.mtp_list);
+        else if (s == "--save-state") r.text(a.save_state);
+        else if (s == "--load-state") r.text(a.load_state);
+        else if (s == "--state-dir") r.text(a.state_dir);
+        else if (s == "--qprompts") r.text(a.qprompts);
+        else if (s == "--summary-file") r.text(a.summary_file);
+        else if (s == "--qprefill") r.number(a.qprefill);
+        else if (s == "--qdepth") r.number(a.qdepth);
+        else if (s == "--cache-halflife") r.number(a.halflife);
+        else if (s == "--ns") r.text(a.ns);
+        else if (s == "--ab") r.text(a.ab);
+        else if (s == "--top") r.number(a.top);
+        else if (s == "--fixk") r.number(a.fixk);
+        else if (s == "--warm") r.number(a.warm);
+        else if (s == "--lens") r.text(a.lens);
+        else if (s == "--out") r.text(a.out);
+        else if (s == "--in1") r.text(a.in1);
+        else if (s == "--in2") r.text(a.in2);
+        else if (s == "--vram-file") r.text(a.vram_file);
+        else if (s == "--positions") r.text(a.positions);
+        else if (s == "--script") r.text(a.script);
+        else if (s == "--n") r.number(a.n);
+        else if (s == "--runs") r.number(a.runs);
+        else if (s == "--ctx") r.number(a.ctx);
+        else if (s == "--cache-slots") r.number(a.cache_slots);
+        else if (s == "--wgs") r.number(a.wgs);     // workgroups of the window kernel (0: the engine default)
         else if (s == "--streamers") {   // WORKGROUPS[:DEPTH[:MIB]]: EngineOptions::streamers
             std::string t;
-            if (!nx(t) || std::sscanf(t.c_str(), "%d:%d:%d", &a.streamers.workgroups, &a.streamers.depth, &a.streamers.mib) < 1) return false;
+            if (r.text(t) && std::sscanf(t.c_str(), "%d:%d:%d", &a.streamers.workgroups, &a.streamers.depth, &a.streamers.mib) < 1) r.fail("--streamers needs WORKGROUPS[:DEPTH[:MIB]], not " + t);
         }
-        else if (s == "--cache-reserve") { if (!ni(a.cache_reserve)) return false; }
-        else if (s == "--dump-n") { if (!ni(a.dump_n)) return false; }
-        else if (s == "--dump-win") { if (!ni(a.dump_win)) return false; }
-        else if (s == "--chunk") { if (!ni(a.chunk)) return false; }
-        else if (s == "--kv-int8") { if (!ni(a.kv_int8)) return false; }
-        else if (s == "--prefix-mib") { if (!ni(a.prefix_mib)) return false; }
-        else if (s == "--prefix-interval") { if (!ni(a.prefix_interval)) return false; }
-        else if (s == "--reuse") { if (!ni(a.reuse)) return false; }
+        else if (s == "--cache-reserve") r.number(a.cache_reserve);
+        else if (s == "--vram-room") r.number(a.vram_room);
+        else if (s == "--dump-n") r.number(a.dump_n);
+        else if (s == "--dump-win") r.number(a.dump_win);
+        else if (s == "--chunk") r.number(a.chunk);
+        else if (s == "--kv-int8") r.number(a.kv_int8);
+        else if (s == "--prefix-mib") r.number(a.prefix_mib);
+        else if (s == "--prefix-interval") r.number(a.prefix_interval);
+        else if (s == "--reuse") r.number(a.reuse);
         else if (s == "--no-spec") a.spec = false;
         else if (s == "--no-plain") a.plain = false;
         else if (s == "--no-mtp") a.mtp = false;
         else if (s == "--prof") a.prof = true;
         else if (s == "--wg-prof") a.prof = a.wg_prof = true;
         else if (s == "--hash-logits") a.hash_logits = true;   // mode passes: hash of the logits of all replayed positions (the same set for every N); the times then include the logits
-        else return false;
+        else if (s == "--turns") r.number(a.turns, 1);               // mode prefix: tool results, the characters of each, those of the system prompt; --extend: the next prompt keeps the
+        else if (s == "--tool-chars") r.number(a.tool_chars, 1);     // generated tokens as they are, else the template writes the reply
+        else if (s == "--sys-chars") r.number(a.sys_chars, 0);
+        else if (s == "--extend") a.extend = true;
+        else r.unknown();
     }
-    return !a.model.empty() || a.mode == "cmp";
+    if (a.model.empty() && a.mode != "cmp") r.fail("needs --model");
+    if (r.error.empty()) return true;
+    std::fprintf(stderr, "maavo-long: %s\n", r.error.c_str());
+    return false;
 }
 
 std::vector<int> split_ints(const std::string& s) {
@@ -138,12 +147,12 @@ std::vector<double> split_doubles(const std::string& s) {
 
 double med(std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : v[v.size() / 2]; }
 
-long vram_used_mib(const Args& a) {
-    if (a.vram_file.empty()) return -1;
+std::string vram_used(const Args& a) {   // by the driver's counter (--vram-file)
+    if (a.vram_file.empty()) return "unavailable: no --vram-file";
     std::ifstream f(a.vram_file);
     unsigned long long b = 0;
-    if (!(f >> b)) return -1;
-    return static_cast<long>(b >> 20);
+    if (!(f >> b)) return "unavailable: cannot read " + a.vram_file;
+    return std::to_string(b >> 20) + " MiB";
 }
 
 std::string read_file(const std::string& p) {
@@ -188,10 +197,11 @@ bool open_all(Ctx& c, int max_ctx, bool want_mtp, std::string& err) {
     eo.streamers = a.streamers;
     eo.cache_slots = a.cache_slots;
     eo.cache_reserve_mib = a.cache_reserve;
+    eo.vram_room_mib = a.vram_room;
     eo.cache_profile = a.cache_profile;
     eo.cache_halflife = a.halflife;
     eo.prefill_chunk = a.chunk;
-    if (want_mtp) { eo.mtp = true; eo.mtp_vocab = 32768; eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file; }
+    if (want_mtp) { eo.mtp = true; eo.mtp_vocab = 32768; eo.mtp_request_rows = 2048; eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file; }
     eo.kv_int8 = a.kv_int8;
     eo.prof = a.prof;
     eo.prefix_cache_mib = a.prefix_mib;
@@ -235,8 +245,8 @@ int run_depth(Ctx& c) {
     engine::Engine& e = *c.eng;
     if (static_cast<int>(c.corpus.size()) < maxlen) { std::fprintf(stderr, "corpus has only %zu tokens (< %d)\n", c.corpus.size(), maxlen); return 1; }
     const auto& st = e.stats();
-    std::printf("corpus %zu tokens; engine: max_ctx %d, state %.0f MiB, cache %d slots/layer (%.0f MiB arena), kv_int8 %d; VRAM used after open %ld MiB\n", c.corpus.size(),
-                a.ctx > 0 ? a.ctx : maxlen + a.n + 16, st.vram_state_bytes / 1048576.0, st.cache_slots, st.vram_cache_bytes / 1048576.0, a.kv_int8, vram_used_mib(a));
+    std::printf("corpus %zu tokens; engine: max_ctx %d, state %.0f MiB, cache %d slots/layer (%.0f MiB arena), kv_int8 %d; VRAM used after open %s\n", c.corpus.size(),
+                a.ctx > 0 ? a.ctx : maxlen + a.n + 16, st.vram_state_bytes / 1048576.0, st.cache_slots, st.vram_cache_bytes / 1048576.0, a.kv_int8, vram_used(a).c_str());
     auto eog = [](std::int32_t) { return false; };
     // warm-up: module load and code cache
     e.reset();
@@ -245,13 +255,13 @@ int run_depth(Ctx& c) {
         std::vector<std::int32_t> prompt = build_prompt(c, L, a.text_off, kQuestion, err);
         if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         std::vector<double> pre_ms, plain_tps, spec_tps, spec_tpr;
-        long vram_after = -1;
+        std::string vram_after;
         for (int mode = 0; mode < 2; ++mode) {
             if ((mode == 0 && !a.plain) || (mode == 1 && !a.spec)) continue;
             for (int r = 0; r < a.runs; ++r) {
                 std::int32_t am = -1;
                 const double t0 = now_s();
-                if (!a.load_state.empty()) {   // M7.5: restore the prefilled sequence instead of prefilling it
+                if (!a.load_state.empty()) {   // restore the prefilled sequence instead of prefilling it
                     std::vector<std::int32_t> note;
                     if (!e.load_state(a.load_state, note, err)) { std::fprintf(stderr, "load-state: %s\n", err.c_str()); return 1; }
                     if (note.empty() || e.sequence() != prompt) { std::fprintf(stderr, "load-state: the state file does not hold this prompt (%d tokens, --lens %d, --text-off / corpus must match)\n", e.n_past(), L); return 1; }
@@ -267,7 +277,7 @@ int run_depth(Ctx& c) {
                     std::printf("  state saved to %s (%d tokens)\n", a.save_state.c_str(), L);
                 }
                 if (mode == 0) pre_ms.push_back(tp);
-                if (vram_after < 0) vram_after = vram_used_mib(a);
+                if (vram_after.empty()) vram_after = vram_used(a);
                 if (e.has_expert_cache()) { e.cache_sync(); e.cache_reset_stats(); }
                 engine::GenParams gp;
                 gp.max_new = a.n;
@@ -275,10 +285,8 @@ int run_depth(Ctx& c) {
                 std::vector<double> stamp;   // time of every delivered token
                 engine::GenHooks hk;
                 hk.on_token = [&](std::int32_t) { stamp.push_back(now_s()); return true; };
-                engine::SpecConfig sc;
-                sc.adaptive = a.fixk == 0;
-                sc.kmax = 3;
-                if (a.fixk > 0) sc.k = a.fixk;
+                engine::SpecConfig sc = engine::SpecConfig::usual();
+                if (a.fixk > 0) { sc = {}; sc.k = a.fixk; }
                 engine::SpecStats ss;
                 std::vector<std::int32_t> out;
                 const engine::GenOutcome o = engine::decode(e, prompt, am, gp, eog, mode == 1 ? &sc : nullptr, &ss, hk, &out);
@@ -290,8 +298,8 @@ int run_depth(Ctx& c) {
                 if (mode == 1) spec_tpr.push_back(ss.rounds ? double(ss.committed) / ss.rounds : 0.0);
                 std::printf("  L=%d %s run %d: %s %.1f ms (%.1f tok/s), decode %.2f tok/s (%ld tokens in %.3f s; per 128 tokens: %s)%s", L, mode == 0 ? "plain" : "spec-adaptive", r + 1, a.load_state.empty() ? "prefill" : "state load", tp, L / (tp / 1000.0), tps,
                             o.n_generated, o.decode_s, win.c_str(), mode == 1 ? "" : "\n");
-                if (mode == 1) std::printf(", %.3f committed/round over %ld rounds, rounds by k: %ld/%ld/%ld\n", ss.rounds ? double(ss.committed) / ss.rounds : 0.0, ss.rounds, ss.rounds_k[1], ss.rounds_k[2], ss.rounds_k[3]);
-                if (mode == 1 && ss.rounds > 0) {   // M7.7: cost of a round split into the MTP draft and the verify window
+                if (mode == 1) std::printf(", %.3f committed/round over %ld rounds, %s\n", ss.rounds ? double(ss.committed) / ss.rounds : 0.0, ss.rounds, ss.drafts().c_str());
+                if (mode == 1 && ss.rounds > 0) {   // cost of a round split into the MTP draft and the verify window
                     std::printf("    rounds: %ld, mean %.3f ms per round = draft %.3f + verify %.3f + rollback %.3f ms; verify by N:", ss.rounds, (ss.draft_ms + ss.verify_ms + ss.rollback_ms) / ss.rounds, ss.draft_ms / ss.rounds, ss.verify_ms / ss.rounds, ss.rollback_ms / ss.rounds);
                     for (const auto& kv : ss.verify_by_n) std::printf(" N=%d %.3f ms (x%ld)", kv.first, kv.second.first / kv.second.second, kv.second.second);
                     std::printf("; draft by (catch-up, k):");
@@ -304,8 +312,8 @@ int run_depth(Ctx& c) {
         }
         const std::size_t nq = 11;   // QSA layers incl. the MTP block
         const double kv_f16 = nq * (double(L) * (512 * 2 * 2 + 128 * 2) + double(L / 4) * 128 * 2) / 1048576.0;
-        std::printf("DEPTH %d: prefill median %.1f ms = %.1f tok/s | plain tok/s median %.2f (%zu runs) | spec-adaptive tok/s median %.2f (%zu runs), committed/round %.3f | KV+indexer in use (F16 layout, %zu layers) %.0f MiB | VRAM used after prefill %ld MiB\n",
-                    L, med(pre_ms), L / (med(pre_ms) / 1000.0), med(plain_tps), plain_tps.size(), med(spec_tps), spec_tps.size(), med(spec_tpr), nq, kv_f16, vram_after);
+        std::printf("DEPTH %d: prefill median %.1f ms = %.1f tok/s | plain tok/s median %.2f (%zu runs) | spec-adaptive tok/s median %.2f (%zu runs), committed/round %.3f | KV+indexer in use (F16 layout, %zu layers) %.0f MiB | VRAM used after prefill %s\n",
+                    L, med(pre_ms), L / (med(pre_ms) / 1000.0), med(plain_tps), plain_tps.size(), med(spec_tps), spec_tps.size(), med(spec_tpr), nq, kv_f16, vram_after.c_str());
         std::fflush(stdout);
     }
     return 0;
@@ -395,11 +403,11 @@ int run_dump(Ctx& c) {
     std::int32_t first = -1;
     const double t0 = now_s();
     if (a.dump_win > 0) {
-        // M7.3: the last cnt positions teacher-forced through the decode (window) kernel in windows of dump_win tokens, logits of every position
-        const int W = std::min(4, a.dump_win);
+        // The last cnt positions teacher-forced through the decode (window) kernel in windows of dump_win tokens, logits of every position
+        const int W = std::min(engine::kMaxWindow, a.dump_win);
         if (L - cnt > 0) e.prefill(prompt.data(), L - cnt, &first);
         std::vector<float> lg(std::size_t(W) * V);
-        std::int32_t am[4];
+        std::int32_t am[engine::kMaxWindow];
         for (int i = L - cnt; i < L; i += W) {
             const int nw = std::min(W, L - i);
             e.eval_window(prompt.data() + i, nw, i, am, lg.data());
@@ -478,11 +486,8 @@ int run_cmp(Ctx& c) {
 int run_prefix(Ctx& c) {
     Args& a = c.a;
     if (a.reuse && a.prefix_mib <= 0) a.prefix_mib = 1024;
-    int turns = 5, tool_chars = 12000, sys_chars = 6000;
-    if (const char* v = std::getenv("TURNS")) turns = std::atoi(v);
-    if (const char* v = std::getenv("TOOL_CHARS")) tool_chars = std::atoi(v);
-    if (const char* v = std::getenv("SYS_CHARS")) sys_chars = std::atoi(v);
-    const bool extend = std::getenv("EXTEND") != nullptr;   // next prompt = previous prompt + generated tokens + the new tool result (the template keeps the reply as generated)
+    const int turns = a.turns, tool_chars = a.tool_chars, sys_chars = a.sys_chars;
+    const bool extend = a.extend;   // next prompt = previous prompt + generated tokens + the new tool result (the template keeps the reply as generated)
     const std::string text = read_file(a.text);
     std::string err;
     const int est = (sys_chars + turns * tool_chars) / 3 + 4096;
@@ -549,9 +554,7 @@ int run_prefix(Ctx& c) {
             engine::GenParams gp;
             gp.max_new = 48;
             gp.ctx_limit = e.n_past() + 64;
-            engine::SpecConfig sc;
-            sc.adaptive = true;
-            sc.kmax = 3;
+            const engine::SpecConfig sc = engine::SpecConfig::usual();
             engine::decode(e, prompt, first, gp, eog, a.mtp && a.spec ? &sc : nullptr, nullptr, {}, &r.gen);
             if (reuse) e.prefix_checkpoint();
             std::printf("  pass %s turn %d: prompt %d tokens, kept %d (%s), restore %.1f ms, prefill %.1f ms, TTFT %.1f ms, generated %zu tokens\n", reuse ? "REUSE" : "FULL", t + 1, r.n_prompt, r.kept,
@@ -683,7 +686,7 @@ int run_kvstat(Ctx& c) {
     return 0;
 }
 
-// ---- quick: the M7.5 quick benchmark (one engine process) ---------------------------------------------------------------------------------------------------------
+// ---- quick: the quick benchmark (one engine process) ---------------------------------------------------------------------------------------------------------
 // Short prompts (chat template, thinking on, like maavo-run): plain and adaptive-spec decode, run 0 is a warm-up and is not counted, runs 1..R are; the spec output must equal the
 // plain output. Then batched prefill at --qprefill tokens (R runs) and decode at depth --qdepth: the prompt is prefilled once up to its last token (prefix checkpoint), every later
 // run restores that checkpoint (Engine::prefix_restore) and prefills only the last token, so a depth run costs the decode only. Every run's first token and, in plain mode, the
@@ -707,7 +710,7 @@ std::vector<std::int32_t> quick_prompt_ids(Ctx& c, const std::string& path, std:
     return c.tk->encode(text, true, false);
 }
 
-// ---- passes (M7.7) --------------------------------------------------------------------------------------------------------------------------------------
+// ---- passes --------------------------------------------------------------------------------------------------------------------------------------
 // ms per window pass at fixed N at depth L. The continuation is generated once by plain greedy decoding (N=1) from the prefilled state; then, for every N, the state is restored and the
 // same tokens are replayed in windows of N (so every window is a fully accepted verify window with realistic routing). Timing is the host wall time of eval_window.
 int run_passes(Ctx& c) {
@@ -763,21 +766,21 @@ int run_passes(Ctx& c) {
                 int measured = 0;
                 int fed = 0;
                 const int warm_passes = (a.warm + N - 1) / N;
-                const int nhash = a.hash_logits ? total / 12 * 12 : 0;   // a multiple of every N
+                const int nhash = a.hash_logits ? total / 60 * 60 : 0;   // a multiple of every N
                 std::vector<float> hl(nhash > 0 ? static_cast<std::size_t>(N) * e.config().n_vocab : 0);
                 std::uint64_t lhash = 1469598103934665603ull;
                 long mism = 0;
                 const unsigned pages = e.stats().stream_pages;
                 for (int p = 0; fed + N <= total; ++p) {
                     if (p == warm_passes && e.has_expert_cache()) { e.cache_sync(); e.cache_reset_stats(); }
-                    std::int32_t am4[4] = {};
+                    std::int32_t am_n[engine::kMaxWindow] = {};
                     const double t0 = now_s();
-                    e.eval_window(seq.data() + fed, N, e.n_past(), am4, nhash > 0 ? hl.data() : nullptr);
+                    e.eval_window(seq.data() + fed, N, e.n_past(), am_n, nhash > 0 ? hl.data() : nullptr);
                     const double dt = (now_s() - t0) * 1000.0;
                     if (fed + N <= nhash) {
                         const auto* b = reinterpret_cast<const std::uint8_t*>(hl.data());
                         for (std::size_t q = 0; q < hl.size() * sizeof(float); ++q) { lhash ^= b[q]; lhash *= 1099511628211ull; }
-                        for (int i = 0; i < N; ++i) mism += am4[i] != seq[static_cast<std::size_t>(fed + i) + 1];
+                        for (int i = 0; i < N; ++i) mism += am_n[i] != seq[static_cast<std::size_t>(fed + i) + 1];
                     }
                     fed += N;
                     if (p < warm_passes) continue;
@@ -865,8 +868,7 @@ int run_quick(Ctx& c) {
         for (int r = 0; r <= a.runs; ++r) {
             engine::GenParams gp;
             gp.max_new = a.n;
-            engine::SpecConfig sc;
-            sc.adaptive = true;
+            const engine::SpecConfig sc = engine::SpecConfig::usual();
             engine::SpecStats ss;
             std::vector<std::int32_t> out;
             const engine::GenOutcome o = engine::generate(e, ids, gp, eog, &sc, &ss, {}, &out);
@@ -918,7 +920,7 @@ int run_quick(Ctx& c) {
         std::int32_t first = -1;
         {
             const double t0 = now_s();
-            e.prefill(prompt.data(), Ld - 2, nullptr);   // checkpoint at Ld - 2 (even: M6.3, the paired attention kernels need resumes at even positions)
+            e.prefill(prompt.data(), Ld - 2, nullptr);   // checkpoint at Ld - 2 (even: the paired attention kernels need resumes at even positions)
             e.prefill(prompt.data() + Ld - 2, 2, &first);
             dpre_ms = (now_s() - t0) * 1000.0;
         }
@@ -939,8 +941,7 @@ int run_quick(Ctx& c) {
                 engine::GenParams gp;
                 gp.max_new = a.n;
                 gp.ctx_limit = e.n_past() + a.n + 8;
-                engine::SpecConfig sc;
-                sc.adaptive = true;
+                const engine::SpecConfig sc = engine::SpecConfig::usual();
                 engine::SpecStats ss;
                 std::vector<std::int32_t> out;
                 const engine::GenOutcome o = engine::decode(e, prompt, am, gp, [](std::int32_t) { return false; }, mode == 1 ? &sc : nullptr, mode == 1 ? &ss : nullptr, {}, &out);
@@ -970,7 +971,7 @@ int run_quick(Ctx& c) {
     return exact_bad == 0 ? 0 : 3;
 }
 
-// ---- statecheck: Engine::save_state / load_state are exact (M7.5) ----------------------------------------------------------------------------------------------
+// ---- statecheck: Engine::save_state / load_state are exact ----------------------------------------------------------------------------------------------
 int run_statecheck(Ctx& c) {
     const Args& a = c.a;
     const int L = split_ints(a.lens).front();
@@ -1002,8 +1003,7 @@ int run_statecheck(Ctx& c) {
         engine::GenParams gp;
         gp.max_new = 64;
         gp.ctx_limit = e.n_past() + 64 + 8;
-        engine::SpecConfig sc;
-        sc.adaptive = true;
+        const engine::SpecConfig sc = engine::SpecConfig::usual();
         engine::SpecStats ss;
         std::vector<std::int32_t> out;
         engine::decode(e, prompt, first, gp, [](std::int32_t) { return false; }, &sc, &ss, {}, &out);
@@ -1046,7 +1046,7 @@ int run_statecheck(Ctx& c) {
     return ok ? 0 : 3;
 }
 
-// ---- spillcheck: M10.6a spill tier at production depth ----------------------------------------------------------------------------------------------------
+// ---- spillcheck: the spill tier at production depth ----------------------------------------------------------------------------------------------------
 // Per L in --lens: prefill L tokens (with the end-of-prompt checkpoint), then --runs times each: spill the live sequence from VRAM, park it and spill the image from the pool, restore
 // through the staging slots, restore into the pool. Exactness: 32 plain decode steps after each kind of restore hash their full logits; they must equal those after the prefill.
 // --out DIR: the spill directory (files are removed afterwards). Needs --prefix-mib > 0 (parking needs the prefix cache).
@@ -1140,8 +1140,8 @@ int run_spillcheck(Ctx& c) {
 // ---- ab: kernel builds against each other in one process ---------------------------------------------------------------------------------------------------------------
 // The replay of --mode passes, but every pass runs 1 + 2 K times from the same state (rollback in between): first cold by the builds in turn, then by all K builds in rotated order with every
 // expert of the pass resident, twice each, and the second one counts: it finds in the caches of the card what a pass of the same build left there, as in production. The runs are paired, so a
-// few hundred passes resolve differences of some tens of microseconds. Then the same for the draft chain (one catch-up token, three drafts), behind a chain and a window pass of the same build.
-// --ab: directories with decode_window_n1..n4.co and decode_mtp.co (Engine::debug_add_kernels), `full` for the full output head, or `stream:WORKGROUPS[:DEPTH[:MIB]]` for passes with so many
+// few hundred passes resolve differences of some tens of microseconds. Then the same for the draft chain (one catch-up token, three drafts or --fixk), behind a chain and a window pass of the same build.
+// --ab: directories with decode_window_n1..n5.co and decode_mtp.co (Engine::debug_add_kernels), `full` for the full output head, or `stream:WORKGROUPS[:DEPTH[:MIB]]` for passes with so many
 // streamers (Engine::debug_set_streamers); build 0 is the engine's own. All others have the streamers of --streamers.
 int run_ab(Ctx& c) {
     const Args& a = c.a;
@@ -1193,7 +1193,7 @@ int run_ab(Ctx& c) {
     const std::size_t V = e.config().n_vocab;
     std::vector<float> ref, got;   // logits of the cold and of the last run of a group
 
-    struct Run { double ms = 0; std::int32_t tokens[4] = {-1, -1, -1, -1}; };
+    struct Run { double ms = 0; std::int32_t tokens[engine::kMaxWindow] = {}; };
     // Groups of launches: next(g) prepares group g, launch() does it once and can be repeated, before() runs in front of a launch that counts. `skip`: groups that only warm up
     const auto compare = [&](const std::string& what, int groups, int skip, const auto& next, const auto& before, const auto& launch, const auto& profile_of) {
         struct Arm { std::vector<double> warm, cold; double missing = 0, miss_ms = 0, pages = 0; tools::PhaseProfile profile; long token_diff = 0, logit_diff = 0; double logit_max = 0; };
@@ -1220,7 +1220,7 @@ int run_ab(Ctx& c) {
                     first.miss_ms += first.cold.back() - r.ms;
                 }
                 if (a.prof) profile_of(arm.profile);
-                arm.token_diff += !std::equal(r.tokens, r.tokens + 4, cold.tokens);
+                arm.token_diff += !std::equal(std::begin(r.tokens), std::end(r.tokens), cold.tokens);
                 if (ref.empty() || std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0) continue;
                 ++arm.logit_diff;
                 for (std::size_t i = 0; i < ref.size(); ++i) arm.logit_max = std::max(arm.logit_max, double(std::fabs(ref[i] - got[i])));
@@ -1286,7 +1286,7 @@ int run_ab(Ctx& c) {
         };
         const auto chain = [&] {
             Run r;
-            e.mtp_draft(L + at, &seq[static_cast<std::size_t>(at)], &row, 1, 3, r.tokens);
+            e.mtp_draft(L + at, &seq[static_cast<std::size_t>(at)], &row, 1, a.fixk ? a.fixk : 3, r.tokens);
             r.ms = e.stats().mtp_ms_last;
             return r;
         };
@@ -1296,7 +1296,7 @@ int run_ab(Ctx& c) {
     return 0;
 }
 
-// ---- mspasses (M10.3) -----------------------------------------------------------------------------------------------------------------------------------
+// ---- mspasses -----------------------------------------------------------------------------------------------------------------------------------
 // ms per pass of the multi-session window (Engine::eval_ms, decode_window_ms1..4) against the single-session window passes, at depth --lens L, in ONE engine process.
 // Four sessions: chat prompts of exactly L tokens around different parts of the corpus (corpus offsets 0, 50000, 100000, 150000 + --text-off), each with its own
 // request (summary, review, program, explanation: different answers, so the cross-session expert union is not that of one formulaic opening). Each session decodes
@@ -1308,7 +1308,7 @@ int run_ab(Ctx& c) {
 //   C2k1          eval_ms, sessions 0 and 1, 2 tokens each (N=4)
 //   C2k1s         eval_ms, secondaries 1 and 2, 2 tokens each (N=4, no live sequence)
 //   C4k0          eval_ms, sessions 0..3, 1 token each (N=4)
-// Timing is the host wall time around the call (as --mode passes and M7.8). Also printed: the mean expert union per MoE layer and the cache misses per pass.
+// Timing is the host wall time around the call (as --mode passes). Also printed: the mean expert union per MoE layer and the cache misses per pass.
 const char* const kMsQuestion[4] = {
     kQuestion,
     "\n\nWrite a critical review of the text above: what is unclear, what is missing, and which claims would need evidence?",

@@ -1,5 +1,4 @@
 hip_4.2 { global: hip*; local: *; };
 hip_5.1 { global: hipMemAddressFree; hipMemAddressReserve; hipMemCreate; hipMemGetAllocationGranularity; hipMemMap; hipMemRelease; hipMemSetAccess; hipMemUnmap; } hip_4.2;
-hip_5.5 { global: hipModuleLaunchCooperativeKernel; } hip_5.1;
-hip_6.0 { global: hipGetDevicePropertiesR0600; } hip_5.5;
+hip_6.0 { global: hipGetDevicePropertiesR0600; } hip_5.1;
 hip_7.2 { global: hipKernelGetParamInfo; } hip_6.0;

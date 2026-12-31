@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M0.1 llama.cpp baseline: best-effort partial-MoE-offload configuration on 16 GB, then measurements.
+# llama.cpp baseline: best-effort partial-MoE-offload configuration on 16 GB, then measurements.
 #
 # usage: llamacpp_baseline.sh <model.gguf> <hip|vulkan|unsloth-hip> <outdir> [--dry-run]
 #
@@ -44,7 +44,7 @@ PROBE_CTX_CHAIN=${PROBE_CTX_CHAIN:-"131584 65792 33024 16640"}   # deepest depth
 N_LAYERS=${N_LAYERS:-40}
 TRIAL_TIMEOUT=${TRIAL_TIMEOUT:-900}; MAIN_TIMEOUT=${MAIN_TIMEOUT:-7200}
 EXTRA_BENCH_ARGS=${EXTRA_BENCH_ARGS:-}
-# KV bytes per token used only by the "estimate" probe (plan section 4: about 25 KiB/token at 16-bit, halved for q8_0).
+# KV bytes per token used only by the "estimate" probe (about 25 KiB/token at 16-bit, halved for q8_0).
 KV_BYTES_F16=25600; KV_BYTES_Q8=13600
 
 resolve_backend "$BACKEND"

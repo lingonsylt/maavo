@@ -1,17 +1,17 @@
-// Parameter structs of the GPU sampler (M5.3, sampler.hip), shared by the device code and src/gpu/sampler.cpp. Plain C layout. The semantics are
+// Parameter structs of the GPU sampler (sampler.hip), shared by the device code and src/gpu/sampler.cpp. Plain C layout. The semantics are
 // defined in src/core/sampling.h (CPU reference).
 #pragma once
 #include <stdint.h>
 
 namespace maavo_smp {
 
-constexpr int kMaxRows = 5;      // distributions per launch: up to 4 target rows (a verify window) or 1 draft / plain row
+constexpr int kMaxRows = 5;      // distributions per launch: the target rows of a verify window, or 1 draft / plain row
 constexpr int kMaxWg = 64;       // workgroups per launch (partial-sum slots)
 constexpr int kBins = 256;
 
 struct Ent { int idx, count; };   // penalised logit index and its count in the history window
 
-struct Prm {                      // one parameter set per launch (all rows of a launch share it), or per row with SmpArgs::per_row (mode 0, M10.4)
+struct Prm {                      // one parameter set per launch (all rows of a launch share it), or per row with SmpArgs::per_row (mode 0)
     float invT, min_p, top_p, rep;
     float pres, freq;
     int top_k, greedy;
@@ -41,8 +41,8 @@ struct RowDesc {
     int* out_tok;                 // mode 0: token id (idmap applied)
     int* out_row;                 // mode 0: row index (before idmap); may be null
     const int* idmap;             // row -> token id (null: identity)
-    Prm prm;                      // M10.4, mode 0 with SmpArgs::per_row: this row's parameters
-    unsigned long long seed;      // M10.4, mode 0 with SmpArgs::per_row: this row's RNG seed
+    Prm prm;                      // mode 0 with SmpArgs::per_row: this row's parameters
+    unsigned long long seed;      // mode 0 with SmpArgs::per_row: this row's RNG seed
 };
 
 // Single pinned readback for all synchronous draws, including the barrier status.
@@ -69,7 +69,7 @@ struct Scr {                      // global scratch of the sampler; zero at allo
 struct SmpArgs {
     int mode;                     // 0: draw from the rows flagged `sample`; 1: speculative verify
     int nrows;                    // rows in rows[]: mode 1: k + 1 target rows
-    int per_row;                  // M10.4, mode 0 only: every row has its own parameters and seed (RowDesc::prm / seed); 0: prm and seed below for all rows
+    int per_row;                  // mode 0 only: every row has its own parameters and seed (RowDesc::prm / seed); 0: prm and seed below for all rows
     Prm prm;
     RowDesc rows[kMaxRows];
     // mode 1

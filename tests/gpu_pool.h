@@ -1,11 +1,11 @@
 #pragma once
-// M7.5: one open engine shared by the subtests of a maavo_gpu_tests process.
+// One open engine shared by the subtests of a maavo_gpu_tests process.
 //
 // Opening an engine costs 35 to 123 s (pinned expert store, expert-cache seeding, module loads), so subtests that use the same model and the same options must not open
 // their own. pool_engine() keeps ONE engine (and its GgufFile) alive; a request with the same model and options returns it after Engine::reset(), a request with other
 // model or options closes it first (two engines never coexist: the cache takes the free VRAM, and two mapped models make this 32 GB host swap).
 //
-// Order independence: Engine::reset() restores the sequence state exactly (M7.4c: bit-identical to a fresh engine); what survives is the expert-cache residency and policy
+// Order independence: Engine::reset() restores the sequence state exactly (bit-identical to a fresh engine); what survives is the expert-cache residency and policy
 // history, which only change timing and hit counters, never results (cache_miss_lane_bit_exact). A subtest that reads cache or prefix counters calls
 // cache_reset_stats() itself. The pool also clears the debug hook, the prefill tap and the cancel callback, so a subtest cannot leak those into the next one.
 // A subtest that needs a fresh engine (open / close behaviour, VMM cycles) simply opens its own and must call pool_close() first so that two engines never coexist.
@@ -57,7 +57,7 @@ inline void draft_head_env(maavo::engine::EngineOptions& eo) {
 
 inline maavo::engine::EngineOptions iq2w_options(int mtp_vocab = 8192) {
     maavo::engine::EngineOptions eo;
-    eo.prefill_chunk = 0;   // M6.2: batched prefill (default) is not under test here
+    eo.prefill_chunk = 0;   // batched prefill (default) is not under test here
     eo.max_ctx = 2304;      // the long-context window test needs this; the other tests only use short sequences (KV is addressed by position, the capacity changes nothing they compute)
     eo.verbose = false;
     eo.exec = maavo::engine::ExecMode::Window;
@@ -68,35 +68,34 @@ inline maavo::engine::EngineOptions iq2w_options(int mtp_vocab = 8192) {
     return eo;
 }
 
+// The ways a sampled speculative round can run. The first one is the reference of the others; an engine runs the second one unless a test says otherwise, which a RoundModes undoes at its end.
+struct RoundModes {
+    static constexpr maavo::engine::RoundMode all[] = {maavo::engine::RoundMode::Stepwise, maavo::engine::RoundMode::Fused, maavo::engine::RoundMode::FusedOverflow};
+    static const char* name(maavo::engine::RoundMode m) { return m == all[0] ? "stepwise" : m == all[1] ? "fused" : "fused with overflows"; }
+    maavo::engine::Engine& e;
+    ~RoundModes() { e.debug_rounds(maavo::engine::RoundMode::Fused); }
+};
+
 struct Pool {
     std::string model, key;
     std::unique_ptr<maavo::gguf::GgufFile> file;
     std::unique_ptr<maavo::tok::Tokenizer> tk;
     std::unique_ptr<maavo::engine::Engine> eng;
     int opens = 0, reuses = 0;
-    std::shared_ptr<void> store;    // the pinned expert store (cache mode) of the last engine: kept across engine lifetimes so that the next engine of the same model skips the 9 to 15 s of pinning
-    std::string store_model;        // model (first shard path) the store belongs to; a store of another model is released before the next one is pinned (two do not fit the host memory)
 };
 inline Pool& pool() { static Pool p; return p; }
 
 // Every field a test may vary (the string is compared, so a field missing here would make two different engines look equal: add new EngineOptions fields).
 inline std::string options_key(const maavo::engine::EngineOptions& o) {
     std::ostringstream s;
-    s << o.max_ctx << '|' << static_cast<int>(o.experts) << '|' << static_cast<int>(o.exec) << '|' << o.wgs << o.prof << o.miss_lanes << '|' << o.streamers.workgroups << '|' << o.streamers.depth << '|' << o.streamers.mib << '|' << o.round_opts << '|' << o.mtp << '|' << o.mtp_vocab << '|' << o.mtp_request_rows << '|'
-      << o.mtp_file << '|' << o.mtp_vocab_list << '|' << o.cache_slots << '|' << o.mtp_slots << '|' << o.cache_reserve_mib << '|' << o.cache_halflife << '|' << o.cache_profile << '|'
+    s << o.max_ctx << '|' << static_cast<int>(o.experts) << '|' << static_cast<int>(o.exec) << '|' << o.wgs << o.prof << o.miss_lanes << '|' << o.streamers.workgroups << '|' << o.streamers.depth << '|' << o.streamers.mib << '|' << o.mtp << '|' << o.mtp_vocab << '|' << o.mtp_request_rows << '|'
+      << o.mtp_file << '|' << o.mtp_vocab_list << '|' << o.cache_slots << '|' << o.mtp_slots << '|' << o.cache_reserve_mib << '|' << o.vram_room_mib << '|' << o.cache_halflife << '|' << o.cache_profile << '|'
       << o.cache_audit << '|' << o.cache_admit_margin << '|' << o.prefill_chunk << '|' << o.prefill_prof << '|' << o.kv_int8 << '|' << o.kv_int8_auto_ctx << '|'
       << o.kv_initial_positions << '|' << o.kv_grow_step << '|' << o.prefix_cache_mib << '|' << o.prefix_interval << '|' << o.mmproj;
     return s.str();
 }
 
-// Drops the held pinned expert store (frees the pinned host memory once no engine uses it). Called at the end of main, and by tests that need the host memory (the CPU reference model).
-inline void pool_release_store() {
-    Pool& p = pool();
-    p.store.reset();
-    p.store_model.clear();
-}
-
-// Closes the pooled engine, its tokenizer and the model file (call before a test opens an engine of its own, and at the end of main). The pinned store stays (pool_release_store).
+// Closes the pooled engine, its tokenizer and the model file (call before a test opens an engine of its own, and at the end of main).
 inline void pool_close() {
     Pool& p = pool();
     p.eng.reset();
@@ -118,20 +117,13 @@ inline maavo::gguf::GgufFile* pool_file(const std::string& path, std::string& er
     return p.file.get();
 }
 
-// Opens an engine on `file` for a test that manages its own engine (open / close behaviour, several options in a row). Closes the pooled engine first (two engines never coexist), and takes part in the
-// sharing of the pinned expert store: an engine of the same model as the previous one reuses its store (EngineStats::shared_store_reused), another model releases it first.
+// Opens an engine on `file` for a test that manages its own engine (open / close behaviour, several options in a row). Closes the pooled engine first (two engines never coexist).
 inline std::unique_ptr<maavo::engine::Engine> open_engine(const maavo::gguf::GgufFile& file, maavo::engine::EngineOptions eo, std::string& err) {
     eo.cache_reserve_mib = std::max(eo.cache_reserve_mib, reserve_mib());
     if (eo.wgs == 0) eo.wgs = workgroups();
-    Pool& p = pool();
-    const std::string model = file.shards().front().path;
-    if (p.eng) { p.eng.reset(); p.key.clear(); }
-    const char* sh = std::getenv("MAAVO_STORE_SHARE");   // store sharing is opt-in (engine.cpp, find_pinned_store): without it two stores would coexist (2 x 17 GB on a 30 GB machine)
-    const bool share = sh && *sh && *sh != '0';
-    if (!share || p.store_model != model) { p.store.reset(); p.store_model = model; }
-    auto e = maavo::engine::Engine::open(file, eo, err);
-    if (e) { auto h = e->expert_store_handle(); if (h) p.store = h; }
-    return e;
+    pool().eng.reset();
+    pool().key.clear();
+    return maavo::engine::Engine::open(file, eo, err);
 }
 
 // An open engine for (path, options), reset to the start of a sequence. nullptr and err when the engine does not open (the caller reports it, as before).

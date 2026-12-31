@@ -1,5 +1,5 @@
-// Trivial vector-add HIP kernel for the gfx1101 toolchain check
-// (Task 0.2, step 7). COMPILE ONLY: this file is built into an object
+// Trivial vector-add HIP kernel for the gfx1101 toolchain check.
+// COMPILE ONLY: this file is built into an object
 // file to prove the HIP toolchain produces gfx1101 code. The object is
 // never linked into a runnable program by the build, and nothing here
 // is ever executed as part of the check.

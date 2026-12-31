@@ -28,11 +28,6 @@ void ArrayPlan::place(gpu::DeviceBuffer& buf) const {
     for (const Want& w : wants_) { *w.at = p; p += w.bytes; }
 }
 
-DecodeProgram::~DecodeProgram() {
-    if (reply) (void)hipHostFree(reply);
-    if (prof_) (void)hipHostFree(prof_);
-}
-
 // A phase is one function for all blocks, chosen by the type of its matrix; only the expert phases may differ from block to block. -1: the program does not have the phase.
 void DecodeProgram::choose_functions(const PLayer* layers, const PMtp* mtp) {
     std::fill(std::begin(g.variant), std::end(g.variant), -1);
@@ -51,10 +46,8 @@ void DecodeProgram::choose_functions(const PLayer* layers, const PMtp* mtp) {
         for (const PLin& m : matrices)
             if (m.type != type) throw std::runtime_error(std::string("unsupported: \"") + phase_name(phase) + "\" has a matrix of type " + type_name(m.type) + ", the decode kernels read it as " + type_name(type));
     };
-    if (mtp) {
-        plain({P_EMB, P_CAND, P_DRAW});
-        typed(P_EH, {mtp->eh_proj});
-    }
+    plain({P_INPUT, P_CAND, P_DRAW});
+    if (mtp) typed(P_EH, {mtp->eh_proj});
     for (int il = 0; il < g.n_layer; ++il) {
         const PLayer& L = layers[il];
         const unsigned long long bit = 1ull << il;
@@ -102,6 +95,7 @@ void DecodeProgram::split_grid(int wgs, int streamers, int depth, int mib) {
     g.stream_from = from;
     g.streamers = standing(from);
     g.n_wg = wgs - g.streamers;
+    g.grid = wgs + (g.streamers == 0);
     g.stream_depth = depth;
     g.stream_ahead = mib * 256;
     if (table_.size()) table_.upload(&g, sizeof g);
@@ -145,7 +139,7 @@ std::vector<PStream> DecodeProgram::matrices(const PLayer* layers) const {
     matrix(g.n_layer, P_DOWN_H, g.head_hc.down);
     matrix(g.n_layer, P_UP_H, g.head_hc.up);
     const int fork = first;              // a pass has one of the two
-    matrix(g.n_layer, P_HEAD, g.output);
+    if (!g.far) matrix(g.n_layer, P_HEAD, g.output);
     first = fork;
     if (g.sketch) memory(g.n_layer, P_SCREEN, g.sketch, std::size_t(g.output.rows) / kSketchRows * kSketchBlock);
     return list;
@@ -154,7 +148,7 @@ std::vector<PStream> DecodeProgram::matrices(const PLayer* layers) const {
 void DecodeProgram::open(const PLayer* layers, const PMtp* mtp, bool log_routes, bool profile) {
     choose_functions(layers, mtp);
     constexpr std::size_t W = kWMax, F = sizeof(float), META = 8;   // META: bytes per 32 activations and term
-    const std::size_t nwg = static_cast<std::size_t>(g.n_wg + g.streamers);   // split_grid() may turn them all into workers
+    const std::size_t nwg = static_cast<std::size_t>(g.grid);   // split_grid() may turn them all into workers
     std::vector<PStream> list;
     if (!mtp) list = matrices(layers);
     ArrayPlan a;
@@ -176,12 +170,12 @@ void DecodeProgram::open(const PLayer* layers, const PMtp* mtp, bool log_routes,
         a.add(g.z, W * kMix * F);
         a.add(g.ba, W * 2 * kNV * F);
         a.add(g.u, W * kCD * F);
-        a.add(g.eng_dev, W * 16 * static_cast<std::size_t>(g.engram_row_bytes));
         a.add(g.ple_eg, W * kE * F);
         a.add(g.ple_k, W * kHD * F);
         a.add(g.ple_v, W * kE * F);
         a.add(g.logits, W * static_cast<std::size_t>(g.n_vocab) * F);
         a.add(g.sched, sizeof(PSched));
+        a.add(g.verdict, W * 4 * sizeof(int));
     }
     a.add(g.Qf, W * 2 * kMix * F);
     a.add(g.Kp, W * 512 * F);
@@ -216,10 +210,11 @@ void DecodeProgram::open(const PLayer* layers, const PMtp* mtp, bool log_routes,
     g.ctl = &out->ctl;
     g.out_token = out->tokens;
     g.route_log = log_routes ? out->routes : nullptr;
+    reply.alloc(1);
+    g.bus = &reply->ctl.count;   // any word would do
     table_.alloc(sizeof g);
     table_.upload(&g, sizeof g);
-    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&reply), sizeof(DecodeReply), hipHostMallocDefault));
-    if (profile) MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&prof_), std::size_t(kProfWords) * 8, hipHostMallocDefault));
+    if (profile) prof_.alloc(kProfWords);
 }
 
 void DecodeProgram::read(hipStream_t stream, int tokens, int rows) {

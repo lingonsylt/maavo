@@ -88,6 +88,7 @@ struct Inst {
     i32 offset = 0, offset1 = 0;
     u32 target = 0;                 // branches: index of the instruction
     u16 unit = 0;                   // ds_*2addr: bytes per step of an offset
+    u8 words = 0;                   // LDS: words of 4 bytes that a lane reads or writes at an address
     bool glc = false, bound = false;
     u8 lane[32] = {};               // DPP, swizzle: source lane
     u32 write = ~0u;                // DPP: lanes that the row and bank masks let write
@@ -110,6 +111,13 @@ struct Code {
 bool decode(Code& code, const std::string& text, u32 address, u32 bytes);
 // Executes until the wave stops at a barrier, waits for another workgroup or ends
 void run(Wave& w, const Code& code);
+// While this is not null, run() counts here how often this thread executes each instruction of the code, and the clocks that the LDS spends on them (see lds_clocks)
+struct Tally { u64 hits = 0, lds = 0; };
+extern thread_local Tally* tally;
+
+// What the card needs to execute an instruction for a wave: clocks of the arithmetic units of a SIMD, clocks of the LDS when no lane has to wait for another, bytes from and to memory
+struct Cost { u32 alu = 0, lds = 0, load = 0, store = 0; };
+Cost cost(std::string_view text);
 // The instruction a thread is executing, for messages
 std::string where(const Wave& w, const Code& code);
 
@@ -147,6 +155,8 @@ public:
     const Kernel* kernel(const std::string& name) const;
     void* symbol(const std::string& name, std::size_t& bytes) const;
     const Code& code() const;              // read at the first launch
+    struct Function { u64 at = 0, bytes = 0; std::string name; };
+    const std::vector<Function>& functions() const { return functions_; }
 
 private:
     void load();
@@ -158,6 +168,7 @@ private:
     mutable Code code_;
     std::map<std::string, Kernel> kernels_;
     std::map<std::string, std::pair<u64, u64>> symbols_;
+    std::vector<Function> functions_;
 };
 
 // Runs a launch to its end. together: all workgroups exist at the same time and may wait for each other.

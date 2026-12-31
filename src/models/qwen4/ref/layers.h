@@ -3,8 +3,7 @@
 // over explicit weights and state so that it can be unit-tested at tiny dimensions
 // (the dimensions come from ModelConfig, never from constants).
 // Math: docs/spec/qwen4exp_model.md section 3; reference: ref/llama.cpp
-// src/models/qwen4exp.cpp. F32 activations and accumulation (spec section 6 of
-// docs/spec/engine_architecture.md).
+// src/models/qwen4exp.cpp. F32 activations and accumulation (docs/spec/engine_architecture.md section 8).
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -29,25 +28,7 @@ struct RoutingTap {
     const float* weights = nullptr;      // [n][k] normalised weights
 };
 
-// Offline router-prediction experiment (task M2.3): the trunk layer `target` (= layer + 1) router applied
-// to a hidden state that exists earlier than the true router input. Not part of the model's math.
-//   variant 0: the residual H at the END of `layer` (= the input of layer `layer`+1)
-//   variant 1: the residual H at the START of `layer` (= the output of layer `layer`-1, before the
-//              PLE of `layer`, so two blocks before the target)
-// In both cases: per-stream grouped RMSNorm with the target layer's hc_ffn norm, the target layer's hc_ffn
-// low-rank mix (down, SiLU, up, sigmoid gate, mean over streams), then the target layer's router, i.e.
-// exactly moe_forward's input path but skipping the blocks the state has not been through yet.
-struct PredictTap {
-    int layer = 0;                  // the state belongs to this layer (see the variants)
-    int target = 0;                 // layer + 1: the layer whose experts are predicted
-    int variant = 0;
-    int pos0 = 0, n = 0;
-    static constexpr int kMax = 16;
-    const std::uint8_t* ids = nullptr;   // [n][kMax] expert ids by descending router logit (ties: lower id first)
-};
-
 struct Hooks {
-    std::function<void(const PredictTap&)> predict;
     // Named tensor taps: "inp_hc" (il = -1), "mixer_out", "ffn_out", "l_last" (per layer,
     // plus the internal debug taps named after llama.cpp's graph tensors: "hc_mixed_attn", "hc_mixed_ffn",
     // "ffn_moe_logits", "ffn_moe_out" (routed experts only), and the GDN ones listed at gdn_forward;

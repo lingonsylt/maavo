@@ -1,4 +1,4 @@
-// Images in the server (task M11.3a): decoder, limits, placeholder matching, endpoints. CPU only, fake backend.
+// Images in the server: decoder, limits, placeholder matching, endpoints. CPU only, fake backend.
 // The PNG files are written here; the JPEG files come from tests/fixtures/images/make_jpegs.py.
 #include <algorithm>
 #include <chrono>
@@ -113,7 +113,7 @@ Bytes exif(int orientation, bool little) {
     Bytes b = {'E', 'x', 'i', 'f', 0, 0};
     auto u16 = [&](int v) { const auto lo = static_cast<std::uint8_t>(v), hi = static_cast<std::uint8_t>(v >> 8); b.push_back(little ? lo : hi); b.push_back(little ? hi : lo); };
     auto u32 = [&](int v) { if (little) { u16(v); u16(0); } else { u16(0); u16(v); } };
-    b.insert(b.end(), 2, little ? 'I' : 'M');
+    for (int i = 0; i < 2; ++i) b.push_back(little ? 'I' : 'M');
     u16(42);
     u32(8);
     u16(2);                                       // two entries: ImageWidth, then Orientation
@@ -382,7 +382,7 @@ MAAVO_TEST(srv_img_refusals) {
     }
 }
 
-// Damaged files must be refused or give an image of the announced size. Run with -fsanitize=address,undefined for the full value (report of M11.3a).
+// Damaged files must be refused or give an image of the announced size. Run with -fsanitize=address,undefined for the full value (docs/reports/task_m11.3a_report.md).
 MAAVO_TEST(srv_img_mutations) {
     const Bytes files[] = {rgb_png(20, 10, 1), make_png({9, 3, 2, 3, {0x1B, 0x1B, 0, 0x1B, 0x1B, 0, 0x1B, 0x1B, 0}, {255, 0, 0, 0, 255, 0, 0, 0, 255}, {255, 0, 7}}), make_png({3, 2, 16, 6, Bytes(48, 77)}),
                            fixture("base.jpg"), fixture("progressive.jpg"), fixture("noisy_progressive.jpg"), fixture("grey.jpg"), with_app1(fixture("base.jpg"), exif(6, true))};
@@ -570,7 +570,7 @@ MAAVO_TEST(srv_img_http_refusals) {
     // image tokens count against the context
     ImageServer small(300);
     CHECK(has(small.post(chat, oa_user(oa_image(rgb_png(512, 512, 1)))).body, "context_length_exceeded"));
-    // a backend without images: the answer from before M11.3a, for every form, and nothing is decoded
+    // a backend without images: the answer it always gave, for every form, and nothing is decoded
     s.backend.set_supports_images(false);
     const int calls = s.backend.generate_calls();
     const std::string old = "' is not supported: this server has no vision/audio input (text only)";

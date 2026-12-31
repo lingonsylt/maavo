@@ -1,4 +1,4 @@
-// CPU tests of the sampling reference (M5.3, src/core/sampling.h): the distribution against a naive sort-based implementation of the documented semantics,
+// CPU tests of the sampling reference (src/core/sampling.h): the distribution against a naive sort-based implementation of the documented semantics,
 // penalties, greedy ties, the counter-based RNG, and the exactness of the speculative acceptance / residual arithmetic on synthetic distributions.
 #include <algorithm>
 #include <cmath>
@@ -360,15 +360,36 @@ MAAVO_TEST(samp_spec_wrong_residual_is_detected) {
     CHECK(worst > 1e-3);
 }
 
-// The confidence gate (DraftGate): exact law of four output tokens, by enumeration of every draft path. p and q are random conditional distributions on a 4-token vocabulary, different after
+// The levels of the confidence gate from text (--spec-gate)
+MAAVO_TEST(samp_gate_from_text) {
+    DraftGate g;
+    CHECK(DraftGate::parse("1", g) && g.on() && g.compute == kUsualGate.compute && g.verify == kUsualGate.verify);
+    CHECK(DraftGate::parse("0", g) && !g.on() && g.describe() == "off");
+    CHECK(DraftGate::parse("0.9,0.85,0.6,0.5", g));
+    CHECK(g.compute[0] == 0.9 && g.compute[1] == 0.85 && g.verify[0] == 0.6 && g.verify[1] == 0.5);
+    const double sure[3] = {1, 1, 1};
+    CHECK(g.more(2, sure) && !g.more(3, sure));   // without a level for it there is no fourth draft, however sure the first three are
+    CHECK(DraftGate::parse("0.8,0.7,0.6,0.5,0.4,0", g));
+    CHECK(g.compute == (DraftGate::Levels{0.8, 0.7, 0.6}) && g.verify == (DraftGate::Levels{0.5, 0.4, 0}) && g.more(3, sure));
+    const DraftGate before = g;
+    for (const char* bad : {"", "2", "on", "0.9", "0.9,0.8", "0.9,0.8,0.7", "0.9,0.8,0.7,0.6,0.5", "0.9,0.8,0.7,0.6,0.5,0.4,0.3", "0.9,0.8,0.7,1.1", "0.9,0.8,0.7,-0.1", "0.9,,0.7,0.6", "0.9,0.8,0.7,0.6,",
+                            "0.9, 0.8,0.7,0.6", "0,0,0,0", "nan,0.8,0.7,0.6"}) {
+        const bool taken = DraftGate::parse(bad, g);
+        if (taken) std::printf("       '%s' was taken\n", bad);
+        CHECK(!taken && g.compute == before.compute && g.verify == before.verify);   // refused, and nothing changed
+    }
+}
+
+// The confidence gate (DraftGate): exact law of the output of a round, by enumeration of every draft path. p and q are random conditional distributions on a 3-token vocabulary, different after
 // every prefix. A round computes and verifies as many drafts as the gate says, positions after the round are drawn from p. The law must equal plain sampling. Negative control: the same
 // code with a rule that looks at the drawn token itself (keep draft 2 when q_2(x_2) is large) must differ.
 MAAVO_TEST(samp_gate_is_exact_and_a_peeking_gate_is_not) {
-    constexpr int V = 4, L = 4;
+    constexpr int V = 3, K = maavo::sampling::kMaxDrafts, L = K + 1, kChains = 81;
+    static_assert(K == 4);   // V^K chains
     std::mt19937_64 g(99);
     std::uniform_real_distribution<double> ud(0.0, 1.0);
     double worst = 0, worst_peek = 1e9;
-    long kept[4] = {};
+    long kept[K + 1] = {};
     for (int trial = 0; trial < 60; ++trial) {
         // conditional distributions, indexed by the prefix as a base-V number with a leading 1
         std::map<int, std::vector<double>> P, Q;
@@ -384,7 +405,11 @@ MAAVO_TEST(samp_gate_is_exact_and_a_peeking_gate_is_not) {
         auto p_of = [&](int key) -> const std::vector<double>& { return fill(P, key); };
         auto q_of = [&](int key) -> const std::vector<double>& { return fill(Q, key); };
         const double first = 0.25 + 0.4 * ud(g), second = 0.1 + 0.3 * ud(g);
-        const DraftGate gate{first, second, second * ud(g), 0.05 + 0.2 * ud(g)};
+        DraftGate gate;
+        for (int j = 0; j < K - 1; ++j) {   // of draft j + 2
+            gate.compute[j] = j ? gate.compute[j - 1] * (0.4 + 0.4 * ud(g)) : first;
+            gate.verify[j] = j ? gate.verify[j - 1] * (0.3 + 0.6 * ud(g)) : second;
+        }
         for (int peek = 0; peek < 2; ++peek) {
             std::map<int, double> out;
             std::function<void(int, int, double)> plain = [&](int key, int len, double mass) {
@@ -392,11 +417,12 @@ MAAVO_TEST(samp_gate_is_exact_and_a_peeking_gate_is_not) {
                 if (len == L) { out[key] += mass; return; }
                 for (int t = 0; t < V; ++t) plain(key * V + t, len + 1, mass * p_of(key)[static_cast<std::size_t>(t)]);
             };
-            for (int c = 0; c < V * V * V; ++c) {
-                const int x[3] = {c / (V * V), (c / V) % V, c % V};
-                int key[4] = {1, 0, 0, 0};
-                double mass = 1, qm[3];
-                for (int j = 0; j < 3; ++j) {
+            for (int c = 0; c < kChains; ++c) {
+                int x[K];
+                for (int j = K - 1, r = c; j >= 0; --j, r /= V) x[j] = r % V;
+                int key[K + 1] = {1};
+                double mass = 1, qm[K];
+                for (int j = 0; j < K; ++j) {
                     const std::vector<double>& q = q_of(key[j]);
                     qm[j] = *std::max_element(q.begin(), q.end());
                     mass *= q[static_cast<std::size_t>(x[j])];
@@ -404,9 +430,9 @@ MAAVO_TEST(samp_gate_is_exact_and_a_peeking_gate_is_not) {
                 }
                 if (mass == 0) continue;
                 int n = 1;
-                while (n < 3 && gate.more(n, qm)) ++n;
+                while (n < K && gate.more(n, qm)) ++n;
                 int k = gate.keep(n, qm);
-                if (peek) k = q_of(key[1])[static_cast<std::size_t>(x[1])] > 0.3 ? 3 : 1;
+                if (peek) k = q_of(key[1])[static_cast<std::size_t>(x[1])] > 0.3 ? K : 1;
                 else ++kept[k];
                 int j = 0;
                 for (; j < k; ++j) {
@@ -430,8 +456,8 @@ MAAVO_TEST(samp_gate_is_exact_and_a_peeking_gate_is_not) {
             else worst = std::max(worst, d);
         }
     }
-    std::printf("gate: max |law - plain| %.3g over 60 random models (paths that keep 1 / 2 / 3 drafts: %ld / %ld / %ld); peeking rule: smallest deviation %.3g\n", worst, kept[1], kept[2], kept[3], worst_peek);
+    std::printf("gate: max |law - plain| %.3g over 60 random models (paths that keep 1 / 2 / 3 / 4 drafts: %ld / %ld / %ld / %ld); peeking rule: smallest deviation %.3g\n", worst, kept[1], kept[2], kept[3], kept[4], worst_peek);
     CHECK(worst < 1e-14);
-    CHECK(kept[1] > 0 && kept[2] > 0 && kept[3] > 0);
+    CHECK(kept[1] > 0 && kept[2] > 0 && kept[3] > 0 && kept[4] > 0);
     CHECK(worst_peek > 1e-3);
 }

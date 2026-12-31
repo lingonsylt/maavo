@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Paired, interleaved decode A/B over server configurations (task M9.3), inside ONE lock hold:
+# Paired, interleaved decode A/B over server configurations, inside ONE lock hold:
 #   scripts/gpu_run.sh scripts/bench/agent_replay_ab.sh OUTDIR BUILD_DIR REPS 'LABEL|extra server args' 'LABEL|extra server args' ...
 # For rep in 1..REPS, for each configuration in order: start maavo-server (production arguments of scripts/serve.sh, port 8091, plus the extra
 # args), run scripts/bench/agent_replay_decode.py (greedy, 6 fixed prompts; SAMPLED=1 adds a sampled pass), stop it. The configurations
@@ -20,9 +20,8 @@ for rep in $(seq 1 "$REPS"); do
         # shellcheck disable=SC2086
         python3 scripts/bench/arm_hashes.py "$B/maavo-server" > "$OUT/${label}_r$rep.arm.json" || exit 1
         "$B/maavo-server" --model "$MODEL" --model-id qwen4-35b-a3b \
-            --exec window --experts cache --cache-profile config/expert_profile_iq4xs.bin \
-            --ctx 131344 --spec 3 --spec-adaptive --mtp-vocab 32768 --mtp-list config/draft_vocab_corpus.i32 \
-            --prefix-reuse --port "$PORT" $extra > "$log" 2>&1 &
+            --experts cache --cache-profile config/expert_profile_iq4xs.bin --ctx 131344 \
+            --mtp-file "$HOME/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf" --prefix-reuse --port "$PORT" $extra > "$log" 2>&1 &
         spid=$!
         ok=0
         for _ in $(seq 1 240); do

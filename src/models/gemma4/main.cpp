@@ -1,6 +1,5 @@
 // maavo-server-gemma4: the server program of the Gemma 4 engine. Correct, not optimised (docs/RUNBOOK_new_model.md, step 2).
 #include <cstdio>
-#include <cstdlib>
 #include <string>
 
 #include "models/gemma4/backend.h"
@@ -14,23 +13,21 @@ int main(int argc, char** argv) {
     serve.default_thinking = false;   // as the model's chat template
     gemma4::EngineOptions eo;
     std::string model;
-    bool ok = true;
-    for (int i = 1; ok && i < argc; ++i) {
-        const server::OptionResult common = server::parse_serve_option(argc, argv, i, serve);
-        if (common != server::OptionResult::Unknown) { ok = common == server::OptionResult::Ok; continue; }
-        const std::string s = argv[i];
-        if (i + 1 >= argc) ok = false;
-        else if (s == "--model") model = argv[++i];
-        else if (s == "--ctx") eo.ctx = std::atoi(argv[++i]);
-        else if (s == "--vram-reserve") eo.vram_reserve_mib = std::atoi(argv[++i]);
-        else ok = false;
+    ArgReader r(argc, argv);
+    while (r.next()) {
+        if (server::serve_option(r, serve)) continue;
+        if (r.option == "--model") r.text(model);
+        else if (r.option == "--ctx") r.number(eo.ctx, 1);
+        else if (r.option == "--vram-reserve") r.number(eo.vram_reserve_mib, 0);
+        else r.unknown();
     }
-    if (!ok || model.empty() || eo.ctx < 1 || eo.vram_reserve_mib < 0) {
+    if (r.error.empty() && model.empty()) r.error = "no --model";
+    if (!r.error.empty()) {
         std::fprintf(stderr,
-                     "usage: maavo-server-gemma4 --model <gguf> [options]\n%s"
+                     "maavo-server-gemma4: %s\nusage: maavo-server-gemma4 --model <gguf> [options]\n%s"
                      "  --ctx N (8192)            positions of the context\n"
                      "  --vram-reserve MiB (512)  VRAM left free; experts that do not fit are read from RAM\n",
-                     server::kServeUsage);
+                     r.error.c_str(), server::kServeUsage);
         return 2;
     }
     std::string error;

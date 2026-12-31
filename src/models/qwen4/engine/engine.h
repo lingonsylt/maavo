@@ -1,5 +1,5 @@
 #pragma once
-// Engine: Qwen4-35B-A3B on one GPU. One live sequence, decoded by the window kernel (1..4 positions per pass) and fed by the batched prefill; around it the expert cache,
+// Engine: Qwen4-35B-A3B on one GPU. One live sequence, decoded by the window kernel (1..kMaxWindow positions per pass) and fed by the batched prefill; around it the expert cache,
 // the MTP draft, sampling, the prefix cache and parked sessions. Spec: docs/spec/qwen4exp_model.md; CPU oracle: src/models/qwen4/ref.
 #include <cstdint>
 #include <functional>
@@ -11,7 +11,7 @@
 #include "core/image_span.h"
 #include "models/qwen4/config.h"
 #include "core/sampling.h"
-#include "models/qwen4/engine/expert_cache.h"
+#include "models/qwen4/engine/cache_stats.h"
 #include "models/qwen4/engine/prefill_types.h"
 
 namespace maavo { struct PreprocessedImage; }
@@ -19,11 +19,15 @@ namespace maavo::cpu::ref { struct VisionConfig; }
 
 namespace maavo::engine {
 
-// Cache (M4.1, window mode only): every expert in pinned host memory, a VRAM arena of S slots per layer, a device table expert -> slot or host copy that
+using sampling::kMaxDrafts;                       // of a round
+constexpr int kUsualDrafts = 3;                   // by default: the fourth costs as much time as it saves (docs/reports/task_fourth_draft_report.md)
+constexpr int kMaxWindow = kMaxDrafts + 1;        // tokens of a window pass: a pending one and the drafts behind it
+
+// Cache (window mode only): every expert in pinned host memory, a VRAM arena of S slots per layer, a device table expert -> slot or host copy that
 // the window and MTP kernels read, and a policy thread that refills the slots (src/models/qwen4/engine/expert_cache.h). Auto: Vram when all experts fit, else Cache in
 // window mode, else HostPinned (everything read zero-copy).
 enum class ExpertMode { Auto, Vram, HostPinned, Cache };
-// How decode runs. Window: a pass of 1..4 consecutive positions is one launch of a persistent kernel (decode_window.hip, all phases over one grid of workgroups), and the
+// How decode runs. Window: a pass of 1..kMaxWindow consecutive positions is one launch of a persistent kernel (decode_window.hip, all phases over one grid of workgroups), and the
 // tokens of the last pass can be taken back. Ops: one kernel launch per operation, one position at a time: slow, the reference the window kernel is tested against.
 enum class ExecMode { Ops, Window };
 
@@ -44,20 +48,24 @@ struct EngineOptions {
     int miss_lanes = 8;                 // workgroups that serve the missing experts of a window pass (decode_moe.h); 0: off. At most a quarter of the grid, none below 24 workgroups
     Streamers streamers;
     bool screened_head = true;          // window mode: find the best logits in a sketch of the output matrix (decode_head.h). false: compute all, without the 131 MiB of the sketch
-    // M5.2: native MTP draft (window mode only). Loads block 40 (own experts, own KV / indexer cache), the eh_proj / enorm / hnorm / hc_head tensors and a
+    // Native MTP draft (window mode only). Loads block 40 (own experts, own KV / indexer cache), the eh_proj / enorm / hnorm / hc_head tensors and a
     // reduced-vocabulary draft head (the mtp_vocab most frequent tokens, gathered rows of the output head, built at load time).
     bool mtp = false;
     int mtp_vocab = 32768;              // rows of the draft head: a multiple of 4 below the size of the vocabulary (32768 measured best)
-    std::string mtp_file;               // M5.4: GGUF holding block 40 (dense weights, experts, nextn tensors) used instead of the main model's MTP block; empty: the main model's. Checked tensor by tensor (shape, type), nothing is rewritten
-    std::string mmproj;                 // M11.3b: GGUF of the vision encoder (mmproj-BF16.gguf); empty: no images. Read at open; device and pinned memory of the encoder are taken with the first image
+    std::string mtp_file;               // GGUF holding block 40 (dense weights, experts, nextn tensors) used instead of the main model's MTP block; empty: the main model's. Checked tensor by tensor (shape, type), nothing is rewritten
+    std::string mmproj;                 // GGUF of the vision encoder (mmproj-BF16.gguf); empty: no images. Read at open; device and pinned memory of the encoder are taken with the first image
     std::string mtp_vocab_list;         // little-endian int32 token ids, most frequent first (config/draft_vocab_*.i32)
-    int mtp_request_rows = 0;           // V7: of the mtp_vocab rows, this many follow the request: decode() gives them to tokens of its prompt that are not among the first
+    int mtp_request_rows = 0;           // of the mtp_vocab rows, this many follow the request: decode() gives them to tokens of its prompt that are not among the first
                                         // mtp_vocab - mtp_request_rows entries of the list (see Engine::mtp_request_rows). 0: the whole head is the list. Multiple of 4 not required
-    // M4.1 expert cache (ExpertMode::Cache)
+    // Expert cache (ExpertMode::Cache)
     int cache_slots = 0;                // slots per trunk layer; 0: as many as the free VRAM allows after everything else (minus cache_reserve_mib)
     int mtp_slots = 0;                  // slots of the MTP block; 0: 160, fewer when VRAM is short (setup_cache), and as many as cache_slots when that is given
     int cache_reserve_mib = 512;        // VRAM left free for the driver, the desktop and the engram / logits staging
-    double cache_halflife = 125.0;      // LFU decay half-life in tokens (M2.3)
+    // > 0: the cache takes all VRAM but this much, whoever holds the rest, and keeps it that way: it gives rows back when other programs need the memory and takes new ones when they are done
+    // (Engine::follow_vram). cache_reserve_mib then does not count. 0, cache_slots given, or no counter for the VRAM in use: the size at open stays
+    int vram_room_mib = 0;
+    std::function<std::size_t()> free_vram;   // for tests: bytes that no program holds, instead of the driver's counter. The cache then answers without its usual delays
+    double cache_halflife = 125.0;      // LFU decay half-life in tokens
     std::string cache_profile;          // expert usage profile (config/expert_profile_iq4xs.bin); empty: slots fill on demand
     double cache_admit_margin = 1.0;    // ExpertCacheCfg::admit_margin
     bool cache_audit = false;           // debug: compare the device tables with the policy's view after every pass (slow; off by default)
@@ -65,51 +73,33 @@ struct EngineOptions {
     // (ExpertCache::lend); without the cache it is allocated at open.
     int prefill_chunk = 4096;
     bool prefill_prof = false;          // measure the GPU time of its phases (PrefillInfo::phase_ms)
-    // M7.1
-    int kv_int8 = -1;                   // M7.2: K / V caches as int8 with one F16 scale per row (window exec mode only): 1 on, 0 F16, -1 auto = on iff max_ctx > kv_int8_auto_ctx (logged at open)
+    int kv_int8 = -1;                   // K / V caches as int8 with one F16 scale per row (window exec mode only): 1 on, 0 F16, -1 auto = on iff max_ctx > kv_int8_auto_ctx (logged at open)
     int kv_int8_auto_ctx = 65536;
-    // M7.2 / M7.4c growable KV / indexer storage (expert cache mode). Every KV region has its VA range for max_ctx and ALL of it is mapped once at open (no driver map / unmap at runtime):
+    // Growable KV / indexer storage (expert cache mode). Every KV region has its VA range for max_ctx and ALL of it is mapped once at open (no driver map / unmap at runtime):
     // the first part (kv_initial_positions, plus whatever free VRAM above cache_reserve_mib is left once the arena is sized) to dedicated chunks, the rest to the same physical chunks as the
     // top slot rows of the expert-cache arena, assigned in the order the KV grows. Growth is logical: the slot rows under the chunks that come into use are retired (ExpertCache::retire) and the
     // chunks are zeroed by a shader; reset() gives the rows back. Other modes map the whole max_ctx to dedicated chunks. kv_grow_step: positions made addressable at least per growth.
     int kv_initial_positions = 8192;
     int kv_grow_step = 2048;
-    // M7.1 prefix cache (window mode): host snapshots of the recurrent state (GDN S / conv, PLE history, MTP hidden state) at prefill chunk boundaries that are multiples of
+    // Prefix cache (window mode): host snapshots of the recurrent state (GDN S / conv, PLE history, MTP hidden state) at prefill chunk boundaries that are multiples of
     // prefix_interval positions, and at the end of every prefill() call. prefix_cache_mib is the host RAM budget (0: off). See Engine::prefix_restore().
     int prefix_cache_mib = 0;
     int prefix_interval = 2048;
-    // M9.3 production path
-    // Read advice for the engram table (per_layer_token_embd, 11.5 GB, rows of 72 bytes at hashed n-gram positions): 2 random (a page fault reads only its page), 1 normal (the OS
-    // reads around every fault: up to read_ahead_kb per 72-byte row), 0 leave the mapping as it is. Logged at open; a failure to apply it is an open error.
-    // Default normal (M9.3): with MADV_RANDOM the kernel's multi-gen LRU ignores the accessed bits of the mapping, so the engram pages are evicted first and a second agent session
-    // re-read most of its rows (agent replay, bench/results/m9.3/ab1).
-    int engram_advice = 1;
-    // Open drops the page cache of the model files before it pins the expert store (M7.5). M10.2b: false keeps the shard with the engram table (a restarted server starts with a
-    // partly warm table). Default true (M7.5): the kernel reclaimed 5-6 of the 6.4 GB anyway while the store was pinned, open took 0.6-1.0 s longer, and no prefill gain was measured.
-    bool evict_engram_cache = true;
-    // Window passes and batched prefill: start the reads of all engram rows of a gather together (platform::prefetch_mapped) before copying them, so cold rows cost about one read
-    // time per gather instead of one per row. Same bytes either way.
-    bool engram_prefetch = true;
-    // How the host reads engram rows: 0 copies them out of the model file's mapping, 1 reads them with positional reads on a descriptor with the OS read-ahead off
-    // (platform::read_at). Same bytes either way. Logged at open; a failure to open the reader is an open error.
-    int engram_read = 0;
-    // HIP device schedule flag set at open (hipSetDeviceFlags): 0 leave the runtime default, 1 spin, 2 yield, 3 blocking sync, 4 auto (explicit). Logged at open; a failure is an open error.
-    int hip_sched = 0;
-    // Task V2, sampled speculative rounds: bit mask of the round-path changes (kRound* below). 0: off. MAAVO_ROUND_OPTS=<mask> in the environment overrides it at open (logged).
-    // Supported: 0, 4, 8, 12, and 1036 for tests. Any other value, or one that is not a whole decimal number, is an open error.
-    unsigned round_opts = 0;
 };
-constexpr unsigned kRoundCutCatch = 4;      // MTP catch-up steps before the first head stop once their K / V / indexer rows are stored
-constexpr unsigned kRoundChain = 8;         // sampled drafts are drawn inside one MTP launch and published to the host one by one; the host gathers the window's rows meanwhile; inputs and
-                                            // replies go through pinned memory without the DMA engine; the verification runs behind the window from candidate lists
-                                            // (no penalties, 1 <= top_k <= grid; other requests use the ordinary path)
-constexpr unsigned kRoundDbgOverflow = 1024; // test: every fifth fused round behaves as if the draft's candidate list had overflowed, the next one as if the verification's had
+
+// How a sampled speculative round runs. Fused, always outside of tests: the drafts are drawn inside one launch of the MTP block, which publishes them one by one to the host, and the host gathers the
+// window's rows meanwhile; the window pass verifies them itself, from candidate lists, and its reply goes through pinned memory without the DMA engine. Rounds that cannot run like that
+// (Engine::round_blocker) and all rounds of the mode Stepwise take one launch per step. FusedOverflow: every fifth fused round behaves as if the draft's candidate list had overflowed, the next one as
+// if the verification's had. The tokens are the same in every mode.
+enum class RoundMode { Fused, Stepwise, FusedOverflow };
 
 struct EngineStats {
     std::uint64_t launches_last_eval = 0;   // kernel launches of the last eval()
     double ms_last_eval = 0;                // host wall time of the last eval() including the final sync
     std::size_t vram_dense_bytes = 0, vram_expert_bytes = 0, vram_state_bytes = 0, vram_scratch_bytes = 0;
     std::size_t host_pinned_bytes = 0;
+    bool head_on_host = false;          // the output matrix is part of them: a pass reads the few rows from there that it needs. How often a pass that needs all of them
+    int head_copies = 0;                // had the matrix copied to VRAM, in the place of experts, for itself and those after it
     // the last window pass
     unsigned barriers_last_eval = 0;
     unsigned long long moe_union_sum = 0, moe_union_cnt = 0;   // cumulative: distinct experts per MoE layer of the window kernel (sum, number of layers)
@@ -123,40 +113,36 @@ struct EngineStats {
     unsigned mtp_barriers_last = 0;
     int mtp_steps_last = 0;
     std::vector<std::pair<int, double>> mtp_phase_us_last;
-    long mtp_rows_calls = 0;                         // V7: mtp_request_rows calls that did something (0 with the switch off)
-    int mtp_rows_prompt = 0, mtp_rows_changed = 0;   // V7, last mtp_request_rows call: rows given to prompt tokens, rows rewritten
+    long mtp_rows_calls = 0;                         // mtp_request_rows calls that did something (0 with the switch off)
+    int mtp_rows_prompt = 0, mtp_rows_changed = 0;   // the last mtp_request_rows call: rows given to prompt tokens, rows rewritten
     double mtp_rows_ms = 0;                          // its host time (the copy itself runs on the stream)
     std::size_t vram_mtp_bytes = 0;     // dense MTP weights + experts + draft head + embedding rows + scratch
-    std::size_t vram_cache_bytes = 0;   // M4.1: slot arena
-    int cache_slots = 0;                // M4.1: slots per layer
-    std::size_t vram_free_before_cache = 0;   // M4.1: free VRAM when the arena was sized
-    // M7.2
+    std::size_t vram_cache_bytes = 0;   // slot arena
+    int cache_slots = 0;                // slots per layer
+    int cache_rows_given = 0, cache_rows_taken = 0;   // rows that went to other programs, and rows that came since open (Engine::follow_vram)
+    std::size_t vram_free_before_cache = 0;   // free VRAM when the arena was sized
     int cache_slots_initial = 0;        // slots per layer at open
     int mtp_slots = 0;                  // of the MTP block
     int cache_slots_retired = 0;        // slot rows handed to the KV cache so far (cache_slots = initial - retired)
     std::size_t kv_mapped_bytes = 0;    // addressable (handed over) KV / indexer memory, chunk-rounded (all QSA layers incl. the MTP block)
     int kv_positions = 0;               // positions currently addressable
-    int kv_capacity_positions = 0;      // M7.4c: positions the static mapping can address (max_ctx unless the arena has too few chunks above the minimum slot rows)
-    std::size_t kv_dedicated_bytes = 0; // M7.4c: KV memory backed by its own physical chunks
-    std::size_t kv_aliased_bytes = 0;   // M7.4c: KV VA mapped to the physical chunks of the arena's top slot rows
-    int cache_slots_returned = 0;       // M7.4: slot rows given back to the cache by reset() so far
+    int kv_capacity_positions = 0;      // positions the static mapping can address (max_ctx unless the arena has too few chunks above the minimum slot rows)
+    std::size_t kv_dedicated_bytes = 0; // KV memory backed by its own physical chunks
+    std::size_t kv_aliased_bytes = 0;   // KV VA mapped to the physical chunks of the arena's top slot rows
+    int cache_slots_returned = 0;       // slot rows given back to the cache by reset() so far
     bool kv_int8_resolved = false;
-    // M7.5: wall time of the phases of Engine::open (name, ms), in order
+    // Wall time of the phases of Engine::open (name, ms), in order
     std::vector<std::pair<std::string, double>> open_phases_ms;
     double open_total_ms = 0;
-    bool shared_store_reused = false;   // M7.5: the pinned expert store (cache mode) came from another engine of this process (Engine::expert_store_handle)
-    // M9.3: window passes (eval_window), cumulative since open. gather: host gathers of the embedding / engram rows on the calling thread (critical path); its page faults are the
-    // calling thread's (getrusage per thread).
-    // wait_ms: launch to the end of the final stream synchronize (the GPU time as the host sees it); post_ms: route report after the sync.
-    // task V2: a fused round gathers while its draft runs, so its gather time lies inside the draft time and not inside win_total_ms.
+    // Window passes, cumulative since open. gather: reads of engram rows on the calling thread, and its page faults (getrusage per thread). The pass starts before them, and a fused round reads most
+    // of them while its draft runs, so little of this time is on the critical path. wait_ms: from the moment the host has nothing left to do for the pass to its end; post_ms: route report after that;
+    // total_ms: the whole call
     std::uint64_t win_calls = 0, win_rows = 0;
-    // task V2, counted while kRoundChain is on: sampled rounds that ran fused; of these, rounds that needed the ordinary path after all (candidate list overflow); sampled rounds that ran on
-    // the ordinary path because the request or the engine does not allow the fused one (Engine::round_blocker; every reason is logged once)
+    // Sampled rounds that ran fused; of these, rounds that needed the ordinary path after all (candidate list overflow); sampled rounds that ran on the ordinary path because the request or the
+    // engine does not allow the fused one (Engine::round_blocker; every reason is logged once)
     std::uint64_t round_fused = 0, round_fallbacks = 0, round_ordinary = 0;
     double win_gather_ms = 0, win_wait_ms = 0, win_post_ms = 0, win_total_ms = 0;
     unsigned long long win_gather_major = 0, win_gather_minor = 0;
-    std::string engram_advice_applied;   // what open did with the engram mapping (logged)
-    std::string hip_sched_applied;       // what open did with the HIP schedule flag (logged)
 };
 
 class Engine {
@@ -169,14 +155,13 @@ public:
     const model::ModelConfig& config() const;
     ExpertMode expert_mode() const;      // the mode in use (never Auto)
     const EngineStats& stats() const;
-    // M7.5: cache mode: the pinned expert store (17 GB for UD-IQ4_XS), shared by every engine of this process that runs the same model files. The store lives as long as any engine or any copy of
-    // this handle does, so a program (or the test pool) that closes an engine and opens the next one for the same model keeps the handle in between and skips the 9 to 15 s of pinning.
-    // nullptr in the other expert modes. Hold at most one at a time: two models do not fit the host memory.
-    std::shared_ptr<void> expert_store_handle() const;
+    // Between two passes: the expert cache answers to what other programs do with the VRAM (EngineOptions::vram_room_mib). Looks at the counter every 50 ms at most. prefill() calls it at its start,
+    // the decode loop before every round; an engine that waits needs a caller too, or it holds on to what a program that starts meanwhile would need.
+    void follow_vram();
 
     // Forget the sequence (KV, indexer, GDN and conv states, PLE history).
     void reset();
-    // M7.11 KV overrun guard (docs/reports/task_m7.11_report.md). The KV ranges alias the top slot rows of the expert cache, so a KV access beyond the addressable range corrupts expert slots
+    // KV overrun guard (docs/reports/task_m7.11_report.md). The KV ranges alias the top slot rows of the expert cache, so a KV access beyond the addressable range corrupts expert slots
     // silently. Every launch path checks its position range on the host (throws std::logic_error "KV overrun guard"); code objects built with -DMAAVO_KV_GUARD=1 also check on the device.
     bool kv_guard_device() const;                 // the device checks are compiled into the window code object
     void debug_skip_kv_ensure(bool on);           // test hook: kv_ensure does nothing (simulates a path that forgot the range check)
@@ -196,7 +181,7 @@ public:
     // Returns the number of tokens evaluated: n, or fewer when the callback of set_prefill_cancel() returned true. It is asked before the call begins and between two chunks. *argmax_last and `want` are
     // incomplete then.
     using PrefillLogits = engine::PrefillLogits;
-    // M11.3b: `images` (EngineOptions::mmproj) are the images of the whole prompt, by position. The tokens of an image have the ids image_token_id(hash, i) (core/image_ids.h) and take their
+    // `images` (EngineOptions::mmproj) are the images of the whole prompt, by position. The tokens of an image have the ids image_token_id(hash, i) (core/image_ids.h) and take their
     // input rows from the encoder, which runs in the prefill's borrowed slots; the rows of recent images are kept in host memory (kImageRowBytes). Images already in the sequence are only
     // compared: an image before n_past() that is not the evaluated one is an error, and so is an image token outside an image. The cancel callback is also asked after every encoded image.
     struct ImageInput {
@@ -207,7 +192,9 @@ public:
     const cpu::ref::VisionConfig* vision_config() const;    // null: no encoder loaded
     std::vector<ImageSpan> sequence_images() const;         // images of the live sequence
     int prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr, const std::vector<ImageInput>* images = nullptr);
-    void debug_set_round_opts(unsigned mask);   // task V2: see EngineOptions::round_opts (A/B of both arms on one engine)
+    // Directly after a prefill that was not cut short: draws the token behind its last position like sample_row() that of a window pass. Needs the window exec mode.
+    std::int32_t first_token(const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index);
+    void debug_rounds(RoundMode m);
     int miss_lanes() const;                      // workgroups that serve missing experts in window passes (EngineOptions::miss_lanes)
     void debug_set_miss_lanes(int lanes);        // A/B on one engine; needs the expert cache
     void debug_set_streamers(const Streamers& s);   // A/B on one engine: EngineOptions::streamers
@@ -217,7 +204,8 @@ public:
     void debug_select_kernels(int build);
     void debug_limit_prefill_staging(int experts);   // tests: Prefiller::debug_limit_staging
     void debug_fail_prefill_feed();                  // tests: Prefiller::debug_fail_feed
-    // test: after `skip` passes of the same place, a fused round fails there once, after its kernels have ended: 1 the host's gather, 2 the wait for a draft, 3 the wait for the window
+    // test: after `skip` passes of the same place, the engine fails there once: 1 a read of engram rows, with the kernels still running; in a fused round, 2 the wait for a draft, 3 the wait for the
+    // window
     // 4: any window pass, fused or not, starts with its abort flag set, as if a grid barrier had timed out
     void debug_fail_round(int where, int skip);
     void set_prefill_cancel(std::function<bool()> f);
@@ -232,7 +220,7 @@ public:
     };
     const PrefillInfo& prefill_info() const;
 
-    // ---- prefix cache (M7.1, EngineOptions::prefix_cache_mib > 0) -------------------------------------------------------------------------------
+    // ---- prefix cache (EngineOptions::prefix_cache_mib > 0) -------------------------------------------------------------------------------
     // KV, indexer and MTP caches are append-only, so keeping the first p positions only needs the recurrent state after position p - 1 (GDN S and conv of the 30 GDN layers,
     // the PLE history, and with the MTP draft its kept hidden state). The engine stores such host snapshots ("checkpoints") at every prefill chunk end whose position is a
     // multiple of prefix_interval, at the end of every prefill() call, and on request (prefix_checkpoint). They always belong to the current timeline (the evaluated tokens,
@@ -265,18 +253,18 @@ public:
     };
     PrefixInfo prefix_info() const;
 
-    // ---- save / restore of a prefilled sequence (M7.5) ------------------------------------------------------------------------------------------
+    // ---- save / restore of a prefilled sequence ------------------------------------------------------------------------------------------
     // save_state() writes everything a later decode needs after n_past() tokens to `path`: the token history, the recurrent state after the last position (GDN S / conv of every GDN layer,
     // PLE history, the MTP hidden state), and the KV / indexer / pooled-key rows [0, n_past) of every QSA layer (the MTP block's: [0, MTP positions), which is n_past after a prefill and less after plain window passes). `note` is an int32 payload of the caller (the
     // greedy token after the prefill, for example). load_state() does reset() and then restores exactly that; the logits of the next evaluation are bit-identical to those of an engine that
     // evaluated the same tokens (checked by `maavo-long --mode statecheck`). The file is valid for the same model file, the same KV type (int8 / F16) and MTP on / off; a fingerprint of the
     // model shapes and the options is checked, a mismatch fails with a reason. Not available without the window exec mode.
-    // sequence(): the token history of the live state. A sequence with images cannot be saved (M11.3b: unavailable; park and spill can).
+    // sequence(): the token history of the live state. A sequence with images cannot be saved (unavailable; park and spill can).
     bool save_state(const std::string& path, const std::vector<std::int32_t>& note, std::string& error);
     bool load_state(const std::string& path, std::vector<std::int32_t>& note, std::string& error);
     std::vector<std::int32_t> sequence() const;
 
-    // ---- sessions: park / unpark of a sequence to pinned host memory (M10.2, docs/design/m10_concurrency.md section 4.1) -----------------------------------------------------
+    // ---- sessions: park / unpark of a sequence to pinned host memory (docs/design/m10_concurrency.md section 4.1) -----------------------------------------------------
     // park() copies everything the sequence needs into a park image in a pinned host pool (the same set as save_state: history, recurrent state after the last position, PLE history,
     // MTP hidden state, the KV / indexer / pooled rows [0, n_past) of every QSA layer and the MTP block's rows [0, mtp_past)) and takes the session's prefix checkpoints along (at
     // most keep_ckpts, the highest positions). keep_live = false: the checkpoints are moved into the image and the engine is reset afterwards; true: they are copied and the engine
@@ -293,17 +281,19 @@ public:
         double alloc_ms = 0;            // of which pinned pool growth (park only)
         double kv_ms = 0;               // of which reset + KV growth before the copies (unpark only)
         int n_past = 0, n_ckpt = 0;
-        bool incremental = false;       // park only: the rows already in the image were kept and only the rows written since (plus the fixed-size state) were copied (M10.2b)
+        bool incremental = false;       // park only: the rows already in the image were kept and only the rows written since (plus the fixed-size state) were copied
     };
     struct ParkPoolInfo { std::size_t budget = 0, page = 0, allocated = 0, used = 0; int images = 0; double alloc_ms_total = 0; };
     bool park_configure(std::size_t budget_bytes, bool prealloc, std::string& error);
     ParkPoolInfo park_pool_info() const;
-    // M10.2b incremental park: unpark(.., link = true) leaves the image in the pool and remembers that the live sequence started from it, and tracks the lowest position written
+    // Incremental park: unpark(.., link = true) leaves the image in the pool and remembers that the live sequence started from it, and tracks the lowest position written
     // since. park(.., prev) with that image copies only the KV / indexer rows from there on plus the fixed-size state into it (prev is returned); anything else (another sequence ran,
     // the engine was reset, too many segments or dead bytes) makes a full park into a new image and frees prev. park_need(prev) is the pool bytes (whole pages) the call takes:
     // the extra pages of an incremental park, or those of a full image (prev is then given back by park(), count it as free).
     std::size_t park_need(const ParkedState* prev = nullptr) const;   // 0 when there is nothing to park
     bool park_is_incremental(const ParkedState* prev) const;
+    // Allocates one block for the pool if park(.., prev) would need it now and the budget allows it. True: another one is needed. For idle moments: a block takes some tens of milliseconds.
+    bool park_reserve(const ParkedState* prev);
     ParkedPtr park(bool keep_live, int keep_ckpts, ParkIo& io, std::string& error, ParkedPtr prev = nullptr);
     bool unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& error, bool link = false);
     // What prefix_restore(tokens, n) would keep on the live state, or on the image after unpark (read only). lcp (optional) receives the common prefix with that history.
@@ -313,7 +303,7 @@ public:
     static std::size_t parked_pinned_bytes(const ParkedState& s);
     static int parked_ckpts(const ParkedState& s);
 
-    // ---- M10.6a: NVMe tier of parked sessions (spill files; platform_spill.h does the direct I/O) --------------------------------------------------------------
+    // ---- NVMe tier of parked sessions (spill files; platform_spill.h does the direct I/O) --------------------------------------------------------------
     // A spill file holds a park image stream as it is (fixed part + KV segments, dead bytes included), the chosen prefix checkpoints, and a header with the history, the segment table,
     // a hash per 16 MiB chunk and the identity of the writer (format version, build, model and layout fingerprints, and a caller tag). spill_configure() allocates the pinned staging
     // buffers (2 x kSpillSlots x 16 MiB) and needs the park pool. spill_write() writes the parked image `img` from its pool pages, or with img == nullptr the live sequence, streamed from
@@ -349,11 +339,11 @@ public:
     void set_prefill_tap(std::function<void(int il, int T, int pos0, const float* H)> f);
     bool prefill_available() const;
     // Debug: the recurrent and cached state after n_past() tokens, as host floats: "gdn_S" (32 x 128 x 128) and "gdn_conv" (8192 x 3) of every GDN layer, "K", "V" ([n_past][512]), "idxraw"
-    // ([n_past][128]) and "pooled" ([n_past / 4][128]) of every QSA layer (F16 widened), "ple_hist" (9 x 8192, layer -1). Synchronises the stream.
+    // ([n_past % 4][128], the last block of four positions as long as it is incomplete) and "pooled" ([n_past / 4][128]) of every QSA layer (F16 widened), "ple_hist" (9 x 8192, layer -1). Synchronises the stream.
     struct StateTensor { std::string name; int layer = -1; std::vector<float> data; };
     std::vector<StateTensor> state_snapshot(bool mtp = false) const;   // mtp: also the K / V / indexer rows of the MTP block, as layer n_layer, [mtp_past()] rows
     // Window mode (ExecMode::Window): evaluates tokens[0..n) at positions start_pos .. start_pos + n - 1 (start_pos must equal n_past(),
-    // n = 1..4). Writes the greedy token after every
+    // n = 1..kMaxWindow). Writes the greedy token after every
     // position to argmax[0..n) (lower id on ties) and, if logits != nullptr, n_vocab floats per position. Throws on error.
     void eval_window(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax, float* logits = nullptr);
     // Window mode: discards the positions >= to_pos (KV length and the recurrent states are those after position to_pos - 1).
@@ -383,7 +373,7 @@ public:
     MsInfo ms_info() const;
     int ms_append_pages(int sid, int n) const;  // additional pool pages for an eval_ms run, including retained pages after rollback
     // ms_store(sid): copies the live sequence (history, recurrent state of its last position, KV rows [0, n_past) of the trunk QSA layers and [0, mtp_past) of the MTP block, the
-    // kept MTP hidden state) into secondary sid, replacing what it held (not for a sequence with images: M11.3b). The live sequence is unchanged. ms_load(sid): reset(), then the live sequence becomes an exact copy of
+    // kept MTP hidden state) into secondary sid, replacing what it held (not for a sequence with images). The live sequence is unchanged. ms_load(sid): reset(), then the live sequence becomes an exact copy of
     // secondary sid (which keeps its copy). The rollback limit of the copy is its n_past. ms_drop(sid): gives its pages back.
     bool ms_store(int sid, std::string& error);
     bool ms_load(int sid, std::string& error);
@@ -406,14 +396,14 @@ public:
     // As rollback(), for session sid (0: rollback()): positions >= to_pos are discarded; to_pos must lie in [first position of its last run, n_past].
     void ms_rollback(int sid, int to_pos);
 
-    // ---- M10.4 scheduler support (docs/reports/task_m10.4_report.md) -----------------------------------------------------------------------------------------------
+    // ---- scheduler support (docs/reports/task_m10.4_report.md) -----------------------------------------------------------------------------------------------
     // prefill_part: evaluates tokens[0..n) from n_past() on as one piece of the prefill run [run.pos0, run.end). Pieces that follow each other give the state, the logits and the checkpoints of one
     // prefill() of the whole run, if their lengths come from prefill_piece_len(). A piece that is cancelled is a shorter piece. Returns what prefill() returns.
     struct PrefillRun { int pos0 = 0, end = 0; };
     int prefill_part(const std::int32_t* tokens, int n, const PrefillRun& run, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr,
                      const std::vector<ImageInput>* images = nullptr);
     // ms_load_extend(sid): the live sequence (whose history must be a prefix of secondary sid's, e.g. the same session unparked at an earlier position) becomes secondary sid's
-    // sequence WITHOUT a reset: only the KV rows the secondary added are copied, and the prefix checkpoints and the M10.2b park link of the live sequence stay. With an empty live
+    // sequence WITHOUT a reset: only the KV rows the secondary added are copied, and the prefix checkpoints and the park link of the live sequence stay. With an empty live
     // sequence it is ms_load(). The secondary keeps its copy.
     bool ms_load_extend(int sid, std::string& error);
     // Hidden state (the MTP's conditioning, hidden_size() floats) of row `row` of the last window / multi-session pass, copied to host memory (synchronous).
@@ -435,7 +425,7 @@ public:
     // (window pass hidden state); it is what the MTP block is conditioned on. Position p's MTP step takes the token x_p and the hidden state h_{p-1}
     // of the position before it (zeros at position 0).
     bool mtp_enabled() const;
-    int n_vocab() const;                 // rows of the output head (M9.2)
+    int n_vocab() const;                 // rows of the output head
     int mtp_head_rows() const;           // rows of the draft head (= EngineOptions::mtp_vocab)
     int mtp_past() const;                // MTP cache positions evaluated with true hidden states (the next mtp_draft starts there)
     // Copy the hidden state of window position i of the last eval_window pass into the "previous hidden" buffer (hsel = -1 below).
@@ -446,7 +436,7 @@ public:
     // on the device (no host round trip). mtp_past() becomes pos0 + ncatch.
     void mtp_draft(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, std::int32_t* drafts);
 
-    // V7 (EngineOptions::mtp_request_rows > 0, otherwise a no-op): gives the request rows of the draft head to the tokens of prompt[0..n) that have no row of their own yet,
+    // With EngineOptions::mtp_request_rows > 0 (otherwise a no-op): gives the request rows of the draft head to the tokens of prompt[0..n) that have no row of their own yet,
     // latest use first; rows that are left keep the next entries of the list. The rows are a function of the list and of these tokens only, not of what the head held before.
     // decode() calls it once, before its first draft. Drafts of an earlier call cannot be verified afterwards: spec_verify throws.
     void mtp_request_rows(const std::int32_t* prompt, int n);
@@ -455,7 +445,7 @@ public:
     long mtp_rows_audit();
     int cache_verify();   // debug: ExpertCache::verify(); 0 without a cache
 
-    // ---- sampling (M5.3, window mode; semantics: core/sampling.h, kernels/hip/sampler.hip) ------------------------------------------------------------
+    // ---- sampling (window mode; semantics: core/sampling.h, kernels/hip/sampler.hip) ------------------------------------------------------------
     // The window logits of the last eval_window_keep pass stay on the device (row i = the distribution of the token after position start_pos + i), as far as a sampler with the
     // parameters `sp` looks at them: with top_k and no penalties these are the best top_k of a row (decode_head.h). The calls below throw when their parameters need others.
     // hist[0..n_hist) is what the penalties look at (prompt + generated tokens including the token just fed); index / seed select the RNG draw (core/sampling.h: role 0).
@@ -464,16 +454,16 @@ public:
     int debug_window_logits(int row, float* z);
     void debug_full_head(bool on);       // tests: compute all logits in every pass
     std::int32_t sample_row(int row, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index);
-    // M10.4: sample_row for n (1..4) rows of the last eval_ms_keep / eval_window_keep pass in one sampler launch, each with its own parameters, history, seed and index;
+    // Sample_row for n (1..4) rows of the last eval_ms_keep / eval_window_keep pass in one sampler launch, each with its own parameters, history, seed and index;
     // out[i] equals sample_row(rows[i], sp[i], hist[i], n_hist[i], seed[i], index[i]).
     void sample_rows(const int* rows, int n, const sampling::Params* const* sp, const std::int32_t* const* hist, const int* n_hist, const std::uint64_t* seed, const std::uint64_t* index,
                      std::int32_t* out);
     // Like mtp_draft, but the drafts are drawn from the draft distribution q (temperature, filters and penalties of `sp` applied to the draft head's logits) by the
-    // GPU sampler. nd = 1..3. hist includes the pending token; draft j sees hist + the drafts before it. The draw of draft j uses RNG index
+    // GPU sampler. nd = 1..kMaxDrafts. hist includes the pending token; draft j sees hist + the drafts before it. The draw of draft j uses RNG index
     // index0 + j (role 1). The chain runs without host round trips (with penalties: one per step, the next history needs the previous draft).
     void mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist,
                            std::uint64_t seed, std::uint64_t index0, std::int32_t* drafts);
-    // V1: the same chain with a confidence gate: at most nd drafts, one host synchronisation between two steps. Returns the number of drafts to verify (drafts[0..return) are
+    // The same chain with a confidence gate: at most nd drafts, one host synchronisation between two steps. Returns the number of drafts to verify (drafts[0..return) are
     // valid, the RNG draws equal those of mtp_draft_sampled); *steps (optional) receives the number computed.
     int mtp_draft_gated(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
                         std::uint64_t index0, const sampling::DraftGate& gate, std::int32_t* drafts, int* steps = nullptr);
@@ -481,9 +471,8 @@ public:
     // Exact speculative rejection sampling of the last eval_window_keep pass (window [pending, drafts[0..k)], k + 1 rows) against the drafts of the last
     // mtp_draft_sampled call: accepts the longest prefix, then draws the residual (accepted < k) or the bonus token. index0 = index of the first token of the round.
     VerifyResult spec_verify(int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0);
-    unsigned round_opts() const;
-    // Task V2: one whole sampled round (mtp_draft_sampled or mtp_draft_gated, eval_window_keep, spec_verify) with overlapped host work; same tokens as the three calls. round_ready():
-    // kRoundChain is set and the engine and the sampling parameters allow it. The window is [pend, drafts[0..k)] at start_pos. gate: k is the most drafts the round may use; the kernel
+    // One whole sampled round (mtp_draft_sampled or mtp_draft_gated, eval_window_keep, spec_verify) with overlapped host work; same tokens as the three calls. round_ready():
+    // the engine and the sampling parameters allow it. The window is [pend, drafts[0..k)] at start_pos. gate: k is the most drafts the round may use; the kernel
     // decides after every draw whether it computes the next one (the host checks the decision against DraftGate).
     struct RoundResult {
         VerifyResult v;
@@ -493,14 +482,14 @@ public:
         bool fallback = false;      // a candidate list overflowed: (part of) the round ran on the ordinary path
     };
     bool round_ready(const sampling::Params& sp) const;
-    const char* round_blocker(const sampling::Params& sp) const;   // why a sampled round cannot run fused (null: it can, or kRoundChain is off)
+    const char* round_blocker(const sampling::Params& sp) const;   // why a sampled round cannot run fused (null: it can, or RoundMode::Stepwise)
     void note_round_ordinary(const char* why);                     // counts such a round; logs each reason once
     RoundResult sampled_round(int cpos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
-                              std::uint64_t index0, std::int32_t pend, int start_pos, std::int32_t* drafts, std::int32_t* argmax, const sampling::DraftGate* gate = nullptr);
-    // A round whose k (1..3) drafts are given: tokens copied from the text (core/copy_draft.h) instead of drafts of the MTP block, which only catches up. A draft is accepted when it equals the
+                              std::uint64_t index0, std::int32_t pend, int start_pos, std::int32_t* drafts, const sampling::DraftGate* gate = nullptr);
+    // A round whose k (1..kMaxDrafts) drafts are given: tokens copied from the text (core/copy_draft.h) instead of drafts of the MTP block, which only catches up. A draft is accepted when it equals the
     // token that plain sampling draws from its row (RNG role 0, index0 + row), so the tokens are those of plain sampling with the same seed. Needs round_ready(sp).
     RoundResult copy_round(int cpos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
-                           std::uint64_t index0, std::int32_t pend, int start_pos, const std::int32_t* drafts, std::int32_t* argmax);
+                           std::uint64_t index0, std::int32_t pend, int start_pos, const std::int32_t* drafts);
     // The same decision for the last eval_window_keep pass (window [pending, drafts[0..k)]), for every sampling setting: one sampler launch per row until a draft is rejected.
     VerifyResult verify_copied(int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0);
     unsigned long long sampler_residual_empty() const;   // rounds whose residual weights summed to 0 (expected 0)

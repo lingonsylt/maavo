@@ -1,11 +1,20 @@
 #include "gpu/device.h"
 
+#include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <stdexcept>
+
+#include "core/gpu_info.h"
+#include "platform/platform.h"
+#include "platform/platform_ext.h"
 
 namespace maavo::gpu {
 
 bool find_gfx1101(DeviceInfo& out, std::string& why) {
+    // What the runtime takes of the VRAM is missing for the experts. It reads these at its first call:
+    platform::default_env("GPU_MAX_HW_QUEUES", "1");                // streams of the same priority share a queue. Each one costs 27.5 MiB, and only copies run beside another kernel (ExpertCache::copy_stream)
+    platform::default_env("HSA_SCRATCH_SINGLE_LIMIT", "33554432");  // scratch memory held ready for a queue: 32 MiB instead of 140. A kernel that needs more gets it for one launch; the largest in production needs 10
     int n = 0;
     hipError_t e = hipGetDeviceCount(&n);
     if (e != hipSuccess) {
@@ -54,6 +63,25 @@ DeviceInfo select_gfx1101() {
 
 void vram_info(std::size_t& free_bytes, std::size_t& total_bytes) {
     MAAVO_HIP(hipMemGetInfo(&free_bytes, &total_bytes));
+}
+
+FreeVram::FreeVram(int device) {
+    char id[64] = {};
+    MAAVO_HIP(hipDeviceGetPCIBusId(id, sizeof id, device));
+    const GpuInventory all = discover_gpus(platform::system_fs());
+    GpuSelection card;
+    if (all.ok) card = select_primary_gpu(all.cards, id); else card.error = all.error;
+    if (!card.ok) throw std::runtime_error("unavailable: the VRAM counter of the card " + std::string(id) + ": " + card.error);
+    const GpuCard& c = all.cards[card.index];
+    if (c.vram_total <= 0 || c.vram_used < 0) throw std::runtime_error("unavailable: " + c.card + " has no mem_info_vram_used");
+    used_ = c.device_dir + "/mem_info_vram_used";
+    total_ = static_cast<std::size_t>(c.vram_total);
+}
+std::size_t FreeVram::operator()() const {
+    std::string text;
+    std::size_t used = 0;
+    if (!sysfs_read_value(platform::system_fs(), used_, text) || std::from_chars(text.data(), text.data() + text.size(), used).ec != std::errc()) throw std::runtime_error("unavailable: " + used_ + " cannot be read");
+    return total_ - std::min(total_, used);
 }
 
 } // namespace maavo::gpu

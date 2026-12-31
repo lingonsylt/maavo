@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 
 #include "gpu/hip_check.h"
 
@@ -31,6 +32,16 @@ DeviceInfo select_gfx1101();
 // Free/total VRAM of the current device (hipMemGetInfo). Used by tests to skip when
 // another process holds the GPU.
 void vram_info(std::size_t& free_bytes, std::size_t& total_bytes);
+
+// The VRAM of a card that no program holds, from the driver's counter: hipMemGetInfo does not see what other programs draw with. A look takes about 10 us; memory that is given back shows up within 50 ms.
+class FreeVram {
+public:
+    explicit FreeVram(int device);   // HIP ordinal. Throws "unavailable: <reason>" when there is no such counter
+    std::size_t operator()() const;
+private:
+    std::string used_;               // the file
+    std::size_t total_ = 0;
+};
 
 class Event {
 public:
@@ -110,6 +121,28 @@ public:
 private:
     void *host_ = nullptr, *dev_ = nullptr;
     std::size_t n_ = 0;
+};
+
+// Owning pinned host array. Kernels read and write it under the same address. Converts to a pointer to its first element.
+template <class T>
+class Pinned {
+public:
+    Pinned() = default;
+    explicit Pinned(std::size_t n, unsigned flags = hipHostMallocDefault) { alloc(n, flags); }
+    ~Pinned() { release(); }
+    Pinned(Pinned&& o) noexcept : p_(std::exchange(o.p_, nullptr)) {}
+    Pinned& operator=(Pinned&& o) noexcept { std::swap(p_, o.p_); return *this; }
+    void alloc(std::size_t n, unsigned flags = hipHostMallocDefault) {
+        release();
+        void* p = nullptr;
+        MAAVO_HIP(hipHostMalloc(&p, n * sizeof(T), flags));
+        p_ = static_cast<T*>(p);
+    }
+    void release() { if (p_) (void)hipHostFree(p_); p_ = nullptr; }
+    operator T*() const { return p_; }
+    T* operator->() const { return p_; }
+private:
+    T* p_ = nullptr;
 };
 
 } // namespace maavo::gpu

@@ -1,4 +1,4 @@
-// GPU MoE decode kernel tests (M3.1): real experts of the UD-IQ4_XS file against an F64 CPU reference.
+// GPU MoE decode kernel tests: real experts of the UD-IQ4_XS file against an F64 CPU reference.
 #include <cstdio>
 #include <filesystem>
 #include <random>
@@ -109,7 +109,7 @@ void run_moe(const maavo::gguf::GgufFile& g, int layer, MoeKind kind, WType tgu,
             std::printf("       moe %s blk.%d N=%d %s distinct experts=%zu cfg gu_r%d down_r%d: rel_l2 %.2e (max/rms %.2e)\n",
                         (std::string(wtype_info(tgu).name) + "+" + wtype_info(td).name).c_str(), layer, ntok, overlap ? "overlapping" : "random", used.size(), rg, rd,
                         e.rel_l2, e.max_over_rms);
-            CHECK(e.rel_l2 < 5e-4);   // two-term activations (M2.4); single-term was 1e-2
+            CHECK(e.rel_l2 < 5e-4);   // two-term activations; single-term was 1e-2
         }
 }
 
@@ -129,7 +129,7 @@ MAAVO_TEST(moe_real_experts) {
     run_moe(*g, 40, MoeKind::Q5K_Q5K, WType::Q5_K, WType::Q5_K, 4, true, 6u);
 }
 
-// UD-IQ2_XXS trunk: three expert type combinations over the layer range (M2.2)
+// UD-IQ2_XXS trunk: three expert type combinations over the layer range
 MAAVO_TEST(moe_real_experts_iq2_xxs) {
     const char* home = std::getenv("HOME");
     const fs::path p = fs::path(home ? home : "") / "ai/models/gguf/unsloth-qwen4/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf";
@@ -148,7 +148,7 @@ MAAVO_TEST(moe_real_experts_iq2_xxs) {
     }
 }
 
-// UD-IQ3_XXS trunk (M4.1): the two new expert type combinations (layers 0..23 and 32..39); layers 24..31 are IQ4XS_Q4K
+// UD-IQ3_XXS trunk: the two new expert type combinations (layers 0..23 and 32..39); layers 24..31 are IQ4XS_Q4K
 MAAVO_TEST(moe_real_experts_iq3_xxs) {
     const char* home = std::getenv("HOME");
     const fs::path p = fs::path(home ? home : "") / "ai/models/gguf/unsloth-qwen4/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf";

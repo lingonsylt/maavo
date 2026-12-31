@@ -22,9 +22,6 @@
 //   --dump-limit N
 //   --routing PREFIX     per-layer router logits, selected experts and weights: PREFIX.bin + PREFIX.json
 //   --routing-no-logits  (--routing) leave the router logits out of PREFIX.bin (records hold ids and weights only)
-//   --predict PREFIX     router-prediction experiment (task M2.3): PREFIX.bin + PREFIX.json, for every trunk layer L < 39 and
-//                        every token the top-16 expert ids that layer L+1's router predicts from the residual at the end of
-//                        layer L (variant 0) and at the start of layer L (variant 1); definition in layers.h (PredictTap)
 //   --write-base FILE    write a llama-perplexity --kl-divergence-base file from OUR logits (the F32 oracle). Tokens and
 //                        chunking come from --kl-base (whose KL is then also reported) or from --tokens split into
 //                        --ctx sized chunks (remainder dropped, as llama-perplexity does)
@@ -40,7 +37,7 @@
 //   --emulate-maavo-quant2 DIAGNOSTIC: as above with a second int8 term for the residual (about 15 bits per activation)
 //   --emulate-act-quant  DIAGNOSTIC: round-trip matmul inputs through llama.cpp's CPU activation formats (Q8_K/Q8_0/F16/BF16)
 //   --bind-only          open the model, bind and validate every tensor (shape/type), then exit; reads no weights
-//   --mtp-study MODE     (--tokens) M5.1 MTP acceptance study, MODE gen (greedy generation from the prompt ids, then
+//   --mtp-study MODE     (--tokens) MTP acceptance study, MODE gen (greedy generation from the prompt ids, then
 //                        draft at every generated position) or tf (teacher-forced over the ids); see src/models/qwen4/tools/ref/mtp_study.h
 //     --study-n N          gen: tokens to generate (stops early at an end-of-generation token)
 //     --study-k K          drafts per round (default 4)
@@ -50,13 +47,8 @@
 //     --study-skip N       tf: first scored position (default 32)
 //     --study-max-pos N    score at most N positions
 //     --study-tsv FILE     per position accepted length for every head
-//     --study-lattice FILE dflash: per position the selector candidates and pair scores (sampled drafting, scored offline)
 //     --study-selfcheck    instead of the study: check that truncate_mtp rolls the MTP cache back bit-exactly
 //     --study-ablate N     instead of the study: compare h pairing conventions over N positions
-//   --dflash-study MODE  (--dflash DRAFTER.gguf --study-cache PREFIX [--study-import M5.1PREFIX | --tokens]) M8.1 DFlash2 drafter
-//                        acceptance study (gen or tf), see src/models/qwen4/tools/ref/dflash_study.h; options --study-block B, --study-stride S,
-//                        --study-v LIST, --study-rank FILE, --study-skip N, --study-max-pos N, --study-tsv FILE,
-//                        --study-ablate-features (--study-ablate N positions) instead of the study
 //   --mtp-check          (--tokens) run the MTP block over the sequence and compare its argmax with the
 //                        trunk's argmax and with the actual next token (sanity check, not a parity test)
 #include <algorithm>
@@ -76,8 +68,6 @@
 #include "core/json.h"
 #include "cpu/ref/kld.h"
 #include "models/qwen4/ref/model.h"
-#include "models/qwen4/ref/dflash.h"
-#include "dflash_study.h"
 #include "mtp_study.h"
 
 using namespace maavo;
@@ -86,13 +76,10 @@ using namespace maavo::cpu::ref;
 namespace {
 
 struct Args {
-    std::string mtp_file, mtp_study, study_lattice, study_cache, study_rank, study_v = "4096,8192,16384,32768", study_tsv;
+    std::string mtp_file, mtp_study, study_cache, study_rank, study_v = "4096,8192,16384,32768", study_tsv;
     bool study_selfcheck = false;
-    std::string dflash_study, dflash_model, study_import;
-    int study_block = 0, study_stride = 1;
-    bool study_ablate_features = false;
     int study_n = 0, study_k = 4, study_skip = 32, study_max_pos = 0, study_ablate = 0;
-    std::string model, tokens, kl_base, logits, dump_dir, routing, report, kld_out, predict, write_base;
+    std::string model, tokens, kl_base, logits, dump_dir, routing, report, kld_out, write_base;
     int chunks = -1, chunk_start = 0, batch = 512, threads = 0, dump_limit = 16, decode = 0, generate = 0, ctx = 4096;
     bool routing_no_logits = false;
     bool kv_f16 = false, logits_all = false, mtp_check = false, bind_only = false, emulate_act_quant = false, emulate_maavo = false, emulate_maavo2 = false;
@@ -126,24 +113,16 @@ bool parse_args(int argc, char** argv, Args& a) {
         else if (s == "--dump-layers") { if (!next(a.dump_dir)) return false; }
         else if (s == "--routing") { if (!next(a.routing)) return false; }
         else if (s == "--report") { if (!next(a.report)) return false; }
-        else if (s == "--predict") { if (!next(a.predict)) return false; }
         else if (s == "--write-base") { if (!next(a.write_base)) return false; }
         else if (s == "--ctx") { if (!next_int(a.ctx)) return false; }
         else if (s == "--mtp-study") { if (!next(a.mtp_study)) return false; }
-        else if (s == "--mtp-file") { if (!next(a.mtp_file)) return false; }   // M5.4: MTP block from this GGUF
-        else if (s == "--dflash-study") { if (!next(a.dflash_study)) return false; }
-        else if (s == "--dflash") { if (!next(a.dflash_model)) return false; }
-        else if (s == "--study-import") { if (!next(a.study_import)) return false; }
-        else if (s == "--study-block") { if (!next_int(a.study_block)) return false; }
-        else if (s == "--study-stride") { if (!next_int(a.study_stride)) return false; }
-        else if (s == "--study-ablate-features") a.study_ablate_features = true;
+        else if (s == "--mtp-file") { if (!next(a.mtp_file)) return false; }   // MTP block from this GGUF
         else if (s == "--study-n") { if (!next_int(a.study_n)) return false; }
         else if (s == "--study-k") { if (!next_int(a.study_k)) return false; }
         else if (s == "--study-skip") { if (!next_int(a.study_skip)) return false; }
         else if (s == "--study-max-pos") { if (!next_int(a.study_max_pos)) return false; }
         else if (s == "--study-ablate") { if (!next_int(a.study_ablate)) return false; }
         else if (s == "--study-selfcheck") a.study_selfcheck = true;
-        else if (s == "--study-lattice") { if (!next(a.study_lattice)) return false; }
         else if (s == "--study-cache") { if (!next(a.study_cache)) return false; }
         else if (s == "--study-rank") { if (!next(a.study_rank)) return false; }
         else if (s == "--study-v") { if (!next(a.study_v)) return false; }
@@ -166,7 +145,7 @@ bool parse_args(int argc, char** argv, Args& a) {
         else if (s == "--emulate-maavo-quant2") a.emulate_maavo2 = true;
         else { std::fprintf(stderr, "unknown argument %s\n", s.c_str()); return false; }
     }
-    if (a.model.empty() || (a.tokens.empty() && a.kl_base.empty() && !a.bind_only && a.dflash_study.empty())) return false;
+    if (a.model.empty() || (a.tokens.empty() && a.kl_base.empty() && !a.bind_only)) return false;
     if (a.routing_no_logits && a.routing.empty()) { std::fprintf(stderr, "--routing-no-logits needs --routing\n"); return false; }
     if (!a.write_base.empty() && a.chunk_start != 0) { std::fprintf(stderr, "--write-base cannot be combined with --chunk-start\n"); return false; }
     if (a.ctx < 4) { std::fprintf(stderr, "--ctx must be >= 4\n"); return false; }
@@ -286,41 +265,6 @@ struct RoutingWriter {
     }
 };
 
-struct PredictWriter {
-    std::ofstream bin;
-    std::string prefix;
-    std::uint64_t offset = 0;
-    mj::Value records = mj::Value::array();
-    void open(const std::string& p) {
-        prefix = p;
-        bin.open(p + ".bin", std::ios::binary);
-    }
-    void add(const PredictTap& t, int sequence) {
-        mj::Value r = mj::Value::object();
-        r.set("sequence", mj::Value::integer(sequence));
-        r.set("layer", mj::Value::integer(t.layer));
-        r.set("target", mj::Value::integer(t.target));
-        r.set("variant", mj::Value::integer(t.variant));
-        r.set("pos0", mj::Value::integer(t.pos0));
-        r.set("n", mj::Value::integer(t.n));
-        r.set("offset", mj::Value::integer(static_cast<long long>(offset)));
-        const std::size_t bytes = static_cast<std::size_t>(t.n) * PredictTap::kMax;
-        bin.write(reinterpret_cast<const char*>(t.ids), static_cast<std::streamsize>(bytes));
-        offset += bytes;
-        records.push_back(r);
-    }
-    void close() {
-        bin.close();
-        mj::Value idx = mj::Value::object();
-        idx.set("format", mj::Value::string("PREFIX.bin: per record uint8 ids[n][16], the top-16 experts of layer `target` by descending router logit (ties: lower id first), predicted from the residual at the END of `layer` (variant 0) or the START of `layer` (variant 1); see src/models/qwen4/ref/layers.h PredictTap"));
-        idx.set("k_max", mj::Value::integer(PredictTap::kMax));
-        idx.set("bin_bytes", mj::Value::integer(static_cast<long long>(offset)));
-        idx.set("records", records);
-        std::ofstream f(prefix + ".json");
-        f << idx.dump(1) << "\n";
-    }
-};
-
 // quantises the rows of `logits` into llama-perplexity base rows in parallel; rows: n_rows * nv uint16 (zeroed padding)
 void quantise_parallel(int n_vocab, const std::vector<float>& logits, int n_rows, std::size_t nv,
                        const std::int32_t* targets, std::vector<std::uint16_t>& rows) {
@@ -396,36 +340,6 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (!a.dflash_study.empty()) {
-        std::vector<std::int32_t> toks;
-        if (!a.tokens.empty() && !read_tokens(a.tokens, toks, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
-        if (a.dflash_model.empty()) { std::fprintf(stderr, "--dflash-study needs --dflash <drafter gguf>\n"); return 2; }
-        auto dgf = gguf::GgufFile::open(a.dflash_model, err);
-        if (!dgf) { std::fprintf(stderr, "cannot open the drafter: %s\n", err.c_str()); return 1; }
-        auto drafter = DflashDrafter::open(*dgf, *model, err);
-        if (!drafter) { std::fprintf(stderr, "cannot load the drafter: %s\n", err.c_str()); return 1; }
-        std::printf("drafter: %s\n  %s\n", a.dflash_model.c_str(), drafter->config().describe().c_str());
-        study::DflashStudyOptions so;
-        so.mode = a.dflash_study; so.n_gen = a.study_n; so.cache_prefix = a.study_cache; so.import_prefix = a.study_import; so.lattice_out = a.study_lattice; so.rank_file = a.study_rank;
-        so.block = a.study_block; so.skip_first = a.study_skip; so.max_positions = a.study_max_pos; so.stride = a.study_stride; so.tsv_out = a.study_tsv;
-        so.batch = 128; so.ablate_features = a.study_ablate_features; so.ablate_positions = a.study_ablate > 0 ? a.study_ablate : 300;
-        so.eog = {248044, 248046, 248063, 248064, 248065};  // as in the M5.1 study
-        {
-            std::istringstream is(a.study_v);
-            std::string item;
-            while (std::getline(is, item, ',')) if (!item.empty()) so.vsizes.push_back(std::stoi(item));
-        }
-        mj::Value rep = mj::Value::object();
-        rep.set("model", mj::Value::string(a.model));
-        rep.set("drafter_file", mj::Value::string(a.dflash_model));
-        rep.set("threads", mj::Value::integer(a.threads));
-        int rc = 1;
-        try { rc = study::run_dflash_study(*model, *drafter, toks, so, rep); }
-        catch (const std::exception& ex) { std::fprintf(stderr, "dflash-study failed: %s\n", ex.what()); return 1; }
-        if (rc == 0 && !a.report.empty()) { std::ofstream f(a.report); f << rep.dump(2) << "\n"; }
-        return rc;
-    }
-
     if (!a.mtp_study.empty()) {
         std::vector<std::int32_t> toks;
         if (!read_tokens(a.tokens, toks, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
@@ -452,7 +366,6 @@ int main(int argc, char** argv) {
 
     LayerDump dump;
     RoutingWriter routing;
-    PredictWriter predict;
     int sequence = 0;
     bool dumping = false;
     Hooks hooks;
@@ -469,10 +382,6 @@ int main(int argc, char** argv) {
         routing.open(a.routing + "");
         routing.with_logits = !a.routing_no_logits;
         hooks.routing = [&](const RoutingTap& t) { routing.add(t, sequence); };
-    }
-    if (!a.predict.empty()) {
-        predict.open(a.predict);
-        hooks.predict = [&](const PredictTap& t) { predict.add(t, sequence); };
     }
     model->set_hooks(hooks);
 
@@ -795,7 +704,6 @@ int main(int argc, char** argv) {
             report.set("mtp_positions", mj::Value::integer(cnt));
         }
     }
-    if (!a.predict.empty()) predict.close();
     if (!a.routing.empty()) routing.close(static_cast<int>(cfg.n_expert), static_cast<int>(cfg.n_expert_used));
     if (!a.report.empty()) {
         std::ofstream f(a.report);

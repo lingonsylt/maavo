@@ -24,7 +24,7 @@ public:
     int generate_calls() const { return calls_; }
     // Sleep per token (ms), so cancellation can be exercised.
     void set_token_delay_ms(int ms) { delay_ms_ = ms; }
-    // M13.1: pretend to prefill in chunks of `chunk` tokens that take `ms` each, with progress and cancellation between them (0: instant).
+    // Pretend to prefill in chunks of `chunk` tokens that take `ms` each, with progress and cancellation between them (0: instant).
     void set_prefill_delay(int chunk, int ms) { prefill_chunk_ = chunk; prefill_ms_ = ms; }
     StopReason last_stop() const { return static_cast<StopReason>(last_stop_.load()); }
     int max_concurrent() const { return max_concurrent_; }   // highest number of generate() calls seen running at once
@@ -32,7 +32,7 @@ public:
     GenOptions last_options() const { std::lock_guard<std::mutex> lk(mu_); return last_opt_; }
     void set_supports_sampling(bool v) { supports_sampling_ = v; }
     bool supports_sampling() const override { return supports_sampling_; }
-    // M11.3a: accept images. generate() then checks the contract of GenOptions::images (server/backend.h) and fails when it is broken. It does not look at the pictures.
+    // Accept images. generate() then checks the contract of GenOptions::images (server/backend.h) and fails when it is broken. It does not look at the pictures.
     void set_supports_images(bool v) { supports_images_ = v; }
     bool supports_images() const override { return supports_images_; }
     std::vector<std::int32_t> last_prompt_ids() const { std::lock_guard<std::mutex> lk(mu_); return last_ids_; }
@@ -51,6 +51,10 @@ public:
                        const CancelFn& cancel) override;
     GenResult generate_impl(const std::vector<std::int32_t>& prompt, const GenOptions& opt, const TokenCallback& on_token, const CancelFn& cancel);
     std::string describe() const override { return "fake backend (scripted, no model)"; }
+    // idle() has this many calls of `ms` each to do from now on
+    void set_idle_work(int calls, int ms) { idle_ms_ = ms; idle_calls_ = 0; idle_left_ = calls; }
+    int idle_calls() const { return idle_calls_; }
+    bool idle() override;
 
 private:
     const ChatFormat& format_;
@@ -59,6 +63,7 @@ private:
     int delay_ms_ = 0;
     int prefill_chunk_ = 0, prefill_ms_ = 0;
     std::atomic<int> calls_{0};
+    std::atomic<int> idle_left_{0}, idle_calls_{0}, idle_ms_{0};
     std::atomic<int> last_stop_{static_cast<int>(StopReason::Eog)};
     mutable std::mutex mu_;
     std::atomic<int> running_{0};

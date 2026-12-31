@@ -1,5 +1,5 @@
 #pragma once
-// Host side of the decode-path quantized GEMV kernels (M3.1): module loading, kernel selection,
+// Host side of the decode-path quantized GEMV kernels: module loading, kernel selection,
 // launch geometry. Device code: src/kernels/hip/gemv_*.hip, quantize_x.hip.
 //
 //   y[n][row] = sum_col W[row][col] * x[n][col]   for n < ntok (1..8), F32 output, F32 accumulation.
@@ -32,7 +32,7 @@ const WTypeInfo& wtype_info(WType t);
 // false for a ggml type id without a decode kernel (the caller must fail loudly)
 bool wtype_from_ggml(unsigned ggml_id, WType& out);
 
-// Activation storage (two-term int8, M2.4): term t of token n is "virtual token" 2n+t:
+// Activation storage (two-term int8): term t of token n is "virtual token" 2n+t:
 // int8 q[ntok][2][cols] and 8-byte meta {float d; int16 s0, s1;}[ntok][2][cols/32].
 struct XMetaHost {
     float d;

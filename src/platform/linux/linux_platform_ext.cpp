@@ -1,4 +1,4 @@
-// Linux implementation of platform_ext.h (task 0.2c). Read-only access to
+// Linux implementation of platform_ext.h. Read-only access to
 // sysfs and the filesystem, dlopen with error text, CPUID/XGETBV.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE 1

@@ -10,6 +10,7 @@
 #include <random>
 #include <stdexcept>
 
+#include "core/clock.h"
 #include "core/image_ids.h"
 #include "core/json.h"
 #include "platform/platform.h"
@@ -107,7 +108,7 @@ struct Prepared {
     sampling::Params sampling;             // greedy unless the request asked for temperature > 0 or a penalty
     std::uint64_t seed = 0;                // the request's seed, or a random one (reported in the response's maavo object)
     bool has_seed = false;
-    std::string session;                   // M10.2: X-Maavo-Session header ("" = routed by prefix)
+    std::string session;                   // X-Maavo-Session header ("" = routed by prefix)
     std::string sampling_requested;        // non-empty when the request needs the sampler: what it asked for (for refusals and notes)
     std::vector<std::string> notes;        // accepted but not enforced / not honoured: reported to the client
     // chat input or raw prompt
@@ -115,7 +116,7 @@ struct Prepared {
     std::string prompt_text;
     std::vector<std::int32_t> prompt_tokens;
     bool prompt_is_tokens = false;
-    // M11.3a: images. The sources point into the parsed request body, in the order of the image parts of `chat`
+    // Images. The sources point into the parsed request body, in the order of the image parts of `chat`
     bool images_ok = false;                       // the backend takes images
     std::vector<std::string_view> image_sources;  // base64
     std::vector<PromptImage> images;              // loaded; `first` is set when the prompt is tokenized
@@ -133,12 +134,12 @@ std::uint64_t random_seed() {
     return rng() >> 11;   // 53 bits: JSON numbers are doubles, the seed is reported back exactly
 }
 
-// Sampling parameters (M5.3). Absent temperature = greedy decoding (the server's documented default; top_p / top_k / min_p cannot change the argmax).
+// Sampling parameters. Absent temperature = greedy decoding (the server's documented default; top_p / top_k / min_p cannot change the argmax).
 // repeat_penalty (llama.cpp) / repetition_penalty (vLLM): 1 or 0 = off. repeat_last_n / penalty_last_n: history window of the penalties
 // (default 64 as in llama.cpp, -1 = the whole prompt + output, 0 = off); the window includes the prompt tokens.
 void check_sampling(const Value& b, const ServerOptions& so, Prepared& p) {
     sampling::Params sp;
-    if (so.use_default_sampling) sp = so.default_sampling;   // M9.2: a parameter the request omits keeps the model's recommended value
+    if (so.use_default_sampling) sp = so.default_sampling;   // a parameter the request omits keeps the model's recommended value
     const sampling::Params sp_default = sp;
     std::vector<std::string> ng;
     auto num = [&](const char* k, float& dst) {
@@ -273,7 +274,7 @@ void resolve_thinking(const Value& body, bool default_on, Value& oa, Prepared& p
     fail(400, "content part type '" + type + "' is not supported: " + (images_ok ? "this server takes text and images only" : "this server has no vision/audio input (text only)"), "unsupported_content");
 }
 
-// M11.3a: the part of the template request that stands for an image. The data stays in the request body.
+// The part of the template request that stands for an image. The data stays in the request body.
 Value image_part() {
     Value v = O();
     v.set("type", S("image"));
@@ -624,7 +625,7 @@ void prepare_anthropic(const Value& body, const ServerOptions& o, Prepared& p, b
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// images (M11.3a)
+// images
 // ---------------------------------------------------------------------------------------------------------------------
 
 // Decodes and resizes the images of a request, in its own thread and before it queues for the engine. False: `gone` said that the client left.
@@ -727,7 +728,7 @@ struct RunSummary {
     std::string error;
     bool client_gone = false;
     GenResult gen;
-    double gen_wall_ms = 0, flush_ms = 0;   // M9.3: backend generate() call, then the flush of the streaming stages
+    double gen_wall_ms = 0, flush_ms = 0;   // backend generate() call, then the flush of the streaming stages
 };
 
 RunSummary run_generation(GenerateBackend& be, const Prepared& p, const std::vector<std::int32_t>& prompt, int max_tokens, Sink& sink,
@@ -836,7 +837,7 @@ Value maavo_info(const RunSummary& rs, const Prepared& p) {
     m.set("prefill_ms", Value::number(rs.gen.prefill_ms));
     m.set("decode_ms", Value::number(rs.gen.decode_ms));
     m.set("prompt_tokens_reused", I(rs.n_reused));
-    if (!rs.gen.timing.empty()) {   // M9.3
+    if (!rs.gen.timing.empty()) {
         Value t = O();
         t.set("setup_ms", Value::number(rs.gen.setup_ms));
         t.set("end_ms", Value::number(rs.gen.end_ms));
@@ -1289,13 +1290,25 @@ void ApiServer::acquire_slot() {
     std::unique_lock<std::mutex> lk(mu_);
     const std::uint64_t my = next_ticket_++;
     ++waiting_;
-    // M10.4: up to max_concurrent() generations at once (1 for every backend but the concurrent scheduler), admitted in arrival order
+    // Up to max_concurrent() generations at once (1 for every backend but the concurrent scheduler), admitted in arrival order
     const int cap = std::max(1, be_.max_concurrent());
     cv_.wait(lk, [&] { return serving_ == my && running_ < cap; });
     ++serving_;
     ++running_;
     --waiting_;
     cv_.notify_all();
+}
+
+bool ApiServer::idle() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (running_ > 0 || serving_ != next_ticket_) return false;
+        ++next_ticket_;
+        ++serving_;
+        ++running_;
+    }
+    struct Slot { ApiServer& a; ~Slot() { a.release_slot(); } } slot{*this};
+    return be_.idle();
 }
 
 void ApiServer::release_slot() {
@@ -1323,7 +1336,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             r.set("model", S(opt_.model_id.empty() ? be_.model_name() : opt_.model_id));
             r.set("backend", S(be_.describe()));
             r.set("queued", I(waiting_.load()));
-            std::vector<std::pair<std::string, double>> st;   // M10.4: backend counters (the concurrent scheduler's)
+            std::vector<std::pair<std::string, double>> st;   // backend counters (the concurrent scheduler's)
             be_.status(st);
             if (!st.empty()) {
                 Value c = O();
@@ -1333,7 +1346,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             w.send(200, "application/json", r.dump(0));
             return;
         }
-        if (path == "/metrics") {   // M13.1: numbers only, no text of any request
+        if (path == "/metrics") {   // numbers only, no text of any request
             local_programs_only(req);
             if (req.method != "GET") fail(405, "use GET", "method_not_allowed");
             std::uint64_t since = 0;
@@ -1347,7 +1360,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             w.send(200, "application/json", r.dump(0));
             return;
         }
-        if (path == "/cancel") {   // M13.2: POST /cancel?id=N stops running request N (the id of /metrics); for maavo-dashboard, never for a web page
+        if (path == "/cancel") {   // POST /cancel?id=N stops running request N (the id of /metrics); for maavo-dashboard, never for a web page
             local_programs_only(req);
             if (req.method != "POST") fail(405, "use POST", "method_not_allowed");
             if (req.query.rfind("id=", 0) != 0) fail(400, "use /cancel?id=N");
@@ -1388,7 +1401,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
         const bool count = path == "/v1/messages/count_tokens";
         if (!chat && !comp && !anth && !count) fail(404, "unknown endpoint " + path, "not_found", "not_found_error");
         if (req.method != "POST") fail(405, "use POST", "method_not_allowed");
-        const std::uint64_t t_entry = platform::now_ns();   // M9.3: request accounting (see the "[req N] timing" log line)
+        const std::uint64_t t_entry = platform::now_ns();   // request accounting (see the "[req N] timing" log line)
         Value body;
         std::string perr;
         if (!mj::parse(req.body, body, perr)) fail(400, "invalid JSON body: " + perr, "invalid_json");
@@ -1474,7 +1487,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
         const CancelFn cancel = [&] { return shutting_down_.load() || live.cancelled() || w.peer_closed(); };
         // Recorded when the generation is over, whatever happens to the response afterwards.
         const auto finished = [&] {
-            // M13.2: stopped from the dashboard while the client still waits. It gets what was generated so far as a cut-off reply ("length"): an error or a dropped
+            // Stopped from the dashboard while the client still waits. It gets what was generated so far as a cut-off reply ("length"): an error or a dropped
             // connection would make most agents send the same request again.
             if (rs.gen.stop == StopReason::Cancelled && live.cancelled() && !shutting_down_.load() && !w.peer_closed()) {
                 rs.client_gone = false;
@@ -1484,7 +1497,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             const std::uint64_t t = platform::now_ns();
             live.finish(rs.gen, !rs.error.empty() ? "error" : rs.gen.stop == StopReason::Cancelled || rs.client_gone ? "cancelled" : rs.finish, (t_slot - t_tok) * 1e-6, (t - req.t_head_ns) * 1e-6);
         };
-        const double t0 = static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        const double t0 = now_ms();
         if (!p.stream) {
             Collector col;
             rs = run_generation(be_, p, prompt, max_tokens, col, cancel, live.progress());
@@ -1537,13 +1550,13 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             else if (!rs.client_gone) s.finish(rs);
         }
         if (opt_.log_requests) {
-            const double t1 = static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            const double t1 = now_ms();
             std::fprintf(stderr, "[req %s] %s %s stream=%d prompt=%d (reused %d) gen=%d finish=%s%s setup=%.0fms prefill=%.0fms decode=%.0fms (%.2f tok/s) total=%.0fms%s\n", log_id.c_str(),
                          req.method.c_str(), req.path.c_str(), p.stream ? 1 : 0, rs.n_prompt, rs.n_reused, rs.n_completion, by_operator ? "cancelled" : !rs.error.empty() ? "error" : rs.finish.c_str(),
                          rs.client_gone ? " (client gone)" : "", rs.gen.setup_ms, rs.gen.prefill_ms, rs.gen.decode_ms, rs.gen.decode_ms > 0 && rs.n_completion > 1 ? (rs.n_completion - 1) * 1000.0 / rs.gen.decode_ms : 0.0, t1 - t0,
                          rs.malformed_tool_calls ? " MALFORMED-TOOL-CALL" : "");
             for (const auto& n : p.notes) std::fprintf(stderr, "[req %s] note: %s\n", log_id.c_str(), n.c_str());
-            // M9.3: the whole request, from the complete request head to the last byte written: recv (body), parse (JSON), prep (API translation), template, tokenize, queue (waiting
+            // The whole request, from the complete request head to the last byte written: recv (body), parse (JSON), prep (API translation), template, tokenize, queue (waiting
             // for the engine), then the generation (backend: setup, prefill, decode, end) and the work after it (flush of the streaming stages, the final response / stream events).
             // other = whatever the named parts do not cover; it should stay near 0.
             const std::uint64_t t_end = platform::now_ns();

@@ -276,7 +276,7 @@ primary with paged secondaries.
     largest single-session draft (best case) and the sum over sessions (worst case). The
     model (§2.6) uses this band.
 - **Batched sampler.**
-  - Today the GPU sampler is a separate cooperative launch, about 0.5 ms per plain draw
+  - Today the GPU sampler is a separate launch, about 0.5 ms per plain draw
     (M5.3 [MEASURED]).
   - The batched sampler takes R rows with per-row parameters (T, top_k, top_p, seed).
   - Verify per session: accept the longest prefix, then roll back per session (ring slot

@@ -8,9 +8,9 @@
 #define _DEFAULT_SOURCE 1
 #endif
 
-// Linux platform implementation (plan D11). Compiles clean under -Wall
-// -Wextra -Wpedantic with gcc 16.2.1 and clang 23.1.5 on the CachyOS target
-// (task 0.2). Every failure path reports "unavailable: <reason>" rather than
+// Linux platform implementation. Compiles clean under -Wall
+// -Wextra -Wpedantic with gcc 16.2.1 and clang 23.1.5.
+// Every failure path reports "unavailable: <reason>" rather than
 // guessing. Measurements on this machine are only meaningful with the model
 // server stopped; see AGENTS.md.
 #include "platform/platform.h"
@@ -159,6 +159,8 @@ std::string temp_dir() {
     if (t && *t) return std::string(t);
     return "/tmp";
 }
+
+void default_env(const char* name, const char* value) { (void)setenv(name, value, 0); }
 
 std::string exe_dir() {
     char buf[4096];
@@ -480,7 +482,7 @@ GpuSysInfo gpu_sys_info() {
 
     // Display status lives on the card's connectors
     // (/sys/class/drm/cardN-<connector>/status); /sys/class/drm/cardN/status
-    // does not exist on real Linux (verified against the target, task 0.2).
+    // does not exist on real Linux (verified against the target).
     // Any connected connector of this card counts as display attached.
     {
         const std::string card_name = card.substr(card.find_last_of('/') + 1);
@@ -683,7 +685,7 @@ ProcessList list_processes() {
     return out;
 }
 // ---------- read-only file mapping ----------
-MapResult map_file_readonly(const std::string& path, MapAdvice advice) {
+MapResult map_file_readonly(const std::string& path) {
     MapResult out;
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -715,10 +717,6 @@ MapResult map_file_readonly(const std::string& path, MapAdvice advice) {
                     " bytes) failed: " + strerror(map_errno);
         return out;
     }
-    int adv = MADV_NORMAL;
-    if (advice == MapAdvice::Sequential) adv = MADV_SEQUENTIAL;
-    else if (advice == MapAdvice::Random) adv = MADV_RANDOM;
-    if (adv != MADV_NORMAL) (void)madvise(p, len, adv); // a hint only; failure is harmless
     out.ok = true;
     out.file.data = p;
     out.file.size = static_cast<std::uint64_t>(len);
@@ -757,20 +755,6 @@ void evict_file_range(const std::string& path, std::uint64_t offset, std::uint64
     close(fd);
 }
 
-bool advise_mapped_range(const MappedFile& f, const void* p, std::uint64_t bytes, MapAdvice advice, std::string& error) {
-    if (!f.handle || !f.size || !p || !bytes) { error = "unavailable: empty range or no mapping"; return false; }
-    const std::uintptr_t page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
-    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(f.handle), end_map = base + static_cast<std::uintptr_t>(f.size);
-    std::uintptr_t a = reinterpret_cast<std::uintptr_t>(p), b = a + static_cast<std::uintptr_t>(bytes);
-    if (a < base || b > end_map) { error = "unavailable: the range is not inside the mapping"; return false; }
-    a = a / page * page;   // every page that overlaps the range (advice does not change data)
-    b = (b + page - 1) / page * page;
-    if (b > end_map) b = end_map;
-    const int adv = advice == MapAdvice::Random ? MADV_RANDOM : advice == MapAdvice::Sequential ? MADV_SEQUENTIAL : MADV_NORMAL;
-    if (madvise(reinterpret_cast<void*>(a), static_cast<std::size_t>(b - a), adv) != 0) { error = std::string("unavailable: madvise failed: ") + strerror(errno); return false; }
-    return true;
-}
-
 void prefetch_mapped(const MappedFile& f, const void* const* ptrs, int n, std::uint64_t len) {
     if (!f.handle || !f.size || !ptrs || n <= 0 || !len) return;
     const std::uintptr_t page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
@@ -783,58 +767,6 @@ void prefetch_mapped(const MappedFile& f, const void* const* ptrs, int n, std::u
         b = (b + page - 1) / page * page;
         if (b > end_map) b = end_map;
         (void)madvise(reinterpret_cast<void*>(a), static_cast<std::size_t>(b - a), MADV_WILLNEED);   // file mapping: starts the read of exactly these pages, returns without waiting
-    }
-}
-
-bool mapped_resident(const void* p, std::uint64_t len, bool& known) {
-    known = false;
-    if (!p || !len) return false;
-    const std::uintptr_t page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
-    const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(p) / page * page;
-    const std::uintptr_t b = (reinterpret_cast<std::uintptr_t>(p) + static_cast<std::uintptr_t>(len) + page - 1) / page * page;
-    unsigned char vec[8];
-    const std::size_t np = static_cast<std::size_t>((b - a) / page);
-    if (np > sizeof(vec)) return false;
-    if (mincore(reinterpret_cast<void*>(a), static_cast<std::size_t>(b - a), vec) != 0) return false;
-    known = true;
-    for (std::size_t i = 0; i < np; ++i) if (!(vec[i] & 1)) return false;
-    return true;
-}
-
-bool open_random_reader(const std::string& path, RandomReader& r, std::string& error) {
-    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) { error = "unavailable: open(" + path + ") failed: " + strerror(errno); return false; }
-    const int e = posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);   // this descriptor only: no read-ahead
-    if (e != 0) { error = std::string("unavailable: posix_fadvise(RANDOM) failed: ") + strerror(e); close(fd); return false; }
-    r.handle = reinterpret_cast<void*>(static_cast<std::intptr_t>(fd) + 1);
-    return true;
-}
-
-void close_random_reader(RandomReader& r) {
-    if (r.handle) close(static_cast<int>(reinterpret_cast<std::intptr_t>(r.handle) - 1));
-    r.handle = nullptr;
-}
-
-bool read_at(const RandomReader& r, std::uint64_t offset, void* buf, std::size_t len, std::string& error) {
-    if (!r.handle) { error = "read_at: file not open"; return false; }
-    const int fd = static_cast<int>(reinterpret_cast<std::intptr_t>(r.handle) - 1);
-    auto* p = static_cast<char*>(buf);
-    while (len > 0) {
-        const ssize_t n = pread(fd, p, len, static_cast<off_t>(offset));
-        if (n < 0) { if (errno == EINTR) continue; error = std::string("pread failed: ") + strerror(errno); return false; }
-        if (n == 0) { error = "pread: short read (end of file)"; return false; }
-        p += n; offset += static_cast<std::uint64_t>(n); len -= static_cast<std::size_t>(n);
-    }
-    return true;
-}
-
-void prefetch_at(const RandomReader& r, const std::uint64_t* offs, int n, std::uint64_t len) {
-    if (!r.handle || !offs || n <= 0 || !len) return;
-    const int fd = static_cast<int>(reinterpret_cast<std::intptr_t>(r.handle) - 1);
-    const std::uint64_t page = static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE));
-    for (int i = 0; i < n; ++i) {
-        const std::uint64_t a = offs[i] / page * page, b = (offs[i] + len + page - 1) / page * page;
-        (void)posix_fadvise(fd, static_cast<off_t>(a), static_cast<off_t>(b - a), POSIX_FADV_WILLNEED);   // starts the read of exactly these pages
     }
 }
 

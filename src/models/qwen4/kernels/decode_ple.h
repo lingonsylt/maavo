@@ -5,18 +5,33 @@
 
 constexpr int kHistTaps = 9;      // positions in the history of the dilated convolution
 
-// The engram rows of token wg: IQ4_NL (ggml type 20) or Q4_1 (3), 16 rows of 128 channels; quantized as well when the projections of the file take int8 activations
+// The engram rows of token wg, as soon as the host has them: IQ4_NL (ggml type 20) or Q4_1 (3), 16 rows of 128 channels; quantized as well when the projections of the file take int8 activations
 template <int NT>
-__device__ __forceinline__ void phase_ple_rows(const PGlobalW* G, const PLayer* Ly, const Here& me) {
+__device__ __forceinline__ void phase_ple_rows(const PGlobalW* G, const PLayer* Ly, const Here& me, Gate& gate) {
     const int n = me.wg;
     if (n >= NT) return;
+    const PInputs PK_AS* const in = G->in;
+    const unsigned pass = (unsigned)uniform((int)s_tok.seq);
+    gate.ok = group_wait(G->ctl, me, false, [&] {
+        const unsigned of = load_now(&in->engram_of);
+        if (of == kNoEngram && me.lane == 0) __hip_atomic_store((unsigned*)&G->ctl->abort, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);   // ends this wait as well
+        return of == pass;
+    });
+    if (!gate.ok) return;
+    // Two words per thread are more than the rows of a token have. What lies behind them is a part of `in` as well
+    static_assert(kEngramBytes <= 512 * 4 && 512 * 4 <= kXBytes && (kWMax - 1) * kEngramBytes + 512 * 4 <= kWMax * kEngramBytes + (int)sizeof(PSched));
+    const unsigned first = in->engram[n][me.t], second = in->engram[n][me.t + 256];
+    unsigned* const rows = reinterpret_cast<unsigned*>(s_x);
+    rows[me.t] = first;
+    rows[me.t + 256] = second;
+    lds_sync();
     const bool q41 = G->engram_type == 3;
     const int bytes = q41 ? 20 : 18;
     float v[8];
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
         const int i = me.t + 256 * m, j = i & 127, l = j & 31;
-        const uint8_t PK_AS* b = G->eng_dev + ((size_t)n * 16 + (i >> 7)) * G->engram_row_bytes + (j >> 5) * bytes;
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(rows) + (i >> 7) * G->engram_row_bytes + (j >> 5) * bytes;
         const unsigned q = (b[bytes - 16 + (l & 15)] >> (l < 16 ? 0 : 4)) & 15u;
         const float d = h2f((unsigned)b[0] | ((unsigned)b[1] << 8));
         v[m] = q41 ? (float)q * d + h2f((unsigned)b[2] | ((unsigned)b[3] << 8)) : d * (float)kIQ4NL[q];

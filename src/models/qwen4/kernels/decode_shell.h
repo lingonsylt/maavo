@@ -8,7 +8,9 @@
 #if DRAFT
 #include "decode_draft.h"
 #else
+#include "decode_input.h"
 #include "decode_ple.h"
+#include "decode_verify.h"
 #endif
 #include "decode_gdn.h"
 #include "decode_head.h"
@@ -22,18 +24,18 @@
 #if DRAFT
 #define PHASES_OF_TYPE(X, T) X(P_EH, T) X(P_DOWN_A, T) X(P_UP_A, T) X(P_QSA_IN, T) X(P_GDN_OUT, T) X(P_ROUTE, T)
 #define PHASES(X)                                                                                                                                                                     \
-    PHASES_OF_TYPE(X, kQ5_K) PHASES_OF_TYPE(X, kQ4_K) PHASES_OF_TYPE(X, kQ8_0) X(P_EMB, 0) X(P_QSA_PREP, 0) X(P_QSA_ATTN, 0) X(P_QSA_ATTN, 1)                                          \
+    PHASES_OF_TYPE(X, kQ5_K) PHASES_OF_TYPE(X, kQ4_K) PHASES_OF_TYPE(X, kQ8_0) X(P_INPUT, 0) X(P_QSA_PREP, 0) X(P_QSA_ATTN, 0) X(P_QSA_ATTN, 1)                                          \
     X(P_GATE_UP, kQ5K_Q5K) X(P_GATE_UP, kQ4K_Q4K) X(P_GATE_UP, kQ8_Q8) X(P_EXPERT_DOWN, kQ5K_Q5K) X(P_EXPERT_DOWN, kQ4K_Q4K) X(P_EXPERT_DOWN, kQ8_Q8)                  \
     X(P_HEAD, kQ6_K) X(P_HEAD, kQ5_K) X(P_HEAD, kQ8_0) X(P_SCREEN, 0) X(P_EXACT, kQ6_K) X(P_EXACT, kQ5_K) X(P_EXACT, kQ8_0) X(P_CAND, 0) X(P_DRAW, 0)
 #else
 #define PHASES_OF_KIND(X, K) X(P_GATE_UP, K) X(P_EXPERT_DOWN, K)
 #define PHASES(X)                                                                                                                                                                     \
-    X(P_PLE_ROWS, 0) X(P_PLE_KV, kBF16) X(P_PLE_KV, kQ8_0) X(P_PLE_ADD, 0) X(P_DOWN_A, kQ8_0) X(P_UP_A, kQ6_K) X(P_UP_A, kQ4_K) X(P_UP_A, kQ8_0)                                      \
+    X(P_INPUT, 0) X(P_PLE_ROWS, 0) X(P_PLE_KV, kBF16) X(P_PLE_KV, kQ8_0) X(P_PLE_ADD, 0) X(P_DOWN_A, kQ8_0) X(P_UP_A, kQ6_K) X(P_UP_A, kQ4_K) X(P_UP_A, kQ8_0)                                      \
     X(P_GDN_IN, kQ5_K) X(P_GDN_IN, kQ4_K) X(P_GDN_IN, kQ6_K) X(P_GDN_IN, kQ8_0) X(P_GDN_STEP, 0) X(P_GDN_OUT, kQ8_0) X(P_GDN_OUT, kQ6_K)                                              \
     X(P_QSA_IN, kQ8_0) X(P_QSA_IN, kQ6_K) X(P_QSA_PREP, 0) X(P_QSA_ATTN, 0) X(P_QSA_ATTN, 1) X(P_ROUTE, kQ8_0)                      \
     PHASES_OF_KIND(X, kIQ4XS_Q4K) PHASES_OF_KIND(X, kQ5K_Q5K) PHASES_OF_KIND(X, kIQ2XXS_IQ2XS) PHASES_OF_KIND(X, kIQ2XS_IQ2S) PHASES_OF_KIND(X, kIQ2S_IQ3XXS)                         \
     PHASES_OF_KIND(X, kIQ3XXS_IQ3S) PHASES_OF_KIND(X, kIQ3S_IQ4XS) X(P_HEAD, kQ6_K) X(P_HEAD, kQ5_K) X(P_HEAD, kQ8_0)                                                              \
-    X(P_SCREEN, 0) X(P_EXACT, kQ6_K) X(P_EXACT, kQ5_K) X(P_EXACT, kQ8_0)
+    X(P_SCREEN, 0) X(P_EXACT, kQ6_K) X(P_EXACT, kQ5_K) X(P_EXACT, kQ8_0) X(P_CAND, 0) X(P_DRAW, 0)
 #endif
 
 // ---------------------------------------------------------------------------------------------
@@ -49,9 +51,9 @@ struct Job {
         return il | (phase << 8) | (cur << 14) | (pend << 15) | ((int)sched << 17) | ((int)prof << 18) | ((int)logits << 19) | (wave << 20) | (top << 23);
     }
     __device__ __forceinline__ static Job of(int d) {
-        return {d & 255, (d >> 8) & 63, (d >> 14) & 1, (d >> 15) & 3, ((d >> 17) & 1) != 0, ((d >> 18) & 1) != 0, ((d >> 19) & 1) != 0, (d >> 23) & 127};
+        return {d & 255, (d >> 8) & 63, (d >> 14) & 1, (d >> 15) & 3, ((d >> 17) & 1) != 0, ((d >> 18) & 1) != 0, ((d >> 19) & 1) != 0, (d >> 23) & 255};
     }
-    static_assert(kScreenTop < 128);
+    static_assert(kScreenTop < 256);
 };
 constexpr int kEnded = 1 << 16;   // result of a phase function: the chain ends here
 
@@ -109,7 +111,7 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
         phase_route<NT, Policy<V>>(G, Ly, me, gate);
     } else if constexpr (CL == P_GATE_UP) {
 #if DRAFT
-        int PK_AS* const log = s_draft.route_log;
+        int PK_AS* const log = s_tok.route_log;
         phase_gate_up<NT, Policy<gate_type(V)>>(G, Ly, 0, false, log ? log + il * 8 : nullptr, 0, me, gate);
 #else
         phase_gate_up<NT, Policy<gate_type(V)>>(G, Ly, il, job.sched, G->route_log ? G->route_log + il * 8 : nullptr, kLogLayers * 8, me, gate);
@@ -120,7 +122,7 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
     } else if constexpr (CL == P_EH) {
         if (!phase_draft_in<Policy<V>>(G, il, job.cur, me, gate)) flags = kEnded;
     } else if constexpr (CL == P_HEAD) {
-        phase_head<NT, Policy<V>>(G, draft_logits(G, il), me, gate);
+        phase_head<NT, Policy<V>>(G, (const uint8_t PK_AS*)G->output.w, draft_logits(G, il), me, gate);
     } else if constexpr (CL == P_SCREEN) {
         phase_screen<NT>(G, draft_logits(G, il), me, gate);
     } else if constexpr (CL == P_EXACT) {
@@ -134,10 +136,11 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
         phase_ple_kv<NT, V>(G, Ly, me, gate);
     } else if constexpr (CL == P_SCREEN) {
         phase_screen<NT>(G, G->logits, me, gate);
-    } else if constexpr (CL == P_HEAD || CL == P_EXACT) {   // the last phase of a pass: the best rows of the grid too
-        if constexpr (CL == P_HEAD) phase_head<NT, Policy<V>>(G, job.logits ? G->logits : nullptr, me, gate);
+    } else if constexpr (CL == P_HEAD || CL == P_EXACT) {
+        if constexpr (CL == P_HEAD) phase_head<NT, Policy<V>>(G, s_tok.matrix ? s_tok.matrix : (const uint8_t PK_AS*)G->output.w, job.logits ? G->logits : nullptr, me, gate);
         else phase_exact<NT, Policy<V>>(G, G->logits, job.top, me, gate);
-        if (gate.next() && me.wg == 0 && wave < NT) {
+        if (uniform((int)(s_tok.verify.mail != nullptr))) return gate.ok ? gate.inner : -1;
+        if (gate.next() && me.wg == 0 && wave < NT) {   // the best row of the grid
             const int row = grid_best(G, wave, me);
             if (lane == 0) G->out_token[wave] = row;
         }
@@ -147,12 +150,15 @@ static __device__ __attribute__((noinline, not_tail_called)) int decode_phase(un
         if constexpr (CL == P_QSA_PREP) phase_qsa_prep<NT>(G, Ly, pos0, me);
         else if constexpr (CL == P_QSA_ATTN) phase_qsa_attn<NT, V != 0>(G, Ly, pos0, me, gate);
 #if DRAFT
-        else if constexpr (CL == P_EMB) phase_draft_emb(G, il, job.cur, me);
+        else if constexpr (CL == P_INPUT) phase_draft_emb(G, il, job.cur, me);
         else if constexpr (CL == P_CAND) phase_draft_cand(G, il, me);
         else phase_draft_last(G, il, me);
 #else
-        else if constexpr (CL == P_PLE_ROWS) phase_ple_rows<NT>(G, Ly, me);
-        else phase_ple_add<NT>(G, Ly, pos0, job.pend, job.cur, me);
+        else if constexpr (CL == P_INPUT) phase_input<NT>(G, me);
+        else if constexpr (CL == P_PLE_ROWS) phase_ple_rows<NT>(G, Ly, me, gate);
+        else if constexpr (CL == P_PLE_ADD) phase_ple_add<NT>(G, Ly, pos0, job.pend, job.cur, me);
+        else if constexpr (CL == P_CAND) phase_cand<NT>(G, me);
+        else phase_verify<NT>(G, me, gate);
 #endif
     }
     return gate.ok ? gate.inner | flags : -1;
@@ -174,7 +180,6 @@ __device__ __forceinline__ int call_phase(const PGlobalW* G, int variant, int ph
 
 struct Step { int il, phase; };   // P_END: none
 #if DRAFT
-typedef PTokenM Token;
 // The phases of a draft chain. il: the step
 struct Order {
     int pos0;                     // position of step 0
@@ -183,11 +188,11 @@ struct Order {
     __device__ __forceinline__ Order(const PGlobalW* G, const Token& tk)
         : pos0(tk.pos0), full(full_steps(tk)), heads(tk.nd > 0 ? tk.ncatch - 1 : tk.ncatch), steps(tk.ncatch + max(tk.nd - 1, 0)),
           screen(tk.top > 0), cand(tk.ds.mail != nullptr), last(tk.nd > 0 && !tk.skip_out) {}
-    __device__ __forceinline__ Step start(int i) const { return {i, i < steps ? (int)P_EMB : (int)P_END}; }
+    __device__ __forceinline__ Step start(int i) const { return {i, i < steps ? (int)P_INPUT : (int)P_END}; }
     __device__ __forceinline__ int pos(Step p) const { return pos0 + p.il; }
     __device__ __forceinline__ Step after(Step p) const {
         const int i = p.il, k = p.phase + 1;
-        const Step next = i + 1 < steps ? Step{i + 1, P_EMB} : Step{i, last ? (int)P_DRAW : (int)P_END};   // behind a head
+        const Step next = i + 1 < steps ? Step{i + 1, P_INPUT} : Step{i, last ? (int)P_DRAW : (int)P_END};   // behind a head
         switch (k) {
             case P_PLE_ROWS: return {i, P_DOWN_A};
             case P_GDN_IN: return {i, P_QSA_IN};
@@ -201,15 +206,16 @@ struct Order {
     }
 };
 #else
-typedef PTokenW Token;
 // The phases of a window pass. il: the block, n_layer for the head
 struct Order {
     unsigned long long gdn, ple;  // bit il: block il is a GDN block, has the PLE phases
     int nl, pos0;
-    bool head, screen;            // screen: the screened head
+    int first;                    // block behind the inputs: nl for a pass that is only the head
+    bool head, screen, verify;    // screen: the screened head
     __device__ __forceinline__ Order(const PGlobalW* G, const Token& tk)
-        : gdn(G->gdn_layers), ple(G->ple_layers), nl(G->n_layer), pos0(tk.pos0), head(tk.want_head != 0), screen(tk.top > 0) {}
-    __device__ __forceinline__ Step start(int il) const {
+        : gdn(G->gdn_layers), ple(G->ple_layers), nl(G->n_layer), pos0(tk.pos0), first(tk.behind ? G->n_layer : 0), head(tk.want_head != 0), screen(tk.top > 0), verify(tk.verify.mail != nullptr) {}
+    __device__ __forceinline__ Step start(int) const { return {0, P_INPUT}; }
+    __device__ __forceinline__ Step block(int il) const {
         if (il == nl) return {il, head ? (int)P_DOWN_H : (int)P_END};
         return {il, (ple >> il) & 1 ? P_PLE_ROWS : P_DOWN_A};
     }
@@ -217,11 +223,12 @@ struct Order {
     __device__ __forceinline__ Step after(Step p) const {
         const int il = p.il, k = p.phase + 1;
         switch (k) {
+            case P_EH: return block(first);             // behind the inputs
             case P_GDN_IN: return {il, (gdn >> il) & 1 ? P_GDN_IN : P_QSA_IN};
             case P_QSA_IN: return {il, P_DOWN_F};       // P_GDN_OUT was the last phase of the mixer
-            case P_DOWN_H: return start(il + 1);
+            case P_DOWN_H: return block(il + 1);
             case P_HEAD: return {il, screen ? P_SCREEN : P_HEAD};
-            case P_SCREEN: case P_CAND: return {il, P_END};
+            case P_SCREEN: case P_CAND: return {il, verify ? (int)P_CAND : (int)P_END};   // behind the head
             default: return {il, k};
         }
     }
@@ -273,15 +280,7 @@ __device__ __forceinline__ bool work(const PGlobalW* G, const Token& tk, int wav
     {
         const int t = threadIdx.x;
         if (t < kSlots) s_code[t] = g_code[t];
-        if (t == 0) {
-            s_img = tk.img;
-#if !DRAFT && !MULTI
-            s_fold = tk.fold;
-#endif
-#if DRAFT
-            s_draft = tk;
-#endif
-        }
+        if (t == 0) s_tok = tk;
         lds_sync();
     }
     const Order order(G, tk);
@@ -310,7 +309,7 @@ __device__ __forceinline__ bool work(const PGlobalW* G, const Token& tk, int wav
     for (;; ++i) {
         const Step next = order.after(p);
 #if DRAFT
-        if (p.phase == P_EMB) {   // a catch-up step does not go on with the residual of the step before
+        if (p.phase == P_INPUT) {   // a catch-up step does not go on with the residual of the step before
             job.pend = 0;
             if (p.il < tk.ncatch) job.cur = 0;
         }
@@ -366,6 +365,9 @@ __device__ __forceinline__ bool work(const PGlobalW* G, const Token& tk, int wav
 __device__ __forceinline__ void decode_kernel(const PGlobalW* G_, const Token& tk) {
     const PGlobalW* G = CONST_MEM(PGlobalW, G_);
     const int wave = uniform((int)threadIdx.x >> 5);
+    if (is_watch(G)) {
+        if (!keep_watch(G, wave)) return;
+    } else
 #if !DRAFT
     if (is_streamer(G)) {
         if (!read_ahead(G, tk, wave)) return;
@@ -375,7 +377,7 @@ __device__ __forceinline__ void decode_kernel(const PGlobalW* G_, const Token& t
     // the last workgroup to leave prepares the control block for the next launch
     group_barrier();
     Ctl PK_AS* const c = G->ctl;
-    if (here(0, 0, wave).t == 0 && __hip_atomic_fetch_add((unsigned*)&c->gen, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == (unsigned)(G->n_wg + G->streamers) - 1) {
+    if (here(0, 0, wave).t == 0 && __hip_atomic_fetch_add((unsigned*)&c->gen, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == (unsigned)G->grid - 1) {
         __hip_atomic_store((unsigned*)&c->count, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store((int*)&c->at, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         __hip_atomic_store((unsigned*)&c->gen, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);

@@ -44,7 +44,8 @@ Check readiness in another terminal with `curl -fsS http://127.0.0.1:8081/health
 The OpenAI base URL is `http://127.0.0.1:8081/v1` and the model name is
 `auto`. The server binds to loopback. Use Ctrl+C to stop it. Started this way
 it leaves only 512 MiB of VRAM free. With a monitor on the graphics card,
-append `--cache-reserve 5120 --wgs 52`.
+append `--vram-room 3072 --wgs 52`: the expert cache then leaves 3072 MiB free
+and gives memory back when other programs need it.
 
 If `mtp-Qwen4-35B-A3B-Q4_K.gguf` (folder MTP of the same Hugging Face
 repository) is next to the model, it is used for drafting.
@@ -61,6 +62,6 @@ export LD_LIBRARY_PATH="${MAAVO_ROCM:-$HOME/.local/opt/rocm-sdk-7.13}/lib${LD_LI
 ./doctor --dry-run
 ```
 
-The archive also contains maavo-inspect, maavo-pack and maavo-tokenize.
+The archive also contains maavo-inspect and maavo-tokenize.
 BUILD.txt identifies the source commit. THIRD_PARTY.txt contains the
 third-party notices.

@@ -1,11 +1,11 @@
 #pragma once
-// M10.4: concurrent scheduler of maavo-server (docs/design/m10_concurrency.md sections 2.9, 3, 5; docs/reports/task_m10.4_report.md).
+// Concurrent scheduler of maavo-server (docs/design/m10_concurrency.md sections 2.9, 3, 5; docs/reports/task_m10.4_report.md).
 //
-// ConcurrentBackend wraps an EngineBackend with sessions (M10.2) and serves up to max_active generate() calls at once. One scheduler thread owns the engine; request threads
+// ConcurrentBackend wraps an EngineBackend with sessions and serves up to max_active generate() calls at once. One scheduler thread owns the engine; request threads
 // enqueue a job and wait (their token callbacks run on the scheduler thread while they wait, as engine::decode runs them today).
 //
 // Model:
-//   * The live sequence of the engine ("the primary", session 0 of an M10.3 pass) is where prefill runs and where the prefix checkpoints live. A request is admitted by routing it
+//   * The live sequence of the engine ("the primary", session 0 of a multi-session pass) is where prefill runs and where the prefix checkpoints live. A request is admitted by routing it
 //     exactly as EngineBackend::generate does (route: park the active session, unpark / restore / fork the request's), then its prompt is prefilled in pieces
 //     (Engine::prefill_part) that together are bit-identical to one prefill() call, checkpoints included.
 //   * Decoding sessions are either the primary or resident secondaries (Engine::ms_store, paged KV). While two or more requests decode, one Engine::eval_ms pass carries one token of
@@ -17,8 +17,8 @@
 //     checkpoints) is unparked, the rows decoded since are copied from its secondary (Engine::ms_load_extend), and the MTP cache, which shared passes do not advance, is caught up
 //     from the hidden states logged after every pass (Engine::mtp_catchup). The end-of-turn checkpoint is taken then, on the same state as after a solo turn.
 // Exactness: every token of a session equals serving it alone with the same build and flags, greedy, and sampled when the session decodes plain (--no-spec): a shared pass row is
-// bit-identical to the session's own window pass (M10.3) and the sampled draw uses the same RNG index as plain decode. With speculation on, a sampled request that decodes in shared
-// passes draws plain decode's realization from the point it joins (the distribution is exact; the realization of speculative sampling depends on k, M9.5). See the report.
+// bit-identical to the session's own window pass and the sampled draw uses the same RNG index as plain decode. With speculation on, a sampled request that decodes in shared
+// passes draws plain decode's realization from the point it joins (the distribution is exact; the realization of speculative sampling depends on k). See the report.
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -42,14 +42,13 @@ struct ConcurrencyOptions {
     int chunk = 1024;               // prefill piece while sessions decode (an even number)
     double prefill_wait_ms = 1000;  // bounded wait W_max (design 3.3): a new prompt waits up to this long while sessions decode (a lone decoder keeps its speculative solo decode); 0: at once
     double srpt_aging = 3.0;        // SRPT key = remaining prompt tokens - srpt_aging x wait ms (wait-time credit against starvation)
-    bool batched_sampler = true;    // sampled rows of a shared pass: one sampler launch for all rows (false: one launch per row)
     std::size_t hidden_log_max = 16384;   // hidden-state rows logged per session for the MTP catch-up (32 KiB each); full logs require catch-up before another shared row
 };
 
 class ConcurrentBackend final : public GenerateBackend {
 public:
     // `be` must outlive this object and must not be used by anyone else afterwards. Needs sessions (max_sessions > 1, prefix reuse with the engine's prefix cache), batched prefill
-    // and the window exec mode. Allocates the M10.3 secondaries (max_active slots, ring 2) and the page pool.
+    // and the window exec mode. Allocates the secondaries (max_active slots, ring 2) and the page pool.
     static std::unique_ptr<ConcurrentBackend> create(EngineBackend& be, const ConcurrencyOptions& opt, std::string& error);
     ~ConcurrentBackend() override;
 

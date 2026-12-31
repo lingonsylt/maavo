@@ -2,13 +2,13 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstring>
 #include <map>
 #include <stdexcept>
 
 #include <emmintrin.h>
 
+#include "core/clock.h"
 #include "cpu/ref/ops.h"
 #include "gpu/device.h"
 #include "gpu/module.h"
@@ -28,7 +28,6 @@ constexpr std::size_t kAlign = 256;
 constexpr std::size_t kTail = 256;              // the matrix kernels may read up to 96 bytes past a matrix
 
 std::size_t up(std::size_t n, std::size_t a = kAlign) { return (n + a - 1) / a * a; }
-double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 // memcpy with non-temporal stores: the caches need not fetch the destination first. dst 16-byte aligned.
 void copy_nt(std::uint8_t* dst, const std::uint8_t* src, std::size_t n) {

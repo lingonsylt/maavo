@@ -71,7 +71,7 @@ std::string fmt(const char* f, double v) {
     return buf;
 }
 
-// Shared statistics object (task 0.2d): n, min, p50, p90, p99, max, mean.
+// Shared statistics object: n, min, p50, p90, p99, max, mean.
 void set_stats(mj::Value& o, const std::string& prefix, const Summary& s) {
     o.set(prefix + "n", mj::Value::integer((long long)s.n));
     if (s.n == 0) return;
@@ -120,7 +120,7 @@ bool RawSink::save(const std::string& name, const std::string& text) {
 }
 
 // ---------------------------------------------------------------------------
-// Scratch-directory policy (task 0.2c, bug 3).
+// Scratch-directory policy.
 // ---------------------------------------------------------------------------
 namespace {
 
@@ -768,7 +768,7 @@ mj::Value ram_section(const SectionCtx& ctx) {
     return o;
 }
 // ---------------------------------------------------------------------------
-// RAM bandwidth (task 0.2d item 9).
+// RAM bandwidth.
 // ---------------------------------------------------------------------------
 enum class RamKernel { Read, Write, Copy };
 
@@ -918,7 +918,7 @@ mj::Value bandwidth_section(const SectionCtx& ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// Pinned-memory probes (task 0.2d item 7).
+// Pinned-memory probes.
 // ---------------------------------------------------------------------------
 mj::Value pin_steps_json(const PinProbeResult& r) {
     mj::Value arr = mj::Value::array();
@@ -1375,7 +1375,7 @@ mj::Value gpu_section(const SectionCtx& ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// Host <-> GPU transfers (task 0.2d item 8). Requires device allocation and copies.
+// Host <-> GPU transfers. Requires device allocation and copies.
 // ---------------------------------------------------------------------------
 struct XferResult {
     std::string mem, dir;
@@ -1534,7 +1534,7 @@ mj::Value host_gpu_bandwidth_section(const SectionCtx& ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// NVMe section (task 0.2c bug 3, bug 5 and item 10)
+// NVMe section
 // ---------------------------------------------------------------------------
 // Deterministic, incompressible fill (splitmix64): every 8 bytes differ, so
 // btrfs/zstd or a drive-side compressor cannot shrink the data.
@@ -1903,7 +1903,7 @@ mj::Value nvme_section(const SectionCtx& ctx, const DoctorConfig& config) {
 }
 
 // ---------------------------------------------------------------------------
-// Power and clocks (task 0.2c bug 5)
+// Power and clocks
 // ---------------------------------------------------------------------------
 std::string levels_text(const std::vector<DpmLevel>& lv) {
     std::string s;
@@ -2064,7 +2064,7 @@ mj::Value build_profile(const Options& opts,
         return (v && v->is_string()) ? v->as_string() : std::string();
     };
 
-    // Target detection: RX 7800 XT / gfx1101 (plan section 3). With a sysfs
+    // Target detection: RX 7800 XT / gfx1101. With a sysfs
     // inventory this is evaluated from the KFD identity of the primary GPU,
     // so it works in dry runs too (read-only).
     bool is_target = false;

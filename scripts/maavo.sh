@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Start, stop and inspect the production maavo-server with the settings measured for this PC (Linux target only).
 #   maavo start              pick the mode from the monitors plugged into the RX 7800 XT
-#   maavo start monitors     desktop in use: 52 workgroups, 5120 MiB reserve or more (at least 3072 MiB really free at start)
+#   maavo start monitors     desktop in use: 52 workgroups. The expert cache keeps 3072 MiB of VRAM free at all times, whatever other programs do
 #   maavo start headless     no monitors: 60 workgroups, 512 MiB reserve or more. Refused while a monitor is connected, unless --force
 #   maavo start --model NAME another tested model file (config/setups.tsv; 'maavo models' lists them); with or without a mode
 #   maavo restart [mode]     stop, then start again with the same mode and model (or the given ones)
 #   maavo stop | status | logs | models | state      (state: one line of JSON for maavo-dashboard; models --all: also those whose engine is not optimised yet)
 # --dry-run prints the choice and changes nothing. Install: ln -s "$PWD/scripts/maavo.sh" ~/.local/bin/maavo
-# The engine sizes its cache from hipMemGetInfo, which does not see VRAM held by other programs (measured 2026-12-21). So the VRAM others hold
-# is read from sysfs here, with our server stopped, and added to the reserve.
+# Without --vram-room (headless mode, or a driver without the counter) the engine sizes its cache once, from hipMemGetInfo, which does not see VRAM held by other
+# programs (measured 2026-12-21). So the VRAM others hold is read from sysfs here, with our server stopped, and added to the reserve.
 set -euo pipefail
 root=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 unit=maavo-server
@@ -101,23 +101,28 @@ start() {
     echo "Monitors on the graphics card: ${mons:-none}. Mode: $mode. Model: $label. Images: $images."
     [[ $hidden != hidden ]] || echo "Note: the $engine engine is not optimised yet (docs/STATUS.md)."
 
-    # A transient user service does not inherit the invoking shell's environment.
-    # Check overrides before stopping an existing service.
+    # NAME=value maavo start: one run with another value than the server's own. Checked before a running service is stopped
     local key
-    local -a overrides=()
-    for key in MAAVO_IMAGE_REUSE MAAVO_SPEC_GATE MAAVO_ROUND_OPTS MAAVO_SPEC_COPY MAAVO_MISS_LANES MAAVO_HEAD; do   # defaults: scripts/serve_env.sh, and 8 miss lanes (scripts/serve.sh)
-        [[ -v $key ]] || continue
-        [[ $key != MAAVO_IMAGE_REUSE || ${!key} == [01] ]] || die "$key must be 0 or 1"
-        overrides+=("--setenv=$key=${!key}")
-        if [[ $dry == 1 ]]; then echo "$key=${!key}"; fi
+    local -a overrides=() environment=() options=()
+    for key in MAAVO_IMAGE_REUSE MAAVO_SPEC_GATE:--spec-gate MAAVO_SPEC_COPY:--spec-copy MAAVO_MISS_LANES:--miss-lanes MAAVO_HEAD:--head; do
+        local name=${key%%:*}
+        [[ -v $name ]] || continue
+        overrides+=("$name=${!name}")
+        if [[ $name == "$key" ]]; then
+            [[ ${!name} == [01] ]] || die "$name must be 0 or 1"
+            environment+=("--setenv=$name=${!name}")   # the service does not inherit the environment of this shell
+        else
+            options+=("${key#*:}" "${!name}")
+        fi
+        if [[ $dry == 1 ]]; then echo "$name=${!name}"; fi
     done
-    [[ $engine == qwen4 || ${#overrides[@]} == 0 ]] || die "${overrides[*]#--setenv=} only works with the qwen4 engine"
+    [[ $engine == qwen4 || ${#overrides[@]} == 0 ]] || die "${overrides[*]} only works with the qwen4 engine"
     local wgs floor room park
     if [[ $mode == monitors ]]; then wgs=52 floor=5120 room=3072 park=2048; else wgs=60 floor=512 room=320 park=4096; fi
 
     if running; then
         if [[ $again == 0 && $(running_mode) == "$mode" && $(running_model) == "$model" ]] && healthy; then
-            [[ ${#overrides[@]} == 0 ]] || die "already running, so ${overrides[*]#--setenv=} was not applied. Use 'maavo restart' with the same variables."
+            [[ ${#overrides[@]} == 0 ]] || die "already running, so ${overrides[*]} was not applied. Use 'maavo restart' with the same variables."
             echo "Already running in $mode mode: ${health%/health}/v1"; return
         fi
         if [[ $dry == 1 ]]; then echo "Dry run: would restart the server that is running in $(running_mode) mode."; return; fi
@@ -131,7 +136,12 @@ start() {
     if [[ $engine == qwen4 ]]; then
         reserve=$(( others + room > floor ? others + room : floor ))
         tuning=(--cache-reserve "$reserve" --wgs "$wgs" --park-mib "$park" ${vision:+--mmproj "$vision"})
-        echo "Other programs hold $others MiB of VRAM. Workgroups $wgs, reserve $reserve MiB."
+        if [[ $mode == monitors ]]; then
+            tuning+=(--vram-room "$room")
+            echo "Other programs hold $others MiB of VRAM. Workgroups $wgs. The expert cache leaves $room MiB free and gives memory back when other programs need it."
+        else
+            echo "Other programs hold $others MiB of VRAM. Workgroups $wgs, reserve $reserve MiB."
+        fi
     else
         reserve=$(( others + room ))
         tuning=(--vram-reserve "$reserve")
@@ -145,8 +155,8 @@ start() {
     [[ $engine == qwen4 ]] || serve=("$root/scripts/engines/$engine.sh" "$program" --model "$file")
     # MemorySwapMax=0: the GPU reads the experts from host memory that the driver does not lock. When the kernel swaps out one of those pages, the driver
     # stops all queues of the process until it is back: replies stalled for seconds while other programs needed memory (measured 2026-12-27).
-    systemd-run --user --quiet --unit="$unit" --collect --property=MemorySwapMax=0 --working-directory="$root" "${overrides[@]}" \
-        "${serve[@]}" --model-id "$id" --profile "$mode" "${tuning[@]}"
+    systemd-run --user --quiet --unit="$unit" --collect --property=MemorySwapMax=0 --working-directory="$root" "${environment[@]}" \
+        "${serve[@]}" --model-id "$id" --profile "$mode" "${tuning[@]}" "${options[@]}"
     local i
     for i in {1..120}; do
         if healthy; then

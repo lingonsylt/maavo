@@ -1,4 +1,4 @@
-// M10.4: the concurrent scheduler of maavo-server (src/models/qwen4/server/scheduler.{h,cpp}) and the engine support it uses.
+// The concurrent scheduler of maavo-server (src/models/qwen4/server/scheduler.{h,cpp}) and the engine support it uses.
 //   sched_prefill_part_exact      Engine::prefill_part: a prefill run cut into pieces (even offsets from the run start, an odd and an even run start) gives the state, the last
 //                                 token and the prefix checkpoint positions of one prefill() call of the run, bit for bit
 //   sched_extend_catchup_exact    Engine::ms_load_extend + mtp_catchup: a session stored into a secondary, decoded there in eval_ms passes, then made live again on top of its
@@ -86,8 +86,8 @@ MAAVO_TEST(sched_prefill_part_exact) {
     std::printf("       prompt %zu tokens\n", p.size());
     CHECK(p.size() > 1400 && p.size() < 2600);
     struct Case { int pre; int piece; const char* what; int dec = 0; };
-    // dec: tokens decoded one by one after the earlier prefill: the run then starts at pre + dec without the rollback to a multiple of 64 (M6.6c), so an odd start stays odd.
-    // M9.17: starts 361 and 364 have their chunk ends at 320 + k * 256, not at multiples of 256.
+    // dec: tokens decoded one by one after the earlier prefill: the run then starts at pre + dec without the rollback to a multiple of 64, so an odd start stays odd.
+    // Starts 361 and 364 have their chunk ends at 320 + k * 256, not at multiples of 256.
     // pre: tokens evaluated by an earlier prefill() call (the run starts there); piece: piece length (the last one takes the rest)
     const Case cases[] = {{0, 128, "run start 0, pieces 128"}, {0, 1024, "run start 0, pieces 1024"}, {301, 200, "run start 301 (odd), pieces 200"},
                           {300, 366, "run start 300, pieces 366"}, {0, 2, "run start 0, first piece 2 then 1024"},
@@ -262,21 +262,18 @@ struct AgentSpec {
 
 // tokens of every turn of every agent; `concurrent`: through a ConcurrentBackend, the agents in threads, agent i (> 0) starting its first turn when agent i - 1 has received
 // `stagger` tokens of its first turn
-// sampled_mask: bit i set: agent i samples (seeded), else greedy; sampled_k > 0: --spec-sampled-k (sampled requests decode with a fixed draft length: reproducible)
-// static_cost: --spec-static-cost (a sampled request keeps the adaptive draft lengths and never shares its passes); top_k: of the sampled agents
-std::vector<std::vector<std::vector<std::int32_t>>> run_agents(Env& v, const std::vector<AgentSpec>& ag, bool spec, unsigned sampled_mask, int sampled_k, bool concurrent, int stagger, double wait_ms, std::size_t pool_mib,
-                                                               server::ConcurrentBackend::Counters* cnt, std::vector<std::vector<server::GenResult>>* results, bool static_cost = false, int top_k = 40) {
+// spec: speculative with these settings, null: plain decoding; sampled_mask: bit i set: agent i samples (seeded, with this top_k), else greedy; alone: EngineBackendOptions::sampled_alone
+std::vector<std::vector<std::vector<std::int32_t>>> run_agents(Env& v, const std::vector<AgentSpec>& ag, const engine::SpecConfig* spec, unsigned sampled_mask, bool alone, bool concurrent, int stagger, double wait_ms,
+                                                               std::size_t pool_mib, server::ConcurrentBackend::Counters* cnt, std::vector<std::vector<server::GenResult>>* results, int top_k = 40) {
     engine::Engine& e = *v.e;
     std::string err;
     std::vector<std::vector<std::vector<std::int32_t>>> out(ag.size());
     auto make_be = [&]() {
         server::EngineBackendOptions bo;
         bo.ctx = 4096;
-        bo.speculative = spec;
-        bo.spec_k = 3;
-        bo.spec_adaptive = spec;
-        bo.spec_sampled_k = sampled_k;
-        bo.spec_static_cost = static_cost;
+        bo.speculative = spec != nullptr;
+        if (spec) bo.spec = *spec;
+        bo.sampled_alone = alone;
         bo.prefix_reuse = true;
         bo.max_sessions = static_cast<int>(ag.size()) + 2;
         bo.park_mib = 1024;
@@ -386,15 +383,15 @@ MAAVO_TEST(sched_concurrent_exact) {
     ag[1].follow = {"\nTool result B:\n" + text_of(22, 5)};
     for (auto& a : ag) a.max_tokens = 24;
     for (int mode = 0; mode < 3; ++mode) {
-        // 0: greedy, adaptive speculation; 1: seeded sampled, plain decode; 2: agent 0 greedy, agent 1 seeded sampled, speculation with --spec-sampled-k 2 (the sampled agent
-        // decodes in solo rounds between the shared passes)
-        const bool spec = mode != 1;
+        // 0: greedy, the usual speculation; 1: seeded sampled, plain decode; 2: agent 0 greedy, agent 1 seeded sampled and alone, always two drafts (the sampled agent decodes in solo rounds
+        // between the shared passes)
+        const engine::SpecConfig sc = mode == 0 ? engine::SpecConfig::usual() : engine::SpecConfig{};
+        const engine::SpecConfig* spec = mode == 1 ? nullptr : &sc;
         const unsigned mask = mode == 0 ? 0u : mode == 1 ? 3u : 2u;
-        const int sk = mode == 2 ? 2 : 0;
-        const char* what = mode == 0 ? "greedy+spec" : mode == 1 ? "sampled plain" : "mixed spec-sampled-k";
-        const auto solo = run_agents(v, ag, spec, mask, sk, false, 0, 0, 512, nullptr, nullptr);
+        const char* what = mode == 0 ? "greedy+spec" : mode == 1 ? "sampled plain" : "greedy + sampled alone";
+        const auto solo = run_agents(v, ag, spec, mask, mode == 2, false, 0, 0, 512, nullptr, nullptr);
         server::ConcurrentBackend::Counters c;
-        const auto conc = run_agents(v, ag, spec, mask, sk, true, 4, mode == 2 ? 40.0 : 0.0, 512, &c, nullptr);
+        const auto conc = run_agents(v, ag, spec, mask, mode == 2, true, 4, mode == 2 ? 40.0 : 0.0, 512, &c, nullptr);
         CHECK(compare_agents(solo, conc, what) == 0);
         std::printf("       %s: passes %ld (rows %ld), pieces %ld, yields %ld, vacates %ld, materializations %ld, catch-up rows %ld, ckpts lost %ld\n", what, c.passes, c.pass_rows, c.pieces,
                     c.yields, c.vacates, c.materializations, c.catchup_rows, c.ckpts_lost);
@@ -405,15 +402,15 @@ MAAVO_TEST(sched_concurrent_exact) {
     // A alone, and B / C end with Cancelled
     {
         std::vector<AgentSpec> one(1, ag[0]);
-        const auto solo = run_agents(v, one, true, 0u, 0, false, 0, 0, 512, nullptr, nullptr);
+        const engine::SpecConfig sc = engine::SpecConfig::usual();
+        const auto solo = run_agents(v, one, &sc, 0u, false, false, 0, 0, 512, nullptr, nullptr);
         engine::Engine& e = *v.e;
         std::string err;
         e.reset();
         server::EngineBackendOptions bo;
         bo.ctx = 4096;
         bo.speculative = true;
-        bo.spec_k = 3;
-        bo.spec_adaptive = true;
+        bo.spec = sc;
         bo.prefix_reuse = true;
         bo.max_sessions = 5;
         bo.park_mib = 1024;
@@ -478,13 +475,11 @@ MAAVO_TEST(sched_concurrent_exact) {
     std::printf("       sched_concurrent_exact: %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
-// V1: the scheduler with the confidence gate (MAAVO_SPEC_GATE is read once per process, so this needs a process of its own: ctest entry gpu_gated_sessions).
-//   0, 1  --spec-static-cost: a sampled agent never shares a pass, it decodes in gated solo rounds, in 0 interrupted after every round. Tokens equal the agent alone.
-//   2     the default options: sampled agents alternate between shared passes (plain) and gated solo decoding. top_k 1 leaves one possible token, so every mixture must give greedy output.
-//   3     the default options at T 0.8: the realization depends on the interleaving, so only completion and the use of both paths are checked.
-MAAVO_TEST(gated_sessions_concurrent) {
-    const char* g = std::getenv("MAAVO_SPEC_GATE");
-    if (!g || !*g || std::string(g) == "0") { std::printf("       not run: needs MAAVO_SPEC_GATE=1 in the environment\n"); return; }
+// Sampled agents with the confidence gate.
+//   0, 1  sampled_alone: a sampled agent never shares a pass, it decodes in gated solo rounds, in 0 interrupted after every round. Tokens equal the agent alone.
+//   2     sampled agents alternate between shared passes (plain) and gated solo decoding. top_k 1 leaves one possible token, so every mixture must give greedy output.
+//   3     the same at T 0.8: the realization depends on the interleaving, so only completion and the use of both paths are checked.
+MAAVO_TEST(sched_gated_agents) {
     Env v;
     if (!open_env(v)) return;
     const std::string sys = text_of(7, 30);
@@ -494,14 +489,17 @@ MAAVO_TEST(gated_sessions_concurrent) {
     ag[1].context = sys + "Agent B task:\n" + text_of(21, 25);
     ag[1].follow = {"\nTool result B:\n" + text_of(22, 5), "\nExplain in a few sentences why the sky is blue."};
     for (auto& a : ag) a.max_tokens = 48;
-    const auto greedy = run_agents(v, ag, true, 0u, 0, false, 0, 0, 512, nullptr, nullptr);
+    const engine::EngineStats es0 = v.e->stats();
+    const engine::SpecConfig sc = engine::SpecConfig::usual();
+    CHECK(sc.gate.on());
+    const auto greedy = run_agents(v, ag, &sc, 0u, false, false, 0, 0, 512, nullptr, nullptr);
     for (int mode = 0; mode < 4; ++mode) {
         const bool bound = mode < 2;
         const unsigned mask = mode == 0 ? 2u : 3u;
         const int top_k = mode == 2 ? 1 : 40;
         const char* what = mode == 0 ? "greedy + gated" : mode == 1 ? "two gated" : mode == 2 ? "shared + gated, top_k 1" : "shared + gated, T 0.8";
         std::vector<std::vector<server::GenResult>> rs(ag.size());
-        const auto solo = run_agents(v, ag, true, mask, 0, false, 0, 0, 512, nullptr, &rs, bound, top_k);
+        const auto solo = run_agents(v, ag, &sc, mask, bound, false, 0, 0, 512, nullptr, &rs, top_k);
         double steps = 0, verified = 0;
         for (std::size_t i = 0; i < rs.size(); ++i)
             if (mask >> i & 1u)
@@ -511,7 +509,7 @@ MAAVO_TEST(gated_sessions_concurrent) {
         if (top_k > 1) CHECK(steps > verified);   // only the gate computes a draft that it does not verify
         std::fprintf(stderr, "GATED concurrent phase begins: mode %d\n", mode);
         server::ConcurrentBackend::Counters c;
-        const auto conc = run_agents(v, ag, true, mask, 0, true, 4, bound ? 40.0 : 0.0, 512, &c, nullptr, bound, top_k);
+        const auto conc = run_agents(v, ag, &sc, mask, bound, true, 4, bound ? 40.0 : 0.0, 512, &c, nullptr, top_k);
         std::fprintf(stderr, "GATED concurrent phase ends: mode %d\n", mode);
         std::printf("       %s: passes %ld (rows %ld), solo calls %ld, yields %ld, vacates %ld, materializations %ld, ckpts lost %ld\n", what, c.passes, c.pass_rows, c.solo_rounds_calls, c.yields,
                     c.vacates, c.materializations, c.ckpts_lost);
@@ -522,12 +520,10 @@ MAAVO_TEST(gated_sessions_concurrent) {
         else CHECK(c.passes > 0 && c.pass_rows > c.passes && c.solo_rounds_calls > 0);
         for (const auto& a : conc) { CHECK(a.size() == 3); for (const auto& t : a) CHECK(!t.empty()); }
         CHECK(c.ckpts_lost == 0);
-        if (v.e->round_opts() & engine::kRoundChain) {   // task V2, MAAVO_ROUND_OPTS=12: the gated solo rounds are fused rounds
-            const engine::EngineStats& es = v.e->stats();
-            std::printf("       %s: fused rounds so far %llu (%llu repeated on the ordinary path), sampled rounds on the ordinary path %llu\n", what, static_cast<unsigned long long>(es.round_fused),
-                        static_cast<unsigned long long>(es.round_fallbacks), static_cast<unsigned long long>(es.round_ordinary));
-            CHECK(es.round_fused > 0 && es.round_ordinary == 0);
-        }
+        const engine::EngineStats& es = v.e->stats();
+        std::printf("       %s: fused rounds so far %llu (%llu repeated on the ordinary path), sampled rounds on the ordinary path %llu\n", what, static_cast<unsigned long long>(es.round_fused - es0.round_fused),
+                    static_cast<unsigned long long>(es.round_fallbacks - es0.round_fallbacks), static_cast<unsigned long long>(es.round_ordinary - es0.round_ordinary));
+        CHECK(es.round_fused > es0.round_fused && es.round_ordinary == es0.round_ordinary);   // the gated solo rounds are fused rounds
     }
 }
 
@@ -550,14 +546,14 @@ MAAVO_TEST(sched_agents4_full) {
     ag[2].max_tokens = 64;
     ag[3].max_tokens = 32;
     for (int mode = 0; mode < 4; ++mode) {
-        // mode 2: agents 1 and 3 sampled with --spec-sampled-k 2, 0 and 2 greedy; mode 3: greedy with a page pool too small for every decoder (admissions wait, decoders stall)
-        const bool spec = mode != 1;
+        // mode 2: agents 1 and 3 sampled and alone, always two drafts, 0 and 2 greedy; mode 3: greedy with a page pool too small for every decoder (admissions wait, decoders stall)
+        const engine::SpecConfig sc = mode == 2 ? engine::SpecConfig{} : engine::SpecConfig::usual();
+        const engine::SpecConfig* spec = mode == 1 ? nullptr : &sc;
         const unsigned mask = mode == 0 || mode == 3 ? 0u : mode == 1 ? 15u : 10u;
-        const int sk = mode == 2 ? 2 : 0;
-        const char* what = mode == 0 ? "greedy+spec" : mode == 1 ? "sampled plain" : mode == 2 ? "mixed spec-sampled-k" : "greedy, small page pool";
-        const auto solo = run_agents(v, ag, spec, mask, sk, false, 0, 0, 512, nullptr, nullptr);
+        const char* what = mode == 0 ? "greedy+spec" : mode == 1 ? "sampled plain" : mode == 2 ? "greedy + sampled alone" : "greedy, small page pool";
+        const auto solo = run_agents(v, ag, spec, mask, mode == 2, false, 0, 0, 512, nullptr, nullptr);
         server::ConcurrentBackend::Counters c;
-        const auto conc = run_agents(v, ag, spec, mask, sk, true, 3, mode == 2 ? 40.0 : 0.0, mode == 3 ? 110 : 512, &c, nullptr);
+        const auto conc = run_agents(v, ag, spec, mask, mode == 2, true, 3, mode == 2 ? 40.0 : 0.0, mode == 3 ? 110 : 512, &c, nullptr);
         CHECK(compare_agents(solo, conc, what) == 0);
         std::printf("       %s: passes %ld (rows %ld, mean C %.2f), pieces %ld, yields %ld, vacates %ld, materializations %ld, catch-up rows %ld, ckpts lost %ld\n", what, c.passes, c.pass_rows,
                     c.passes ? double(c.pass_rows) / double(c.passes) : 0.0, c.pieces, c.yields, c.vacates, c.materializations, c.catchup_rows, c.ckpts_lost);
@@ -604,7 +600,6 @@ MAAVO_TEST(sched_resource_boundaries) {
     server::EngineBackendOptions bo;
     bo.ctx = 4096;
     bo.speculative = true;
-    bo.spec_k = 3;
     bo.prefix_reuse = true;
     bo.max_sessions = 4;
     bo.park_mib = 1024;
@@ -710,8 +705,8 @@ MAAVO_TEST(sched_logical_context) {
     e->reset();
 }
 
-// Review of task V2 (vp26/r2): requests that end inside a fused round, followed at once by the next request on the live state, and two sessions that change places after every few rounds.
-// Reference: the same requests with every round option off. Compared bit for bit: the tokens, the round statistics, what prefix_restore kept, and the whole engine state (trunk and MTP block).
+// Requests that end inside a fused round, followed at once by the next request on the live state, and two sessions that change places after every few rounds.
+// Reference: the same requests with every round step by step. Compared bit for bit: the tokens, the round statistics, what prefix_restore kept, and the whole engine state (trunk and MTP block).
 namespace {
 struct R2Turn {
     std::vector<std::int32_t> out;
@@ -732,16 +727,8 @@ sampling::Params r2_params(int kind) {
 std::int32_t r2_prefill(engine::Engine& e, const std::vector<std::int32_t>& ids, const sampling::Params& sp, std::uint64_t seed, int* kept) {
     const int n = static_cast<int>(ids.size()), start = e.prefix_restore(ids.data(), n);
     if (kept) *kept = start;
-    std::vector<float> row;
-    engine::Engine::PrefillLogits want;
-    want.lo = n - 1;
-    want.hi = n;
-    want.fn = [&](int, const float* lg) { row.assign(lg, lg + e.n_vocab()); };
-    CHECK(e.prefill(ids.data() + start, n - start, nullptr, &want) == n - start);
-    std::vector<sampling::Entry> ent;
-    sampling::build_entries(ids.data(), n, sp.penalty_last_n, e.n_vocab(), ent);
-    const sampling::Dist d = sampling::process(row.data(), e.n_vocab(), sp, ent.data(), static_cast<int>(ent.size()));
-    return d.sample(sampling::rng64(seed, 0, 0));
+    CHECK(e.prefill(ids.data() + start, n - start) == n - start);
+    return e.first_token(sp, ids.data(), n, seed, 0);
 }
 // stop_kind 0: runs to max_new; 1: the token callback stops at token n (a stop string); 2: cancelled once n tokens were delivered; 3: token `eog` ends the text
 R2Turn r2_turn(engine::Engine& e, const std::vector<std::int32_t>& ids, const sampling::Params& sp, std::uint64_t seed, const engine::SpecConfig& sc, int stop_kind, long n, std::int32_t eog, int max_new) {
@@ -768,8 +755,8 @@ bool r2_same(const R2Turn& a, const R2Turn& b) {
 }
 engine::SpecConfig r2_spec(bool gate) {
     engine::SpecConfig sc;
-    sc.adaptive = sc.static_cost = true;
-    if (gate) sc.gate = {0.5, 0.25, 0.1, 0.2};
+    sc.adaptive = true;
+    if (gate) sc.gate = {{0.5, 0.25, 0.1}, {0.1, 0.2, 0.2}};
     return sc;
 }
 bool r2_open(Env& v) {
@@ -785,21 +772,20 @@ bool r2_open(Env& v) {
     CHECK(v.tk != nullptr);
     return true;
 }
-constexpr unsigned kR2Fused = engine::kRoundChain | engine::kRoundCutCatch;
 } // namespace
 
-MAAVO_TEST(r2_stop_in_round_next_request) {
+MAAVO_TEST(spec_stop_inside_a_round) {
     Env v;
     if (!r2_open(v)) return;
     engine::Engine& e = *v.e;
-    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); } } off{e};
+    const gputest::RoundModes modes{e};
     const std::vector<std::int32_t> prompt = v.tk->encode(text_of(31, 12) + "Repeat the first three lines:\n", false, false), follow = v.tk->encode("\nNow continue with line 4:\n", false, false);
     int cases = 0, inside = 0, bad = 0, eogs = 0;
     const std::uint64_t f0 = e.stats().round_fused, b0 = e.stats().round_fallbacks;
     for (bool gate : {false, true}) {
         const engine::SpecConfig sc = r2_spec(gate);
         const std::uint64_t seed = 900 + gate;
-        e.debug_set_round_opts(0);
+        e.debug_rounds(engine::RoundMode::Stepwise);
         e.reset();
         const R2Turn full = r2_turn(e, prompt, r2_params(0), seed, sc, 0, 0, -1, 24);
         CHECK(full.out.size() == 24);
@@ -816,8 +802,8 @@ MAAVO_TEST(r2_stop_in_round_next_request) {
                 const int next_kind = static_cast<int>((n + kind) % 5);
                 R2Turn r1, r2;
                 std::vector<engine::Engine::StateTensor> s1, s2;
-                for (unsigned mask : {0u, kR2Fused, kR2Fused | engine::kRoundDbgOverflow}) {
-                    e.debug_set_round_opts(mask);
+                for (const engine::RoundMode mode : modes.all) {
+                    e.debug_rounds(mode);
                     e.reset();
                     const R2Turn a = r2_turn(e, prompt, r2_params(0), seed, sc, kind, n, eog, 24);
                     std::vector<engine::Engine::StateTensor> sa, sb;
@@ -827,14 +813,14 @@ MAAVO_TEST(r2_stop_in_round_next_request) {
                     ids.insert(ids.end(), follow.begin(), follow.end());
                     const R2Turn b = r2_turn(e, ids, r2_params(next_kind), seed + 50, sc, 0, 0, -1, 16);
                     sb = e.state_snapshot(true);
-                    if (!mask) { r1 = a; r2 = b; s1 = std::move(sa); s2 = std::move(sb); continue; }
+                    if (mode == modes.all[0]) { r1 = a; r2 = b; s1 = std::move(sa); s2 = std::move(sb); continue; }
                     ++cases;
                     inside += !boundary;
                     int d = snap ? gputest::state_diff(s1, sa, "after the stop") : 0;
                     d += gputest::state_diff(s2, sb, "after the next request");
                     if (!r2_same(r1, a) || !r2_same(r2, b) || d) {
                         ++bad;
-                        std::printf("MISMATCH gate %d stop kind %d n %ld mask %u: turn 1 %s, turn 2 (sampling %d) %s, %d tensors differ; kept %d / %d, n_past %d / %d\n", gate, kind, n, mask,
+                        std::printf("MISMATCH gate %d stop kind %d n %ld %s: turn 1 %s, turn 2 (sampling %d) %s, %d tensors differ; kept %d / %d, n_past %d / %d\n", gate, kind, n, modes.name(mode),
                                     r2_same(r1, a) ? "equal" : "DIFFERENT", next_kind, r2_same(r2, b) ? "equal" : "DIFFERENT", d, r2.kept, b.kept, r2.np, b.np);
                     }
                 }
@@ -849,11 +835,11 @@ MAAVO_TEST(r2_stop_in_round_next_request) {
 
 // Two sessions that change places every `slice` rounds through the park pool; session B changes its sampling (fused, penalties, fused, no top-k) from slice to slice, so a conversation also moves
 // between the two paths. The request rows of the draft head change at every switch.
-MAAVO_TEST(r2_sessions_alternate) {
+MAAVO_TEST(spec_sessions_alternate) {
     Env v;
     if (!r2_open(v)) return;
     engine::Engine& e = *v.e;
-    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); } } off{e};
+    const gputest::RoundModes modes{e};
     std::string err;
     CHECK(e.park_configure(std::size_t(1024) << 20, false, err));
     const std::vector<std::int32_t> ids[2] = {v.tk->encode(text_of(41, 14) + "Summary:\n", false, false), v.tk->encode("Write a short story about a lighthouse keeper and a storm.\n", false, false)};
@@ -863,8 +849,8 @@ MAAVO_TEST(r2_sessions_alternate) {
         for (int slice : {1, 2, 3}) {
             std::vector<std::int32_t> ref[2];
             std::vector<engine::Engine::StateTensor> sref[2];
-            for (unsigned mask : {0u, kR2Fused, kR2Fused | engine::kRoundDbgOverflow}) {
-                e.debug_set_round_opts(mask);
+            for (const engine::RoundMode mode : modes.all) {
+                e.debug_rounds(mode);
                 const engine::SpecConfig sc = r2_spec(gate);
                 engine::DraftController ctl[2] = {engine::DraftController(sc), engine::DraftController(sc)};
                 std::vector<std::int32_t> out[2];
@@ -916,14 +902,14 @@ MAAVO_TEST(r2_sessions_alternate) {
                 }
                 for (int s = 0; s < 2; ++s) {
                     CHECK(out[s].size() == 40);
-                    if (!mask) { ref[s] = out[s]; sref[s] = std::move(send[s]); continue; }
+                    if (mode == modes.all[0]) { ref[s] = out[s]; sref[s] = std::move(send[s]); continue; }
                     ++runs;
                     const int d = gputest::state_diff(sref[s], send[s], "end of the session");
                     if (out[s] != ref[s] || d) {
                         ++bad;
                         std::size_t i = 0;
                         while (i < out[s].size() && i < ref[s].size() && out[s][i] == ref[s][i]) ++i;
-                        std::printf("MISMATCH gate %d slice %d mask %u session %d: first difference at token %zu, %d tensors differ\n", gate, slice, mask, s, i, d);
+                        std::printf("MISMATCH gate %d slice %d %s session %d: first difference at token %zu, %d tensors differ\n", gate, slice, modes.name(mode), s, i, d);
                     }
                 }
             }

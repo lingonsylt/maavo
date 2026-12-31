@@ -1,4 +1,4 @@
-// A window pass: 1..4 tokens through the 40 blocks of the trunk and the output head, in one cooperative launch. One code object per number of tokens and, with MULTI = 1, for tokens of several
+// A window pass: 1..5 tokens through the 40 blocks of the trunk and the output head, in one launch. One code object per number of tokens and, with MULTI = 1, for tokens of several
 // sequences (cmake/maavo_gpu.cmake).
 #ifndef TOKENS
 #define TOKENS 1

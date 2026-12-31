@@ -1,4 +1,4 @@
-// maavo-image: what the server does to an image of a request (task M11.3a), for files. CPU only.
+// maavo-image: what the server does to an image of a request, for files. CPU only.
 //   maavo-image decode IN OUT.ppm    upright RGB as the server sees it, before the resize
 //   maavo-image time RUNS FILE...    decode and resize time per file (median and all runs), size and tokens
 #include <algorithm>

@@ -1,5 +1,5 @@
 #pragma once
-// Host side of the decode MoE kernels (src/models/qwen4/kernels/moe_gemv.hip, M3.1).
+// Host side of the decode MoE kernels (src/models/qwen4/kernels/moe_gemv.hip).
 #include <cstddef>
 
 #include "gpu/gemv.h"

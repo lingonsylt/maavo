@@ -2,7 +2,7 @@
 // HIP virtual memory helper. A contiguous device virtual-address range whose chunks are backed by physical allocations (hipMemCreate) that are mapped ONCE, at engine open.
 // Kernels see ordinary device pointers, so a buffer addressed as base + pos * row keeps its pointer however the physical memory is shared out.
 //
-// M7.4c: the driver's map / unmap / create / release are never called at runtime. Runtime remapping of physical memory between VA ranges (M7.2, M7.4, M7.4b) gave "Page not present" faults,
+// The driver's map / unmap / create / release are never called at runtime. Runtime remapping of physical memory between VA ranges gave "Page not present" faults,
 // chunks that were not usable right after hipMemMap, and NaN hidden states after a reset. Now every mapping is made at open:
 //  * map_new(): chunks backed by new physical handles owned by the region (the expert-cache arena, the KV memory that is not shared);
 //  * map_alias(): a chunk backed by a handle that another region owns (one physical handle in two VA ranges: the KV chunks that share the arena's top slot rows).
@@ -66,7 +66,7 @@ public:
         set_access(first, count);
     }
 
-    // Open time only. Maps chunk `idx` to a physical allocation that another region owns (that region must outlive this one, and be released after it). Call set_access() for the run afterwards.
+    // Open time only. Maps chunk `idx` to a physical allocation that another region owns (that region must outlive this one, and be released after it), or an earlier chunk of this one. Call set_access() for the run afterwards.
     void map_alias(std::size_t idx, hipMemGenericAllocationHandle_t h) {
         check_range(idx, 1);
         if (ch_[idx].state) throw std::logic_error("vmm: chunk " + std::to_string(idx) + " is already mapped");

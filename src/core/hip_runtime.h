@@ -12,7 +12,7 @@
 namespace maavo {
 
 // hipDeviceAttribute_t values, taken from the ROCm 7.13 SDK header
-// (hip/hip_runtime_api.h, the Linux SDK) in task 0.2c.
+// (hip/hip_runtime_api.h, the Linux SDK).
 // The old CUDA-style numbers used before were wrong (MULTIPROCESSOR_COUNT=16
 // is hipDeviceAttributeIntegrated in HIP). The runtime on this machine is
 // 7.18; the enum has been append-only across 7.x, but doctor still prints
@@ -102,7 +102,7 @@ using SymbolLookupFn = void* (*)(void*, const char*);
 bool hip_load(LibraryLoadFn load_fn, SymbolLookupFn symbol_fn,
               HipFunctions& out, std::string& error, std::vector<std::string>& missing);
 
-// ---------- library search (task 0.2c) ----------
+// ---------- library search ----------
 // Search order: --hip-lib, env MAAVO_HIP_LIB, default dlopen names, then the
 // candidate paths from config/doctor.json. An explicit source (--hip-lib or
 // the env var) is "strict": if it fails, the search stops there and reports

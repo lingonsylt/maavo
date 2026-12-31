@@ -3,7 +3,6 @@
 #include <atomic>
 #include <csignal>
 #include <cstdio>
-#include <cstdlib>
 #include <thread>
 
 #include "core/gguf/gguf.h"
@@ -26,27 +25,20 @@ const char* const kServeUsage =
     "  --max-tokens-cap N        upper limit for max_tokens (0: only the context limits)\n"
     "  --no-default-sampling     requests without sampling parameters decode greedily (default: the GGUF's general.sampling.* values)\n";
 
-OptionResult parse_serve_option(int argc, char** argv, int& i, ServeOptions& o) {
-    const std::string s = argv[i];
-    auto next = [&](std::string& v) { if (i + 1 >= argc) return OptionResult::Bad; v = argv[++i]; return OptionResult::Ok; };
-    auto next_int = [&](int& v) { std::string t; if (next(t) != OptionResult::Ok) return OptionResult::Bad; v = std::atoi(t.c_str()); return OptionResult::Ok; };
-    if (s == "--host") return next(o.host);
-    if (s == "--port") return next_int(o.port);
-    if (s == "--api-key") return next(o.api_key);
-    if (s == "--model-id") return next(o.model_id);
-    if (s == "--profile") return next(o.profile);
-    if (s == "--max-tokens-cap") return next_int(o.max_tokens_cap);
-    if (s == "--thinking") {
-        std::string t;
-        if (next(t) != OptionResult::Ok || (t != "on" && t != "off")) return OptionResult::Bad;
-        o.default_thinking = t == "on";
-        return OptionResult::Ok;
-    }
-    if (s == "--quiet") o.quiet = true;
+bool serve_option(ArgReader& r, ServeOptions& o) {
+    const std::string& s = r.option;
+    if (s == "--host") r.text(o.host);
+    else if (s == "--port") r.number(o.port, 0, 65535);
+    else if (s == "--api-key") r.text(o.api_key);
+    else if (s == "--model-id") r.text(o.model_id);
+    else if (s == "--profile") r.text(o.profile);
+    else if (s == "--max-tokens-cap") r.number(o.max_tokens_cap, 0);
+    else if (s == "--thinking") r.choice<bool>(o.default_thinking, {{"on", true}, {"off", false}});
+    else if (s == "--quiet") o.quiet = true;
     else if (s == "--allow-greedy-fallback") o.allow_greedy_fallback = true;
     else if (s == "--no-default-sampling") o.no_default_sampling = true;
-    else return OptionResult::Unknown;
-    return OptionResult::Ok;
+    else return false;
+    return true;
 }
 
 bool default_sampling_from_gguf(const gguf::GgufFile& file, ServerOptions& so, std::string& error) {
@@ -87,7 +79,8 @@ int serve(GenerateBackend& backend, const ServeOptions& o, ServerOptions so) {
                                              : (o.allow_greedy_fallback ? "greedy only (requests for temperature > 0 run greedy, flagged in X-Maavo-Notes)" : "greedy only (requests for temperature > 0 are refused)"),
                  o.default_thinking ? "on" : "off", o.api_key.empty() ? "; no API key" : "; API key required");
     std::thread watcher([&] {
-        while (!g_stop) platform::sleep_ms(100);
+        while (!g_stop)
+            if (!api.idle()) platform::sleep_ms(100);
         api.shutdown();
         http.stop();
     });

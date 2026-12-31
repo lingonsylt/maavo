@@ -33,15 +33,6 @@ extern "C" __global__ __launch_bounds__(256) void pf_hc_scale(const float* H, fl
     if (l == 0) rs[row] = 1.0f / sqrtf(ss / (float)E + eps);
 }
 
-// Behind the down projection: z is the sum of the parts of the four streams [T][ldz], which are pitch elements apart. lo16[t][k] = f16(silu(z / 4)) for k < 256, inj[t][s] = z[256 + s] / 4, if there are
-// more than 256 values. grid = T.
-extern "C" __global__ __launch_bounds__(256) void pf_hc_lo(const float* z, int ldz, int nz, unsigned long long pitch, f16* lo16, float* inj) {
-    const int t = blockIdx.x, k = threadIdx.x;
-    const auto sum = [&](int i) { const float* p = z + (size_t)t * ldz + i; return p[0] + p[pitch] + p[2 * pitch] + p[3 * pitch]; };
-    lo16[(size_t)t * 256 + k] = (f16)silu_f(sum(k) * 0.25f);
-    if (k < nz - 256) inj[t * 4 + k] = sum(256 + k) * 0.25f;
-}
-
 // H[t][s] += y[t] 2 sigmoid(inj[t][s]), for a block that has no hyper-connection behind it. grid = T.
 extern "C" __global__ __launch_bounds__(256) void pf_combine(float* H, const float* y, const float* inj) {
     const int t = blockIdx.x;
@@ -70,7 +61,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_engram_deq(const uint8_t* r
     const float d = ldh(b);
     const uint8_t q = b[2 + (jj & 15)];
     const int nib = jj < 16 ? (q & 15) : (q >> 4);
-    const float v = d * (float)kv_iq4nl_c[nib];
+    const float v = d * (float)kIq4Values[nib];
     Eg[(size_t)t * row32(E) + idx] = v;
     Ebf[(size_t)t * row16(E) + idx] = f2bf_bits(v);
 }
@@ -1076,7 +1067,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_moe_plan(const int* hist, i
     for (int k = 0; k < 3; ++k) {
         const unsigned long long v = __hip_atomic_load(entry + k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         if (range) {
-            const bool store = v >= range->host_lo && v < range->host_hi, cell = v >= range->arena_lo && v < range->arena_hi;
+            const bool store = v >= range->host_lo && v < range->host_hi, cell = (v >= range->arena_lo && v < range->arena_hi) || (v >= range->loose_lo && v < range->loose_hi);
             if (!store && !cell) wrong = k;
             else if (store != gone) wrong = 3;
         }
@@ -1290,32 +1281,4 @@ extern "C" __global__ __launch_bounds__(256) void pf_copy_rows(uint8_t* dst, con
     u32x4* const d = reinterpret_cast<u32x4*>(dst + blockIdx.y * dst_pitch);
     const u32x4* const s = reinterpret_cast<const u32x4*>(src + blockIdx.y * src_pitch);
     for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < row_bytes >> 4; i += (size_t)gridDim.x * 256) d[i] = s[i];
-}
-
-// The greedy token of every row, the lower one of equals. grid = rows.
-extern "C" __global__ __launch_bounds__(1024) void pf_argmax_rows(const float* logits, int n, int* out) {
-    __shared__ float sv[32];
-    __shared__ int si[32];
-    const float* lg = logits + (size_t)blockIdx.x * n;
-    float bv = -INFINITY;
-    int bi = 0x7fffffff;
-    for (int i = threadIdx.x; i < n; i += 1024) {
-        const float v = lg[i];
-        if (v > bv) { bv = v; bi = i; }
-    }
-    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    for (int m = 16; m > 0; m >>= 1) {
-        const float ov = __shfl_xor(bv, m);
-        const int oi = __shfl_xor(bi, m);
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-    }
-    if (lane == 0) { sv[w] = bv; si[w] = bi; }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float v = sv[0];
-        int ix = si[0];
-        for (int i = 1; i < 32; ++i)
-            if (sv[i] > v || (sv[i] == v && si[i] < ix)) { v = sv[i]; ix = si[i]; }
-        out[blockIdx.x] = ix;
-    }
 }

@@ -2,10 +2,11 @@
 // Minimal unit-test framework: registry + CHECK macros, no dependencies.
 // Platform-independent code.
 #include <cstdio>
-#include <ctime>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "core/clock.h"
 
 namespace mft {
 
@@ -27,7 +28,7 @@ struct CheckFailure : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// M7.5: `filter` is a comma-separated list of name patterns: a substring of the name, or, with a leading '^', a prefix. The tests of the first item run first (in registration order), then those of the second that did not run yet, and so on:
+// `filter` is a comma-separated list of name patterns: a substring of the name, or, with a leading '^', a prefix. The tests of the first item run first (in registration order), then those of the second that did not run yet, and so on:
 // the list is also the order of a run, so a curated list can group the subtests that share an engine (tests/gpu_pool.h). Every test prints its wall time.
 inline std::vector<const TestCase*> select(const char* filter) {
     std::vector<const TestCase*> out;
@@ -48,14 +49,12 @@ inline std::vector<const TestCase*> select(const char* filter) {
 
 inline int run_all(const char* filter) {
     int failed = 0, ran = 0;
-    // wall clock through timespec_get: <chrono> cannot be included after the HIP headers in some translation units (they define __noinline__)
-    auto now = [] { std::timespec ts{}; std::timespec_get(&ts, TIME_UTC); return static_cast<double>(ts.tv_sec) + 1e-9 * static_cast<double>(ts.tv_nsec); };
-    const double t_all = now();
-    auto since = [&](double t) { return now() - t; };
+    const double t_all = maavo::now_ms();
+    const auto since = [](double t) { return (maavo::now_ms() - t) / 1000; };
     for (const TestCase* tp : select(filter)) {
         const TestCase& t = *tp;
         ++ran;
-        const double t0 = now();
+        const double t0 = maavo::now_ms();
         try {
             t.fn();
             std::printf("[ ok ] %s (%.1f s)\n", t.name.c_str(), since(t0));

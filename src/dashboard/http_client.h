@@ -1,5 +1,5 @@
 #pragma once
-// One small HTTP request over the platform socket layer (task M13.1): how the dashboard asks maavo-server for its numbers. Loopback, no TLS, no redirects.
+// One small HTTP request over the platform socket layer: how the dashboard asks maavo-server for its numbers. Loopback, no TLS, no redirects.
 #include <string>
 
 namespace maavo::dashboard {

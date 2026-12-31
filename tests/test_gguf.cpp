@@ -7,9 +7,10 @@
 #include <map>
 #include <sstream>
 
+#include "core/gguf/classify.h"
 #include "core/gguf/gguf.h"
-#include "core/pack/classify.h"
 #include "gguf_writer.h"
+#include "platform/platform.h"
 #include "test_framework.h"
 
 using namespace maavo;
@@ -423,22 +424,22 @@ MAAVO_TEST(classify_patterns_and_unmatched_failure) {
         "blk.0.ffn_down_exps.weight", "blk.0.hc_attn_norm.weight", "blk.40.nextn.enorm.weight",
         "blk.40.attn_q.weight", "blk.40.ffn_gate_exps.weight", "per_layer_token_embd.weight",
         "output.weight", "output_hc_norm.weight"};
-    std::vector<pack::Classified> cls;
+    std::vector<gguf::Classified> cls;
     std::string err;
-    CHECK(pack::classify_tensors(names, cls, err));
-    CHECK(cls[0].role == pack::Role::TokenEmbd);
-    CHECK(cls[1].role == pack::Role::ExpertUnit && cls[1].part == pack::ExpertPart::Gate && cls[1].layer == 0);
-    CHECK(cls[2].part == pack::ExpertPart::Up);
-    CHECK(cls[3].part == pack::ExpertPart::Down);
-    CHECK(cls[4].role == pack::Role::Dense && cls[4].layer == 0);
-    CHECK(cls[5].role == pack::Role::Mtp && cls[5].layer == 40);
-    CHECK(cls[6].role == pack::Role::Mtp);                       // dense tensor of the MTP layer
-    CHECK(cls[7].role == pack::Role::ExpertUnit);                // its experts stay expert units
-    CHECK(cls[8].role == pack::Role::Engram);
-    CHECK(cls[9].role == pack::Role::Dense && cls[9].layer == -1);
+    CHECK(gguf::classify_tensors(names, cls, err));
+    CHECK(cls[0].role == gguf::Role::TokenEmbd);
+    CHECK(cls[1].role == gguf::Role::ExpertUnit && cls[1].part == gguf::ExpertPart::Gate && cls[1].layer == 0);
+    CHECK(cls[2].part == gguf::ExpertPart::Up);
+    CHECK(cls[3].part == gguf::ExpertPart::Down);
+    CHECK(cls[4].role == gguf::Role::Dense && cls[4].layer == 0);
+    CHECK(cls[5].role == gguf::Role::Mtp && cls[5].layer == 40);
+    CHECK(cls[6].role == gguf::Role::Mtp);                       // dense tensor of the MTP layer
+    CHECK(cls[7].role == gguf::Role::ExpertUnit);                // its experts stay expert units
+    CHECK(cls[8].role == gguf::Role::Engram);
+    CHECK(cls[9].role == gguf::Role::Dense && cls[9].layer == -1);
     names.push_back("blk.3.mystery.weight");
     names.push_back("whatever");
-    CHECK(!pack::classify_tensors(names, cls, err));
+    CHECK(!gguf::classify_tensors(names, cls, err));
     CHECK(has(err, "blk.3.mystery.weight"));
     CHECK(has(err, "whatever"));
     CHECK(has(err, "2 tensor"));
@@ -504,21 +505,21 @@ MAAVO_TEST(gguf_real_ud_iq4_xs_matches_recorded_tensor_list) {
         ++rows;
     }
     CHECK_EQ(rows, 912u);
-    CHECK_EQ(total, 32025533952ull);  // 32.03 GB (plan 4.2)
+    CHECK_EQ(total, 32025533952ull);  // 32.03 GB
 
     // Per-class totals of plan section 4.2.
     std::vector<std::string> names;
     for (const auto& t : f->tensors()) names.push_back(t.name);
-    const auto cr = pack::classify_tensors_lenient(names);
-    std::map<pack::Role, std::uint64_t> bytes;
+    const auto cr = gguf::classify_tensors_lenient(names);
+    std::map<gguf::Role, std::uint64_t> bytes;
     for (std::size_t k = 0; k < names.size(); ++k) {
         CHECK(cr.matched[k]);
         bytes[cr.cls[k].role] += f->tensors()[k].n_bytes;
     }
-    CHECK_EQ(bytes[pack::Role::ExpertUnit], 18001952768ull);   // 18.00 GB
-    CHECK_EQ(bytes[pack::Role::Engram], 11520258048ull);       // 11.52 GB
-    CHECK_EQ(bytes[pack::Role::TokenEmbd], 349634560ull);      // 0.35 GB
-    CHECK_EQ(bytes[pack::Role::Dense] + bytes[pack::Role::Mtp], 2153688576ull);  // 2.15 GB
+    CHECK_EQ(bytes[gguf::Role::ExpertUnit], 18001952768ull);   // 18.00 GB
+    CHECK_EQ(bytes[gguf::Role::Engram], 11520258048ull);       // 11.52 GB
+    CHECK_EQ(bytes[gguf::Role::TokenEmbd], 349634560ull);      // 0.35 GB
+    CHECK_EQ(bytes[gguf::Role::Dense] + bytes[gguf::Role::Mtp], 2153688576ull);  // 2.15 GB
     CHECK_EQ(cr.mtp_layers.size(), 1u);
     CHECK_EQ(cr.mtp_layers[0], 40);
 }
@@ -566,4 +567,24 @@ MAAVO_TEST(gguf_truncation_and_bit_flips_never_crash) {
         } else CHECK(!err.empty());
     }
     (void)opened_ok;
+}
+
+// maavo-inspect as a real process
+MAAVO_TEST(gguf_inspect_lists_classes_and_flags_unknown_types) {
+    const std::string tool = platform::exe_dir() + "/maavo-inspect";
+    if (!platform::path_exists(tool)) { std::printf("SKIPPED: %s is not built\n", tool.c_str()); return; }
+    TempDir td;
+    TinyModel tm;
+    auto r = platform::run_command(tool, {tm.build(true).write(td.path, "Tiny-UD-IQ4_XS", 2)[0]});
+    CHECK(r.ok);
+    for (const char* line : {"routed experts (all layers)", "engram (per_layer_token_embd)", "of which MTP layer", "tokenizer.ggml.tokens", "match"}) CHECK(has(r.output, line));
+
+    SynthGguf u;
+    u.kv_str("general.architecture", "x");
+    u.add_raw_tensor("weird.weight", 4242, {64}, 32);
+    r = platform::run_command(tool, {u.write(td.path, "unk", 1)[0]});
+    CHECK_EQ(r.exit_code, 3);
+    CHECK(has(r.output, "UNKNOWN(4242)") && has(r.output, "UNKNOWN TYPE 4242"));
+    r = platform::run_command(tool, {td.path + "/missing.gguf"});
+    CHECK_EQ(r.exit_code, 1);
 }

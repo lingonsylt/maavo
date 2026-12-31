@@ -231,54 +231,79 @@ MAAVO_TEST(prefill_products) {
 
 // ---- hyper-connections -------------------------------------------------------------------------------------------------------------------------------------------
 
-// The way from the residual to the input of a block and the gates of its output, then the way back
-// Into a block, out of it and into the next one. The way out is a step of its own or, in one pass, the first half of the next connection.
+// Into a block, out of it and into the next one. What the block adds to the residual is added on the way into the next one, or in a step of its own. The order in which the workgroups do the parts, and how many
+// they are, does not change a bit.
 MAAVO_TEST(prefill_hyper_connections) {
     Launcher G("prefill_gemm"), O("prefill_ops");
     const auto cfg = small_cfg();
-    constexpr int T = 150, cap = 192, R = 260, Z = 272;   // the kernels want room for a multiple of 64 tokens
-    constexpr unsigned long long part = cap * Z;
-    const float eps = cfg.rms_eps;
+    constexpr int T = 150, cap = 192, R = 260;   // the kernels want room for a multiple of 64 tokens
     ref::Ctx ctx{pool(), cfg, nullptr, false};
     const auto H = rnd(std::size_t(T) * HD, 1, 2.f, 0.1f), y = rnd(std::size_t(T) * E, 5);
     const auto grown = [&](std::vector<float> v, std::size_t width) { v.resize(cap * width); return v; };
-    const auto dy = up_rows(grown(y, E), E), a16 = room<half>(cap, E), abf = room<half>(cap, E);
-    DeviceBuffer rs(cap * 16), z(4 * part * 4), lo(cap * 512), inj(cap * 16);
-    for (const WType t : {WType::Q8_0, WType::Q6_K, WType::Q5_K, WType::Q4_K}) {
-        const std::string type = wtype_info(t).name;
-        std::printf("  %-5s", type.c_str());
-        const auto dH = up_residual(grown(H, HD)), alone = up_residual(grown(H, HD));
-        std::vector<float> Hw = H, gates;   // the residual, and the gates of the block before
-        for (unsigned i = 0; i < 2; ++i) {
-            const bytes wd = rand_weights(t, R, HD, 11 + 10 * i, 0.03f), wu = rand_weights(t, HD, 256, 12 + 10 * i, 0.04f);
-            const ref::HcWeights w{pos_rnd(HD, 2 + 10 * i, 0.5f, 1.5f), mat(t, wd.data(), HD, R), mat(t, wu.data(), 256, HD)};
-            const auto dnorm = up(w.norm), dwd = up(wd), dwu = up(wu);
-            if (i > 0) {
-                ref::hc_combine(ctx, Hw.data(), y.data(), gates.data(), T);
-                const auto dg = up(grown(gates, 4));
-                O.launch("pf_combine", dim3(T), 256, nullptr, alone.as<float>(), dy.as<float>(), dg.as<float>());
-                G.launch(("pf_hc_in_" + type).c_str(), dim3(4, cap / 64), 256, nullptr, dH.as<float>(), dy.as<float>(), dg.as<float>(), dnorm.as<float>(), dwd.as<std::uint8_t>(), R, z.as<float>(), Z, part,
-                         rs.as<float>(), eps);
-                const auto got = down_residual(dH, T);
-                const double e = rms_rel(got, Hw);
-                std::printf("; residual %.2e", e);
-                CHECK(e < 1e-6 && got == down_residual(alone, T));
-            } else {
-                O.launch("pf_hc_scale", dim3(div_up(4 * T, 8)), 256, nullptr, dH.as<float>(), eps, 4 * T, rs.as<float>());
-                G.launch(("pf_hc_first_" + type).c_str(), dim3(4, cap / 64), 256, nullptr, dH.as<float>(), dnorm.as<float>(), dwd.as<std::uint8_t>(), R, z.as<float>(), Z, part, rs.as<float>(), eps);
+    const auto dy = up_rows(grown(y, E), E), work = up(std::vector<int>(maavo_pf::kHcWork));
+    struct Order { int workers, lead, unit; };
+    constexpr std::pair<WType, WType> kTypes[] = {{WType::Q8_0, WType::Q6_K}, {WType::Q8_0, WType::Q8_0}, {WType::Q8_0, WType::Q4_K}, {WType::Q5_K, WType::Q5_K}, {WType::Q4_K, WType::Q4_K}};
+    for (const auto& [down_type, up_type] : kTypes) {
+        const std::string type = std::string(wtype_info(down_type).name) + "_" + wtype_info(up_type).name;
+        std::printf("  %-9s", type.c_str());
+        const bytes wd[] = {rand_weights(down_type, R, HD, 11, 0.03f), rand_weights(down_type, R, HD, 21, 0.03f)}, wu[] = {rand_weights(up_type, HD, 256, 12, 0.04f), rand_weights(up_type, HD, 256, 22, 0.04f)};
+        std::vector<half> first;
+        for (const Order o : {Order{90, 88, 4}, Order{1, 8, 1}, Order{7, 8, 2}}) {
+            const auto a16 = room<half>(cap, E), abf = room<half>(cap, E);
+            DeviceBuffer scale(cap * 16), new_scale(cap * 16), z(4 * cap * maavo_pf::kZ * 4), lo(cap * 512), inj(cap * 16);
+            const auto dH = up_residual(grown(H, HD)), alone = up_residual(grown(H, HD));
+            std::vector<float> Hw = H, gates;   // the residual, and the gates of the block before
+            std::vector<half> got;
+            for (unsigned i = 0; i < 2; ++i) {
+                const ref::HcWeights w{pos_rnd(HD, 2 + 10 * i, 0.5f, 1.5f), mat(down_type, wd[i].data(), HD, R), mat(up_type, wu[i].data(), 256, HD)};
+                const auto dnorm = up(w.norm), dwd = up(wd[i]), dwu = up(wu[i]), dg = up(grown(gates, 4));
+                if (i == 0) O.launch("pf_hc_scale", dim3(div_up(4 * T, 8)), 256, nullptr, dH.as<float>(), cfg.rms_eps, 4 * T, scale.as<float>());
+                maavo_pf::Hyper h{};
+                h.H = dH.as<float>();
+                h.y = i > 0 ? dy.as<float>() : h.H;
+                h.gates = i > 0 ? dg.as<float>() : nullptr;
+                h.norm = dnorm.as<float>();
+                h.down = dwd.as<std::uint8_t>();
+                h.up = dwu.as<std::uint8_t>();
+                h.scale = (i > 0 ? new_scale : scale).as<float>();
+                h.new_scale = (i > 0 ? scale : new_scale).as<float>();
+                h.new_gates = inj.as<float>();
+                h.z = z.as<float>();
+                h.lo = lo.as<half>();
+                h.a16 = a16.as<half>();
+                h.abf = abf.as<half>();
+                h.work = work.as<int>();
+                h.pitch = cap * maavo_pf::kZ;
+                h.T = T;
+                h.N = R;
+                h.workers = o.workers;
+                h.lead = o.lead;
+                h.unit = o.unit;
+                h.eps = cfg.rms_eps;
+                G.launch(("pf_hc_" + type).c_str(), dim3(o.workers), 256, nullptr, h);
+                CHECK(down<int>(work, maavo_pf::kHcWork) == std::vector<int>(maavo_pf::kHcWork));
+                const auto residual = down_residual(dH, T), next = down<float>(inj, T * 4);
+                const auto f16 = down_rows<half>(a16, T, E), bf16 = down_rows<half>(abf, T, E);
+                for (const auto* v : {&f16, &bf16}) got.insert(got.end(), v->begin(), v->end());
+                if (first.empty()) {
+                    if (i > 0) {
+                        ref::hc_combine(ctx, Hw.data(), y.data(), gates.data(), T);
+                        O.launch("pf_combine", dim3(T), 256, nullptr, alone.as<float>(), dy.as<float>(), dg.as<float>());
+                    }
+                    const double er = rms_rel(residual, Hw);
+                    CHECK(er < 1e-6 && residual == down_residual(alone, T));
+                    std::vector<float> a(std::size_t(T) * E), gb;
+                    std::vector<float> want(T * 4);
+                    ref::hc_mix(ctx, w, Hw.data(), T, a.data(), want.data());
+                    for (const half b : bf16) gb.push_back(bf2f(b));
+                    const double e[] = {rms_rel(floats(f16), a), rms_rel(gb, a), rms_rel(next, want)};
+                    std::printf("; residual %.2e, input %.2e, in BF16 %.2e, gates %.2e", er, e[0], e[1], e[2]);
+                    CHECK(e[0] < 1e-3 && e[1] < 5e-3 && e[2] < 1e-3);
+                }
+                gates = next;
             }
-            O.launch("pf_hc_lo", dim3(T), 256, nullptr, z.as<float>(), Z, R, part, lo.as<half>(), inj.as<float>());
-            G.launch(("pf_hc_upmix_" + type).c_str(), dim3(E / 32, div_up(T, 128)), 256, nullptr, lo.as<half>(), dwu.as<std::uint8_t>(), T, dH.as<float>(), dnorm.as<float>(), rs.as<float>(), a16.as<half>(),
-                     abf.as<half>());
-            std::vector<float> a(std::size_t(T) * E);
-            gates.resize(T * 4);
-            ref::hc_mix(ctx, w, Hw.data(), T, a.data(), gates.data());
-            const auto ga = floats(down_rows<half>(a16, T, E));
-            std::vector<float> gb;
-            for (const half b : down_rows<half>(abf, T, E)) gb.push_back(bf2f(b));
-            const double e[] = {rms_rel(ga, a), rms_rel(gb, a), rms_rel(down<float>(inj, gates.size()), gates)};
-            std::printf("; input %.2e, in BF16 %.2e, gates %.2e", e[0], e[1], e[2]);
-            CHECK(e[0] < 1e-3 && e[1] < 5e-3 && e[2] < 1e-3);
+            if (first.empty()) first = got;
+            else CHECK(got == first);
         }
         std::printf("\n");
     }

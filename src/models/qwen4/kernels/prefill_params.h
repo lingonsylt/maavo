@@ -11,6 +11,26 @@ constexpr int row16(int n) { return n + 128; }   // of F16 or BF16
 // The residual [tokens][4][2048]
 constexpr int kStream = row32(2048), kToken = row32(4 * kStream);
 
+constexpr int kZ = 272;   // a row behind the down projection of a hyper-connection: 256 values for the up projection, up to 4 gates of the block's output, padding
+
+// One launch of pf_hc: what happens between two blocks, for T tokens
+struct Hyper {
+    float* H;                       // the residual [T][4][2048]
+    const float *y, *gates;         // the output of the block before [T][2048] and its gates [T][4]. gates = null: nothing is added, and y is any memory of that size
+    const float* norm;              // [4][2048]
+    const uint8_t *down, *up;       // [N][8192], N = 256 or 260; [8192][256]
+    const float* scale;             // [T][4]: 1 / rms of the rows of the residual before the sum
+    float *new_scale, *new_gates;   // behind it; the gates of the next block's output, if the down projection has them
+    float* z;                       // [4][pitch / kZ][kZ]
+    uint16_t *lo, *a16, *abf;       // [T][256]; the input of the next block as F16 and, unless it is null, as BF16
+    int* work;                      // [kHcWork], zero before and after a launch
+    unsigned long long pitch;
+    int T, N, workers;              // workers: the grid
+    int lead, unit;                 // the order of the parts, see hyper()
+    float eps;
+};
+constexpr int kHcWork = 4 + 8192 / 128;
+
 // The routed experts of a layer. Its (token, choice) pairs are sorted by expert and cut into tiles, up to 128 pairs of one expert each.
 struct Tile { int expert, first, rows, pad; };
 

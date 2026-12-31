@@ -839,7 +839,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             {"v_subrev_co_ci_u32", FN(carry<[](u64 a, u64 b, u64 c) { return b - a - c; }>, TwoOut)},
             {"v_mad_u64_u32", FN(mad64<u32, u64>, TwoOut, {B32, B32, B64, B32})}, {"v_mad_i64_i32", FN(mad64<i32, i64>, TwoOut, {B32, B32, I64, B32})},
             {"v_cndmask_b32", FN(cndmask<u32>, Cond, {B32, B32, B32, B32}, cndmask_calc)}, {"v_cndmask_b16", FN(cndmask<u16>, Cond, {B16, B16, B32, B32})},
-            {"v_mov_b16", V1(u16, a)}, {"v_and_b16", V2(u16, u16, static_cast<u16>(a & b))}, {"v_or_b16", V2(u16, u16, static_cast<u16>(a | b))},
+            {"v_mov_b16", V1(u16, a)}, {"v_and_b16", V2(u16, u16, static_cast<u16>(a & b))}, {"v_or_b16", V2(u16, u16, static_cast<u16>(a | b))}, {"v_xor_b16", V2(u16, u16, static_cast<u16>(a ^ b))},
             {"v_lshlrev_b16", V2(u16, u16, static_cast<u16>(b << (a & 15)))}, {"v_lshrrev_b16", V2(u16, u16, static_cast<u16>(b >> (a & 15)))}, {"v_ashrrev_i16", V2(u16, i16, static_cast<i16>(b >> (a & 15)))},
             {"v_mul_lo_u16", V2(u16, u16, static_cast<u16>(u32{a} * b))}, {"v_sub_nc_u16", V2(u16, u16, static_cast<u16>(a - b))}, {"v_add_nc_u16", V2(u16, u16, static_cast<u16>(a + b))},
             {"v_pk_lshlrev_b16", FN(packed<[](u16 a, u16 b) { return b << (a & 15); }>)}, {"v_pk_lshrrev_b16", FN(packed<[](u16 a, u16 b) { return b >> (a & 15); }>)},
@@ -866,6 +866,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             {"ds_store_2addr_b32", MEM(ds_store<1, 2>, 4)}, {"ds_store_2addr_b64", MEM(ds_store<2, 2>, 8)}, {"ds_store_2addr_stride64_b32", MEM(ds_store<1, 2>, 64 * 4)}, {"ds_store_2addr_stride64_b64", MEM(ds_store<2, 2>, 64 * 8)},
             {"ds_load_u8", MEM(ds_load_small<u8, 0>)}, {"ds_load_i8", MEM(ds_load_small<std::int8_t, 0>)}, {"ds_load_u16", MEM(ds_load_small<u16, 0>)}, {"ds_load_i16", MEM(ds_load_small<i16, 0>)},
             {"ds_load_u16_d16", MEM(ds_load_small<u16, 1>)}, {"ds_load_u16_d16_hi", MEM(ds_load_small<u16, 2>)},
+            {"ds_load_u8_d16", MEM(ds_load_small<u8, 1>)}, {"ds_load_u8_d16_hi", MEM(ds_load_small<u8, 2>)}, {"ds_load_i8_d16", MEM(ds_load_small<std::int8_t, 1>)}, {"ds_load_i8_d16_hi", MEM(ds_load_small<std::int8_t, 2>)},
             {"ds_store_b8", MEM(ds_store_small<u8, 0>)}, {"ds_store_b16", MEM(ds_store_small<u16, 0>)}, {"ds_store_b16_d16_hi", MEM(ds_store_small<u16, 16>)},
             {"ds_add_u32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a + b; }, false>)}, {"ds_add_rtn_u32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a + b; }, true>)},
             {"ds_add_u64", MEM(ds_atomic<u64, [](u64 a, u64 b) { return a + b; }, false>)}, {"ds_max_u32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a > b ? a : b; }, false>)},
@@ -892,6 +893,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             {"s_not_b32", S2(sop_nz<[](u32 a, u32) { return ~a; }>)}, {"s_lshl_b32", S2(sop_nz<[](u32 a, u32 b) { return a << (b & 31); }>)}, {"s_lshr_b32", S2(sop_nz<[](u32 a, u32 b) { return a >> (b & 31); }>)},
             {"s_ashr_i32", S2(sop_nz<[](u32 a, u32 b) { return static_cast<u32>(static_cast<i32>(a) >> (b & 31)); }>)}, {"s_abs_i32", S2(sop_nz<[](u32 a, u32) { return static_cast<i32>(a) < 0 ? 0u - a : a; }>)},
             {"s_bcnt1_i32_b32", S2(sop_nz<[](u32 a, u32) { return static_cast<u32>(std::popcount(a)); }>)},
+            {"s_bcnt1_i32_b64", FN([](Wave& w, const Inst& i) { const u32 r = static_cast<u32>(std::popcount(s64(w, i.s[0]))); set32(w, i.d, r); w.scc = r != 0; }, Plain, {B64, B32, B32, B32})},
             {"s_bfe_u32", S2(sop_nz<[](u32 a, u32 b) { const u32 n = b >> 16 & 127; return n >= 32 ? a >> (b & 31) : (a >> (b & 31)) & ((1u << n) - 1u); }>)},
             {"s_bfe_i32", S2(sop_nz<[](u32 a, u32 b) { const u32 o = b & 31, n = std::min(b >> 16 & 127, 32 - o); return n == 0 ? 0u : static_cast<u32>(static_cast<i32>(a << (32 - o - n)) >> (32 - n)); }>)},
             {"s_bfm_b32", S2(sop<[](u32 a, u32 b, bool&) { return ((1u << (a & 31)) - 1u) << (b & 31); }>)}, {"s_brev_b32", S2(sop<[](u32 a, u32, bool&) { return reversed(a); }>)},
@@ -1063,6 +1065,7 @@ void lanes_of(const Text& t, u8 (&lane)[32]) {
     if (const auto v = t.mod("row_xmask"); !v.empty()) return fill([x = integer(v)](int l) { return l ^ static_cast<int>(x); });
     if (const auto v = t.mod("row_share"); !v.empty()) return fill([x = integer(v)](int l) { return (l & 16) + static_cast<int>(x); });
     if (const auto v = t.mod("quad_perm"); !v.empty()) return fill([v](int l) { return (l & ~3) + (v[static_cast<std::size_t>(2 * (l & 3) + 1)] - '0'); });
+    if (const auto v = t.mod("dpp8"); !v.empty()) return fill([v](int l) { return (l & ~7) + (v[static_cast<std::size_t>(2 * (l & 7) + 1)] - '0'); });
     if (const auto v = t.mod("offset"); v.starts_with("swizzle(SWAP,")) return fill([x = integer(v.substr(13, v.size() - 14))](int l) { return l ^ static_cast<int>(x); });
     throw std::runtime_error("unknown permutation");
 }
@@ -1165,14 +1168,21 @@ u32 Code::at(u64 host) const {
     return index[a];
 }
 
+// Words of 4 bytes per lane and address of an instruction that uses the LDS, or 0
+u8 lds_words(std::string_view text) {
+    const std::string_view name = text.substr(0, text.find(' '));
+    const auto has = [&](const char* x) { return name.find(x) != std::string_view::npos; };
+    if (!name.starts_with("ds_") || has("permute") || has("swizzle") || has("nop") || has("gws")) return 0;
+    return has("b128") ? 4 : has("b96") ? 3 : has("64") && !has("2st64_b32") ? 2 : 1;
+}
 bool decode(Code& code, const std::string& line, u32 address, u32 bytes) {
-    static constexpr std::string_view idle[] = {"s_waitcnt", "s_delay_alu", "s_nop", "s_clause", "s_code_end", "s_sendmsg ", "s_set_inst_prefetch_distance", "buffer_gl", "v_nop", "s_sethalt"};
+    static constexpr std::string_view idle[] = {"s_waitcnt", "s_delay_alu", "s_nop", "s_sleep", "s_clause", "s_code_end", "s_sendmsg ", "s_set_inst_prefetch_distance", "buffer_gl", "v_nop", "s_sethalt"};
     for (std::string_view x : idle) if (line.starts_with(x)) return false;
     try {
         code.texts.emplace_back(new char[line.size() + 1]);
         char* const kept = code.texts.back().get();
         std::memcpy(kept, line.c_str(), line.size() + 1);
-        const auto add = [&](Inst i) { i.at = address; i.text = kept; code.inst.push_back(i); };
+        const auto add = [&](Inst i) { i.at = address; i.text = kept; i.words = lds_words(kept); code.inst.push_back(i); };
         if (const auto two = line.find(" :: "); two != std::string::npos) {
             const std::string_view all(kept, line.size());
             Inst half[2];
@@ -1213,6 +1223,7 @@ bool decode(Code& code, const std::string& line, u32 address, u32 bytes) {
             const auto mask = [&](std::string_view key) { const auto v = t.mod(key); return v.empty() ? 15u : static_cast<u32>(integer(v)); };
             for (u32 l = 0; l < 32; ++l) if (!(mask("row_mask") >> (l / 16) & 1) || !(mask("bank_mask") >> (l / 4 % 4) & 1)) i.write &= ~(1u << l);
             i.any = t.mod("fi") == "1";
+            i.bound |= !t.mod("dpp8").empty();   // a source lane that is off gives 0 in this form
             i.d2 = i.s[0];
             i.s[0].reg = DPP_TEMP;
             i.fn = dpp;
@@ -1232,6 +1243,31 @@ bool decode(Code& code, const std::string& line, u32 address, u32 bytes) {
     }
 }
 
+// Clocks that the LDS spends on an access. A workgroup processor has one pipeline for that, with 32 banks of 4 bytes a clock. It serves a wave in parts: all lanes at once if they want 4 bytes each,
+// 16 of them if they want 8, and eight if they want 16, the lanes 4 q .. 4 q + 3 together with 4 (q ^ 5) .. 4 (q ^ 5) + 3. A part takes as many clocks as the most wanted bank has different words.
+// Measured (docs/reports/task_fourth_draft_report.md), but for the 16 lanes that go together: the lower and the upper half are a guess.
+u32 lds_clocks(const Wave& w, const Inst& i) {
+    const int parts = i.words > 2 ? 4 : i.words;
+    u32 clocks = 0;
+    for (int p = 0; p < (i.unit ? 2 : 1); ++p)
+        for (int q = 0; q < parts; ++q) {
+            u32 wanted[32][32], n[32] = {}, most = 0;   // the words of every bank
+            each(w.exec() & (parts == 4 ? 0xFu << 4 * q | 0xFu << 4 * (q ^ 5) : parts == 2 ? 0xFFFFu << 16 * q : ~0u), [&](int l) {
+                const u32 at = (w.v[i.s[0].reg].l[l] + static_cast<u32>(i.unit ? (p ? i.offset1 : i.offset) * i.unit : i.offset)) / 4;
+                for (u32 x = at; x < at + i.words; ++x) {
+                    u32* const bank = wanted[x % 32];
+                    u32& k = n[x % 32];
+                    if (std::find(bank, bank + k, x) != bank + k) continue;
+                    bank[k++] = x;
+                    most = std::max(most, k);
+                }
+            });
+            clocks += most;
+        }
+    return clocks;
+}
+
+thread_local Tally* tally = nullptr;
 void run(Wave& w, const Code& code) {
     running = &code;
     const Inst* const all = code.inst.data();
@@ -1239,11 +1275,34 @@ void run(Wave& w, const Code& code) {
     u64 count = 0;
     while (w.state == Wave::Run) {
         if (w.pc >= n) throw std::runtime_error("the code ended without s_endpgm");
-        const Inst& i = all[w.pc++];
+        const Inst& i = all[w.pc];
+        if (tally) {
+            ++tally[w.pc].hits;
+            if (i.words) tally[w.pc].lds += lds_clocks(w, i);
+        }
+        ++w.pc;
         i.fn(w, i);
         ++count;
     }
     w.executed += count;
+}
+
+Cost cost(std::string_view text) {
+    const std::string_view name = text.substr(0, text.find(' '));
+    const auto has = [&](const char* x) { return name.find(x) != std::string_view::npos; };
+    Cost c;
+    if (name.starts_with("v_")) {
+        c.alu = name.starts_with("v_wmma_") ? 32 : has("_f64") ? 16 : has("_mul_lo_u32") || has("_mul_hi_") || has("_mad_u64") || has("_mad_i64") ? 4 : 1;
+        return c;
+    }
+    const bool lds = name.starts_with("ds_");
+    if (!lds && !name.starts_with("global_") && !name.starts_with("flat_") && !name.starts_with("scratch_")) return c;
+    u32 bytes = has("b128") ? 16 : has("b96") ? 12 : has("b64") || has("u64") ? 8 : has("b32") || has("u32") || has("f32") ? 4 : has("16") ? 2 : 1;
+    if (has("_2addr") || has("2st64")) bytes *= 2;
+    bytes *= 32;
+    if (lds) c.lds = std::max(1u, bytes / 128);
+    else (has("store") ? c.store : c.load) = bytes;
+    return c;
 }
 std::string where(const Wave& w, const Code& code) { return w.pc > 0 && w.pc <= code.inst.size() ? code.inst[w.pc - 1].text : "?"; }
 

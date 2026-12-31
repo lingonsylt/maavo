@@ -10,9 +10,9 @@
 `gpu_quick` is ONE `maavo_gpu_tests` process with a curated, ordered subtest list (`MAAVO_GPU_QUICK_FILTER` in CMakeLists.txt). It has at least one GPU test per subsystem
 (gemv, moe, ops, prefill kernels, sampling, window, spec, backend, forward, cache). It is a smoke tier, not a replacement for `full`: run `full` once on the final build.
 
-Test engines that size themselves by the free VRAM leave room for the desktop, as `maavo start monitors` does (`tests/gpu_room.h`): what other programs hold plus 3072 MiB, at least 5120 MiB. They run on 52 workgroups. `MAAVO_TEST_RESERVE_MIB=512` and `MAAVO_TEST_WGS=60` test the headless settings, only for a card without a desktop. Using these settings on a display GPU can crash the compositor.
+Test engines that size themselves by the free VRAM leave room for the desktop, as `maavo start monitors` does (`tests/gpu_room.h`): what other programs hold plus 3072 MiB, at least 5120 MiB. They run on 52 workgroups. Tools that you start yourself need the same room as `--reserve`, or `--vram-room 3072`: with that the engine gives memory back when other programs need it. `MAAVO_TEST_RESERVE_MIB=512` and `MAAVO_TEST_WGS=60` test the headless settings, only for a card without a desktop. Using these settings on a display GPU can crash the compositor.
 
-When other programs need much RAM, run `ctest` in a unit without swap: `scripts/gpu_run.sh systemd-run --user --pipe --wait -q -p MemorySwapMax=0 --working-directory=$PWD ctest ...`. Otherwise the driver stops the queues while pages of the engine are swapped out, and tests that take a minute time out after 15.
+`scripts/gpu_run.sh` and `scripts/timing_run.sh` run their command in a control group that may not swap. The GPU reads the experts from host memory that the driver does not lock. While the kernel swaps out pages of it, the driver stops the queues again and again: replies take almost twice the time, and tests that take a minute time out after 15. If the wrapper reports that group as unavailable, timings are not valid.
 
 Do not run GPU tests while a model server (maavo or Strata) runs. Go through `scripts/gpu_run.sh`, for example
 `scripts/gpu_run.sh ctest -L quick` (from the build directory: `../scripts/gpu_run.sh ctest -L quick`). Keep one lock hold under about 15 minutes. `full` takes four of them; a job that is killed at a time limit can leave a test process behind that still holds memory, so check `pgrep maavo_gpu_tests` before the next one:
@@ -22,7 +22,7 @@ Do not run GPU tests while a model server (maavo or Strata) runs. Go through `sc
 | `^gpu_spec$` | 502 s |
 | `^gpu_(cache\|prefill\|vision\|variant\|backend\|images\|sampling)$` | 372 s |
 | `^gpu_spec_sampling$` | 523 s |
-| `^gpu_(gemv\|moe\|ops\|forward\|window\|scheduler\|gated_sessions\|gemma4)$` | 349 s |
+| `^gpu_(gemv\|moe\|ops\|forward\|window\|scheduler\|gemma4)$` | 349 s |
 
 ## Pull requests
 
@@ -41,7 +41,8 @@ A change that makes a kernel faster is kept when all of these hold:
 - it passes the KL gate against `bench/results/m2.3/ref-f32/base.kld`: mean KLD at most 0.021615 and top-1 at least 96.590%. `maavo-run --kl-base` tests only the batched prefill; for decode kernels add `--prefill teacher --kl-window 4`, and run the old and the new kernels;
 - the needles pass, and prefix reuse gives the same output as a full prefill;
 - `kernels_unchanged_<engine>` is updated in the same commit (`scripts/tools/kernel_fingerprint.py update BUILD ENGINE`). It fails when the compiled code of an engine changes, also through a shared header. When it fails for an engine you did not mean to change, undo that, or run this list for that engine too;
-- a paired, interleaved A/B in one hold of the lock shows a gain whose 95% confidence interval excludes zero (for the prefill: `scripts/bench/prefill_ab.py`). Use `scripts/timing_run.sh`, and run the batch in a unit with `MemorySwapMax=0` (`systemd-run --user --pipe --wait -p MemorySwapMax=0 ...`), because swapping ruins the times. One valid A B B A batch per mode is enough for effects of 0.5 ms per round or more.
+- `kernel_lanes_<engine>` passes: no kernel reads a register of a lane that a branch has left out (`scripts/tools/lane_check.py`);
+- a paired, interleaved A/B in one hold of the lock shows a gain whose 95% confidence interval excludes zero (for the prefill: `scripts/bench/prefill_ab.py`). Use `scripts/timing_run.sh`. One valid A B B A batch per mode is enough for effects of 0.5 ms per round or more.
 
 ## The kernels without the graphics card
 
@@ -56,7 +57,8 @@ scripts/gpu_run.sh scripts/emu_run.sh <build dir>/maavo-long --model <file> --mo
 It never opens the graphics card, so it is the way to check a kernel while the card is in use, and the first run of a kernel that might hang. It needs Linux and a processor with AVX-512, as this PC has.
 
 - What it finds: wrong results, addresses outside an allocation (it prints the instruction, the workgroup, the wave and the registers), reads of registers, LDS or memory that nobody has written (they are filled with garbage), workgroups that wait for each other for good.
-- What it does not find: anything about time, caches and hazards, missing `s_waitcnt` instructions, the size of the pipelines. `rcp`, `sqrt`, `exp` and `log` are rounded correctly, the card is off by a bit now and then. So two builds can be compared bit for bit inside the emulator, but not the emulator with the card.
+- What a kernel costs at least: `MAAVO_EMU_STATS=2` prints, per workgroup, the clocks of the arithmetic units and of the LDS and the bytes it reads and writes, and the same per wave for the functions of the decode kernels. How to get a time from them: `Stats` in `tests/emu/program.cpp`. `best` is what the LDS would need if no two lanes asked a bank for different words at the same time; `3` lists the instructions that lose most to that.
+- What it does not find: anything about waiting, caches and hazards, missing `s_waitcnt` instructions, the size of the pipelines. `rcp`, `sqrt`, `exp` and `log` are rounded correctly, the card is off by a bit now and then. So two builds can be compared bit for bit inside the emulator, but not the emulator with the card.
 - Time: about 1.2 s for a pass of one token through the UD-IQ2_XXS model, 3.3 s for four tokens, 1 to 2 minutes for a prefill of 576 tokens. Tests that prefill thousands of tokens take too long. RAM: about 19 GB with that model and the default size of the card, 9000 MiB (`MAAVO_EMU_VRAM_MIB`).
 
 A change still has to pass its tests on the card.
@@ -79,7 +81,6 @@ The `full` ctest entry `gpu_spec_sampling` sets the production values, N 1000 an
 
 Subtests get an engine from a one-slot pool keyed by the options. A request with the same options returns the open engine after `Engine::reset()` (exact since M7.4c); other options close it first.
 Two engines never coexist (VRAM, and RAM: a pinned expert store is 13 to 17 GB on a 30 GB machine). Subtests that test open/close or VMM cycles open their own engines through `gputest::open_engine`.
-Sharing the pinned store between engines (`MAAVO_STORE_SHARE=1`) is off: it hung in the kernel's KFD map step (see the report). Do not enable it.
 
 ## Benchmark inputs
 

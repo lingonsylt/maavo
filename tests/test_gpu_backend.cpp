@@ -1,4 +1,4 @@
-// EngineBackend (M5.5): a cancel (client disconnect) aborts a long batched prefill between chunks; the next request is exact. Skips with a reason when the model is missing.
+// EngineBackend: a cancel (client disconnect) aborts a long batched prefill between chunks; the next request is exact. Skips with a reason when the model is missing.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,7 +32,7 @@ std::string find_model() {
 } // namespace
 
 MAAVO_TEST(backend_prefill_cancel) {
-    gputest::pool_close();   // M7.5: this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
+    gputest::pool_close();   // this test opens engines of its own; the pooled engine of an earlier subtest must not hold the VRAM
     const std::string path = find_model();
     if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
     std::string err;
@@ -81,53 +81,36 @@ MAAVO_TEST(backend_prefill_cancel) {
     CHECK(a == c);
 }
 
-// DraftController (M5.5): synthetic rounds with the measured per-pass costs of M5.4 (draft 0.7/1.2/1.8 ms for k = 1/2/3, verify 12.4/15.4/18.0 ms for N = 2/3/4)
-// and a fixed per-position acceptance: the controller must settle on the best length (counts of the last 300 of 400 rounds).
-namespace {
-void run_controller(double a1, double a2, double a3, int counts[4], bool table = false) {
-    engine::SpecConfig sc;
-    sc.adaptive = true;
-    sc.static_cost = table;
-    engine::DraftController ctl(sc);
-    unsigned long long rng = 12345;
-    auto u = [&] { rng = rng * 6364136223846793005ULL + 1442695040888963407ULL; return double((rng >> 33) & 0xFFFFFF) / double(0x1000000); };
-    const double td[4] = {0, 0.7, 1.2, 1.8}, tv[5] = {0, 0, 12.4, 15.4, 18.0};
-    const double a[4] = {0, a1, a2, a3};
-    for (int i = 0; i < 4; ++i) counts[i] = 0;
-    for (int r = 0; r < 400; ++r) {
-        const int k = ctl.choose();
-        CHECK(k >= 1 && k <= 3);
-        int m = 0;
-        while (m < k && u() < a[m + 1]) ++m;
-        const double slow = table && r < 25 ? 5 : 1;   // M7.21b: the rounds after a prefill are slow; the table must not care
-        ctl.update(k, m, slow * td[k], slow * tv[k + 1]);
-        if (r >= 100) ++counts[k];
-    }
-}
-} // namespace
-
+// DraftController: rounds in which every draft has a fixed chance must make it settle on the number of drafts with the most tokens per time (counts of the last 300 of 400 rounds).
 MAAVO_TEST(backend_draft_controller_settles) {
-    int c[4];
-    run_controller(0.95, 0.92, 0.9, c);   // math-like: k = 3 pays (E3 = 3.6 tokens for 20.3 ms against 2.8 for 17 and 1.95 for 13.4)
-    std::printf("high acceptance: rounds per k 1/2/3 = %d/%d/%d\n", c[1], c[2], c[3]);
-    CHECK(c[3] > 200);
-    run_controller(0.55, 0.6, 0.6, c);    // low acceptance (ml_zh-like): k = 1 pays
-    std::printf("low acceptance: rounds per k 1/2/3 = %d/%d/%d\n", c[1], c[2], c[3]);
-    CHECK(c[1] > 200);
-    // M7.21b: the server's default, the fixed cost table
-    run_controller(0.95, 0.92, 0.9, c, true);
-    std::printf("cost table, high acceptance: rounds per k 1/2/3 = %d/%d/%d\n", c[1], c[2], c[3]);
-    CHECK(c[3] > 200);
-    run_controller(0.55, 0.6, 0.6, c, true);
-    std::printf("cost table, low acceptance: rounds per k 1/2/3 = %d/%d/%d\n", c[1], c[2], c[3]);
-    CHECK(c[1] > 200);
+    const auto settles_on = [](int want, const std::vector<double>& accept) {
+        engine::SpecConfig sc;
+        sc.adaptive = true;
+        sc.kmax = engine::kMaxDrafts;
+        engine::DraftController ctl(sc);
+        unsigned long long rng = 12345;
+        const auto u = [&] { rng = rng * 6364136223846793005ULL + 1442695040888963407ULL; return double((rng >> 33) & 0xFFFFFF) / double(0x1000000); };
+        int counts[engine::kMaxDrafts + 1] = {};
+        for (int r = 0; r < 400; ++r) {
+            const int k = ctl.choose();
+            CHECK(k >= 1 && k <= engine::kMaxDrafts);
+            int m = 0;
+            while (m < k && u() < accept[static_cast<std::size_t>(m)]) ++m;
+            ctl.update(k, m);
+            if (r >= 100) ++counts[k];
+        }
+        std::printf("       acceptance %.2f/%.2f/%.2f/%.2f: rounds with 1/2/3/4 drafts %d/%d/%d/%d\n", accept[0], accept[1], accept[2], accept[3], counts[1], counts[2], counts[3], counts[4]);
+        CHECK(counts[want] > 200);
+    };
+    settles_on(4, {0.98, 0.97, 0.97, 0.97});
+    settles_on(3, {0.95, 0.92, 0.90, 0.10});
+    settles_on(1, {0.40, 0.50, 0.50, 0.50});
     engine::SpecConfig fixed;
     fixed.k = 2;
-    engine::DraftController f(fixed);
-    CHECK(f.choose() == 2);
+    CHECK(engine::DraftController(fixed).choose() == 2);
 }
 
-// M10.2 sessions: park -> unpark -> continue is bit-identical to running without the park.
+// Sessions: park -> unpark -> continue is bit-identical to running without the park.
 //  (1) engine level: the state after unpark (KV / indexer / pooled rows, GDN and conv state, PLE history, checkpoint positions) equals the state before the park, after another
 //      sequence ran in between;
 //  (2) backend level: two agents (sharing a 600-token "system prompt") interleaved through one session-enabled backend give the same tokens per turn as each agent run without
@@ -162,8 +145,7 @@ MAAVO_TEST(backend_session_park_exact) {
         server::EngineBackendOptions bo;
         bo.ctx = eo.max_ctx;
         bo.speculative = true;
-        bo.spec_k = 3;
-        bo.spec_adaptive = true;
+        bo.spec = engine::SpecConfig::usual();
         bo.prefix_reuse = true;
         auto be = server::EngineBackend::create(*eng, *tk, bo, err);
         CHECK(be != nullptr);
@@ -173,6 +155,11 @@ MAAVO_TEST(backend_session_park_exact) {
         const server::GenResult ra = be->generate(pa, go, [](std::int32_t) { return true; }, nullptr);
         CHECK(ra.stop == server::StopReason::MaxTokens);
         CHECK(eng->park_configure(std::size_t(512) << 20, false, err));
+        int blocks = 0;
+        for (bool more = true; more; ++blocks) more = eng->park_reserve(nullptr);
+        const engine::Engine::ParkPoolInfo ahead = eng->park_pool_info();
+        std::printf("memory for the next park: %d calls, %zu MiB in %.1f ms\n", blocks, ahead.allocated >> 20, ahead.alloc_ms_total);
+        CHECK(ahead.used == 0 && ahead.allocated >= eng->park_need() && ahead.allocated < eng->park_need() + (std::size_t(64) << 20));
         const auto s1 = eng->state_snapshot();
         const auto c1 = eng->prefix_info().positions;
         const auto h1 = eng->sequence();
@@ -181,6 +168,7 @@ MAAVO_TEST(backend_session_park_exact) {
         auto img = eng->park(false, 8, io, err);
         CHECK(img != nullptr);
         std::printf("park: %d tokens, %.1f MiB, %.2f ms (copy %.2f, alloc %.2f), %d checkpoints\n", io.n_past, io.bytes / 1048576.0, io.ms, io.copy_ms, io.alloc_ms, io.n_ckpt);
+        CHECK(eng->park_pool_info().allocated == ahead.allocated && io.alloc_ms == 0);
         CHECK(eng->n_past() == 0);
         std::int32_t am = -1;
         CHECK(eng->prefill(pb.data(), static_cast<int>(pb.size()), &am) == static_cast<int>(pb.size()));   // another sequence overwrites KV and state
@@ -194,7 +182,7 @@ MAAVO_TEST(backend_session_park_exact) {
         const auto s2 = eng->state_snapshot();
         CHECK(gputest::state_diff(s1, s2) == 0);
 
-        // (1b) M10.2b incremental park: unpark with link, extend the sequence (and, second round, roll it back to an earlier checkpoint and rewrite the tail), park into the same image
+        // (1b) incremental park: unpark with link, extend the sequence (and, second round, roll it back to an earlier checkpoint and rewrite the tail), park into the same image
         // (only the new rows + the fixed state are copied), run another sequence, unpark: the state is byte-identical to the one before the incremental park.
         std::string tx;
         for (int i = 0; i < 24; ++i) tx += "Follow-up question number " + std::to_string(i) + ": continue the list of rules.\n";
@@ -252,8 +240,7 @@ MAAVO_TEST(backend_session_park_exact) {
         server::EngineBackendOptions bo;
         bo.ctx = eo.max_ctx;
         bo.speculative = true;
-        bo.spec_k = sampled ? 2 : 3;
-        bo.spec_adaptive = !sampled;   // sampled: a fixed k, so that the RNG draws line up (the token distribution, not the tokens, is independent of k)
+        if (!sampled) bo.spec = engine::SpecConfig::usual();   // sampled: a fixed number of drafts, so that the RNG draws line up (the token distribution, not the tokens, is independent of it)
         bo.prefix_reuse = true;
         server::GenOptions go;
         go.max_tokens = 24;
@@ -340,7 +327,7 @@ MAAVO_TEST(backend_session_park_exact) {
     }
 }
 
-// M10.6a NVMe tier: spill -> restore -> continue is bit-identical to never evicting, and every failure falls back cleanly.
+// NVMe tier: spill -> restore -> continue is bit-identical to never evicting, and every failure falls back cleanly.
 //  (1) engine level: the live sequence written from VRAM, and a parked image written from the pool, are restored after another sequence ran in between: the state snapshot, the
 //      history, mtp_past and the checkpoint positions are byte-identical; a restore into the pool returns an image linked for an incremental park.
 //  (2) failures: a write that fails (as a full disk) removes its file; a read error, a corrupted chunk, a file of another build and a file of another session (tag) are refused and
@@ -388,8 +375,7 @@ MAAVO_TEST(backend_session_spill_exact) {
         server::EngineBackendOptions bo;
         bo.ctx = eo.max_ctx;
         bo.speculative = true;
-        bo.spec_k = 3;
-        bo.spec_adaptive = true;
+        bo.spec = engine::SpecConfig::usual();
         bo.prefix_reuse = true;
         auto be = server::EngineBackend::create(*eng, *tk, bo, err);
         CHECK(be != nullptr);
@@ -640,8 +626,7 @@ MAAVO_TEST(backend_session_spill_exact) {
         server::EngineBackendOptions bo;
         bo.ctx = eo.max_ctx;
         bo.speculative = true;
-        bo.spec_k = 3;
-        bo.spec_adaptive = true;
+        bo.spec = engine::SpecConfig::usual();
         bo.prefix_reuse = true;
         bo.max_sessions = 4;
         bo.park_mib = park_mib;
@@ -721,7 +706,7 @@ MAAVO_TEST(backend_session_spill_exact) {
         std::map<std::string, double> tm;
         run(256, 4, order, flt, &tm);
         CHECK(flt.size() == 6);
-        // a dropped or re-prefilled session is not required to give the reference tokens (its earlier replies are re-prefilled instead of coming from the decode windows, M10.2 report)
+        // a dropped or re-prefilled session is not required to give the reference tokens (its earlier replies are re-prefilled instead of coming from the decode windows, docs/reports/task_m10.2_report.md)
         int same = 0;
         for (std::size_t i = 0; i < flt.size() && i < ref.size(); ++i) same += flt[i].out == ref[i].out;
         std::printf("fault run %s: %d of %zu turns equal the reference\n", order, same, flt.size());

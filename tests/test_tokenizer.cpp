@@ -1,4 +1,4 @@
-// Tokenizer and chat-template tests (task M1.2).
+// Tokenizer and chat-template tests.
 //
 // Unit tests use a tiny synthetic vocabulary. Parity tests compare against expected outputs recorded
 // from llama.cpp itself (llama-tokenize and libllama/common, vocab only) in tests/fixtures/tokenizer,
@@ -610,7 +610,7 @@ MAAVO_TEST(tok_real_parse_special_off_never_yields_control_tokens) {
     CHECK_EQ(r->tok->decode(r->tok->encode(text, true), false), std::string("user\nhi"));
 }
 
-// M11.3a: the server tokenizes a prompt with images in pieces, cut at the placeholders the renderer reports. That must give the ids of the whole text, with one
+// The server tokenizes a prompt with images in pieces, cut at the placeholders the renderer reports. That must give the ids of the whole text, with one
 // 248056 per image, also when users type marker strings or parts of them next to an image.
 MAAVO_TEST(chat_real_image_slots_cut_between_tokens) {
     const Real* r = real_tokenizer();

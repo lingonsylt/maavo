@@ -1,5 +1,5 @@
-// Unit tests for the pure planning logic of the memory probes (task 0.2d
-// items 7, 8, 9) and the shared statistics helper (item 6). The HIP and
+// Unit tests for the pure planning logic of the memory probes
+// and the shared statistics helper. The HIP and
 // memory calls themselves are NOT run here.
 #include <cmath>
 #include <string>

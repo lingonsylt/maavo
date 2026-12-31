@@ -2,7 +2,7 @@
 // The recurrent state of a sequence in VRAM: the matrix S and the last inputs of the convolution of every GDN block, and the history of the PLE injection.
 //
 // A window pass does not write S back. It stores the factors of its tokens (decode_params.h, kFactors), and memory holds S as it was in front of an earlier position, the base. Taking tokens back
-// costs nothing then. Whoever needs S itself - a prefill, a checkpoint, a parked image, another sequence - has it folded (round_ops.hip, gdn_fold), which gives the bits that writing it back after
+// costs nothing then. Whoever needs S itself - a prefill, a checkpoint, a parked image, another sequence - has it folded (gdn_fold.hip), which gives the bits that writing it back after
 // every token would have given.
 #include <climits>
 #include <cstddef>
@@ -46,9 +46,9 @@ public:
     void end(const maavo_pk::PFold& f, int pos) { if (f.write) rebase(pos); }
 
     // The fold up to position pos: in place, into another sequence, or into an image
-    maavo_rnd::Fold fold(int pos) const;
-    maavo_rnd::Fold fold(int pos, const Recurrent& to) const;
-    maavo_rnd::Fold fold(int pos, float* image) const;
+    maavo_pk::PFoldJob fold(int pos) const;
+    maavo_pk::PFoldJob fold(int pos, const Recurrent& to) const;
+    maavo_pk::PFoldJob fold(int pos, float* image) const;
 
 private:
     static constexpr int kLost = INT_MAX;

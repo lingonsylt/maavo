@@ -293,7 +293,7 @@ MAAVO_TEST(name_matches_llm_patterns) {
     CHECK(name_matches_llm_patterns("MY-OLLAMA-THING", {"ollama"}));
 }
 // ---------------------------------------------------------------------------
-// Multi-GPU contention (task 0.2c): every GPU is evaluated, reasons name it.
+// Multi-GPU contention: every GPU is evaluated, reasons name it.
 // ---------------------------------------------------------------------------
 MAAVO_TEST(evaluate_every_gpu_not_just_the_first) {
     DoctorConfig cfg = require_config(kValidConfig);

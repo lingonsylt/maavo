@@ -18,9 +18,9 @@ struct GpuSampler::Impl {
     gpu::Module mod{"sampler"};
     gpu::Kernel run{mod, "smp_run"};
     gpu::DeviceBuffer scr, qst, qbuf, ent_d, inv_d;
-    Ent* ent_h = nullptr;            // pinned [kMaxRows][ent_cap]
-    Reply* reply_h = nullptr;       // pinned
-    unsigned long long* w_h = nullptr;   // pinned [4]: State::W of the draft steps (read_draft_weight)
+    gpu::Pinned<Ent> ent_h;              // [kMaxRows][ent_cap]
+    gpu::Pinned<Reply> reply_h;
+    gpu::Pinned<unsigned long long> w_h;   // [4]: State::W of the draft steps (read_draft_weight)
     int ent_cap = 0;
     std::vector<std::int32_t> inv;   // token -> draft row or -1
     std::vector<std::int32_t> hist_ext;
@@ -49,14 +49,9 @@ struct GpuSampler::Impl {
         }
         ent_cap = c.max_ctx + 16;
         ent_d.alloc(std::size_t(kMaxRows) * ent_cap * sizeof(Ent));
-        MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&ent_h), std::size_t(kMaxRows) * ent_cap * sizeof(Ent), hipHostMallocDefault));
-        MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&reply_h), sizeof(Reply), hipHostMallocDefault));
-        MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&w_h), sizeof(*w_h) * 4, hipHostMallocDefault));
-    }
-    ~Impl() {
-        if (ent_h) (void)hipHostFree(ent_h);
-        if (reply_h) (void)hipHostFree(reply_h);
-        if (w_h) (void)hipHostFree(w_h);
+        ent_h.alloc(std::size_t(kMaxRows) * ent_cap);
+        reply_h.alloc(1);
+        w_h.alloc(4);
     }
 
     static Prm make_prm(const sampling::Params& p) {
@@ -93,7 +88,7 @@ struct GpuSampler::Impl {
         if (count)
             MAAVO_HIP(hipMemcpyAsync(ent_d.as<Ent>() + offset, ent_h + offset, count * sizeof(Ent), hipMemcpyHostToDevice, c.stream));
     }
-    void launch(const SmpArgs& a) { run.launch_cooperative(static_cast<unsigned>(wgs), 256, c.stream, a); }
+    void launch(const SmpArgs& a) { run.launch(static_cast<unsigned>(wgs), 256, c.stream, a); }
     Reply* reply_d() { return &scr.as<Scr>()->reply; }
     void read_reply() {
         MAAVO_HIP(hipMemcpyAsync(reply_h, reply_d(), sizeof(Reply), hipMemcpyDeviceToHost, c.stream));
@@ -231,7 +226,7 @@ double GpuSampler::draft_max_prob(int di) const {
 
 GpuSampler::Verify GpuSampler::verify(int k, float* z, const sampling::Params& p, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0) {
     Impl& I = *impl_;
-    if (k < 1 || k > 3) throw std::runtime_error("sampler: verify needs 1..3 drafts");
+    if (k < 1 || k > sampling::kMaxDrafts) throw std::runtime_error("sampler: verify of " + std::to_string(k) + " drafts (1.." + std::to_string(sampling::kMaxDrafts) + " supported)");
     SmpArgs a{};
     a.mode = 1;
     a.nrows = k + 1;

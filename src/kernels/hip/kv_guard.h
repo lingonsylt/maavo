@@ -1,4 +1,4 @@
-// M7.11: KV overrun guard, device side. The KV / indexer virtual ranges alias the top slot rows of the expert cache arena (M7.4c), so a kernel that reads or writes a KV position
+// KV overrun guard, device side. The KV / indexer virtual ranges alias the top slot rows of the expert cache arena, so a kernel that reads or writes a KV position
 // at or beyond the addressable range (kv_pos) no longer faults: a write silently corrupts expert slots. In a code object built with -DMAAVO_KV_GUARD=1 (configure with
 // -DMAAVO_HIP_DEFS="-DMAAVO_KV_GUARD=1") every KV write and every attention / indexer read position is compared with the limit the host keeps in g_kvg[0]; the first violation is
 // recorded in g_kvg[2..5] and counted in g_kvg[1], and the host throws after the pass (Engine, "KV overrun guard"). Without the macro every KVG(...) is an empty statement: the default

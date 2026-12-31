@@ -12,12 +12,9 @@ if [[ ! -r $sdk/lib/libamdhip64.so.7 ]]; then
     echo "unavailable: missing $sdk/lib/libamdhip64.so.7. Set MAAVO_ROCM or run $root/install-rocm.sh." >&2
     exit 1
 fi
-# The updated draft block (docs: M5.4), when it is next to the model as install.sh puts it. Without it the server says in its log which block it uses.
+# The updated draft block, when it is next to the model as install.sh puts it. Without it the server says in its log which block it uses.
 mtp=$(dirname "$model")/mtp-Qwen4-35B-A3B-Q4_K.gguf
 [[ ! -r $mtp ]] || set -- --mtp-file "$mtp" "$@"
 export LD_LIBRARY_PATH="$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-source "$root/scripts/serve_env.sh"
-exec "$root/scripts/gpu_run.sh" "$root/maavo-server" --model "$model" --model-id qwen4-35b-a3b \
-    --exec window --experts cache --ctx 131344 --spec 3 --spec-adaptive \
-    --mtp-vocab 32768 --mtp-list "$root/config/draft_vocab_agent.i32" --mtp-request-rows 2048 \
-    --miss-lanes "${MAAVO_MISS_LANES:-8}" --head "${MAAVO_HEAD:-screened}" --prefix-reuse --sessions 4 --port 8081 "$@"
+exec "$root/scripts/gpu_run.sh" "$root/maavo-server" --model "$model" --model-id qwen4-35b-a3b --experts cache --mtp-list "$root/config/draft_vocab_agent.i32" \
+    --ctx 131344 --prefix-reuse --sessions 4 "$@"

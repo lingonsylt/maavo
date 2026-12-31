@@ -1,5 +1,5 @@
 #pragma once
-// The web side of maavo-dashboard (task M13): the page, its event stream, the history as JSON, and the engine's controls.
+// The web side of maavo-dashboard: the page, its event stream, the history as JSON, and the engine's controls.
 //   GET /  /app.js  /style.css     the page (built into the program)
 //   GET /api/state                 the current state; /api/stream sends it as server-sent events
 //   GET /api/requests?limit=&before=   finished requests, newest first

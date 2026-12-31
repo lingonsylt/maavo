@@ -2,8 +2,7 @@
 // dequantised to F16 on the way into LDS, 64 elements of k at a time.
 //   pf_gemm_<type>[_s]      dense, tiles of 128 (64) tokens x 128 columns
 //   pf_gemm_router          the same for the routers: BF16 weights, F16 rows
-//   pf_hc_in_<type>, pf_hc_first_<type>   between two blocks: the sum, the norm and the down projection of the hyper-connection; the same without a sum
-//   pf_hc_upmix_<type>      up projection of the hyper-connection and the mix of the four streams
+//   pf_hc_<type>_<type>     all that happens between two blocks: the output of the one is added to the residual, the hyper-connection makes the input of the next
 //   pf_shared_gu_<type>     the shared expert: gate, up and SwiGLU
 //   pf_moe_gu_<type>, pf_moe_dn_<type>   the routed experts: gate, up and SwiGLU; down
 //
@@ -16,6 +15,7 @@ namespace pf {
 
 using maavo_pf::kStream;
 using maavo_pf::kToken;
+using maavo_pf::kZ;
 using maavo_pf::row16;
 using maavo_pf::row32;
 
@@ -33,7 +33,6 @@ struct Tile {
 };
 using Tile128 = Tile<128, 128, 2, 4>;
 using Tile64 = Tile<64, 128, 2, 4>;
-using TileMix = Tile<128, 128, 4, 2>;
 
 // The waves per SIMD that LDS admits, 3 or 4 workgroups per WGP. The registers must admit them too: at most 240 or 192 VGPRs.
 #define PF_WAVES_128 __attribute__((amdgpu_waves_per_eu(6)))
@@ -191,26 +190,39 @@ extern "C" __global__ __launch_bounds__(256) PF_WAVES_64 void pf_gemm_router(con
 }
 
 // ---- hyper-connections (spec 3.4) ------------------------------------------------------------------------------------------------------------------------------
-// The residual H [T][4 streams][2048] is F32. It is by far the largest thing that a layer reads and writes, so what happens to it between two blocks is one pass over it: hc_in adds the output of the block
-// before, norms the rows and multiplies them with the down projection. pf_hc_lo adds the products of the four streams up, and hc_upmix mixes the input of the next block.
+// The residual H [T][4 streams][2048] is F32, by far the largest thing that a layer reads and writes: 134 MB for 4096 tokens. All that happens to it between two blocks is one launch, in three kinds of parts:
+//   in    64 tokens of one stream: adds the output of the block before, norms the rows and multiplies them with the down projection
+//   low   128 tokens: adds the products of the four streams up. The workgroup that finishes the last of their parts of the first kind does it
+//   out   128 tokens, 32 columns of every stream: the up projection and the mix of the streams, which is the input of the next block
+// The workgroups take the parts one after the other. `out` follows `in` at a distance of `lead` parts: too close, and it waits for its rows; too far, and the residual has left the Infinity Cache before `out` reads
+// it. A part waits only for parts that were taken before it, so it does not matter how many workgroups run at the same time.
+// Tokens beyond T: a part of `in` is computed as a whole, so its arrays need room for a multiple of 64 tokens. What it reads there does not count, but nothing that the launch writes may lie there: the caches would
+// keep the old contents for the parts that need it.
+using maavo_pf::Hyper;
+constexpr int kHcTile = (128 + 128) * LDK;   // halves in LDS for the operands of a step
+typedef const Hyper __attribute__((address_space(4))) HyperArgs;   // the arguments of the launch, read with scalar loads
 
-// For one stream s of 64 tokens: H[t] += y[t] 2 sigmoid(inj[t][s]) (ADD), rs[t][s] = the scale 1 / rms of H[t], and z[s][t][n] = sum_k H[t][k] rs[t][s] gamma[k] W[n][s * 2048 + k] for the N = 256 columns
-// of the up projection and 4 for the gates of the block's output, if the matrix has them.
-// The scale is known at the end of the row only. Until then the row goes with the one that rs holds at the start, of the residual before the sum, which keeps the values in the range of F16; then the products
-// are multiplied by the quotient of the two.
+// The same value again, but the compiler does not know that. What a part derives from it lives as long as the part, not in registers for the whole kernel
+__device__ __forceinline__ HyperArgs* again(HyperArgs* h) { asm("" : "+s"(h)); return h; }
+__device__ __forceinline__ int again(int tid) { asm("" : "+v"(tid)); return tid; }
+
+// `in`: H[t] += y[t] 2 sigmoid(gates[t][s]), new_scale[t][s] = 1 / rms of H[t], and z[s][t][n] = sum_k H[t][k] new_scale[t][s] norm[k] W[n][s * 2048 + k] for the 256 columns of the up projection and 4 for
+// the gates of the next block's output, if the matrix has them.
+// The scale is known at the end of the row only. Until then the row goes with the one of the residual before the sum, which keeps the values in the range of F16; then the products are multiplied by the
+// quotient of the two.
 // A wave has all 64 tokens x 32 columns and gets its weights without LDS: lane l unpacks 32 elements of row l & 15, and the two halves of the wave swap. The weights of the gates are unpacked once, at the
 // start, and the waves share the products with them: wave w takes 16 tokens and one half of the k of every step.
-// Tokens beyond T: the tile is computed as a whole, so all of the arrays need room for a multiple of 64 tokens. grid = (4, ceil(T / 64)).
-template <class DQ, bool ADD>
-__device__ __forceinline__ void hc_in(float* H, const float* y, const float* inj, const float* gamma, const uint8_t* W, int N, float* z, int ldz, unsigned long long pitch, float* rs, float eps) {
+template <class DQ>
+__device__ __forceinline__ void hc_in(HyperArgs* h, int tid, f16* smem, int s, int m0) {
 #pragma clang fp contract(off)
     constexpr int K = 2048, R = 64;
-    __shared__ __attribute__((aligned(16))) f16 X[2][R * LDK], G[4 * K];   // the rows for two steps; the weights of the gates
-    const int s = blockIdx.x, m0 = blockIdx.y * R, tid = threadIdx.x, lane = tid & 15, half = (tid >> 4) & 1;
+    f16* const G = smem + 2 * R * LDK;   // the weights of the gates [4][K]. In front of them the rows for two steps
+    static_assert(2 * R * LDK + 4 * K <= kHcTile);
+    const int lane = tid & 15, half = (tid >> 4) & 1;
     const int w = __builtin_amdgcn_readfirstlane(tid >> 5);
     const size_t row = (size_t)(4 * K / DQ::BE) * DQ::BB;
-    const uint8_t* const Ws = W + (size_t)(s * K / DQ::BE) * DQ::BB;
-    const bool gates = N > 256;
+    const uint8_t* const Ws = h->down + (size_t)(s * K / DQ::BE) * DQ::BB;
+    const bool gates = h->N > 256;
     if (gates) {
         typename DQ::Raw r;
         uint32_t o[16];
@@ -221,15 +233,17 @@ __device__ __forceinline__ void hc_in(float* H, const float* y, const float* inj
     }
     // of the rows, the thread has 4 columns in each of r0 + 16 i
     const int r0 = tid >> 4, c = lane * 4;
-    float* const Hs = H + (size_t)m0 * kToken + s * kStream;
-    const float *const ys = y + (size_t)m0 * row32(K), *const gs = gamma + s * K;
+    float* const Hs = h->H + (size_t)m0 * kToken + s * kStream;
+    const float *const ys = h->y + (size_t)m0 * row32(K), *const gs = h->norm + s * K;
     uint32_t ho = (r0 * kToken + c) * 4, yo = (r0 * row32(K) + c) * 4, go = c * 4;
     float pre[4], add[4], ss[4];
+    int adds = h->gates != nullptr;
+    asm("" : "+v"(adds));   // not known to be the same in all lanes: the compiler would make two loops of the one
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int t = m0 + r0 + 16 * i;
-        pre[i] = rs[t * 4 + s];
-        add[i] = ADD ? 2.0f * sigm(inj[t * 4 + s]) : 0.f;
+        pre[i] = h->scale[t * 4 + s];
+        add[i] = h->gates ? 2.0f * sigm(h->gates[t * 4 + s]) : 0.f;
         ss[i] = 0.f;
     }
     const uint8_t* const w0 = Ws + (size_t)(w * 32) * row;
@@ -240,36 +254,35 @@ __device__ __forceinline__ void hc_in(float* H, const float* y, const float* inj
         here(ho, yo, go, wo);
 #pragma unroll
         for (int i = 0; i < 4; ++i) hx[i] = *at<const f32x4>(Hs + i * 16 * kToken + k0, ho);
-        if constexpr (ADD)
 #pragma unroll
-            for (int i = 0; i < 4; ++i) yx[i] = *at<const f32x4>(ys + i * 16 * row32(K) + k0, yo);
+        for (int i = 0; i < 4; ++i) yx[i] = *at<const f32x4>(ys + i * 16 * row32(K) + k0, yo);
         gx = *at<const f32x4>(gs + k0, go);
 #pragma unroll
         for (int j = 0; j < 2; ++j) DQ::load(at<const uint8_t>(w0 + 16 * j * row + (size_t)(k0 / DQ::BE) * DQ::BB, wo), DQ::BE == 32 ? 0 : (k0 % DQ::BE >> 5) + half, raw[j]);
     };
     float8 acc[4][2]{}, ag{};
     auto step = [&]<int B>(int k0) __attribute__((always_inline)) {
-        f16* const Xb = X[B];
+        f16* const Xb = smem + B * R * LDK;
         here(ho);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            f32x4 h = hx[i];
-            if constexpr (ADD) {
+            f32x4 x = hx[i];
+            if (adds) {
 #pragma unroll
-                for (int e = 0; e < 4; ++e) h[e] = __builtin_fmaf(yx[i][e], add[i], h[e]);
-                *at<f32x4>(Hs + i * 16 * kToken + k0, ho) = h;
+                for (int e = 0; e < 4; ++e) x[e] = __builtin_fmaf(yx[i][e], add[i], x[e]);
+                *at<f32x4>(Hs + i * 16 * kToken + k0, ho) = x;
             }
 #pragma unroll
-            for (int e = 0; e < 4; ++e) ss[i] = __builtin_fmaf(h[e], h[e], ss[i]);
+            for (int e = 0; e < 4; ++e) ss[i] = __builtin_fmaf(x[e], x[e], ss[i]);
             fence<1>(ss + i);
-            const f32x4 x = h * pre[i] * gx;
+            x = x * pre[i] * gx;
             *reinterpret_cast<uint2*>(Xb + (r0 + 16 * i) * LDK + c) = make_uint2(pack2(x.x, x.y), pack2(x.z, x.w));
         }
         uint32_t o[2][16];
 #pragma unroll
         for (int j = 0; j < 2; ++j) { DQ::conv(raw[j], (k0 >> 5) + half, o[j]); fence<16>(o[j]); }
         if (k0 + BK < K) load(k0 + BK);
-        bar_lds();   // the other part of X is free: every wave is through with the step before
+        bar_lds();   // the other half of the rows is free: every wave is through with the step before
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
             uint32_t b[2][2][8];   // k0 + 16 p .. from the lanes below 16, k0 + 32 + 16 p .. from the others
@@ -308,7 +321,7 @@ __device__ __forceinline__ void hc_in(float* H, const float* y, const float* inj
     }
 
     __syncthreads();
-    float *const quot = reinterpret_cast<float*>(X), *const part = quot + R;   // [R]; [2][R][4]
+    float *const quot = reinterpret_cast<float*>(smem), *const part = quot + R;   // [R]; [2][R][4]
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         float a = ss[i];
@@ -317,8 +330,8 @@ __device__ __forceinline__ void hc_in(float* H, const float* y, const float* inj
         a += of_lane_xor<4>(a);
         a += of_lane_xor<8>(a);
         if (lane == 0) {
-            const float scale = 1.0f / sqrtf(a / (float)K + eps);
-            rs[(m0 + r0 + 16 * i) * 4 + s] = scale;
+            const float scale = 1.0f / sqrtf(a / (float)K + h->eps);
+            h->new_scale[(m0 + r0 + 16 * i) * 4 + s] = scale;
             quot[r0 + 16 * i] = scale / pre[i];
         }
     }
@@ -326,7 +339,7 @@ __device__ __forceinline__ void hc_in(float* H, const float* y, const float* inj
 #pragma unroll
         for (int e = 0; e < 8; ++e) part[(((w & 1) * R) + (w >> 1) * 16 + 2 * e + half) * 4 + lane] = ag[e];
     __syncthreads();
-    float* const zs = z + s * pitch + (size_t)m0 * ldz;
+    float* const zs = h->z + s * h->pitch + (size_t)m0 * kZ;
 #pragma unroll
     for (int tm = 0; tm < 4; ++tm)
 #pragma unroll
@@ -334,96 +347,204 @@ __device__ __forceinline__ void hc_in(float* H, const float* y, const float* inj
             const int r = tm * 16 + 2 * e + half;
             const float f = quot[r];
 #pragma unroll
-            for (int j = 0; j < 2; ++j) zs[r * ldz + w * 32 + j * 16 + lane] = acc[tm][j][e] * f;
+            for (int j = 0; j < 2; ++j) zs[r * kZ + w * 32 + j * 16 + lane] = acc[tm][j][e] * f;
         }
-    if (gates) zs[(tid >> 2) * ldz + 256 + (tid & 3)] = (part[tid] + part[R * 4 + tid]) * quot[tid >> 2];
+    if (gates) zs[(tid >> 2) * kZ + 256 + (tid & 3)] = (part[tid] + part[R * 4 + tid]) * quot[tid >> 2];
 }
-#define PF_HC_IN(NAME, DQ)                                                                                                                                                                       \
-    extern "C" __global__ __launch_bounds__(256) PF_WAVES_128 void pf_hc_in_##NAME(float* H, const float* y, const float* inj, const float* gamma, const uint8_t* W, int N, float* z, int ldz,   \
-                                                                                  unsigned long long pitch, float* rs, float eps) {                                                              \
-        hc_in<DQ, true>(H, y, inj, gamma, W, N, z, ldz, pitch, rs, eps);                                                                                                                         \
-    }                                                                                                                                                                                            \
-    extern "C" __global__ __launch_bounds__(256) PF_WAVES_128 void pf_hc_first_##NAME(float* H, const float* gamma, const uint8_t* W, int N, float* z, int ldz, unsigned long long pitch,       \
-                                                                                     float* rs, float eps) {                                                                                     \
-        hc_in<DQ, false>(H, nullptr, nullptr, gamma, W, N, z, ldz, pitch, rs, eps);                                                                                                              \
-    }
-PF_HC_IN(q8_0, DQ_Q8_0)
-PF_HC_IN(q6_k, DQ_Q6_K)
-PF_HC_IN(q5_k, DQ_Q5_K)
-PF_HC_IN(q4_k, DQ_Q4_K)
 
-// The up projection (lo16 [T][256] -> gates of the 4 streams x 2048 columns) with the mix behind it: a = 0.25 sum_s H[s] rs[s] gamma[s] sigmoid(gate[s]), summed from stream 0 on; as F16 and, unless abf is
-// null, as BF16. A tile is 128 tokens x 32 columns of every stream: tile column c is weight row (c >> 5) * 2048 + blockIdx.x * 32 + (c & 31). grid = (2048 / 32, ceil(T / 128)): column blocks fastest, so
-// that the blocks of a time read whole rows of H.
-template <class DQ>
-__device__ __forceinline__ void hc_upmix(const f16* lo16, const uint8_t* Wu, int T, const float* H, const float* gamma, const float* rs, f16* a16, unsigned short* abf) {
+// `low`: lo = silu(z / 4) and the gates of the next block's output, from the sums z of the four streams
+__device__ __forceinline__ void hc_low(HyperArgs* h, int tid, int m0) {
 #pragma clang fp contract(off)
-    using TT = TileMix;
-    constexpr int K = 256, NI = 2048, XP = TT::BN + 4;   // XP: pitch of the gates in LDS
-    __shared__ __attribute__((aligned(16))) f16 smem[TT::kLds];
-    float* const X = reinterpret_cast<float*>(smem);
-    static_assert(64 * XP * 4 <= TT::kLds * 2);
-    const int m0 = blockIdx.y * TT::BM, i0 = blockIdx.x * 32;
-    const int tid = threadIdx.x, w = tid >> 5, l = tid & 31, wm = w / TT::WGN, wn = w % TT::WGN;
-    const f16* ap[TT::AV];
-#pragma unroll
-    for (int i = 0; i < TT::AV; ++i) ap[i] = lo16 + (size_t)min(m0 + (tid >> 3) + i * 32, T - 1) * K;
-    const int c = tid >> 1;
-    const uint8_t* bp = Wu + (size_t)((c >> 5) * NI + i0 + (c & 31)) * ((size_t)(K / DQ::BE) * DQ::BB);
-    // The mix goes by halves of 64 tokens. A thread has 4 columns of two tokens
-    const int i = i0 + (tid & 7) * 4;
-    f32x4 hx[2][4];
-    auto load = [&](int hh) __attribute__((always_inline)) {
-#pragma unroll
-        for (int j = 0; j < 2; ++j)
-#pragma unroll
-            for (int s = 0; s < 4; ++s) hx[j][s] = *reinterpret_cast<const f32x4*>(H + (size_t)min(m0 + hh * 64 + (tid >> 3) + j * 32, T - 1) * kToken + s * kStream + i);
+    const int c = (tid & 63) * 4;
+    const auto sum = [&](int t, int i) __attribute__((always_inline)) {
+        const float* const p = h->z + (size_t)t * kZ + i;
+        const f32x4 a = *reinterpret_cast<const f32x4*>(p), b = *reinterpret_cast<const f32x4*>(p + h->pitch), d = *reinterpret_cast<const f32x4*>(p + 2 * h->pitch), e = *reinterpret_cast<const f32x4*>(p + 3 * h->pitch);
+        return (a + b + d + e) * 0.25f;
     };
-    load(0);
-    TT::Acc acc{};
-    multiply<DQ, false, TT>(ap, bp, K, smem, smem + TT::BM * LDK, acc, T - m0);
+    f16* const lo = reinterpret_cast<f16*>(h->lo);
+    const int rows = min(128, h->T - m0);
+    for (int r = tid >> 6; r < 128; r += 16) {
+        f32x4 v[4];
 #pragma unroll
-    for (int hh = 0; hh < 2; ++hh) {
-        if ((wm >> 1) == hh) {
+        for (int i = 0; i < 4; ++i) v[i] = sum(m0 + min(r + 4 * i, rows - 1), c);
 #pragma unroll
-            for (int tm = 0; tm < 2; ++tm)
+        for (int i = 0; i < 4; ++i)
+            if (r + 4 * i < rows) *reinterpret_cast<uint2*>(lo + (size_t)(m0 + r + 4 * i) * 256 + c) = make_uint2(pack2(silu_f(v[i].x), silu_f(v[i].y)), pack2(silu_f(v[i].z), silu_f(v[i].w)));
+    }
+    if (h->N > 256 && tid < rows) *reinterpret_cast<f32x4*>(h->new_gates + (size_t)(m0 + tid) * 4) = sum(m0 + tid, 256);
+}
+
+// `out`: the up projection (lo [T][256] -> gates of the 4 streams x 2048 columns) with the mix behind it: a = 0.25 sum_s H[s] scale[s] norm[s] sigmoid(gate[s]), summed from stream 0 on; as F16 and, unless
+// abf is null, as BF16. For 128 tokens from m0 on and `count` blocks of 32 columns of every stream: column c of the product is weight row (c >> 5) * 2048 + block * 32 + (c & 31).
+// The loads of a wave return in the order in which they were issued. So those of the residual, which are slow, stand behind the operands of the last step of the product, and those of the next block's first
+// step behind them: everything is under way while the wave calculates.
+template <class DQ>
+__device__ __forceinline__ void hc_out(HyperArgs* h, int tid, f16* smem, int m0, int first, int count) {
+#pragma clang fp contract(off)
+    constexpr int K = 256, NI = 2048, STEPS = K / BK, XP = 132;   // XP: pitch of the gates in LDS
+    constexpr size_t W = (size_t)(K / DQ::BE) * DQ::BB;
+    static_assert(64 * XP * 4 <= kHcTile * 2);
+    f16 *const As = smem, *const Bs = smem + 128 * LDK;
+    float* const X = reinterpret_cast<float*>(smem);
+    f32x4* const scales = reinterpret_cast<f32x4*>(smem + kHcTile);   // [128]
+    const int l = tid & 31, half = tid & 1, c = tid >> 1;
+    const int w = __builtin_amdgcn_readfirstlane(tid >> 5), wm = w >> 1, wn = w & 1;
+    const int rows = h->T - m0;
+    // Of the rows of the tile the thread has 16 bytes each of four: two in the first half of the tokens and two in the second. The mix goes by these halves
+    uint32_t r[4];
 #pragma unroll
-                for (int tn = 0; tn < 4; ++tn)
+    for (int j = 0; j < 4; ++j) r[j] = min((tid >> 3) + j * 32, rows - 1);
+    const f16* const lo = reinterpret_cast<const f16*>(h->lo) + (size_t)m0 * K;
+    const float* const H = h->H + (size_t)m0 * kToken;
+    u32x4 ax[4];
+    typename DQ::Raw raw;
+    f32x4 hx[2][2][4], gx[4];
+    const auto operands = [&](int block, int k0) __attribute__((always_inline)) {
 #pragma unroll
-                    for (int e = 0; e < 8; ++e) X[((wm & 1) * 32 + tm * 16 + 2 * e + (l >> 4)) * XP + wn * 64 + tn * 16 + (l & 15)] = acc[tm][tn][e];
+        for (int j = 0; j < 4; ++j) {
+            uint32_t o = r[j] * (K * 2) + (tid & 7) * 16;
+            here(o);
+            ax[j] = *at<const u32x4>(lo + k0, o);
         }
-        __syncthreads();
+        uint32_t o = ((c >> 5) * NI + (c & 31)) * (uint32_t)W + (DQ::BE == 32 ? half * DQ::BB : 0);
+        here(o);
+        DQ::load(at<const uint8_t>(h->up + (size_t)(block * 32) * W + (size_t)(k0 / DQ::BE) * DQ::BB, o), DQ::BE == 32 ? 0 : (k0 % DQ::BE >> 5) + half, raw);
+    };
+    const auto residual = [&](int block, int hh) __attribute__((always_inline)) {
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            const int r = (tid >> 3) + j * 32, t = m0 + hh * 64 + r;
-            f32x4 a = {0.f, 0.f, 0.f, 0.f};
-            const f32x4 scale = *reinterpret_cast<const f32x4*>(rs + (size_t)min(t, T - 1) * 4);
+            uint32_t o = r[2 * hh + j] * (kToken * 4) + (tid & 7) * 16;
+            here(o);
 #pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                const f32x4 x = hx[j][s] * scale[s] * *reinterpret_cast<const f32x4*>(gamma + s * NI + i), g = *reinterpret_cast<const f32x4*>(X + r * XP + s * 32 + (tid & 7) * 4);
-#pragma unroll
-                for (int e = 0; e < 4; ++e) a[e] = __builtin_fmaf(x[e], sigm(g[e]), a[e]);
-            }
-            a *= 0.25f;
-            if (t < T) {
-                const size_t o = (size_t)t * row16(NI) + i;
-                *reinterpret_cast<uint2*>(a16 + o) = make_uint2(pack2(a.x, a.y), pack2(a.z, a.w));
-                if (abf) *reinterpret_cast<uint2*>(abf + o) = make_uint2(f2bf_bits(a.x) | (uint32_t)f2bf_bits(a.y) << 16, f2bf_bits(a.z) | (uint32_t)f2bf_bits(a.w) << 16);
-            }
+            for (int s = 0; s < 4; ++s) hx[hh][j][s] = *at<const f32x4>(H + s * kStream + block * 32, o);
         }
-        if (hh == 0) load(1);
-        __syncthreads();
+    };
+    operands(first, 0);
+    if (tid < 128) scales[tid] = *reinterpret_cast<const f32x4*>(h->new_scale + (size_t)(m0 + min(tid, rows - 1)) * 4);
+    for (int block = first; block < first + count; ++block) {
+        float8 acc[2][4]{};
+        const auto step = [&]<int S>() __attribute__((always_inline)) {
+            uint32_t o[16];
+            DQ::conv(raw, S * (BK / 32) + half, o);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) *reinterpret_cast<u32x4*>(As + ((tid >> 3) + j * 32) * LDK + (tid & 7) * 8) = ax[j];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) reinterpret_cast<u32x4*>(Bs + c * LDK + half * 32)[i] = u32x4{o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]};
+            bar_lds();
+            if constexpr (S + 1 < STEPS) operands(block, (S + 1) * BK);
+            if constexpr (S + 2 == STEPS) {
+                uint32_t go = (tid & 7) * 16;
+                here(go);
+#pragma unroll
+                for (int s = 0; s < 4; ++s) gx[s] = *at<const f32x4>(h->norm + s * NI + block * 32, go);
+                residual(block, 0);
+            }
+            if constexpr (S + 1 == STEPS) residual(block, 1);
+            kstep<false, 2, 4, 2>(As + (wm * 32 + (l & 15)) * LDK, Bs + (wn * 64 + (l & 15)) * LDK, acc);
+            bar_lds();
+        };
+        step.template operator()<0>();
+        step.template operator()<1>();
+        step.template operator()<2>();
+        step.template operator()<3>();
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            if ((wm >> 1) == hh) {
+#pragma unroll
+                for (int tm = 0; tm < 2; ++tm)
+#pragma unroll
+                    for (int tn = 0; tn < 4; ++tn)
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) X[((wm & 1) * 32 + tm * 16 + 2 * e + (l >> 4)) * XP + wn * 64 + tn * 16 + (l & 15)] = acc[tm][tn][e];
+            }
+            bar_lds();
+            if (hh == 0) operands(min(block + 1, first + count - 1), 0);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int row = hh * 64 + (tid >> 3) + j * 32;
+                const f32x4 scale = scales[row];
+                f32x4 a = f32x4{0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const f32x4 x = hx[hh][j][s] * scale[s] * gx[s], g = *reinterpret_cast<const f32x4*>(X + (row & 63) * XP + s * 32 + (tid & 7) * 4);
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) a[e] = __builtin_fmaf(x[e], sigm(g[e]), a[e]);
+                }
+                a *= 0.25f;
+                if (row >= rows) continue;
+                const size_t o = (size_t)(m0 + row) * row16(NI) + block * 32 + (tid & 7) * 4;
+                *reinterpret_cast<uint2*>(h->a16 + o) = make_uint2(pack2(a.x, a.y), pack2(a.z, a.w));
+                if (h->abf) *reinterpret_cast<uint2*>(h->abf + o) = make_uint2(f2bf_bits(a.x) | (uint32_t)f2bf_bits(a.y) << 16, f2bf_bits(a.z) | (uint32_t)f2bf_bits(a.w) << 16);
+            }
+            bar_lds();
+        }
     }
 }
-#define PF_HC_UPMIX(NAME, DQ)                                                                                                                                                                    \
-    extern "C" __global__ __launch_bounds__(256) PF_WAVES_128 void pf_hc_upmix_##NAME(const f16* lo16, const uint8_t* Wu, int T, const float* H, const float* gamma, const float* rs, f16* a16,  \
-                                                                                     unsigned short* abf) {                                                                                      \
-        hc_upmix<DQ>(lo16, Wu, T, H, gamma, rs, a16, abf);                                                                                                                                       \
+
+template <class DD, class DU>
+__device__ __forceinline__ void hyper(HyperArgs* h) {
+    __shared__ __attribute__((aligned(16))) f16 smem[kHcTile + 128 * 8];
+    __shared__ uint32_t word, groups[2];
+    const int tid = threadIdx.x;
+    int* const taken = h->work;            // parts
+    int* const left = h->work + 1;         // workgroups that are through
+    auto* const ready = reinterpret_cast<unsigned long long*>(h->work + 2);   // a bit for each group of 128 tokens whose `low` is done
+    int* const done = h->work + 4;         // [groups]: their parts of the first kind that are done
+    // The order: `lead` parts of the first kind, then one of them and 8 / unit of the last kind in turn, then what is left
+    const int n_in = (h->T + 63) / 64 * 4, unit = h->unit, n_out = (h->T + 127) / 128 * (64 / unit), lead = min(n_in, h->lead), period = 1 + 8 / unit;
+    for (;;) {
+        if (tid == 0) word = atomicAdd(taken, 1);
+        if (tid == 32) {
+            const unsigned long long r = __hip_atomic_load(ready, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            groups[0] = (uint32_t)r;
+            groups[1] = (uint32_t)(r >> 32);
+        }
+        __syncthreads();
+        const int n = __builtin_amdgcn_readfirstlane(word);
+        if (n >= n_in + n_out) break;
+        int in = -1, out = -1;
+        if (n < lead) in = n;
+        else {
+            const int m = n - lead, q = m / period, r = m - q * period;
+            if (q >= n_in - lead) out = n - n_in;
+            else if (r == 0) in = lead + q;
+            else out = m - q - 1;
+        }
+        if (in >= 0) {
+            const int g = in >> 3;
+            hc_in<DD>(again(h), again(tid), smem, in & 3, (in >> 2) * 64);
+            __syncthreads();   // behind it, the stores of the workgroup have arrived
+            if (tid == 0) word = atomicAdd(done + g, 1) + 1 == min(8, n_in - g * 8);
+            __syncthreads();
+            if (__builtin_amdgcn_readfirstlane(word)) {
+                hc_low(again(h), again(tid), g * 128);
+                __syncthreads();
+                if (tid == 0) atomicAdd(ready, 1ull << g);
+            }
+        } else {
+            const int per = 64 / unit, g = out / per;
+            if (!(__builtin_amdgcn_readfirstlane(groups[g >> 5]) >> (g & 31) & 1)) {
+                if (tid < 32)
+                    while (!(__builtin_amdgcn_readfirstlane((uint32_t)(__hip_atomic_load(ready, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) >> g)) & 1)) __builtin_amdgcn_s_sleep(16);
+                __syncthreads();
+            }
+            hc_out<DU>(again(h), again(tid), smem, g * 128, (out - g * per) * unit, unit);
+        }
+        __syncthreads();
     }
-PF_HC_UPMIX(q8_0, DQ_Q8_0)
-PF_HC_UPMIX(q6_k, DQ_Q6_K)
-PF_HC_UPMIX(q5_k, DQ_Q5_K)
-PF_HC_UPMIX(q4_k, DQ_Q4_K)
+    __syncthreads();   // every wave has read the word
+    // The last one leaves the table as it was
+    if (tid == 0) word = atomicAdd(left, 1) == h->workers - 1;
+    __syncthreads();
+    if (__builtin_amdgcn_readfirstlane(word) && tid < maavo_pf::kHcWork) h->work[tid] = 0;
+}
+#define PF_HC(DOWN, UP, DD, DU) \
+    extern "C" __global__ __launch_bounds__(256) PF_WAVES_128 void pf_hc_##DOWN##_##UP(Hyper) { hyper<DD, DU>((HyperArgs*)__builtin_amdgcn_kernarg_segment_ptr()); }
+PF_HC(q8_0, q6_k, DQ_Q8_0, DQ_Q6_K)
+PF_HC(q8_0, q8_0, DQ_Q8_0, DQ_Q8_0)
+PF_HC(q8_0, q4_k, DQ_Q8_0, DQ_Q4_K)
+PF_HC(q5_k, q5_k, DQ_Q5_K, DQ_Q5_K)
+PF_HC(q4_k, q4_k, DQ_Q4_K, DQ_Q4_K)
 
 // ---- the experts -------------------------------------------------------------------------------------------------------------------------------------------
 // Gate and up of the hidden columns n0 .. n0 + 63 for cnt rows: h16[r0 + r] = f16(silu(g) u), row r0 + r of the input belongs to token tok(r0 + r). The weight rows are ordered g0 u0 g1 u1 .. in groups of

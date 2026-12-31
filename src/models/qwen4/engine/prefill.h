@@ -10,15 +10,14 @@
 #include <vector>
 
 #include "core/image_span.h"
-#include "models/qwen4/config.h"
 #include "core/quant/dequant.h"
+#include "gpu/module.h"
+#include "models/qwen4/config.h"
 #include "models/qwen4/engine/expert_cache.h"
 #include "models/qwen4/engine/prefill_types.h"
 #include "models/qwen4/engine/recurrent.h"
-#include "platform/platform.h"
-// (the HIP headers last: their macros break standard headers that follow them)
 #include "models/qwen4/engine/weights.h"
-#include "gpu/module.h"
+#include "platform/platform.h"
 
 namespace maavo_pk { struct PCacheRng; }
 
@@ -44,10 +43,11 @@ struct PrefillBinding {
     std::size_t engram_row_bytes = 0;
     std::uint32_t engram_type = 0;                 // ggml type id: IQ4_NL or Q4_1
     const platform::MappedFile* engram_map = nullptr;   // the mapping that holds the engram table
-    // The MTP block: a run fills its KV cache, too. mtp_hprev null: there is none
+    float* behind = nullptr;                       // device [8192]: receives the residual streams behind the last position of a run. With an MTP block it holds those behind the last position before it
+    // The MTP block: a run fills its KV cache, too
+    bool mtp = false;
     Lin mtp_eh;
     const float *mtp_enorm = nullptr, *mtp_hnorm = nullptr;
-    float* mtp_hprev = nullptr;                    // device [8192]: the hidden state behind the last position, before and after a run
     // With an expert cache, per trunk layer: the pinned store with all experts, and what the pointers in LayerW::experts are checked against
     struct Store { const std::uint8_t* dev = nullptr; ExpertGeom geom; };
     std::vector<Store> stores;
@@ -67,7 +67,6 @@ struct PrefillCall {
     int n = 0, pos0 = 0;
     int run_start = 0, run_end = 0;                // the run that the call is a piece of; a call on its own: pos0 and pos0 + n
     std::vector<std::int32_t>* history = nullptr;  // the tokens in front of pos0; afterwards also those that were evaluated
-    std::int32_t* argmax_last = nullptr;           // the greedy token behind the last position
     const PrefillLogits* want = nullptr;
     PrefillImages* images = nullptr;
 };
@@ -85,7 +84,7 @@ public:
     // Asked between two chunks: true ends the run there.
     void set_cancel(std::function<bool()> f);
     bool cancelled() const;
-    // Called after every chunk with the position behind it. For display.
+    // Called after every chunk, when nothing is in flight, with the position behind it.
     void set_progress(std::function<void(int pos_end)> f);
     // Called with the positions at which the state can be saved: behind a chunk that is not the last, and, inside the last chunk of a run, behind the last multiple of 64 (in_image: the sequence is
     // already further, PrefillBinding::image has the state)

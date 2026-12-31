@@ -1,7 +1,6 @@
 #pragma once
 // Read-only, mmap-based GGUF v3 reader with multi-shard support
-// (docs/spec/engine_architecture.md section 3). Platform-independent: files are
-// mapped through platform::map_file_readonly (src/platform/platform.h).
+// Platform-independent: files are mapped through platform::map_file_readonly (src/platform/platform.h).
 //
 // Format reference (MIT): ref/llama.cpp/ggml/include/gguf.h (magic, version,
 // default alignment 32) and the GGUF spec it implements.
@@ -136,19 +135,11 @@ public:
 
     const std::string& path() const { return path_; }
     const std::vector<ShardInfo>& shards() const { return shards_; }
-    // M7.5: drops this process's page-table entries of every shard's mapping (platform::release_mapped_pages); the data stays readable
-    // M7.5: release_mapped_pages(), then asks the OS to drop every shard's clean pages from its page cache (platform::evict_file_cache)
+    // Asks the OS to drop every shard's clean pages from its page cache
     void evict_cache() const { release_mapped_pages(); for (const ShardInfo& s : shards_) platform::evict_file_cache(s.path); }
-    // M10.2b: evict_cache() for every shard but `keep` (the shard that holds the engram table stays warm across server restarts)
-    void evict_cache_except(std::uint32_t keep) const {
-        for (std::size_t i = 0; i < shards_.size(); ++i) {
-            if (i == keep) continue;
-            platform::release_mapped_pages(shards_[i].map);
-            platform::evict_file_cache(shards_[i].path);
-        }
-    }
+    // Drops this process's page-table entries of every shard's mapping; the data stays readable
     void release_mapped_pages() const { for (const ShardInfo& s : shards_) platform::release_mapped_pages(s.map); }
-    // M7.11: drops the pages of one tensor (this process's mapping of them, then the clean page cache) after its bytes were copied somewhere else. Edge pages shared with a
+    // Drops the pages of one tensor (this process's mapping of them, then the clean page cache) after its bytes were copied somewhere else. Edge pages shared with a
     // neighbouring tensor stay. A hint; nothing is lost, a later access reads the file again.
     void evict_tensor(const TensorInfo& t) const {
         if (!t.data || !t.n_bytes || t.shard >= shards_.size()) return;
@@ -156,7 +147,7 @@ public:
         platform::release_mapped_range(s.map, t.data, t.n_bytes);
         platform::evict_file_range(s.path, t.file_offset, t.n_bytes);
     }
-    // M7.11: the same for a byte range given by a pointer into one of this file's mappings (a no-op for any other pointer, e.g. a converted host copy).
+    // The same for a byte range given by a pointer into one of this file's mappings (a no-op for any other pointer, e.g. a converted host copy).
     void evict_range(const void* p, std::uint64_t n) const {
         const auto* b = static_cast<const std::uint8_t*>(p);
         for (const ShardInfo& s : shards_) {

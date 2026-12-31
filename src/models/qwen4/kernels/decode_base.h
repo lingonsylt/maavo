@@ -15,6 +15,7 @@ using namespace maavo_pk;
 typedef _Float16 f16;
 
 __device__ __forceinline__ int uniform(int v) { return __builtin_amdgcn_readfirstlane(v); }
+// The value of one lane. Only where all lanes are active: a register that the compiler reloads from the stack under a narrower mask holds rubbish in the other lanes.
 __device__ __forceinline__ int lane_of(int v, int lane) { return __builtin_amdgcn_readlane(v, lane); }
 
 // Where a thread is
@@ -53,11 +54,11 @@ template <class V, class... Rest>
 __device__ __forceinline__ void need(V& v, Rest&... rest) { need(v); need(rest...); }
 
 // ---------------------------------------------------------------------------------------------
-// LDS. Two workgroups share a WGP, and HIP refuses a cooperative launch of more than 32 KB per workgroup.
+// LDS. Two workgroups share the 128 KB of a WGP, and on one of them the watch is a third (decode_stream.h).
 #if DRAFT
 constexpr int kXBytes = 5 * (2 * kE + kE / 2);      // the activations of a step's input projection: embedding and four streams
 #else
-constexpr int kXBytes = 4 * (2 * kE + kE / 2);      // the activations of four tokens (act_bytes)
+constexpr int kXBytes = (TOKENS > 4 ? TOKENS : 4) * (2 * kE + kE / 2);      // the activations of the tokens (act_bytes)
 __shared__ __attribute__((aligned(16))) char s_tab[8192];     // lookup table of the experts' types
 #endif
 __shared__ __attribute__((aligned(16))) char s_x[kXBytes];    // the activations of a phase, or its own scratch
@@ -223,20 +224,21 @@ __device__ __forceinline__ void upper_sum(float& r, float x) {
             : "+v"(r), "=&s"(exec) : "v"(x), "n"(M == 1 ? 0xAAAAAAAAu : 0xCCCCCCCCu), "n"(M) : "scc");
     } else asm("v_add_f32_dpp %0, %1, %1 row_xmask:%2 row_mask:0xf bank_mask:%3" : "+v"(r) : "v"(x), "n"(M), "n"(M == 4 ? 0xa : 0xc));
 }
-// Which values there are after the step: bit i of `have` stands for value i
-__host__ __device__ constexpr unsigned long long halved(unsigned long long have) {
-    unsigned long long r = 0;
-    for (int i = 0; i < 32; ++i) if ((have >> (2 * i)) & 3) r |= 1ull << i;
+// Which values there are: bit i stands for value i. halved: after a step
+using ValueSet = unsigned __int128;
+__host__ __device__ constexpr ValueSet halved(ValueSet have) {
+    ValueSet r = 0;
+    for (int i = 0; i < 64; ++i) if ((have >> (2 * i)) & 3) r |= (ValueSet)1 << i;
     return r;
 }
 // The step at distance M and the STEPS - 1 after it. K: a power of two; HAVE: the values that exist, the lower one of a pair always does. The others are not looked at
-template <int STEPS, int M, unsigned long long HAVE, int K>
+template <int STEPS, int M, ValueSet HAVE, int K>
 __device__ __forceinline__ auto lane_sums(const Floats<K>& a) {
 #pragma clang fp contract(off)   // a product among the values would be fused into the additions of some lanes
     if constexpr (STEPS == 0) return a;
     else if constexpr (K == 1) return lane_sums<STEPS - 1, 2 * M, HAVE>(Floats<1>{{a.v[0] + xs(a.v[0], M)}});
     else {
-        static_assert(((HAVE >> 1) & ~HAVE & 0x5555555555555555ull) == 0);
+        static_assert(((HAVE >> 1) & ~HAVE & ~(ValueSet)0 / 3) == 0);
         Floats<K / 2> r;
         const bool upper = (__lane_id() & M) != 0;
 #pragma unroll
@@ -254,16 +256,19 @@ __device__ __forceinline__ auto lane_sums(const Floats<K>& a) {
     }
 }
 __host__ __device__ constexpr int pow2(int n) { int p = 1; while (p < n) p *= 2; return p; }
-// Values of N tokens and R rows, or whatever has two indices, as lane_sums takes them: the token in the lowest bits of the index, so that the tokens of a row are neighbours
+// Values of N tokens and R rows, or whatever has two indices, as lane_sums takes them. The token is in the lowest bits of the index, or, where that would take more places than a wave has lanes, the
+// rows follow each other without gaps. The tokens of a row are neighbours either way.
 template <int N, int R>
 struct Grid {
-    static constexpr int T = pow2(N), K = T * pow2(R);
+    static constexpr bool DENSE = pow2(N) * pow2(R) > 32 && pow2(N * R) <= 32;
+    static constexpr int T = DENSE ? N : pow2(N), K = DENSE ? pow2(N * R) : T * pow2(R);
     __host__ __device__ static constexpr int index(int n, int r) { return r * T + n; }
     __host__ __device__ static constexpr int token(int i) { return i % T; }
     __host__ __device__ static constexpr int row(int i) { return i / T; }
-    __host__ __device__ static constexpr unsigned long long have() {
-        unsigned long long h = 0;
-        for (int r = 0; r < R; ++r) for (int n = 0; n < N; ++n) h |= 1ull << index(n, r);
+    static_assert(K <= 128);
+    __host__ __device__ static constexpr ValueSet have() {
+        ValueSet h = 0;
+        for (int r = 0; r < R; ++r) for (int n = 0; n < N; ++n) h |= (ValueSet)1 << index(n, r);
         return h;
     }
 };

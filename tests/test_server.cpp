@@ -1,4 +1,4 @@
-// Server tests (task M9.1): CPU only, fake backend, real loopback sockets. They never touch the GPU or a model.
+// Server tests: CPU only, fake backend, real loopback sockets. They never touch the GPU or a model.
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -16,7 +16,6 @@
 #include "server/http.h"
 #include "models/qwen4/reply_parser.h"
 #include "server/output_parser.h"
-#include "models/qwen4/server/prefix_plan.h"
 #include "models/qwen4/server/scheduler_detail.h"
 #include "server_test_util.h"
 #include "test_framework.h"
@@ -198,34 +197,6 @@ MAAVO_TEST(srv_parser_malformed_tool_call_is_not_dropped) {
     q.finish(e2);
     CHECK_EQ(q.malformed(), 1);
     CHECK(join(e2, ParseEvent::Kind::Content).find("<function=foo>") != std::string::npos);
-}
-
-MAAVO_TEST(srv_prefix_plan) {
-    const std::vector<std::int32_t> fed = {1, 2, 3, 4, 5, 6};
-    // pure extension: continue
-    auto p = plan_prefix(fed, 4, {1, 2, 3, 4, 5, 6, 7, 8});
-    CHECK(p.action == PrefixPlan::Action::Continue);
-    CHECK_EQ(p.keep, 6);
-    // diverges inside the last window: rollback
-    p = plan_prefix(fed, 4, {1, 2, 3, 4, 9, 9});
-    CHECK(p.action == PrefixPlan::Action::Rollback);
-    CHECK_EQ(p.keep, 4);
-    // diverges before the rollback floor: reset
-    p = plan_prefix(fed, 4, {1, 2, 9, 9});
-    CHECK(p.action == PrefixPlan::Action::Reset);
-    // no rollback available: reset
-    p = plan_prefix(fed, -1, {1, 2, 3, 4, 9, 9});
-    CHECK(p.action == PrefixPlan::Action::Reset);
-    // the new prompt is a prefix of the state: at least one token stays to be evaluated
-    p = plan_prefix(fed, 4, {1, 2, 3, 4, 5});
-    CHECK(p.action == PrefixPlan::Action::Rollback);
-    CHECK_EQ(p.keep, 4);
-    // identical prompt: the last token is re-evaluated
-    p = plan_prefix(fed, 5, {1, 2, 3, 4, 5, 6});
-    CHECK(p.action == PrefixPlan::Action::Rollback);
-    CHECK_EQ(p.keep, 5);
-    p = plan_prefix({}, 0, {1, 2});
-    CHECK(p.action == PrefixPlan::Action::Reset);
 }
 
 // ---- HTTP + API ---------------------------------------------------------------------------------------------------------
@@ -641,7 +612,7 @@ MAAVO_TEST(srv_sampling_policy_is_explicit) {
     CHECK(!s.backend.last_options().sampling.needs_sampler());
     CHECK_EQ(s.post("/v1/chat/completions", "{" + msgs + "}").status, 200);
     CHECK(!s.backend.last_options().sampling.needs_sampler());
-    // sampled requests are passed to the backend (M5.3) with every parameter
+    // sampled requests are passed to the backend with every parameter
     Response r = s.post("/v1/chat/completions", "{" + msgs + R"(,"temperature":0.7,"top_p":0.95,"top_k":20,"min_p":0.05,"presence_penalty":1.5,"frequency_penalty":0.25,"repeat_penalty":1.1,"repeat_last_n":128,"seed":12345})");
     CHECK_EQ(r.status, 200);
     GenOptions go = s.backend.last_options();
@@ -809,7 +780,31 @@ MAAVO_TEST(srv_requests_are_serialised_in_a_queue) {
     CHECK_EQ(s.backend.max_concurrent(), 1);   // never two generations at once
 }
 
-// ---- M9.3: platform calls used by the request accounting and the engram mapping -----------------------------------------------------------------
+// GenerateBackend::idle runs only between two requests, and one that comes meanwhile waits for a single call
+MAAVO_TEST(srv_idle_work_yields_to_requests) {
+    TestServer s([](const std::string&) { return std::string("0123456789"); });
+    const std::string ask = R"({"enable_thinking":false,"messages":[{"role":"user","content":"x"}]})";
+    s.backend.set_idle_work(3, 1);
+    CHECK(s.api.idle() && s.api.idle() && !s.api.idle());
+    CHECK_EQ(s.backend.idle_calls(), 3);
+    s.backend.set_idle_work(1 << 20, 5);
+    std::atomic<bool> done{false};
+    std::thread ticks([&] { while (!done) (void)s.api.idle(); });
+    for (int i = 0; i < 3; ++i) CHECK_EQ(s.post("/v1/chat/completions", ask).status, 200);
+    CHECK(s.backend.idle_calls() < 1000);
+    s.backend.set_token_delay_ms(20);
+    const int before = s.backend.generate_calls();
+    std::thread reply([&] { (void)s.post("/v1/chat/completions", ask); });
+    while (s.backend.generate_calls() == before) platform::sleep_ms(1);
+    const int calls = s.backend.idle_calls();
+    platform::sleep_ms(50);
+    CHECK_EQ(s.backend.idle_calls(), calls);
+    reply.join();
+    done = true;
+    ticks.join();
+}
+
+// ---- platform calls used by the request accounting and the engram mapping -----------------------------------------------------------------
 MAAVO_TEST(srv_m93_platform_faults_and_mapping) {
     const maavo::platform::FaultCounts a = maavo::platform::process_faults();
     const maavo::platform::FaultCounts ta = maavo::platform::thread_faults();
@@ -827,7 +822,7 @@ MAAVO_TEST(srv_m93_platform_faults_and_mapping) {
     const maavo::platform::CpuTime ct = maavo::platform::cpu_time();
     CHECK(ct.ok && ct.process_ns >= ct.thread_ns);
 
-    // a file mapping: range advice, prefetch hint and residency
+    // a file mapping: the hint that starts reads
     const std::string path = maavo::platform::temp_dir() + "/maavo_m93_map_" + std::to_string(maavo::platform::now_ns()) + ".bin";
     {
         FILE* f = std::fopen(path.c_str(), "wb");
@@ -840,19 +835,11 @@ MAAVO_TEST(srv_m93_platform_faults_and_mapping) {
     maavo::platform::MapResult mr = maavo::platform::map_file_readonly(path);
     CHECK(mr.ok);
     const auto* base = static_cast<const unsigned char*>(mr.file.data);
-    std::string err;
-    CHECK(maavo::platform::advise_mapped_range(mr.file, base + 100, 5000, maavo::platform::MapAdvice::Random, err));
-    CHECK(!maavo::platform::advise_mapped_range(mr.file, base + mr.file.size - 10, 5000, maavo::platform::MapAdvice::Random, err));   // outside the mapping: refused
-    CHECK(err.rfind("unavailable:", 0) == 0);
     const void* ptrs[3] = {base + 4096 * 3 + 5, base + 4096 * 100, base + 999999};
     maavo::platform::prefetch_mapped(mr.file, ptrs, 3, 72);
     unsigned acc = 0;
     for (const void* p : ptrs) acc += *static_cast<const unsigned char*>(p);   // the data is unchanged by the hints
     CHECK_EQ(acc, static_cast<unsigned>(static_cast<unsigned char>((4096 * 3 + 5) * 7)) + static_cast<unsigned char>(4096 * 100 * 7) + static_cast<unsigned char>(999999u * 7));
-    bool known = false;
-    const bool res = maavo::platform::mapped_resident(base + 4096 * 100, 72, known);
-    CHECK(known);
-    CHECK(res);   // just read
     maavo::platform::unmap_file(mr.file);
     std::string derr;
     maavo::platform::delete_file(path, derr);

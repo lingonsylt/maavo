@@ -1,4 +1,4 @@
-// CPU reference: llama-perplexity KLD base file reader and metrics (task M2.1).
+// CPU reference: llama-perplexity KLD base file reader and metrics.
 #include <algorithm>
 #include <cmath>
 #include <filesystem>

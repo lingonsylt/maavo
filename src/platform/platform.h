@@ -1,5 +1,5 @@
 #pragma once
-// Platform interface (plan D11): one header, two implementations
+// Platform interface: one header, two implementations
 // (src/platform/windows, src/platform/linux), selected at build time by
 // CMake. Shared code never contains OS ifdefs. Everything the doctor needs
 // from the OS is behind this interface; anything unobtainable is reported as
@@ -43,6 +43,7 @@ bool delete_file(const std::string& path, std::string& error);
 long long file_size(const std::string& path); // -1 on error
 std::string temp_dir();                        // OS temp directory, trailing slash removed
 std::string exe_dir();                           // directory of the running executable (" if unobtainable)
+void default_env(const char* name, const char* value);   // for this process, unless the variable is set already. Not while other threads read the environment
 
 // ---------- memory and disk ----------
 struct MemoryStatus {
@@ -53,7 +54,7 @@ struct MemoryStatus {
 };
 MemoryStatus memory_status();
 
-// M7.11: host memory of this process. rss_anon / rss_file / rss_shmem are the resident bytes by kind (Linux: RssAnon, RssFile and RssShmem of /proc/self/status; the pinned host memory of the
+// Host memory of this process. rss_anon / rss_file / rss_shmem are the resident bytes by kind (Linux: RssAnon, RssFile and RssShmem of /proc/self/status; the pinned host memory of the
 // GPU runtime shows up as shmem), swap_bytes what the OS has swapped out of it. ok = false with `error` set when the platform cannot tell.
 struct ProcessMemory {
     bool ok = false;
@@ -223,7 +224,6 @@ MemlockLimit memlock_limit();
 // Maps a whole file read-only. The mapping stays valid until unmap_file().
 // Large files are mapped, never read into memory; pages are faulted in on
 // access. Failure is reported as "unavailable: <reason>" in `error`.
-enum class MapAdvice { Normal, Sequential, Random };
 struct MappedFile {
     const void* data = nullptr;   // nullptr when !ok
     std::uint64_t size = 0;
@@ -234,32 +234,26 @@ struct MapResult {
     std::string error;
     MappedFile file;
 };
-MapResult map_file_readonly(const std::string& path, MapAdvice advice = MapAdvice::Normal);
+MapResult map_file_readonly(const std::string& path);
 void unmap_file(MappedFile& f);
-// M7.5: drops this process's page-table entries of the mapping (the file's data stays in the OS page cache and is read back on the next access). A mapping whose pages were all touched
+// Drops this process's page-table entries of the mapping (the file's data stays in the OS page cache and is read back on the next access). A mapping whose pages were all touched
 // (a reference run, a copy of the whole model) makes the kernel's reclaim slow when a big allocation follows: measured 37 s instead of 12 s for the 17 GB pinned expert store. A hint;
 // a no-op where the platform has no such call.
 void release_mapped_pages(const MappedFile& f);
-// M7.5: asks the OS to drop the file's clean pages from its page cache (pages that are still mapped by a process stay: call release_mapped_pages first). Pinning 17 GB for the GPU takes 28 s
+// Asks the OS to drop the file's clean pages from its page cache (pages that are still mapped by a process stay: call release_mapped_pages first). Pinning 17 GB for the GPU takes 28 s
 // instead of 9 to 15 s while another 17 GB of clean page cache fills the memory; the pinned copy of the experts makes the cache copy useless anyway.
 // A hint; a no-op where the platform has no such call.
 void evict_file_cache(const std::string& path);
-// M7.11: the same two hints for a byte range. release_mapped_range drops the page-table entries of the whole pages inside [p, p + bytes) of a mapping made by map_file_readonly;
+// The same two hints for a byte range. release_mapped_range drops the page-table entries of the whole pages inside [p, p + bytes) of a mapping made by map_file_readonly;
 // evict_file_range asks the OS to drop the clean cached pages of the file range [offset, offset + bytes) (pages that are still mapped stay: release first). Used while the expert store is
 // copied out of the model file (a layer's source pages are useless once copied) and after open (dense tensors are on the GPU), so the page cache of the source never grows to the model size.
 // Hints; no-ops where the platform has no such call.
 void release_mapped_range(const MappedFile& f, const void* p, std::uint64_t bytes);
 void evict_file_range(const std::string& path, std::uint64_t offset, std::uint64_t bytes);
 
-// M9.3: advice for a byte range of a mapping made by map_file_readonly (whole pages that overlap [p, p + bytes)). Random: a page fault reads only the page it needs (no
-// read-around), used for the 11.5 GB engram table whose rows are hashed n-grams spread over the whole file. Returns false with `error` ("unavailable: <reason>") when the
-// platform cannot apply it.
-bool advise_mapped_range(const MappedFile& f, const void* p, std::uint64_t bytes, MapAdvice advice, std::string& error);
-// M9.3: asks the OS to start reading the pages that hold [ptrs[i], ptrs[i] + len) of a mapping in the background, without waiting (a hint: nothing is read on a platform without
+// Asks the OS to start reading the pages that hold [ptrs[i], ptrs[i] + len) of a mapping in the background, without waiting (a hint: nothing is read on a platform without
 // such a call). Lets a later access to several cold pages wait for one read time instead of one per page.
 void prefetch_mapped(const MappedFile& f, const void* const* ptrs, int n, std::uint64_t len);
-// M9.3: true when every page that holds [p, p + len) of a mapping is in memory (the OS page cache); false when one is not or the platform cannot tell (`known` = false then).
-bool mapped_resident(const void* p, std::uint64_t len, bool& known);
 
 // ---------- direct (unbuffered) I/O ----------
 // Files opened through this interface bypass the page cache; buffers and
@@ -281,19 +275,7 @@ bool direct_write(DirectIoFile& f, const void* buf, std::size_t bytes,
 bool direct_flush(DirectIoFile& f, std::string& error);
 void direct_close(DirectIoFile& f);
 
-// ---------- positional reads with the OS read-ahead off (M9.3) ----------
-// A file opened for small random reads: read_at() reads through the OS page cache (pages stay cached and age like any other read) but never reads
-// around or ahead of what was asked (Linux: pread on a descriptor with POSIX_FADV_RANDOM). prefetch_at() starts the reads of the pages that hold
-// [offs[i], offs[i] + len) without waiting (a hint). Used for the engram table, whose 72-byte rows are spread over 11.5 GB.
-struct RandomReader {
-    void* handle = nullptr;   // opaque; nullptr when closed
-};
-bool open_random_reader(const std::string& path, RandomReader& r, std::string& error);   // error: "unavailable: <reason>"
-void close_random_reader(RandomReader& r);
-bool read_at(const RandomReader& r, std::uint64_t offset, void* buf, std::size_t len, std::string& error);
-void prefetch_at(const RandomReader& r, const std::uint64_t* offs, int n, std::uint64_t len);
-
-// ---------- page faults (M9.3) ----------
+// ---------- page faults ----------
 // Page faults since the start of the process (whole process) or of the calling thread. major: the page had to be read from storage (or swap); minor: it was already in memory.
 // ok = false with `error` = "unavailable: <reason>" where the platform cannot count them.
 struct FaultCounts {
@@ -304,7 +286,7 @@ struct FaultCounts {
 FaultCounts process_faults();
 FaultCounts thread_faults();
 
-// ---------- GPU runtime host threads (M9.3) ----------
+// ---------- GPU runtime host threads ----------
 // The CPU time of this process and of the calling thread, in nanoseconds (user + system). ok = false where unavailable.
 struct CpuTime {
     bool ok = false;

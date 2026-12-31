@@ -1,5 +1,5 @@
 #pragma once
-// Platform interface of task M10.6a (D11: one header, two implementations: linux/linux_platform_spill.cpp and windows/windows_platform_spill.cpp):
+// Files of parked sessions (one header, two implementations: linux/linux_platform_spill.cpp and windows/windows_platform_spill.cpp):
 // the files of the NVMe tier of parked sessions. Large positional reads and writes that bypass the OS page cache (Linux: O_DIRECT, pread / pwrite,
 // several threads may use one file at once), the spill directory and its housekeeping. Every failure comes back as false with a reason; anything a
 // platform cannot do is "unavailable: <reason>".

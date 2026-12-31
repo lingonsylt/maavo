@@ -208,7 +208,7 @@ struct CpuCapacitySummary {
 };
 CpuCapacitySummary summarize_cpu_capacities(const std::vector<CpuCapacityEntry>& entries);
 
-// CPUID decoding lives in core/cpu_features.h (task 0.2c).
+// CPUID decoding lives in core/cpu_features.h.
 
 // ---------- uname -a ----------
 struct UnameInfo {

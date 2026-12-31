@@ -1,5 +1,5 @@
-// Fills rows of the draft head for the tokens ids[0 .. n): the output head's row and its sketch (from the full head in VRAM), the embedding row and the row <-> token maps. Everything is written by shader stores (like cache_ops.hip), so the draft and sampler kernels never read a stale L2 line.
-// A head or embedding row owns the bytes [row * row_bytes, (row + 1) * row_bytes) and nothing else: the tables are the GGUF rows, one after the other.
+// Fills rows of the draft head for the tokens ids[0 .. n): the row of the output matrix, its sketch, and the row <-> token maps. Everything is written by shader stores (like cache_ops.hip), so the
+// draft and sampler kernels never read a stale L2 line. A row owns its head_row bytes and nothing else: the rows stand one after the other, as in the file.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -26,16 +26,12 @@ extern "C" __global__ __launch_bounds__(256) void draft_rows(RowFill a) {
         const uint4* s = reinterpret_cast<const uint4*>(a.head_src + (size_t)id * a.head_row);
         uint4* d = reinterpret_cast<uint4*>(a.head_dst + (size_t)row * a.head_row);
         for (int k = t; k < a.head_row / 16; k += 256) d[k] = s[k];
-        s = reinterpret_cast<const uint4*>(a.emb_src + (size_t)i * a.emb_row);
-        d = reinterpret_cast<uint4*>(a.emb_dst + (size_t)row * a.emb_row);
-        for (int k = t; k < a.emb_row / 16; k += 256) d[k] = s[k];
         if (a.sketch_dst) copy_sketch(a, id, row, t);
         if (t == 0) {
             a.idmap[row] = id;
-            if (a.inv) a.inv[id] = row;
+            a.inv[id] = row;
         }
     }
-    if (a.inv)   // tokens that lost their row; none of them is in ids
-        for (int i = blockIdx.x * 256 + t; i < a.n_gone; i += gridDim.x * 256) a.inv[a.gone[i]] = -1;
+    for (int i = blockIdx.x * 256 + t; i < a.n_gone; i += gridDim.x * 256) a.inv[a.gone[i]] = -1;   // tokens that lost their row; none of them is in ids
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
 }

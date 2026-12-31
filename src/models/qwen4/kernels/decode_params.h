@@ -17,14 +17,15 @@ constexpr int kE = 2048, kHC = 4, kHD = kHC * kE, kFF = 512;   // embedding, res
 constexpr int kNV = 32, kGH = 128, kCD = 8192;                 // GDN: heads, channels of a head, channels of the causal convolution
 constexpr int kMix = 4096;                                     // channels of a token mixer's output in front of its projection
 
-constexpr int kWMax = 4;             // tokens per pass
-constexpr int kRing = 5;             // snapshots of the short recurrent states: the one after position p lies in slot p mod kRing
+constexpr int kWMax = 5;             // tokens per pass: a pending one and
+constexpr int kMaxDraft = kWMax - 1; // drafts
+constexpr int kRing = kWMax + 1;     // snapshots of the short recurrent states: the one after position p lies in slot p mod kRing
 constexpr int kCSlot = kCD * 3, kHistSlot = 9 * kHD;   // floats of a snapshot: convolution of a GDN block, PLE history
 // The long one, a matrix S [channel][key] per head of a GDN block. Every token takes S to decay * S + delta k^T. Writing it back after every token would cost more than all the rest of the block, so
 // memory holds S as it was in front of an earlier position, the base, and the factors decay, delta and k of the tokens since. A pass takes the same steps again, in the same order: S has the same
 // bits as if it had never left the registers. When the ring of factors is nearly full, a pass writes S back and becomes the base.
 constexpr int kSSlot = kNV * kGH * kGH;       // floats of S
-constexpr int kFactors = 16, kReplay = kFactors - kWMax;     // tokens in the ring: the factors of position p lie in slot p mod kFactors; most tokens between the base and a pass
+constexpr int kReplay = 12, kFactors = kReplay + kWMax;      // most tokens between the base and a pass; tokens in the ring: the factors of position p lie in slot p mod kFactors
 constexpr int kKeyHeads = 16;        // heads j and j + 16 have the same key
 constexpr int kFDelta = kKeyHeads * kGH, kFDecay = kFDelta + kNV * kGH, kFSlot = kFDecay + 64;   // floats of a slot: keys [kKeyHeads][spread_at(key)], deltas [kNV][kGH], decays [kNV]
 constexpr int spread_at(int i) { return (i & 15) * 8 + (i >> 4); }   // a lane of the wave reads its share of a key in one piece (decode_gdn.h)
@@ -56,14 +57,19 @@ constexpr int down_type(int kind) {
 //   steps  [32 lanes][8 rows] bytes: the step of the 64 columns of a lane
 //   rows   [8 rows] PSketchRow
 struct PSketchRow { float unit, err; };          // err: root mean square error of a weight
+// For a second look at the rows that the sketch leaves over: one more bit b per weight, which is then about (4h + 2b - 7) * step * unit, with half the error. Blocks of eight rows:
+//   bits   [8 rows][32 lanes][2] words; bit k + 8c of word m of a lane: column 64 * lane + 32 * m + 4 * k + c
+//   rows   [8 rows] PSketchRow
 constexpr int kSketchRows = 8, kSketchLanes = 32, kSketchCodes = kE / 4;    // rows of a block; steps, and bytes of codes of a row
 constexpr int kSketchSteps = kSketchRows * kSketchCodes, kSketchUnits = kSketchSteps + kSketchLanes * kSketchRows, kSketchBlock = kSketchUnits + kSketchRows * 8;   // offsets in a block, its size
-constexpr int kScreenTop = 48;       // largest number of best rows the screened head is asked for
+constexpr int kFineBits = kE / 8, kFineUnits = kSketchRows * kFineBits, kFineBlock = kFineUnits + kSketchRows * 8;   // bytes of bits of a row; offset in a block, its size
+constexpr int kScreenTop = 128;      // largest number of best rows the screened head is asked for
 
 // ---------------------------------------------------------------------------------------------
 // Phases of the two programs, in the order of a pass. Between two phases stands a grid barrier.
 enum Phase : int {
-    P_EMB, P_EH,                                      // draft step: normalized embedding and hidden state, their projection to the residual
+    P_INPUT,                                          // what the pass begins with; draft step: normalized embedding and hidden state,
+    P_EH,                                             // and their projection to the residual
     P_PLE_ROWS, P_PLE_KV, P_PLE_ADD,                  // engram rows, their key and value projections, their share of the residual
     P_DOWN_A, P_UP_A,                                 // hyper-connection in front of the token mixer: low-rank vector, mixed input
     P_GDN_IN, P_GDN_STEP, P_GDN_OUT,                  // gated delta net
@@ -72,14 +78,14 @@ enum Phase : int {
     P_ROUTE, P_GATE_UP, P_EXPERT_DOWN,                // mixture of experts
     P_DOWN_H, P_UP_H, P_HEAD,                         // hyper-connection in front of the head, output head,
     P_SCREEN, P_EXACT,                                // or its screened form: bounds of all logits, the logits that can be among the best
-    P_CAND, P_DRAW,                                   // draft: candidates of the sampler, the last draw
+    P_CAND, P_DRAW,                                   // sampled round: candidates of the sampler; the last draft, or the verification of the drafts
     P_END
 };
 constexpr int kPhases = P_END;
 inline const char* phase_name(int p) {
-    static const char* n[] = {"draft: embedding + norms", "draft: input projection", "ple: engram rows", "ple: key + value", "ple: add", "hc mixer: down", "hc mixer: up", "gdn: q/k/v/gate",
+    static const char* n[] = {"inputs", "draft: input projection", "ple: engram rows", "ple: key + value", "ple: add", "hc mixer: down", "hc mixer: up", "gdn: q/k/v/gate",
                               "gdn: step", "gdn: out", "qsa: q/k/v + indexer", "qsa: norm + rope", "qsa: attention", "qsa: out", "hc experts: down", "hc experts: up",
-                              "moe: router + shared gate/up", "moe: gate/up", "moe: down", "hc head: down", "hc head: up", "head", "head: bounds", "head: best rows", "draft: candidates", "draft: draw"};
+                              "moe: router + shared gate/up", "moe: gate/up", "moe: down", "hc head: down", "hc head: up", "head", "head: bounds", "head: best rows", "candidates", "draw"};
     static_assert(sizeof n / sizeof *n == kPhases);
     return p >= 0 && p < kPhases ? n[p] : "?";
 }
@@ -130,15 +136,16 @@ struct PHc {                         // hyper-connection of a half layer
 struct PExpert {                     // == gpu::ExpertPtrsHost
     const void PK_AS *gate, *up, *down;
 };
-// Where the pointers of a block's expert table may lead when the experts are cached (host_lo == 0: not checked)
+// Where the pointers of a block's expert table may lead when the experts are cached (host_lo == 0: not checked): into one of three ranges
 struct PCacheRng {
     unsigned long long host_lo, host_hi;     // host store [256][stride], as the device sees it
     unsigned long long arena_lo, arena_hi;   // rows of the VRAM arena in use
+    unsigned long long loose_lo, loose_hi;   // from the lowest row outside of it to the highest
     unsigned long long stride;
     unsigned off[3];                         // gate, up, down inside an expert
-    unsigned pad[3];
+    unsigned pad;
 };
-static_assert(sizeof(PCacheRng) == 64);
+static_assert(sizeof(PCacheRng) == 72);
 
 // K, V and indexer rows of one block. The row of position p is p, or, for a paged sequence, pt[p / kMsPage] * mK + p % kMsPage; indexer rows and pooled blocks have their own multipliers.
 struct PKv {
@@ -158,6 +165,16 @@ struct PState {
 struct PFold {
     int base;                        // S holds the tokens in front of this position,
     int write;                       // 1: and those in front of the pass when it has ended
+};
+
+// Argument of gdn_fold (gdn_fold.hip): the matrices S of the GDN blocks in front of position `to`, from those in front of `from` and the factors of the tokens between
+struct PFoldJob {
+    const float *S, *F;              // [block][kSSlot], [block][kFactors][kFSlot]
+    float* out_S;                    // [block * out_S_step]; may be S
+    const float* conv;               // [block * conv_step]: snapshots that are copied along,
+    float* out_conv;                 // [block * out_conv_step]: to here; null: they are not
+    size_t out_S_step, conv_step, out_conv_step;
+    int from, to;
 };
 
 struct PLayer {
@@ -181,7 +198,7 @@ struct PMtp {                        // what the draft chain has beside its bloc
     PLayer layer;                    // QSA and experts, with its own K, V and indexer rows
     PLin eh_proj;                    // [kE][2 kE]: embedding and one stream of the hidden state
     const float PK_AS *enorm, *hnorm;        // [kE], [kHD]
-    const uint8_t PK_AS * emb;       // [n_rows][emb_row] embeddings of the draft vocabulary, in the type of the file
+    const uint8_t PK_AS * emb;       // host memory: [n_rows][emb_row] embeddings of the draft vocabulary, in the type of the file
     int emb_type, emb_row;           // ggml type id (13 Q5_K, 8 Q8_0, 20 IQ4_NL), bytes per row
     const int PK_AS * idmap;         // [n_rows] token of every row, ascending
     int PK_AS *d_tok, *d_row;        // [kMaxDraft] the drafts: token, row
@@ -208,14 +225,14 @@ struct Ctl {
 static_assert(sizeof(Ctl) == 1280 + 2048);
 
 // The expert cache as the engine saw it just before the pass. It only decides which workgroup computes what, and where a missing expert is kept: the weights are read through the expert table.
-constexpr int kLandMax = 96;
+constexpr int kLandMax = 256;          // the first passes of a reply miss up to 200, and the rows that the prompt had borrowed are empty
 constexpr int kLaneMinWg = 24;       // smallest grid with miss lanes: at least 18 workgroups are left for the resident experts
 struct PSched {
     unsigned long long res[kLogLayers][4];   // bit x of block il: expert x is in VRAM
-    unsigned long long arena;                // address of slot row 0
+    unsigned long long cells;                // address of the lowest row
     int lanes;                               // workgroups that take the missing experts of a block
     int nland;                               // used entries of land
-    unsigned land[kLandMax];                 // free cells for the missing experts of the pass, in the order of (block, first route): (address - arena) / 256
+    unsigned land[kLandMax];                 // free cells for the missing experts of the pass, in the order of (block, first route): (address - cells) / 256
 };
 
 // Rotary positions of a sequence with images that all end in front of the tokens of the pass: position r has the rotary position r - shift. The pooled key of a block takes the position of its
@@ -227,26 +244,44 @@ struct PImagePos {
 };
 constexpr PImagePos kNoImages = {0, -1, {0, 0, 0}};
 
+// What the host gives a window pass, in pinned memory that both see at once. A pass starts without its engram rows: they come from the disk, and it does not need them before the second block.
+constexpr int kEngramBytes = 16 * 80;    // of the rows of a token, one behind the other (IQ4_NL: 72 bytes each, Q4_1: 80)
+constexpr unsigned kNoEngram = ~0u;
+struct PInputs {
+    float emb[kWMax][kE];                // embeddings of the tokens, except of those that are drafts (PTokenW::drafts)
+    unsigned engram[kWMax][kEngramBytes / 4];
+    PSched sched;                        // for PGlobalW::sched
+    unsigned _p0[32];
+    unsigned engram_of;                  // PTokenW::seq of the pass whose engram rows are there; kNoEngram: they will not come
+    unsigned _p1[31];
+};
+
 // Activations (xq_*, xm_*) are vectors in fixed point: two bytes per column, and 16 bytes of scales and sums per 32 columns (decode_types.h). W = kWMax.
 struct PGlobalW {
     const PLayer PK_AS * layers;     // [n_layer]
-    const PMtp PK_AS * mtp;          // draft chain only
+    const PMtp PK_AS * mtp;          // null: no draft chain
     int n_layer, n_wg;               // n_wg: workgroups that compute, the workers
     int stream_from, streamers;      // the others read ahead: they are the ones on the WGPs from stream_from on; their number
     const PStream PK_AS * stream;    // [n_stream] what they read
     int n_stream;
     int stream_ahead, stream_depth;  // pages: most between the pass and what they read; of a wave on their way
-    int pad;
+    int grid;                        // all workgroups of a launch: workers and streamers, or workers and the watch (decode_stream.h)
+    const unsigned PK_AS * bus;      // a word of host memory
+    const PInputs PK_AS * in;        // window passes only
     PHc head_hc;
     PLin output;
     const uint8_t PK_AS * sketch;    // [output.rows / 8][kSketchBlock] of the output matrix; null: no screened head
+    const uint8_t PK_AS * fine;      // [output.rows / 8][kFineBlock], for the second look of a window pass
+    int far;                         // 1: `output` is in host memory,
+    const uint8_t PK_AS * held;      // but these rows of it are in VRAM (those of the draft head),
+    const int PK_AS * held_at;       // [output.rows] each at its place among them, the others at -1. Null: no row is, and `held` is any place in VRAM as long as a row
     float rms_eps, theta_scale;
     int n_rot, idx_top_blocks;       // idx_top_blocks: pooled blocks a token attends to at most
     int n_vocab, score_stride;       // length of a logits row, of a scores row
     int engram_row_bytes, engram_type;       // ggml type id: 20 IQ4_NL, 3 Q4_1
     unsigned long long gdn_layers, ple_layers, expert_kind[4];   // bit il: block il is a GDN block, has the PLE phases, bit b of its expert kind
     int variant[kPhases];            // of the function that runs a phase
-    const PSched PK_AS * sched;
+    PSched PK_AS * sched;
     Ctl PK_AS * ctl;
     unsigned long long PK_AS * prof; // [kProfWords]
     int PK_AS * route_log;           // [W][kLogLayers][8] the experts of every block and token (trunk), [step][8] (draft); null: off
@@ -268,28 +303,18 @@ struct PGlobalW {
     int8_t PK_AS * xq_h; void PK_AS * xm_h;  // as activations
     int8_t PK_AS * xq_s; void PK_AS * xm_s;  // [W], of kFF columns: those of the shared expert
     float PK_AS *routed, *shout;     // [W][kE] outputs of the routed experts and of the shared one
-    const uint8_t PK_AS * eng_dev;   // PLE: [W][16] engram rows,
-    float PK_AS *ple_eg, *ple_k, *ple_v;     // [W][kE] their values, [W][kHD] and [W][kE] projections
+    float PK_AS *ple_eg, *ple_k, *ple_v;     // PLE: [W][kE] values of the engram rows, [W][kHD] and [W][kE] their projections
     float PK_AS * ple_hist;          // [kRing][9][kHD]
     float PK_AS * logits;            // [W][n_vocab]
     float PK_AS * cand_v; int PK_AS * cand_i;   // [W][n_wg] best logit of every workgroup and its row; screened head: at least the bound of the pass, and no row (INT_MAX) where the workgroup has none that reaches it
     float PK_AS * lead;              // [W][8 n_wg] screened head: logit of the row with the best estimate of every wave
     int PK_AS * out_token;           // [W]
-};
-
-struct PTokenW {                     // argument of a window pass
-    int pos0;                        // position of the first token (several sequences: PTokMs holds the positions, this is the largest one minus N - 1)
-    int want_head, want_logits;      // run the output head (argmax of every token); store the logits too
-    int prof;                        // stamp the phases
-    int sched;                       // PGlobalW::sched describes this pass
-    unsigned seq;                    // number of the launch: a different one for at least two launches in a row
-    PImagePos img;
-    PFold fold;
-    int top;                         // > 0: the screened head. Only the `top` best logits of a token are asked for: PGlobalW::logits has them, and lower values in all rows that are not among them
+    int PK_AS * verdict;             // [W][4] verification: draft accepted, token if the pass ends here, no mass left for it, too many candidates
 };
 
 // ---- a pass over tokens of several sequences (decode_window_ms*.hip) ------------------------------------------------------------------------------------------------
 // The tokens of a sequence are neighbours in the window and have consecutive positions. Only the addresses of the state differ from a pass over one sequence.
+constexpr int kMsTokens = 4;         // tokens per pass
 constexpr int kMsSlots = 8;          // sequences per engine (0: the primary one, whose K and V are flat)
 constexpr int kMsPage = 1024;        // positions per page
 // A page of the pool: 1024 rows of K, 1024 of V, 1024 indexer rows, 256 pooled blocks. mK = bytes of a page / bytes of a K row, mI = mP = bytes of a page / 256. The scales lie apart.
@@ -299,10 +324,10 @@ struct PSessDesc {
     const PState PK_AS * L;          // [n_layer + 1], the MTP block last
 };
 struct PTokMs {
-    int pos[kWMax], sid[kWMax];      // of token n: position, sequence
+    int pos[kMsTokens], sid[kMsTokens];      // of token n: position, sequence
     int nrun, pad0, pad1, pad2;      // sequences in the pass
-    int run_b[kWMax], run_w[kWMax];  // of run r: first token, tokens
-    PFold fold[kWMax];               // (PTokenW::fold is not used)
+    int run_b[kMsTokens], run_w[kMsTokens];  // of run r: first token, tokens
+    PFold fold[kMsTokens];           // (PTokenW::fold is not used)
     const PSessDesc PK_AS * sess;    // [kMsSlots]
 };
 
