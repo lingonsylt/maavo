@@ -135,7 +135,7 @@ if(MAAVO_GPU)
         list(GET area 1 _prefix)
         add_test(NAME gpu_${_name} COMMAND maavo_gpu_tests ^${_prefix}
                  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-        set_tests_properties(gpu_${_name} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE)
+        set_tests_properties(gpu_${_name} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE LABELS "full")
     endforeach()
     # V1: the scheduler with the confidence gate; MAAVO_SPEC_GATE is read once per process
     set_tests_properties(gpu_gated_sessions PROPERTIES ENVIRONMENT "MAAVO_SPEC_GATE=1")
