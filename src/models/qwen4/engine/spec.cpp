@@ -123,7 +123,7 @@ const sampling::DraftGate& env_draft_gate() {
         sampling::DraftGate r;
         const char* v = std::getenv("MAAVO_SPEC_GATE");
         if (!v || !*v || std::string(v) == "0") return r;
-        if (std::string(v) == "1") r = {{0.9, 0.85, 0.7}, {0.6, 0.5, 0.6}};
+        if (std::string(v) == "1") r = {{0.8, 0.8, 0.9}, {0.5, 0.5, 0.8}};
         else {
             double x[6];
             int end = -1;
