@@ -25,10 +25,9 @@ static_assert(maavo_pk::kMaxCatch + maavo_pk::kMaxDraft - 1 <= maavo_pk::kWMax *
 class DecodeProgram {
 public:
     maavo_pk::PGlobalW g{};         // host copy of the table
-    DecodeReply* reply = nullptr;   // pinned: see read()
+    gpu::Pinned<DecodeReply> reply;   // see read()
 
     DecodeProgram() = default;
-    ~DecodeProgram();
     DecodeProgram(const DecodeProgram&) = delete;
     DecodeProgram& operator=(const DecodeProgram&) = delete;
 
@@ -57,7 +56,7 @@ private:
     void choose_functions(const maavo_pk::PLayer* layers, const maavo_pk::PMtp* mtp);
     std::vector<maavo_pk::PStream> matrices(const maavo_pk::PLayer* layers) const;
     gpu::DeviceBuffer table_, memory_;
-    unsigned long long* prof_ = nullptr;   // pinned
+    gpu::Pinned<unsigned long long> prof_;
     int static_pages_ = 0;
 };
 

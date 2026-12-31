@@ -17,7 +17,6 @@
 #include "core/quant/dequant.h"
 #include "core/threads.h"
 #include "gpu/device.h"
-#include "gpu/gemv.h"
 #include "gpu/module.h"
 #include "gpu/sampler.h"
 #include "gpu/vmm.h"
@@ -70,14 +69,14 @@ struct ParkPool {
     bool can_grow() const { return allocated + kBlock <= budget; }
     // One more block
     void grow() {
-        const auto t0 = std::chrono::steady_clock::now();
+        const double t0 = now_ms();
         void* b = nullptr;
         const hipError_t e = hipHostMalloc(&b, kBlock, hipHostMallocDefault);
         if (e != hipSuccess) throw std::runtime_error(std::string("unavailable: hipHostMalloc of a park pool block failed: ") + hipGetErrorString(e));
         blocks.push_back(static_cast<std::uint8_t*>(b));
         allocated += kBlock;
         for (std::size_t o = 0; o < kBlock; o += kPage) free_pages.push_back(static_cast<std::uint8_t*>(b) + o);
-        alloc_ms_total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        alloc_ms_total += now_ms() - t0;
     }
     // Pages for `bytes`; grows the pool when it has too few. Throws with the reason.
     std::vector<std::uint8_t*> take(std::size_t bytes, double& alloc_ms, bool new_image = true) {
@@ -126,10 +125,8 @@ struct Engine::Impl {
     int device = 0;                     // HIP ordinal
     hipStream_t stream = nullptr;
 
-    std::unique_ptr<gpu::GemvKernels> gemv;
-    std::unique_ptr<gpu::MoeKernels> moe;
-    std::unique_ptr<gpu::Launcher> ops;
-    std::uint64_t nl = 0;   // launches outside ops (GEMV, quantize, MoE)
+    struct Ops;                         // engine_ops.cpp
+    std::shared_ptr<Ops> ops;           // ExecMode::Ops (shared: the other source files do not know the type)
 
     // weights
     std::vector<LayerW> layers;
@@ -139,9 +136,7 @@ struct Engine::Impl {
     const gguf::TensorInfo* engram = nullptr;
     quant::DequantFn embd_deq = nullptr, engram_deq = nullptr;
     std::size_t embd_row_bytes = 0, engram_row_bytes = 0;
-    bool ple_quant = false;     // the PLE projections are quantized (AD-IQ4_XS), not BF16
-    std::unique_ptr<gpu::Launcher> evar;   // engram_var.co: the op of ExecMode::Ops that reads a Q4_1 engram table
-    DeviceBuffer dense_arena, expert_vram, state, scratch, expert_tables;
+    DeviceBuffer dense_arena, expert_vram, state, expert_tables;
     std::vector<gpu::Pinned<std::uint8_t>> pinned;   // the experts of every block, unless they are in VRAM, and behind them the output matrix if that is in host memory too (head_far)
     struct ExpertStore { ExpertGeom g; const std::uint8_t* at = nullptr; };
     std::vector<ExpertStore> experts;   // of every block: where its 256 records are, in pinned memory or VRAM, and their layout
@@ -207,18 +202,6 @@ struct Engine::Impl {
     Engine::PrefillInfo pf_info;
     void setup_prefill();
 
-    // scratch (device)
-    float *H, *xn, *lo, *z, *gate, *a, *inj, *y, *Eg, *key, *value, *qkvz, *ba, *u, *beta, *gdec, *og, *Qf, *Kp, *Vp,
-        *Ik, *Iq, *Qn, *IQn, *scores, *O, *rlog, *wts, *moe_h, *moe_part, *moe_out, *shg, *shu, *shh, *shout, *logits,
-        *yffn;
-    int *sel, *nsel, *ids, *amax;
-    std::int8_t* xq;
-    void* xm;
-    std::uint8_t* eng_dev;
-    // pinned host staging
-    gpu::Pinned<float> h_H;
-    gpu::Pinned<std::uint8_t> h_eng;
-
     std::vector<std::int32_t> history;
     int n_past = 0;
     float theta_scale = 0;
@@ -263,6 +246,8 @@ struct Engine::Impl {
         }
     }
     void setup_decode();
+    void setup_ops();
+    void ops_argmax(std::int32_t* argmax);         // of the position behind end_hidden
     maavo_pk::PLayer decode_layer(int il) const;
     void decode_dimensions(maavo_pk::PGlobalW& g) const;
     // Throws instead of taking fewer than asked for: the workgroups that compute must stay at least kMinWg
@@ -362,7 +347,6 @@ struct Engine::Impl {
     DeviceBuffer own_hidden;                       // this
     bool prefill_end = false;                      // the sequence ends where a prefill has ended: end_hidden is valid
     void head_pass(std::int32_t* argmax, int keep);
-    void ops_head(float* host_logits, std::int32_t* argmax);
     const char* sketch_blocker(std::size_t rows) const;
     static int best_needed(const sampling::Params& sp);
     int screened(const std::uint8_t* sketch, int keep) const;
@@ -451,36 +435,8 @@ struct Engine::Impl {
 
     void bind_all();
 
-    // ---- ops -----------------------------------------------------------------------------------
-    template <class... A>
-    void L(const char* k, unsigned grid, unsigned block, A... a) {
-        ops->launch(k, grid, block, stream, a...);
-    }
-    void quantize(const float* x, int cols);
-    // y = W x. For quantized weights x must have been passed to quantize() just before (xq / xm).
-    void lin(const Lin& l, const float* x, float* y);
-    void tap(const char* name, int il, const float* dev, int n);
-
-    // a = hyper-connection mix of H (spec 3.4); inj (hc floats) is written when the down projection has inject rows.
-    void hc_mix(const float* Hs, const HcW& w, float* a_out, float* inj_out);
-
-    void ple(const LayerW& Lw);
-
-    void gdn_layer(const LayerW& Lw);
-
-    void qsa_layer(const LayerW& Lw, int il, int pos);
-
-    // Tests: `chooser` replaces the router's choice. The weights are the router's probabilities of the experts it takes, scaled to a sum of 1.
-    RouteHook chooser;
-    void choose_experts();
-    void moe_layer(const LayerW& Lw);
-
-    int cur_il = 0;
-    bool hc_attn_half = false;
-    void layer(int il, int pos);
-
     // ---- memory --------------------------------------------------------------------------------
-    void allocate(std::string& why);
+    void allocate();
     void reset_state();
 
     // ---- recurrent state (recurrent.h) ---------------------------------------------------------------------------------------------------------
@@ -556,7 +512,7 @@ struct Engine::Impl {
     std::vector<std::unique_ptr<std::uint8_t[]>> blob_pool;
     // One spare snapshot buffer, allocated and touched on a background thread after a take that found the pool empty, so that the first touch of fresh pages (7 ms to 288 ms
     // per 66 MiB measured in the agent replay, more under memory pressure) is not paid inside a request
-    std::future<std::uint8_t*> blob_spare;
+    std::future<std::unique_ptr<std::uint8_t[]>> blob_spare;
     std::unique_ptr<std::uint8_t[]> blob_take_fresh();
     void blob_refill();
     void ckpt_drop_after(int pos);   // drops the checkpoints at positions > pos (pos < 0: all)

@@ -108,11 +108,11 @@ int Engine::Impl::restore_plan(const std::vector<std::int32_t>& hist, int np, bo
     // the whole timeline is a prefix of the prompt: continue it. Only from an even position: the paired attention kernels make a run that starts on an odd position round
     // differently from one uninterrupted run; the checkpoint one token earlier (taken at the end of an odd-length prefill) serves instead.
     if (lcp == hs && hs == np && hs >= 1 && hs <= cap && (hs & 1) == 0 && can_go_on) { *how = "continue"; return hs; }
-    const int lim = std::min(lcp, cap);
-    for (const Ckpt& c : ck)
-        if (c.pos <= lim && (!*best || c.pos > (*best)->pos) && c.hash == fnv(tokens, c.pos)) *best = &c;
-    if (*best) { *how = "checkpoint"; return (*best)->pos; }
-    return 0;
+    const auto it = std::find_if(ck.rbegin(), ck.rend(), [&](const Ckpt& c) { return c.pos <= std::min(lcp, cap) && c.hash == fnv(tokens, c.pos); });   // they are sorted by position
+    if (it == ck.rend()) return 0;
+    *best = &*it;
+    *how = "checkpoint";
+    return it->pos;
 }
 
 std::uint64_t Engine::Impl::fnv(const std::int32_t* t, int n) {
@@ -132,15 +132,14 @@ std::uint64_t Engine::Impl::state_fingerprint() const {
 }
 
 std::unique_ptr<std::uint8_t[]> Engine::Impl::blob_take_fresh() {
-    if (blob_spare.valid()) return std::unique_ptr<std::uint8_t[]>(blob_spare.get());
-    return std::unique_ptr<std::uint8_t[]>(new std::uint8_t[ckpt_bytes_one]);
+    return blob_spare.valid() ? blob_spare.get() : std::make_unique_for_overwrite<std::uint8_t[]>(ckpt_bytes_one);
 }
 
 void Engine::Impl::blob_refill() {
     if (!blob_pool.empty() || blob_spare.valid()) return;
     if ((ckpts.size() + 1) * ckpt_bytes_one > (std::size_t(opt.prefix_cache_mib) << 20)) return;   // the next take evicts and recycles a buffer
     const std::size_t n = ckpt_bytes_one;
-    blob_spare = std::async(std::launch::async, [n] { auto* p = new std::uint8_t[n]; std::memset(p, 0, n); return p; });
+    blob_spare = std::async(std::launch::async, [n] { return std::make_unique<std::uint8_t[]>(n); });
 }   // recycled snapshot buffers: first touch of fresh pages is slow on a loaded host (measured 450 ms per 63 MiB), reuse is not
 
 void Engine::Impl::ckpt_drop_after(int pos) {
@@ -163,7 +162,7 @@ void Engine::Impl::ckpt_take(int pos, bool in_image) {
     if (opt.prefix_cache_mib <= 0) return;
     if (pos < 1 || (in_image ? pos > static_cast<int>(history.size()) : pos != static_cast<int>(history.size()))) return;
     for (const Ckpt& c : ckpts) if (c.pos == pos) return;
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     if (ckpt_bytes_one == 0) ckpt_bytes_one = fixed_bytes();
     const std::size_t cap = std::size_t(opt.prefix_cache_mib) << 20;
     if (ckpt_bytes_one > cap) return;
@@ -193,17 +192,17 @@ void Engine::Impl::ckpt_take(int pos, bool in_image) {
     Ckpt c;
     c.pos = pos;
     c.hash = fnv(history.data(), pos);
-    const auto ta = std::chrono::steady_clock::now();
+    const double ta = now_ms();
     if (!blob_pool.empty()) { c.blob = std::move(blob_pool.back()); blob_pool.pop_back(); }
     else c.blob = blob_take_fresh();
-    pfx.alloc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count();
+    pfx.alloc_ms += now_ms() - ta;
     MAAVO_HIP(hipStreamSynchronize(stream));
     std::memcpy(c.blob.get(), h_image, ckpt_bytes_one);
     auto it = ckpts.begin();
     while (it != ckpts.end() && it->pos < pos) ++it;
     ckpts.insert(it, std::move(c));
     ++pfx.taken;
-    pfx.take_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    pfx.take_ms += now_ms() - t0;
     blob_refill();
 }
 
@@ -241,7 +240,7 @@ int Engine::prefix_restore(const std::int32_t* tokens, int n) {
     Impl& I = *impl_;
     if (I.opt.prefix_cache_mib <= 0) throw std::runtime_error("prefix_restore: the engine was opened without a prefix cache (EngineOptions::prefix_cache_mib = 0)");
     if (n < 1) throw std::runtime_error("prefix_restore: empty prompt");
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     const Impl::Ckpt* best = nullptr;
     const char* how = "reset";
     int lcp = 0;
@@ -255,7 +254,7 @@ int Engine::prefix_restore(const std::int32_t* tokens, int n) {
     }
     I.pfx.kept = kept;
     I.pfx.how = how;
-    I.pfx.restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    I.pfx.restore_ms = now_ms() - t0;
     return kept;
 }
 

@@ -164,7 +164,6 @@ void Engine::Impl::bind_all() {
             bind_f32(L.ple_conv, blk(il, "ple_conv1d.weight"), std::uint64_t(HD) * cfg.ple_conv_kernel);
             const bool q = ple_is_quantized(find(blk(il, "ple_key.weight"))->type_id, find(blk(il, "ple_value.weight"))->type_id);   // throws for a type without a kernel
             if (q != (L.ple_key.kind == Lin::Quant) || q != (L.ple_value.kind == Lin::Quant)) throw std::logic_error("PLE projection kinds disagree with their types");
-            ple_quant = ple_quant || q;
         }
         if (is_mtp_block) {
             if (L.has_ple || L.gdn) throw std::runtime_error("the MTP block is expected to be a QSA block without PLE");
@@ -198,7 +197,7 @@ void Engine::Impl::bind_all() {
     if (engram_row_bytes != want_row) throw std::runtime_error("unexpected engram row size");
 }
 
-void Engine::Impl::allocate(std::string&) {
+void Engine::Impl::allocate() {
     const int n_bind = static_cast<int>(layers.size());   // trunk layers (+ the MTP block)
     const int n_gdn = [&] { int n = 0; for (int il = 0; il < n_bind; ++il) n += layers[il].gdn; return n; }();
     const int n_qsa = n_bind - n_gdn;
@@ -229,7 +228,7 @@ void Engine::Impl::allocate(std::string&) {
     std::size_t free_b = 0, total_b = 0;
     gpu::vram_info(free_b, total_b);
     const std::size_t kv_full = kv_bytes_for(opt.max_ctx), kv_init = kv_bytes_for(std::min(opt.max_ctx, std::max(opt.kv_initial_positions, 1)));
-    const auto other_nokv = [&] { return dense + state_b + (96ull << 20); };   // + scratch, logits, modules
+    const auto other_nokv = [&] { return dense + state_b + (96ull << 20); };   // + logits, modules
     const std::size_t head_room = 768ull << 20;
     if (mode == ExpertMode::Auto) {
         mode = (other_nokv() + kv_full + exp_bytes + head_room <= free_b) ? ExpertMode::Vram : (opt.exec == ExecMode::Window ? ExpertMode::Cache : ExpertMode::HostPinned);
@@ -387,29 +386,6 @@ void Engine::Impl::allocate(std::string&) {
         kv_map_dedicated(kv_grow ? std::min(opt.max_ctx, std::max(opt.kv_initial_positions, 1)) : opt.max_ctx);
     }
     st.kv_int8_resolved = opt.kv_int8 != 0;
-    // scratch
-    const std::size_t nblk = std::size_t(opt.max_ctx) / 4 + 16;
-    const std::size_t scratch_b = (std::size_t(cfg.n_vocab) + 140000) * 4 + nblk * 4 + (2 << 20);
-    scratch.alloc(scratch_b);
-    st.vram_scratch_bytes = scratch_b;
-    {
-        std::uint8_t* p = scratch.as<std::uint8_t>();
-        auto fl = [&](std::size_t n) { float* r = reinterpret_cast<float*>(p); p += align_up(n * 4, 256); return r; };
-        auto in = [&](std::size_t n) { int* r = reinterpret_cast<int*>(p); p += align_up(n * 4, 256); return r; };
-        H = fl(HD); xn = fl(HD); lo = fl(256); z = fl(272); gate = fl(HD); a = fl(E); inj = fl(8); y = fl(E); Eg = fl(E);
-        key = fl(HD); value = fl(E); qkvz = fl(12288); ba = fl(64); u = fl(CD); beta = fl(NV); gdec = fl(NV); og = fl(4096);
-        Qf = fl(8192); Kp = fl(512); Vp = fl(512); Ik = fl(128); Iq = fl(512); Qn = fl(4096); IQn = fl(512);
-        scores = fl(nblk); O = fl(4096); rlog = fl(256); wts = fl(8); moe_h = fl(gpu::MoeKernels::h_bytes(1) / 4);
-        moe_part = fl(gpu::MoeKernels::part_bytes(1) / 4); moe_out = fl(E); shg = fl(FF); shu = fl(FF); shh = fl(FF);
-        shout = fl(E); yffn = fl(E); logits = fl(cfg.n_vocab);
-        sel = in(512 + 16); nsel = in(4); ids = in(8); amax = in(4);
-        xq = reinterpret_cast<std::int8_t*>(p); p += align_up(gpu::xq_bytes(1, HD), 256);
-        xm = p; p += align_up(gpu::xmeta_bytes(1, HD), 256);
-        eng_dev = p; p += align_up(16 * engram_row_bytes, 256);
-        if (static_cast<std::size_t>(p - scratch.as<std::uint8_t>()) > scratch_b) throw std::logic_error("scratch overflow");
-    }
-    h_H.alloc(HD);
-    h_eng.alloc(16 * engram_row_bytes);
 }
 
 std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOptions& opt, std::string& error) {
@@ -428,12 +404,12 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
         I.opt.kv_int8 = opt.kv_int8 ? 1 : 0;
         if (opt.verbose) std::fprintf(stderr, "engine: KV cache %s (forced by the option)\n", I.opt.kv_int8 ? "int8" : "F16");
     }
-    const auto t_open0 = std::chrono::steady_clock::now();
+    const double t_open0 = now_ms();
     auto t_ph = t_open0;
     const bool open_mem = [] { const char* e = std::getenv("MAAVO_OPEN_PROFILE"); return e && e[0] == '2'; }();
     auto phase = [&](const char* name) {   // open-phase timer (EngineStats::open_phases_ms; printed with verbose or MAAVO_OPEN_PROFILE=1)
-        const auto t = std::chrono::steady_clock::now();
-        I.st.open_phases_ms.emplace_back(name, std::chrono::duration<double, std::milli>(t - t_ph).count());
+        const double t = now_ms();
+        I.st.open_phases_ms.emplace_back(name, t - t_ph);
         t_ph = t;
         if (open_mem) {   // host memory of the process after every open phase (MAAVO_OPEN_PROFILE=2)
             const platform::ProcessMemory pm = platform::process_memory();
@@ -461,21 +437,17 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
             if (m && I.engram->data >= m && I.engram->data + I.engram->n_bytes <= m + sh.map.size) I.engram_map = &sh.map;
         }
         if (!I.engram_map) throw std::runtime_error("the engram table is not inside a mapping of the model file");
-        I.gemv = std::make_unique<gpu::GemvKernels>();
-        I.moe = std::make_unique<gpu::MoeKernels>();
-        I.ops = std::make_unique<gpu::Launcher>("ops");
-        if (opt.exec == ExecMode::Ops && I.engram->type_id == quant::GGML_Q4_1) I.evar = std::make_unique<gpu::Launcher>("engram_var");
         I.fold_mod = std::make_unique<gpu::Module>("gdn_fold");
         I.f_fold = gpu::Kernel(*I.fold_mod, "gdn_fold");
-        phase("module load (gemv, moe, ops)");
+        phase("module load");
         I.theta_scale = std::pow(I.cfg.rope_freq_base, -2.0f / static_cast<float>(I.cfg.n_rot));
         I.wgs = opt.wgs > 0 ? opt.wgs : 60;
-        std::string why;
-        I.allocate(why);
-        phase("allocate: remainder (state, KV VA, scratch)");
+        I.allocate();
+        phase("allocate: remainder (state, KV VA)");
         if (I.opt.kv_int8 && opt.exec != ExecMode::Window) throw std::runtime_error("unsupported: the int8 KV cache is implemented for the window exec mode (and its batched prefill, MTP draft) only");
         if (opt.mtp && opt.exec != ExecMode::Window) throw std::runtime_error("unsupported: the MTP draft needs the window exec mode");
         if (opt.exec == ExecMode::Window) I.setup_decode();
+        else I.setup_ops();
         phase("setup decode kernels + MTP");
         if (opt.prefill_chunk > 0) I.setup_prefill();   // before the cache arena takes the free VRAM
         if (!opt.mmproj.empty()) I.open_vision();
@@ -499,7 +471,7 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
                          I.mode == ExpertMode::Vram ? "all resident in VRAM" : I.mode == ExpertMode::Cache ? "in pinned host memory + VRAM slot cache" : "in pinned host memory (zero-copy)", I.st.vram_dense_bytes / 1048576.0,
                          I.st.vram_expert_bytes / 1048576.0, I.st.vram_state_bytes / 1048576.0, I.st.vram_scratch_bytes / 1048576.0,
                          I.st.host_pinned_bytes / 1048576.0, opt.max_ctx);
-        I.st.open_total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_open0).count();
+        I.st.open_total_ms = now_ms() - t_open0;
         const char* ep = std::getenv("MAAVO_OPEN_PROFILE");
         if (opt.verbose || (ep && *ep && *ep != '0')) {
             std::fprintf(stderr, "engine: open took %.0f ms:\n", I.st.open_total_ms);

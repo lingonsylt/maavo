@@ -132,14 +132,14 @@ PrefillImages Engine::Impl::prefill_images(std::vector<ImageSpan> spans, const s
         r.encode = [this, todo = std::move(todo)](PrefillImages& r, void* mem, std::size_t bytes) {
             for (std::size_t k = 0; k < todo.size(); ++k) {
                 if (!todo[k] || (r.rows[k] = find_image_rows(r.spans[k].hash))) continue;   // the same image twice
-                const auto t = std::chrono::steady_clock::now();
+                const double t = now_ms();
                 const float* rows = vision->encode(*todo[k], mem, bytes);
                 r.rows[k] = std::make_shared<const std::vector<float>>(rows, rows + std::size_t(r.spans[k].count()) * E);
                 image_rows.emplace_back(r.spans[k].hash, r.rows[k]);
                 std::size_t held = 0;
                 for (const auto& e : image_rows) held += e.second->size() * 4;
                 while (held > kImageRowBytes) { held -= image_rows.front().second->size() * 4; image_rows.erase(image_rows.begin()); }
-                pf_info.encode_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+                pf_info.encode_ms += now_ms() - t;
                 ++pf_info.images_encoded;
                 pf_info.image_tokens_encoded += r.spans[k].count();
                 if (pf->cancelled()) return false;
@@ -222,17 +222,13 @@ int Engine::prefill_part(const std::int32_t* tokens, int n, const PrefillRun& ru
     I.prefill_end = done == call.n;
     if (argmax_last && I.prefill_end) {
         if (I.opt.exec == ExecMode::Window) I.head_pass(argmax_last, Impl::kNoLogits);
-        else {
-            MAAVO_HIP(hipMemcpyAsync(I.H, I.end_hidden, HD * 4, hipMemcpyDeviceToDevice, I.stream));
-            I.ops_head(nullptr, argmax_last);
-            MAAVO_HIP(hipStreamSynchronize(I.stream));
-        }
+        else I.ops_argmax(argmax_last);
     }
     // The next turn of a conversation goes on from the end of the run
     if (done > 0 && (I.n_past == run.end ? (I.n_past & 63) == 0 : I.opt.prefix_interval > 0 && I.pf_ckpt_due(I.n_past))) {
-        const auto t = std::chrono::steady_clock::now();
+        const double t = now_ms();
         I.ckpt_take(I.n_past);
-        I.pf_info.end_ckpt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+        I.pf_info.end_ckpt_ms = now_ms() - t;
     }
     if (done > 0 && (I.n_past & 63) != 0) {
         I.tail_pos = I.n_past;

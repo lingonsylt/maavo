@@ -1,26 +1,22 @@
-// (standard headers first: the HIP headers define macros that break them)
+#include "models/qwen4/engine/prefill.h"
+
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <optional>
 #include <set>
 #include <stdexcept>
-#include <string>
 #include <utility>
-#include <vector>
 
-#include "models/qwen4/engine/prefill.h"
-
+#include "core/clock.h"
 #include "core/image_ids.h"
-#include "models/qwen4/ref/layers.h"
 #include "cpu/ref/ops.h"
 #include "gpu/device.h"
-#include "gpu/module.h"
 #include "models/qwen4/kernels/decode_params.h"   // PCacheRng, the sizes of the recurrent state
 #include "models/qwen4/kernels/prefill_params.h"
+#include "models/qwen4/ref/layers.h"
 
 namespace maavo::engine {
 
@@ -50,7 +46,6 @@ constexpr int kThreads = 16;               // for the gathers: more than cores, 
 constexpr std::uint32_t kQ4_1 = 3, kIQ4_NL = 20;   // ggml type ids
 
 typedef std::uint16_t half;                // F16 or BF16; the host needs only the size
-typedef std::chrono::steady_clock Clock;
 
 constexpr int div_up(int n, int d) { return (n + d - 1) / d; }
 
@@ -58,10 +53,10 @@ constexpr int div_up(int n, int d) { return (n + d - 1) / d; }
 class Timer {
 public:
     explicit Timer(double& sum) : sum_(sum) {}
-    ~Timer() { sum_ += std::chrono::duration<double, std::milli>(Clock::now() - t0_).count(); }
+    ~Timer() { sum_ += now_ms() - t0_; }
 private:
     double& sum_;
-    Clock::time_point t0_ = Clock::now();
+    double t0_ = now_ms();
 };
 
 // Hands out pieces of a block of memory. Without a block it only counts.

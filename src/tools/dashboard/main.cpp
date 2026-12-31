@@ -17,6 +17,7 @@
 #include "dashboard/log_import.h"
 #include "dashboard/store.h"
 #include "platform/platform.h"
+#include "core/args.h"
 #include "platform/platform_ext.h"
 #include "server/http.h"
 
@@ -62,21 +63,21 @@ int main(int argc, char** argv) {
     std::vector<std::string> hosts;
     int port = 8090, engine_port = 8081;
     bool import = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        if (a == "--import-log") { import = true; continue; }
-        if (i + 1 >= argc) return usage();
-        const std::string v = argv[++i];
-        if (a == "--db") db = v;
-        else if (a == "--host") host = v;
-        else if (a == "--port") port = std::atoi(v.c_str());
-        else if (a == "--engine-port") engine_port = std::atoi(v.c_str());
-        else if (a == "--allow-host") hosts.push_back(v);
-        else if (a == "--control") script = v;
-        else if (a == "--web") web = v;
-        else return usage();
+    ArgReader r(argc, argv);
+    while (r.next()) {
+        const std::string& a = r.option;
+        if (a == "--import-log") import = true;
+        else if (a == "--db") r.text(db);
+        else if (a == "--host") r.text(host);
+        else if (a == "--port") r.number(port, 0, 65535);
+        else if (a == "--engine-port") r.number(engine_port, 1, 65535);
+        else if (a == "--allow-host") r.text(hosts.emplace_back());
+        else if (a == "--control") r.text(script);
+        else if (a == "--web") r.text(web);
+        else r.unknown();
     }
-    if (db.empty()) return usage();
+    if (r.error.empty() && db.empty()) r.fail("--db is missing");
+    if (!r.error.empty()) { std::fprintf(stderr, "maavo-dashboard: %s\n", r.error.c_str()); return usage(); }
     const std::size_t slash = db.rfind('/');
     if (slash != std::string::npos && slash > 0 && !platform::make_directories(db.substr(0, slash))) { std::fprintf(stderr, "cannot create the directory of %s\n", db.c_str()); return 1; }
     auto store = dashboard::Store::open(db, err);

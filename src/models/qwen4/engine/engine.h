@@ -11,7 +11,7 @@
 #include "core/image_span.h"
 #include "models/qwen4/config.h"
 #include "core/sampling.h"
-#include "models/qwen4/engine/expert_cache.h"
+#include "models/qwen4/engine/cache_stats.h"
 #include "models/qwen4/engine/prefill_types.h"
 
 namespace maavo { struct PreprocessedImage; }

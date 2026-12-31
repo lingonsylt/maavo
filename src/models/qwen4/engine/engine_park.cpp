@@ -155,7 +155,7 @@ bool Engine::park_is_incremental(const ParkedState* prev) const {
 Engine::ParkedPtr Engine::park(bool keep_live, int keep_ckpts, ParkIo& io, std::string& error, ParkedPtr prev) {
     Impl& I = *impl_;
     io = ParkIo{};
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     try {
         if (!I.park_pool) throw std::runtime_error("unavailable: no park pool (park_configure was not called or failed)");
         if (I.n_past < 1 || static_cast<int>(I.history.size()) != I.n_past) throw std::runtime_error("nothing to park (n_past " + std::to_string(I.n_past) + ", history " + std::to_string(I.history.size()) + ")");
@@ -165,7 +165,7 @@ Engine::ParkedPtr Engine::park(bool keep_live, int keep_ckpts, ParkIo& io, std::
         const Impl::ParkPlan P = I.park_plan(prev.get());
         std::shared_ptr<ParkedState> st;
         const std::size_t nr = I.kv_layer.size() * 6;
-        const auto tc = std::chrono::steady_clock::now();
+        const double tc = now_ms();
         if (P.incr) {
             st = prev;
             // the pages first: a budget failure leaves the image as it was (the caller drops it)
@@ -209,7 +209,7 @@ Engine::ParkedPtr Engine::park(bool keep_live, int keep_ckpts, ParkIo& io, std::
             for (const auto& [dev, n] : I.fixed_ranges(I.n_past, mtp_n)) { I.park_span(st->pages, host, dev, n, true); host += n; }
         }
         MAAVO_HIP(hipStreamSynchronize(I.stream));
-        io.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
+        io.copy_ms = now_ms() - tc;
         io.incremental = P.incr;
         st->bytes = P.total;
         st->uid = g_park_uid++;
@@ -233,12 +233,12 @@ Engine::ParkedPtr Engine::park(bool keep_live, int keep_ckpts, ParkIo& io, std::
         io.pinned_bytes = st->pages.size() * ParkPool::kPage;
         io.n_past = st->n_past;
         io.n_ckpt = static_cast<int>(st->ckpts.size());
-        io.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        io.ms = now_ms() - t0;
         return st;
     } catch (const std::exception& e) {
         error = e.what();
         I.link_uid = 0;
-        io.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        io.ms = now_ms() - t0;
         return nullptr;
     }
 }
@@ -246,15 +246,15 @@ Engine::ParkedPtr Engine::park(bool keep_live, int keep_ckpts, ParkIo& io, std::
 bool Engine::unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& error, bool link) {
     Impl& I = *impl_;
     io = ParkIo{};
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     try {
         if (s.owner != &I) throw std::runtime_error("unpark: the image was parked by another engine");
         if (s.pages.empty() || s.n_past < 1) throw std::runtime_error("unpark: empty image (already moved back?)");
         if (link && keep_image) throw std::logic_error("unpark: link and keep_image are exclusive (a fork's rows belong to a new session)");
         I.reset_state();
         I.kv_ensure(s.n_past + 1);   // addressable (and zeroed by the hand-over) before the rows are written
-        const auto tc = std::chrono::steady_clock::now();
-        io.kv_ms = std::chrono::duration<double, std::milli>(tc - t0).count();
+        const double tc = now_ms();
+        io.kv_ms = tc - t0;
         std::size_t host = 0, bytes = 0;
         for (const auto& [dev, n] : I.fixed_ranges(s.n_past, s.mtp_n)) { I.park_span(s.pages, host, dev, n, false); host += n; bytes += n; }
         if (bytes != s.fixed) throw std::logic_error("unpark: image layout mismatch");
@@ -268,7 +268,7 @@ bool Engine::unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& er
             bytes += have;
         }
         MAAVO_HIP(hipStreamSynchronize(I.stream));
-        io.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
+        io.copy_ms = now_ms() - tc;
         I.n_past = s.n_past;
         I.rec.rebase(I.n_past);
         I.history = s.history;
@@ -284,12 +284,12 @@ bool Engine::unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& er
         io.pinned_bytes = s.pages.size() * ParkPool::kPage;
         io.n_past = s.n_past;
         io.n_ckpt = static_cast<int>(I.ckpts.size());
-        io.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        io.ms = now_ms() - t0;
         return true;
     } catch (const std::exception& e) {
         error = e.what();
         try { I.reset_state(); } catch (...) {}   // never leave a half-restored sequence behind
-        io.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        io.ms = now_ms() - t0;
         return false;
     }
 }

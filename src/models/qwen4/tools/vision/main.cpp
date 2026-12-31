@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "core/clock.h"
 #include "models/qwen4/ref/vision.h"
 #include "models/qwen4/tools/vision/files.h"
 
@@ -146,7 +147,6 @@ Args parse(int argc, char** argv) {
     return a;
 }
 
-double seconds_since(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); }
 
 int run(int argc, char** argv) {
     if (argc < 2) usage("no command");
@@ -185,9 +185,9 @@ int run(int argc, char** argv) {
 
     if (a.image.empty()) usage("encode needs -i");
     const Rgb img = read_ppm(a.image);
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     const PreprocessedImage p = preprocess_image(c, img.px.data(), img.size, lim);
-    const double t_pre = seconds_since(t0);
+    const double t_pre = (now_ms() - t0) / 1000;
     std::printf("image %dx%d -> %dx%d, %d tokens (%d x %d)\n", img.size.w, img.size.h, p.size.w, p.size.h, p.n_tokens(), p.grid_w, p.grid_h);
     const int n_px = p.size.w * p.size.h;
     if (!a.pre.empty()) write_array(a.pre, p.pixels.data(), n_px, 3);
@@ -198,9 +198,9 @@ int run(int argc, char** argv) {
             write_array(a.taps + "/" + name + (layer >= 0 ? "-" + std::to_string(layer) : std::string()) + ".bin", d, rows, cols);
         };
     ThreadPool pool(a.threads);
-    const auto t1 = std::chrono::steady_clock::now();
+    const double t1 = now_ms();
     const std::vector<float> e = enc->encode(pool, p, tap);
-    std::printf("preprocess %.3f s, encode %.3f s, %d threads (reference code, not a performance figure)\n", t_pre, seconds_since(t1), pool.size());
+    std::printf("preprocess %.3f s, encode %.3f s, %d threads (reference code, not a performance figure)\n", t_pre, (now_ms() - t1) / 1000, pool.size());
     if (!a.out.empty()) write_array(a.out, e.data(), p.n_tokens(), c.n_out);
     if (!a.ref.empty()) print_diff("tokens", e.data(), p.n_tokens(), c.n_out, read_array(a.ref));
     return 0;

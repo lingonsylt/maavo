@@ -32,10 +32,10 @@ bool Engine::Impl::round_wait(const unsigned long long* tag, int shift, const ch
         std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(sleep_ms));
         if (done()) return false;
     }
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     for (unsigned i = 1; !done(); ++i) {
         _mm_pause();
-        if ((i & 0xffff) || std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(200)) continue;
+        if ((i & 0xffff) || now_ms() - t0 < 200) continue;
         const hipError_t q = hipStreamQuery(stream);
         if (q == hipErrorNotReady) continue;
         MAAVO_HIP(q);
@@ -84,7 +84,7 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
     if (k < 1 || k > kMaxDraft) throw refused_drafts("sampled_round", k);
     if (start_pos != I.n_past || cpos0 + ncatch != start_pos + 1) throw std::runtime_error("sampled_round: the draft does not end at the window's first position");
     if (pend < 0 || static_cast<std::uint32_t>(pend) >= I.cfg.n_vocab) throw std::runtime_error("sampled_round: token id outside the vocabulary");
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     PTokenM tk = I.chain_args("sampled_round", cpos0, ctoks, hsel, ncatch, k);
     GpuSampler& S = I.sampler();
     M.draft_epoch = M.rows_epoch;   // the fallbacks verify with spec_verify, which refuses drafts drawn with other head rows
@@ -137,7 +137,7 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
                 at = Impl::behind(at, x);
                 if (!over) I.put_engram(1 + j, &at, 1);
             }
-            out.draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            out.draft_ms = now_ms() - t0;
             if (I.cache) {   // the last draft is published after the kernel's last expert read, so the pass is over for the cache
                 const int cut = unlogged_steps(tk);
                 pg.end({mail.mtp_routes + cut * 8, ncatch + steps - 1 - cut, static_cast<int>(I.cfg.n_layer), 1, 1});
@@ -162,7 +162,7 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
         ++I.st.round_fallbacks;
         MAAVO_HIP(hipStreamSynchronize(I.stream));
         out.k = I.mtp_draft_sampled(cpos0, ctoks, hsel, ncatch, k, sp, hist, n_hist, seed, index0, drafts, gate, &out.steps);
-        out.draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        out.draft_ms = now_ms() - t0;
         std::copy_n(drafts, out.k, win + 1);
         eval_window_keep(win, out.k + 1, start_pos, sp, nullptr);
         out.v = spec_verify(out.k, sp, hist, n_hist, drafts, seed, index0);
@@ -200,7 +200,7 @@ Engine::RoundResult Engine::copy_round(int cpos0, const std::int32_t* ctoks, con
     for (int i = 0; i <= k; ++i)
         if (win[i] < 0 || static_cast<std::uint32_t>(win[i]) >= I.cfg.n_vocab) throw std::runtime_error("copy_round: token id outside the vocabulary");
     I.kv_ensure(start_pos + k + 1);
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     // The MTP block takes the new tokens into its cache. Every step stops once its K, V and indexer rows are stored: no expert is read, so this is no pass of the expert cache.
     // A grid barrier that times out here leaves the abort flag set, and the next draft fails on it.
     PTokenM tk = I.chain_args("copy_round", cpos0, ctoks, hsel, ncatch, 0);
@@ -213,7 +213,7 @@ Engine::RoundResult Engine::copy_round(int cpos0, const std::int32_t* ctoks, con
     M.n = cpos0 + ncatch;
     I.st.mtp_barriers_last = 0;
     I.st.mtp_steps_last = ncatch;
-    out.draft_ms = I.st.mtp_ms_last = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    out.draft_ms = I.st.mtp_ms_last = now_ms() - t0;
     maavo_rnd::RoundVerify a = I.verification(sp, seed, index0);
     a.point = 1;
     std::copy_n(drafts, k, a.pt);

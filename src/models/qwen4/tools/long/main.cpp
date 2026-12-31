@@ -147,12 +147,12 @@ std::vector<double> split_doubles(const std::string& s) {
 
 double med(std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : v[v.size() / 2]; }
 
-long vram_used_mib(const Args& a) {
-    if (a.vram_file.empty()) return -1;
+std::string vram_used(const Args& a) {   // by the driver's counter (--vram-file)
+    if (a.vram_file.empty()) return "unavailable: no --vram-file";
     std::ifstream f(a.vram_file);
     unsigned long long b = 0;
-    if (!(f >> b)) return -1;
-    return static_cast<long>(b >> 20);
+    if (!(f >> b)) return "unavailable: cannot read " + a.vram_file;
+    return std::to_string(b >> 20) + " MiB";
 }
 
 std::string read_file(const std::string& p) {
@@ -245,8 +245,8 @@ int run_depth(Ctx& c) {
     engine::Engine& e = *c.eng;
     if (static_cast<int>(c.corpus.size()) < maxlen) { std::fprintf(stderr, "corpus has only %zu tokens (< %d)\n", c.corpus.size(), maxlen); return 1; }
     const auto& st = e.stats();
-    std::printf("corpus %zu tokens; engine: max_ctx %d, state %.0f MiB, cache %d slots/layer (%.0f MiB arena), kv_int8 %d; VRAM used after open %ld MiB\n", c.corpus.size(),
-                a.ctx > 0 ? a.ctx : maxlen + a.n + 16, st.vram_state_bytes / 1048576.0, st.cache_slots, st.vram_cache_bytes / 1048576.0, a.kv_int8, vram_used_mib(a));
+    std::printf("corpus %zu tokens; engine: max_ctx %d, state %.0f MiB, cache %d slots/layer (%.0f MiB arena), kv_int8 %d; VRAM used after open %s\n", c.corpus.size(),
+                a.ctx > 0 ? a.ctx : maxlen + a.n + 16, st.vram_state_bytes / 1048576.0, st.cache_slots, st.vram_cache_bytes / 1048576.0, a.kv_int8, vram_used(a).c_str());
     auto eog = [](std::int32_t) { return false; };
     // warm-up: module load and code cache
     e.reset();
@@ -255,7 +255,7 @@ int run_depth(Ctx& c) {
         std::vector<std::int32_t> prompt = build_prompt(c, L, a.text_off, kQuestion, err);
         if (prompt.empty()) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         std::vector<double> pre_ms, plain_tps, spec_tps, spec_tpr;
-        long vram_after = -1;
+        std::string vram_after;
         for (int mode = 0; mode < 2; ++mode) {
             if ((mode == 0 && !a.plain) || (mode == 1 && !a.spec)) continue;
             for (int r = 0; r < a.runs; ++r) {
@@ -277,7 +277,7 @@ int run_depth(Ctx& c) {
                     std::printf("  state saved to %s (%d tokens)\n", a.save_state.c_str(), L);
                 }
                 if (mode == 0) pre_ms.push_back(tp);
-                if (vram_after < 0) vram_after = vram_used_mib(a);
+                if (vram_after.empty()) vram_after = vram_used(a);
                 if (e.has_expert_cache()) { e.cache_sync(); e.cache_reset_stats(); }
                 engine::GenParams gp;
                 gp.max_new = a.n;
@@ -312,8 +312,8 @@ int run_depth(Ctx& c) {
         }
         const std::size_t nq = 11;   // QSA layers incl. the MTP block
         const double kv_f16 = nq * (double(L) * (512 * 2 * 2 + 128 * 2) + double(L / 4) * 128 * 2) / 1048576.0;
-        std::printf("DEPTH %d: prefill median %.1f ms = %.1f tok/s | plain tok/s median %.2f (%zu runs) | spec-adaptive tok/s median %.2f (%zu runs), committed/round %.3f | KV+indexer in use (F16 layout, %zu layers) %.0f MiB | VRAM used after prefill %ld MiB\n",
-                    L, med(pre_ms), L / (med(pre_ms) / 1000.0), med(plain_tps), plain_tps.size(), med(spec_tps), spec_tps.size(), med(spec_tpr), nq, kv_f16, vram_after);
+        std::printf("DEPTH %d: prefill median %.1f ms = %.1f tok/s | plain tok/s median %.2f (%zu runs) | spec-adaptive tok/s median %.2f (%zu runs), committed/round %.3f | KV+indexer in use (F16 layout, %zu layers) %.0f MiB | VRAM used after prefill %s\n",
+                    L, med(pre_ms), L / (med(pre_ms) / 1000.0), med(plain_tps), plain_tps.size(), med(spec_tps), spec_tps.size(), med(spec_tpr), nq, kv_f16, vram_after.c_str());
         std::fflush(stdout);
     }
     return 0;

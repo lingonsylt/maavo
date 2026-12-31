@@ -32,8 +32,11 @@
 #include <utility>
 #include <vector>
 
-// No HIP header here: the HIP headers define macros (__noinline__) that break the standard headers included after them.
-namespace maavo::gpu { struct ExpertPtrsHost; class Launcher; }
+#include "gpu/device.h"
+#include "gpu/module.h"
+#include "models/qwen4/engine/cache_stats.h"
+
+namespace maavo::gpu { struct ExpertPtrsHost; }
 namespace maavo_pk { struct PSched; }
 
 namespace maavo::engine {
@@ -67,25 +70,6 @@ struct ExpertCacheCfg {
     bool verbose = true;
 };
 
-struct ExpertCacheStats {
-    std::uint64_t passes = 0;                             // kernel launches that read experts
-    std::uint64_t records = 0;                            // (layer, token) routing records
-    std::uint64_t selections = 0, hits = 0, misses = 0;   // 8 per record
-    std::uint64_t trunk_records = 0, trunk_selections = 0, trunk_hits = 0, trunk_misses = 0;   // the same without the MTP block
-    std::uint64_t union_hits = 0, union_misses = 0;       // distinct (pass, layer, expert) triples
-    std::uint64_t zero_copy_bytes = 0;                    // expert bytes the kernels read over PCIe: distinct missing experts x expert bytes
-    std::uint64_t vram_expert_bytes = 0;                  // expert bytes they read from cells
-    std::uint64_t landed = 0;                             // experts the kernels left in a cell
-    std::uint64_t refills = 0, refill_bytes = 0;          // refill copies
-    std::uint64_t evictions = 0, moved = 0, table_writes = 0;   // moved: out of rows that something else needed
-    std::uint64_t rejected = 0, dropped = 0;              // missed experts without a copy: score too low; no free cell or too many copies at once
-    std::vector<std::uint64_t> layer_sel, layer_miss;     // per layer
-    std::uint64_t seed_bytes = 0;
-    double seed_ms = 0;
-    std::uint64_t audit_runs = 0, audit_bad = 0;          // table audits and table pointers that differed from the policy's view
-    std::uint64_t device_bad_ptr = 0;                     // table pointers the kernels found outside the allowed ranges
-};
-
 class ExpertCache {
 public:
     ExpertCache(const ExpertCacheCfg& cfg, std::vector<ExpertCacheLayer> layers);
@@ -115,7 +99,7 @@ public:
         // The table stays as it is: for draft passes, the window pass after them brings the changes
         explicit PassGuard(ExpertCache* c) : c_(c) { if (c_) c_->begin(nullptr, nullptr, nullptr); }
         // A kernel on `stream` (hipStream_t), the stream of the pass, applies the table changes
-        PassGuard(ExpertCache* c, void* stream) : c_(c) { if (c_) c_->begin(stream, nullptr, nullptr); }
+        PassGuard(ExpertCache* c, hipStream_t stream) : c_(c) { if (c_) c_->begin(stream, nullptr, nullptr); }
         // The caller launches a kernel that applies them. sched (may be null): receives the state of the cache and the free cells for a window kernel with miss lanes
         PassGuard(ExpertCache* c, Updates& changes, maavo_pk::PSched* sched) : c_(c) { if (c_) c_->begin(nullptr, &changes, sched); }
         PassGuard(const PassGuard&) = delete;
@@ -159,7 +143,7 @@ public:
 
     // The stream (hipStream_t) of the copies that run beside a pass. Its priority is high, which gives it a queue of its own: the few workgroups of a copy get their places before the next kernel of the
     // pass. The prefill's feeds use it as well.
-    void* copy_stream() const { return stream_; }
+    hipStream_t copy_stream() const { return stream_; }
 
     void check() const;                             // throws when the cache is poisoned
     void poison(const std::string& why) noexcept;   // the first reason is kept
@@ -183,7 +167,7 @@ private:
         std::vector<std::pair<double, int>> missed{};   // (score, key): candidates for a refill copy
         int n_free() const { return static_cast<int>(free.size() + fresh.size()); }
     };
-    struct Copy { int key, cell; void* ev; };   // refill copy in flight; ev: hipEvent_t
+    struct Copy { int key, cell; hipEvent_t ev; };   // refill copy in flight
     struct Pass {                   // a pass that has ended, for poll()
         std::vector<int> ids;       // [ntok][nlayer][8]
         int ntok = 0, layer0 = 0, nlayer = 0;
@@ -192,7 +176,7 @@ private:
         bool refill = true;         // Routes::refill
     };
 
-    void begin(void* stream, Updates* changes, maavo_pk::PSched* sched);
+    void begin(hipStream_t stream, Updates* changes, maavo_pk::PSched* sched);
     void end(const Routes& r);
     void digest_ended();
     void digest(const Pass& p);
@@ -203,7 +187,7 @@ private:
     void evict(int key);
     void mark(int key);
     int collect_updates();
-    void write_table(void* stream, int n);
+    void write_table(hipStream_t stream, int n);
     void apply_updates();
     void take_cells(int first, int last);
     void take_rows(int first, int last) { take_cells(first * n_trunk_, last * n_trunk_); }
@@ -240,17 +224,17 @@ private:
     int landing_ = -1;                     // Pass::landing of the running pass
     std::vector<std::pair<double, int>> weak_;   // (score, key): the weakest experts
     std::vector<Copy> copies_;
-    std::vector<void*> events_;            // idle events
+    std::vector<hipEvent_t> events_;            // idle events
     int retired_ = 0, lent_ = 0;           // rows
     bool in_pass_ = false;
     std::string error_;
     ExpertCacheStats st_;
 
-    void* stream_ = nullptr;               // copy_stream(); also for the work between passes
+    hipStream_t stream_ = nullptr;         // copy_stream(); also for the work between passes
     std::unique_ptr<gpu::Launcher> ops_;   // cache_ops
-    unsigned long long* list_[2] = {nullptr, nullptr};   // pinned lists of table changes: one is filled while a kernel may still read the other
+    gpu::Pinned<unsigned long long> list_[2];   // lists of table changes: one is filled while a kernel may still read the other
     int cur_ = 0;
-    std::uint8_t* stage_ = nullptr;        // pinned staging of the uploads and of the audit
+    gpu::Pinned<std::uint8_t> stage_;      // staging of the uploads and of the audit
 };
 
 } // namespace maavo::engine

@@ -116,10 +116,6 @@ void Engine::debug_routes(int row, int* experts) const {
     if (!I.trunk.g.route_log || row < 0 || row >= I.win_n) throw std::runtime_error("debug_routes: window position " + std::to_string(row) + " has no list of experts");
     for (int il = 0; il < static_cast<int>(I.cfg.n_layer); ++il) std::copy_n(I.trunk.reply->routes + (std::size_t(row) * maavo_pk::kLogLayers + il) * 8, 8, experts + std::size_t(il) * 8);
 }
-void Engine::debug_set_routes(RouteHook choose) {
-    if (impl_->opt.exec != ExecMode::Ops) throw std::runtime_error("debug_set_routes needs the ops exec mode");
-    impl_->chooser = std::move(choose);
-}
 
 std::int32_t Engine::sample_row(int row, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index) {
     Impl& I = *impl_;

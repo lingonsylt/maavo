@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/args.h"
 #include "platform/platform.h"
 #include "platform/platform_spill.h"
 
@@ -21,17 +22,20 @@ int main(int argc, char** argv) {
     std::string dir;
     std::size_t mib = 2048, chunk_mib = 16;
     int threads = 4, reps = 3;
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        auto val = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
-        if (a == "--dir") dir = val();
-        else if (a == "--mib") mib = std::strtoull(val(), nullptr, 10);
-        else if (a == "--chunk-mib") chunk_mib = std::strtoull(val(), nullptr, 10);
-        else if (a == "--threads") threads = std::atoi(val());
-        else if (a == "--reps") reps = std::atoi(val());
-        else { std::fprintf(stderr, "usage: maavo-spillbench --dir D [--mib 2048] [--chunk-mib 16] [--threads 4] [--reps 3]\n"); return 2; }
+    ArgReader r(argc, argv);
+    while (r.next()) {
+        if (r.option == "--dir") r.text(dir);
+        else if (r.option == "--mib") r.number(mib, 1);
+        else if (r.option == "--chunk-mib") r.number(chunk_mib, 1);
+        else if (r.option == "--threads") r.number(threads, 1);
+        else if (r.option == "--reps") r.number(reps, 1);
+        else r.unknown();
     }
-    if (dir.empty() || mib == 0 || chunk_mib == 0 || threads < 1 || reps < 1) { std::fprintf(stderr, "maavo-spillbench: --dir is required; sizes, threads and reps must be > 0\n"); return 2; }
+    if (r.error.empty() && dir.empty()) r.fail("--dir is missing");
+    if (!r.error.empty()) {
+        std::fprintf(stderr, "maavo-spillbench: %s\nusage: maavo-spillbench --dir D [--mib 2048] [--chunk-mib 16] [--threads 4] [--reps 3]\n", r.error.c_str());
+        return 2;
+    }
     std::string note, err;
     if (!platform::spill_prepare_dir(dir, note, err)) { std::fprintf(stderr, "spill dir: %s\n", err.c_str()); return 1; }
     const std::size_t chunk = chunk_mib << 20, total = mib << 20, n = (total + chunk - 1) / chunk;

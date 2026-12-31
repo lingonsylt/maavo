@@ -10,6 +10,7 @@
 #include <random>
 #include <stdexcept>
 
+#include "core/clock.h"
 #include "core/image_ids.h"
 #include "core/json.h"
 #include "platform/platform.h"
@@ -1496,7 +1497,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             const std::uint64_t t = platform::now_ns();
             live.finish(rs.gen, !rs.error.empty() ? "error" : rs.gen.stop == StopReason::Cancelled || rs.client_gone ? "cancelled" : rs.finish, (t_slot - t_tok) * 1e-6, (t - req.t_head_ns) * 1e-6);
         };
-        const double t0 = static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        const double t0 = now_ms();
         if (!p.stream) {
             Collector col;
             rs = run_generation(be_, p, prompt, max_tokens, col, cancel, live.progress());
@@ -1549,7 +1550,7 @@ void ApiServer::handle(const HttpRequest& req, ResponseWriter& w) {
             else if (!rs.client_gone) s.finish(rs);
         }
         if (opt_.log_requests) {
-            const double t1 = static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+            const double t1 = now_ms();
             std::fprintf(stderr, "[req %s] %s %s stream=%d prompt=%d (reused %d) gen=%d finish=%s%s setup=%.0fms prefill=%.0fms decode=%.0fms (%.2f tok/s) total=%.0fms%s\n", log_id.c_str(),
                          req.method.c_str(), req.path.c_str(), p.stream ? 1 : 0, rs.n_prompt, rs.n_reused, rs.n_completion, by_operator ? "cancelled" : !rs.error.empty() ? "error" : rs.finish.c_str(),
                          rs.client_gone ? " (client gone)" : "", rs.gen.setup_ms, rs.gen.prefill_ms, rs.gen.decode_ms, rs.gen.decode_ms > 0 && rs.n_completion > 1 ? (rs.n_completion - 1) * 1000.0 / rs.gen.decode_ms : 0.0, t1 - t0,

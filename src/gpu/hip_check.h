@@ -1,8 +1,6 @@
 #pragma once
 // Error handling for the host-side GPU runtime (src/gpu). Only src/gpu, src/models
 // and src/tools may include HIP headers (docs/spec/engine_architecture.md section 2).
-// Standard headers first: the HIP headers define __noinline__ as a macro, which
-// breaks libstdc++ headers included after them.
 #include <stdexcept>
 #include <string>
 
@@ -10,6 +8,7 @@
 #define __HIP_PLATFORM_AMD__ 1
 #endif
 #include <hip/hip_runtime_api.h>
+#undef __noinline__   // of the HIP headers: the attribute with this name in libstdc++ headers that follow would not compile
 
 namespace maavo::gpu {
 

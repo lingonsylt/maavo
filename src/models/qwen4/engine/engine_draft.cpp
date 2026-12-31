@@ -115,7 +115,7 @@ void Engine::Impl::setup_mtp() {
 void Engine::Impl::mtp_request_rows(const std::int32_t* prompt, int n) {
     Mtp& M = mtp;
     if (!M.on || M.req_rows == 0) return;
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     const std::size_t R = static_cast<std::size_t>(M.req_rows), S = static_cast<std::size_t>(M.rows) - R;
     if (++M.stamp == 0) { std::fill(M.mark.begin(), M.mark.end(), 0u); M.stamp = 1; }
     std::vector<std::int32_t> want;
@@ -163,7 +163,7 @@ void Engine::Impl::mtp_request_rows(const std::int32_t* prompt, int n) {
         M.rows_fn.launch(static_cast<unsigned>(std::min(k, 480)), 256, stream, a);
     }
     st.mtp_rows_changed = k;
-    st.mtp_rows_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    st.mtp_rows_ms = now_ms() - t0;
 }
 
 // Checks what a draft chain is asked for and fills in the part of the kernel's argument that every use of it has. The embeddings of the catch-up tokens stay in pinned memory, where the kernel reads
@@ -214,7 +214,7 @@ void Engine::Impl::end_chain(const int* routes, int steps, ExpertCache::PassGuar
 }
 
 void Engine::Impl::mtp_draft(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, std::int32_t* drafts) {
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     maavo_pk::PTokenM tk = chain_args("mtp_draft", pos0, ctoks, hsel, ncatch, nd);
     tk.top = screened(mtp.chain.g.sketch, 1);
     if (tk.top) tk.logits = mtp.logits;
@@ -232,7 +232,7 @@ void Engine::Impl::mtp_draft(int pos0, const std::int32_t* ctoks, const int* hse
     st.mtp_barriers_last = r.ctl.barriers;
     st.mtp_steps_last = steps;
     st.mtp_phase_us_last = mtp.chain.phase_times(wall_khz);
-    st.mtp_ms_last = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    st.mtp_ms_last = now_ms() - t0;
 }
 
 bool Engine::mtp_enabled() const { return impl_->mtp.on; }
@@ -282,7 +282,7 @@ int Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const i
     using namespace maavo_pk;
     Mtp& M = mtp;
     if (nd < 1 || nd > kMaxDraft) throw refused_drafts("mtp_draft_sampled", nd);
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     PTokenM first = chain_args("mtp_draft_sampled", pos0, ctoks, hsel, ncatch, nd);
     first.nd = 1;
     first.skip_out = 1;   // the sampler writes d_tok and d_row
@@ -337,7 +337,7 @@ int Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const i
     M.n = pos0 + ncatch;
     st.mtp_barriers_last = 0;   // of several launches: not collected
     st.mtp_steps_last = ncatch + nd - 1;
-    st.mtp_ms_last = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    st.mtp_ms_last = now_ms() - t0;
     if (n_steps) *n_steps = nd;
     return gate ? gate->keep(nd, qmax) : nd;
 }

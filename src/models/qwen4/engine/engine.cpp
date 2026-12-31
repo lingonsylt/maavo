@@ -4,7 +4,6 @@
 namespace maavo::engine {
 
 Engine::Impl::~Impl() {
-    if (blob_spare.valid()) delete[] blob_spare.get();
     if (stream) (void)hipStreamSynchronize(stream);
     pf.reset();      // these two wait for streams, the prefill for this one as well
     cache.reset();

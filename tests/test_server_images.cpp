@@ -113,7 +113,7 @@ Bytes exif(int orientation, bool little) {
     Bytes b = {'E', 'x', 'i', 'f', 0, 0};
     auto u16 = [&](int v) { const auto lo = static_cast<std::uint8_t>(v), hi = static_cast<std::uint8_t>(v >> 8); b.push_back(little ? lo : hi); b.push_back(little ? hi : lo); };
     auto u32 = [&](int v) { if (little) { u16(v); u16(0); } else { u16(0); u16(v); } };
-    b.insert(b.end(), 2, little ? 'I' : 'M');
+    for (int i = 0; i < 2; ++i) b.push_back(little ? 'I' : 'M');
     u16(42);
     u32(8);
     u16(2);                                       // two entries: ImageWidth, then Orientation

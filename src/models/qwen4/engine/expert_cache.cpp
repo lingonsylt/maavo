@@ -77,12 +77,10 @@ ExpertCache::ExpertCache(const ExpertCacheCfg& cfg, std::vector<ExpertCacheLayer
     reset_stats();
     int low = 0, high = 0;
     MAAVO_HIP(hipDeviceGetStreamPriorityRange(&low, &high));
-    hipStream_t hs = nullptr;
-    MAAVO_HIP(hipStreamCreateWithPriority(&hs, hipStreamNonBlocking, high));
-    stream_ = hs;
+    MAAVO_HIP(hipStreamCreateWithPriority(&stream_, hipStreamNonBlocking, high));
     ops_ = std::make_unique<gpu::Launcher>("cache_ops");
-    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&stage_), nl * kTableBytes, hipHostMallocDefault));
-    for (auto& l : list_) MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&l), nl * kE * 32, hipHostMallocDefault));
+    stage_.alloc(nl * kTableBytes);
+    for (auto& l : list_) l.alloc(nl * kE * 4);
     // Every table and cell starts as zeros written by a shader: no cache line of an earlier allocation at the same address survives
     zero_dev(cfg_.arena, static_cast<std::size_t>(row(cfg_.slots) - cfg_.arena));
     for (const ExpertCacheLayer& L : L_) zero_dev(L.table, kTableBytes);
@@ -91,13 +89,11 @@ ExpertCache::ExpertCache(const ExpertCacheCfg& cfg, std::vector<ExpertCacheLayer
 
 ExpertCache::~ExpertCache() {
     if (stream_) {
-        (void)hipStreamSynchronize(static_cast<hipStream_t>(stream_));
-        (void)hipStreamDestroy(static_cast<hipStream_t>(stream_));
+        (void)hipStreamSynchronize(stream_);
+        (void)hipStreamDestroy(stream_);
     }
     for (const Copy& c : copies_) events_.push_back(c.ev);
-    for (void* e : events_) (void)hipEventDestroy(static_cast<hipEvent_t>(e));
-    if (stage_) (void)hipHostFree(stage_);
-    for (auto* l : list_) if (l) (void)hipHostFree(l);
+    for (hipEvent_t e : events_) (void)hipEventDestroy(e);
 }
 
 std::uint8_t* ExpertCache::cell_ptr(int cell) const {
@@ -143,17 +139,17 @@ void ExpertCache::idle(const char* who) const {
 
 void ExpertCache::zero_dev(void* p, std::size_t n) {
     const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(1024, (n + 4095) / 4096));
-    ops_->launch("cache_zero", grid, 256, static_cast<hipStream_t>(stream_), p, static_cast<unsigned long long>(n / 16));
+    ops_->launch("cache_zero", grid, 256, stream_, p, static_cast<unsigned long long>(n / 16));
 }
 void ExpertCache::copy_dev(void* dst, const void* src, std::size_t n, int wgs) {
-    ops_->launch("cache_copy", static_cast<unsigned>(wgs), 256, static_cast<hipStream_t>(stream_), dst, src, static_cast<unsigned long long>(n / 16));
+    ops_->launch("cache_copy", static_cast<unsigned>(wgs), 256, stream_, dst, src, static_cast<unsigned long long>(n / 16));
 }
 // The ranges the table pointers of every layer must lie in: its store, the arena without the retired rows, and from the first of the other rows to the last
 void ExpertCache::write_rng() {
-    hipStream_t s = static_cast<hipStream_t>(stream_);
+    hipStream_t s = stream_;
     MAAVO_HIP(hipStreamSynchronize(s));   // the staging memory is free
     const auto [lo, hi] = std::minmax_element(loose_.begin(), loose_.end());
-    auto* r = reinterpret_cast<maavo_pk::PCacheRng*>(stage_);
+    auto* r = reinterpret_cast<maavo_pk::PCacheRng*>(stage_ + 0);
     for (const ExpertCacheLayer& L : L_) {
         *r = {};
         r->host_lo = addr(L.host_dev);
@@ -211,13 +207,13 @@ int ExpertCache::collect_updates() {
     st_.table_writes += static_cast<std::uint64_t>(n);
     return n;
 }
-void ExpertCache::write_table(void* stream, int n) {
+void ExpertCache::write_table(hipStream_t stream, int n) {
     if (n == 0) return;
-    ops_->launch("cache_write_table", 1, 256, static_cast<hipStream_t>(stream), list_[cur_], n);
+    ops_->launch("cache_write_table", 1, 256, stream, list_[cur_] + 0, n);
 }
 void ExpertCache::apply_updates() {
     write_table(stream_, collect_updates());
-    MAAVO_HIP(hipStreamSynchronize(static_cast<hipStream_t>(stream_)));
+    MAAVO_HIP(hipStreamSynchronize(stream_));
 }
 
 // Copies the best experts of the pool that are away into its free cells, but for the spare ones. Returns their bytes. The table does not know them yet
@@ -266,7 +262,7 @@ void ExpertCache::seed() {
 
 // ---- passes --------------------------------------------------------------------------------------------------------------------------------------------------
 
-void ExpertCache::begin(void* stream, Updates* changes, maavo_pk::PSched* sched) {
+void ExpertCache::begin(hipStream_t stream, Updates* changes, maavo_pk::PSched* sched) {
     if (in_pass_) throw std::logic_error("expert cache: a pass starts while another one is in flight");
     guarded([&] {
         if (stream || changes) {
@@ -408,7 +404,7 @@ void ExpertCache::refill(Pool& P, int spare) {
         }
         copies_.push_back({key, cell, events_.back()});
         events_.pop_back();
-        MAAVO_HIP(hipEventRecord(static_cast<hipEvent_t>(copies_.back().ev), static_cast<hipStream_t>(stream_)));
+        MAAVO_HIP(hipEventRecord(copies_.back().ev, stream_));
         ++st_.refills;
         st_.refill_bytes += n;
     }
@@ -438,12 +434,12 @@ int ExpertCache::away(int il, std::uint8_t* out) const {
 
 void ExpertCache::finish_copies(bool wait) {
     if (copies_.empty()) return;
-    if (wait) MAAVO_HIP(hipStreamSynchronize(static_cast<hipStream_t>(stream_)));
+    if (wait) MAAVO_HIP(hipStreamSynchronize(stream_));
     std::size_t n = 0;
     for (; n < copies_.size(); ++n) {   // they end in the order they were started
         const Copy& c = copies_[n];
         if (!wait) {
-            const hipError_t q = hipEventQuery(static_cast<hipEvent_t>(c.ev));
+            const hipError_t q = hipEventQuery(c.ev);
             if (q == hipErrorNotReady) break;
             MAAVO_HIP(q);
         }
@@ -483,7 +479,7 @@ void ExpertCache::take_cells(int first, int last) {
         std::erase_if(P.fresh, taken);
         P.free.insert(P.free.end(), P.fresh.begin(), P.fresh.end());
         P.fresh.clear();
-        auto* const list = reinterpret_cast<unsigned long long*>(stage_);
+        auto* const list = reinterpret_cast<unsigned long long*>(stage_ + 0);
         int n = 0;
         for (int c = first; c < last; ++c) {
             const int key = std::exchange(owner_[static_cast<std::size_t>(c)], kOff);
@@ -496,7 +492,7 @@ void ExpertCache::take_cells(int first, int last) {
         }
         constexpr std::size_t kPiece = std::size_t(64) << 10;   // of a cell, for one workgroup
         const auto pieces = static_cast<unsigned>((cell_bytes() + kPiece - 1) / kPiece);
-        if (n > 0) ops_->launch("cache_move", static_cast<unsigned>(n) * pieces, 256, static_cast<hipStream_t>(stream_), list, static_cast<unsigned long long>(cell_bytes() / 16), static_cast<unsigned>(kPiece / 16));
+        if (n > 0) ops_->launch("cache_move", static_cast<unsigned>(n) * pieces, 256, stream_, list, static_cast<unsigned long long>(cell_bytes() / 16), static_cast<unsigned>(kPiece / 16));
         st_.moved += static_cast<std::uint64_t>(n);
         apply_updates();
     });
@@ -531,7 +527,7 @@ const std::uint8_t* ExpertCache::lend_copy(const void* from, std::size_t bytes) 
     std::uint8_t* const to = row(active_slots() - rows);
     guarded([&] {
         copy_dev(to, from, (bytes + 15) / 16 * 16, 64);
-        MAAVO_HIP(hipStreamSynchronize(static_cast<hipStream_t>(stream_)));
+        MAAVO_HIP(hipStreamSynchronize(stream_));
     });
     return to;
 }
@@ -602,8 +598,8 @@ void ExpertCache::audit() {
     char first[160] = "";
     guarded([&] {
         for (std::size_t il = 0; il < L_.size(); ++il) copy_dev(stage_ + il * kTableBytes, L_[il].table, kTableBytes, 1);
-        MAAVO_HIP(hipStreamSynchronize(static_cast<hipStream_t>(stream_)));
-        const auto* got = reinterpret_cast<const unsigned long long*>(stage_);
+        MAAVO_HIP(hipStreamSynchronize(stream_));
+        const auto* got = reinterpret_cast<const unsigned long long*>(stage_ + 0);
         for (int key = 0; key < layers() * kE; ++key) {
             const int cell = where_[static_cast<std::size_t>(key)];
             const std::uint8_t* p = cell >= 0 ? cell_ptr(cell) : store_ptr(key);

@@ -145,7 +145,7 @@ void Engine::Impl::check_bad_ptr(const maavo_pk::Ctl& c) {
 
 // Copies the engram rows of n tokens to their places in `in`, from `slot` on
 void Engine::Impl::put_engram(int slot, const Position* t, int n) {
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     if (rnd.fail(1)) throw std::runtime_error("injected failure of a read of engram rows");
     const platform::FaultCounts f0 = platform::thread_faults();
     std::int64_t rows[maavo_pk::kWMax][16];
@@ -159,7 +159,7 @@ void Engine::Impl::put_engram(int slot, const Position* t, int n) {
         for (int r = 0; r < 16; ++r) engram_row(rows[i][r], reinterpret_cast<std::uint8_t*>(in->engram[slot + i]) + std::size_t(r) * engram_row_bytes);
     const platform::FaultCounts f1 = platform::thread_faults();
     if (f0.ok && f1.ok) { st.win_gather_major += f1.major - f0.major; st.win_gather_minor += f1.minor - f0.minor; }
-    st.win_gather_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    st.win_gather_ms += now_ms() - t0;
     st.win_rows += static_cast<std::uint64_t>(n) * 16;
 }
 
@@ -213,8 +213,8 @@ void Engine::Impl::run_window(const char* who, const DecodeObject& kernel, maavo
     tk.prof = opt.prof;
     if (rnd.fail(4)) MAAVO_HIP(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(&trunk.g.ctl->abort), 1, 1, stream));   // test: the workgroups give up at the first barrier at which one of them waits
     give_engram(0);
-    const auto start = std::chrono::steady_clock::now();
-    const auto ms_since_start = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
+    const double start = now_ms();
+    const auto ms_since_start = [&] { return now_ms() - start; };
     if (sessions) launch(kernel, trunk, tk, *sessions);
     else launch(kernel, trunk, tk);
     win_logits = kNoLogits;
@@ -269,7 +269,7 @@ void Engine::Impl::eval_window(const WindowJob& w) {
     tk.fold = rec.pass(start_pos, n);
     tk.drafts = w.drafts;
     tk.verify = w.verify;
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     Position t[kWMax], at = before(history, start_pos);
     for (int i = 0; i < n; ++i) t[i] = at = behind(at, w.tokens[i]);
     for (int i = w.staged; i < n - w.drafts; ++i) put_embedding(i, w.tokens[i]);
@@ -287,7 +287,7 @@ void Engine::Impl::eval_window(const WindowJob& w) {
     win_head_valid = tk.want_head != 0;
     win_logits = tk.want_logits ? tk.top : kNoLogits;
     win_was_ms = false;
-    st.ms_last_eval = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    st.ms_last_eval = now_ms() - t0;
     st.win_total_ms += st.ms_last_eval;
 }
 

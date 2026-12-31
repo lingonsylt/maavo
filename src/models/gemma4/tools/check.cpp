@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "core/args.h"
 #include "cpu/ref/kld.h"
 #include "models/gemma4/chat_format.h"
 #include "models/gemma4/engine.h"
@@ -145,25 +146,26 @@ int kl(const gguf::GgufFile& file, const gemma4::Tokenizer& tk, const std::strin
 
 int main(int argc, char** argv) {
     std::string model, hex, chat, base, new_base, text;
-    bool parse_special = true, ok = true;
+    bool parse_special = true;
     int ctx = 1024, chunks = 0, batch = gemma4::Engine::kBatch, reserve = 512;
-    for (int i = 1; ok && i < argc; ++i) {
-        const std::string s = argv[i];
-        if (s == "--no-parse-special") { parse_special = false; continue; }
-        if (i + 1 >= argc) ok = false;
-        else if (s == "-m") model = argv[++i];
-        else if (s == "--batch-hex") hex = argv[++i];
-        else if (s == "--chat-jsonl") chat = argv[++i];
-        else if (s == "--kl-base") base = argv[++i];
-        else if (s == "--write-kl-base") new_base = argv[++i];
-        else if (s == "--text") text = argv[++i];
-        else if (s == "--ctx") ctx = std::atoi(argv[++i]);
-        else if (s == "--chunks") chunks = std::atoi(argv[++i]);
-        else if (s == "--batch") batch = std::atoi(argv[++i]);
-        else if (s == "--vram-reserve") reserve = std::atoi(argv[++i]);
-        else ok = false;
+    ArgReader r(argc, argv);
+    while (r.next()) {
+        const std::string& s = r.option;
+        if (s == "--no-parse-special") parse_special = false;
+        else if (s == "-m") r.text(model);
+        else if (s == "--batch-hex") r.text(hex);
+        else if (s == "--chat-jsonl") r.text(chat);
+        else if (s == "--kl-base") r.text(base);
+        else if (s == "--write-kl-base") r.text(new_base);
+        else if (s == "--text") r.text(text);
+        else if (s == "--ctx") r.number(ctx, 4);
+        else if (s == "--chunks") r.number(chunks, 0);
+        else if (s == "--batch") r.number(batch, 1, gemma4::Engine::kBatch);
+        else if (s == "--vram-reserve") r.number(reserve, 0);
+        else r.unknown();
     }
-    if (!ok || model.empty() || hex.empty() + chat.empty() + base.empty() + new_base.empty() != 3 || new_base.empty() != text.empty() || ctx < 4 || batch < 1 || batch > gemma4::Engine::kBatch) {
+    if (!r.error.empty() || model.empty() || hex.empty() + chat.empty() + base.empty() + new_base.empty() != 3 || new_base.empty() != text.empty()) {
+        if (!r.error.empty()) std::fprintf(stderr, "maavo-gemma4-check: %s\n", r.error.c_str());
         std::fprintf(stderr, "usage: maavo-gemma4-check -m MODEL.gguf (--batch-hex FILE [--no-parse-special] | --chat-jsonl FILE | --kl-base FILE [--chunks N] [--batch 1..%d] [--vram-reserve MiB] | --write-kl-base FILE --text FILE [--ctx N])\n",
                      gemma4::Engine::kBatch);
         return 2;

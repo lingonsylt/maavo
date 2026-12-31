@@ -28,11 +28,6 @@ void ArrayPlan::place(gpu::DeviceBuffer& buf) const {
     for (const Want& w : wants_) { *w.at = p; p += w.bytes; }
 }
 
-DecodeProgram::~DecodeProgram() {
-    if (reply) (void)hipHostFree(reply);
-    if (prof_) (void)hipHostFree(prof_);
-}
-
 // A phase is one function for all blocks, chosen by the type of its matrix; only the expert phases may differ from block to block. -1: the program does not have the phase.
 void DecodeProgram::choose_functions(const PLayer* layers, const PMtp* mtp) {
     std::fill(std::begin(g.variant), std::end(g.variant), -1);
@@ -215,11 +210,11 @@ void DecodeProgram::open(const PLayer* layers, const PMtp* mtp, bool log_routes,
     g.ctl = &out->ctl;
     g.out_token = out->tokens;
     g.route_log = log_routes ? out->routes : nullptr;
-    MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&reply), sizeof(DecodeReply), hipHostMallocDefault));
+    reply.alloc(1);
     g.bus = &reply->ctl.count;   // any word would do
     table_.alloc(sizeof g);
     table_.upload(&g, sizeof g);
-    if (profile) MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&prof_), std::size_t(kProfWords) * 8, hipHostMallocDefault));
+    if (profile) prof_.alloc(kProfWords);
 }
 
 void DecodeProgram::read(hipStream_t stream, int tokens, int rows) {

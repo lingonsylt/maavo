@@ -244,7 +244,7 @@ bool Engine::ms_store(int sid, std::string& error) {
         const int np = I.n_past;
         if (np < 1 || static_cast<int>(I.history.size()) != np) throw std::runtime_error("ms_store: no live sequence");
         if (!I.images.empty()) throw std::runtime_error("unavailable: ms_store: a sequence with images");
-        const auto t0 = std::chrono::steady_clock::now();
+        const double t0 = now_ms();
         Impl::MsSess& m = I.ms.sess[sid];
         const int mtp_n = I.mtp.on ? I.mtp.n : 0;
         int available = static_cast<int>(I.ms.free_pages.size());
@@ -270,7 +270,7 @@ bool Engine::ms_store(int sid, std::string& error) {
         m.win_start = np;
         m.mtp_n = mtp_n;
         m.history = I.history;
-        I.ms.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        I.ms.copy_ms = now_ms() - t0;
         return true;
     } catch (const std::exception& e) {
         if (replacing) {
@@ -288,7 +288,7 @@ bool Engine::ms_load(int sid, std::string& error) {
     try {
         if (!I.ms.on) throw std::runtime_error("ms_load: ms_configure first");
         if (sid < 1 || sid > I.ms.S || !I.ms.sess[sid].used) throw std::runtime_error("ms_load: session " + std::to_string(sid) + " holds no sequence");
-        const auto t0 = std::chrono::steady_clock::now();
+        const double t0 = now_ms();
         const Impl::MsSess& m = I.ms.sess[sid];
         const int np = m.n_past;
         replacing = true;
@@ -303,7 +303,7 @@ bool Engine::ms_load(int sid, std::string& error) {
         I.n_past = np;
         I.no_window();
         I.mtp.n = I.mtp.on ? m.mtp_n : 0;
-        I.ms.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        I.ms.copy_ms = now_ms() - t0;
         return true;
     } catch (const std::exception& e) {
         error = e.what();
@@ -393,7 +393,7 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
     struct Growth { int sid, qi; std::size_t old; };
     std::vector<Growth> growth;
     growth.reserve(static_cast<std::size_t>(needed));
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     // capacity: the live sequence through kv_ensure / kv_check, the secondaries through their pages (every trunk QSA layer; the MTP block's pages grow with its own positions)
     PTokMs tm{};
     int maxp1 = 0;
@@ -481,7 +481,7 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
     win_logits = tk.want_logits ? tk.top : kNoLogits;   // of every pass row: sample_row(row) samples any session's row
     win_was_ms = true;
     ++ms.passes;
-    st.ms_last_eval = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    st.ms_last_eval = now_ms() - t0;
     st.win_total_ms += st.ms_last_eval;
 }
 
@@ -529,7 +529,7 @@ bool Engine::ms_load_extend(int sid, std::string& error) {
             throw std::runtime_error("ms_load_extend: the live sequence (" + std::to_string(n0) + " positions) is not a prefix of secondary " + std::to_string(sid) + " (" + std::to_string(np) + ")");
         const int mtp0 = I.mtp.on ? I.mtp.n : 0;
         if (I.mtp.on && m.mtp_n < std::min(mtp0, n0)) throw std::runtime_error("ms_load_extend: the secondary's MTP cache is behind the live sequence's");
-        const auto t0 = std::chrono::steady_clock::now();
+        const double t0 = now_ms();
         I.kv_ensure(np);
         I.kv_check(0, np, "ms_load_extend");
         I.note_write(n0);
@@ -545,7 +545,7 @@ bool Engine::ms_load_extend(int sid, std::string& error) {
         I.n_past = np;
         I.no_window();
         I.mtp.n = I.mtp.on ? m.mtp_n : 0;
-        I.ms.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        I.ms.copy_ms = now_ms() - t0;
         return true;
     } catch (const std::exception& e) {
         error = e.what();

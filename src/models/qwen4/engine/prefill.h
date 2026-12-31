@@ -10,15 +10,14 @@
 #include <vector>
 
 #include "core/image_span.h"
-#include "models/qwen4/config.h"
 #include "core/quant/dequant.h"
+#include "gpu/module.h"
+#include "models/qwen4/config.h"
 #include "models/qwen4/engine/expert_cache.h"
 #include "models/qwen4/engine/prefill_types.h"
 #include "models/qwen4/engine/recurrent.h"
-#include "platform/platform.h"
-// (the HIP headers last: their macros break standard headers that follow them)
 #include "models/qwen4/engine/weights.h"
-#include "gpu/module.h"
+#include "platform/platform.h"
 
 namespace maavo_pk { struct PCacheRng; }
 

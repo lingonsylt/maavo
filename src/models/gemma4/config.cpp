@@ -8,24 +8,24 @@ namespace {
 
 [[noreturn]] void bad(const std::string& why) { throw std::runtime_error(why); }
 
-const gguf::Kv& need(const gguf::GgufFile& f, const std::string& key) {
-    const gguf::Kv* kv = f.kv("gemma4." + key);
-    if (!kv) bad("KV gemma4." + key + " is missing");
+const gguf::Kv& need(const gguf::GgufFile& f, const char* key) {
+    const gguf::Kv* kv = f.kv(std::string("gemma4.") + key);
+    if (!kv) bad(std::string("KV gemma4.") + key + " is missing");
     return *kv;
 }
-int integer(const gguf::GgufFile& f, const std::string& key) {
+int integer(const gguf::GgufFile& f, const char* key) {
     const auto v = need(f, key).as_i64();
-    if (!v || *v < 0 || *v > 0x7FFFFFFF) bad("KV gemma4." + key + " is not a usable integer");
+    if (!v || *v < 0 || *v > 0x7FFFFFFF) bad(std::string("KV gemma4.") + key + " is not a usable integer");
     return static_cast<int>(*v);
 }
-float real(const gguf::GgufFile& f, const std::string& key) {
+float real(const gguf::GgufFile& f, const char* key) {
     const auto v = need(f, key).as_f64();
-    if (!v) bad("KV gemma4." + key + " is not a number");
+    if (!v) bad(std::string("KV gemma4.") + key + " is not a number");
     return static_cast<float>(*v);
 }
-const gguf::Kv& per_layer(const gguf::GgufFile& f, const std::string& key, int n) {
+const gguf::Kv& per_layer(const gguf::GgufFile& f, const char* key, int n) {
     const gguf::Kv& kv = need(f, key);
-    if (!kv.is_array() || !kv.arr.is_numeric() || kv.arr.count != static_cast<std::uint64_t>(n)) bad("KV gemma4." + key + " is not an array with one number per layer");
+    if (!kv.is_array() || !kv.arr.is_numeric() || kv.arr.count != static_cast<std::uint64_t>(n)) bad(std::string("KV gemma4.") + key + " is not an array with one number per layer");
     return kv;
 }
 

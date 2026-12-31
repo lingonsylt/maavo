@@ -132,13 +132,12 @@ std::uint64_t spill_layout_fp(bool kv_int8, bool mtp_on, std::size_t ring, std::
     for (std::uint64_t v : {std::uint64_t(kv_int8), std::uint64_t(mtp_on), std::uint64_t(ring), std::uint64_t(fixed), std::uint64_t(nr), std::uint64_t(ckpt_bytes)}) { h ^= v; h *= 1099511628211ull; }
     return h;
 }
-double ms_since(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); }
 }   // namespace
 
 bool Engine::spill_write(const ParkedState* img, const std::string& path, std::uint64_t tag, int max_ckpts, SpillIo& io, std::string& error) {
     Impl& I = *impl_;
     io = SpillIo{};
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     platform::SpillFile f;
     bool created = false;
     hipError_t drained = hipSuccess;
@@ -224,7 +223,7 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
         const bool inject = S->fault.load() == 1;
         if (inject) S->fault = 0;
         std::atomic<bool> injected{false};
-        const auto tio = std::chrono::steady_clock::now();
+        const double tio = now_ms();
         std::vector<std::thread> th;
         auto finish = [&] {
             if (closing) return;
@@ -360,14 +359,14 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
         h.header_hash = spill_hash(hbuf, hb);
         std::memcpy(hbuf, &h, sizeof h);
         if (!platform::spill_pwrite(f, 0, hbuf, hb, error)) throw std::runtime_error(error);
-        io.io_ms = ms_since(tio);
+        io.io_ms = now_ms() - tio;
         platform::spill_close(f);
         platform::aligned_free(hbuf);
         io.bytes = file_bytes;
         io.image_bytes = image_bytes;
         io.n_past = np;
         io.n_ckpt = static_cast<int>(ck.size());
-        io.ms = ms_since(t0);
+        io.ms = now_ms() - t0;
         return true;
     } catch (const std::exception& e) {
         error = e.what();
@@ -376,7 +375,7 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
         std::string e2;
         if (drained != hipSuccess) error += std::string("; spill drain: ") + hipGetErrorString(drained);
         if (created && !platform::spill_remove(path, e2)) error += "; partial file cleanup: " + e2;
-        io.ms = ms_since(t0);
+        io.ms = now_ms() - t0;
         return false;
     }
 }
@@ -405,7 +404,7 @@ struct Engine::SpillRestore {
     std::atomic<bool> stop{false};
     std::vector<std::thread> th;
     int fault = 0;
-    std::chrono::steady_clock::time_point t_begin, t_io0, t_io1;
+    double t_begin = 0, t_io0 = 0, t_io1 = 0;   // on now_ms()'s clock
     std::mutex tm;
     double alloc_ms = 0;
     std::uint8_t* buf_of(std::size_t ci) const {
@@ -432,7 +431,7 @@ struct Engine::SpillRestore {
             }
             {
                 std::lock_guard<std::mutex> lk(tm);
-                t_io1 = std::chrono::steady_clock::now();
+                t_io1 = now_ms();
             }
             if (ok) {
                 if (fault == 3 && ci == 0) buf[100] ^= 0x5A;
@@ -466,7 +465,7 @@ Engine::SpillRestorePtr Engine::spill_restore_begin(const std::string& path, std
         SpillRestore& J = *job;
         J.I = &I;
         J.S = I.spill.get();
-        J.t_begin = std::chrono::steady_clock::now();
+        J.t_begin = now_ms();
         J.fault = J.S->fault.exchange(0);
         if (J.fault == 1 || J.fault == 4) J.S->fault = J.fault;   // a write fault waits for the next write
         std::uint64_t fsize = 0;
@@ -564,7 +563,7 @@ Engine::SpillRestorePtr Engine::spill_restore_begin(const std::string& path, std
         J.state.assign(J.chunks.size(), 0);
         J.issued.assign(J.chunks.size(), 0);
         J.ev_used.assign(J.chunks.size(), 0);
-        J.t_io0 = J.t_io1 = std::chrono::steady_clock::now();
+        J.t_io0 = J.t_io1 = now_ms();
         for (int t = 0; t < J.S->threads; ++t) J.th.emplace_back([&J] { J.reader(); });
         return job;
     } catch (const std::exception& e) {
@@ -578,16 +577,16 @@ bool Engine::spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo
     Impl& I = *impl_;
     io = SpillIo{};
     image.reset();
-    const auto t0 = std::chrono::steady_clock::now();
+    const double t0 = now_ms();
     try {
         if (!job) throw std::logic_error("spill_restore_finish: no job");
         SpillRestore& J = *job;
         if (J.I != &I) throw std::logic_error("spill_restore_finish: the job belongs to another engine");
         const SpillHeader& h = J.h;
-        io.begin_ms = std::chrono::duration<double, std::milli>(t0 - J.t_begin).count();
+        io.begin_ms = t0 - J.t_begin;
         I.reset_state();
         I.kv_ensure(static_cast<int>(h.n_past) + 1);
-        io.kv_ms = ms_since(t0);
+        io.kv_ms = now_ms() - t0;
         // device ranges in stream order: the fixed part, then every segment
         struct Span { std::size_t host; std::uint8_t* dev; std::size_t len; };
         std::vector<Span> spans;
@@ -614,10 +613,10 @@ bool Engine::spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo
         for (std::size_t ci = 0; ci < J.chunks.size(); ++ci) {
             const SpillChunk& c = J.chunks[ci];
             {
-                const auto tw = std::chrono::steady_clock::now();
+                const double tw = now_ms();
                 std::unique_lock<std::mutex> lk(J.m);
                 J.cv.wait(lk, [&] { return J.state[ci] != 0; });
-                io.wait_ms += ms_since(tw);
+                io.wait_ms += now_ms() - tw;
                 if (J.state[ci] == 2) throw std::runtime_error(J.ferr.empty() ? std::string("spill read failed") : J.ferr);
             }
             std::uint8_t* buf = J.buf_of(ci);
@@ -642,7 +641,7 @@ bool Engine::spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo
         MAAVO_HIP(hipStreamSynchronize(I.stream));
         for (auto& t : J.th) t.join();
         J.th.clear();
-        io.io_ms = std::chrono::duration<double, std::milli>(J.t_io1 - J.t_io0).count();
+        io.io_ms = J.t_io1 - J.t_io0;
         // the sequence is live (as after unpark)
         I.n_past = static_cast<int>(h.n_past);
         I.rec.rebase(I.n_past);
@@ -680,14 +679,14 @@ bool Engine::spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo
         io.image_bytes = h.image_bytes;
         io.n_past = I.n_past;
         io.n_ckpt = static_cast<int>(J.ck.size());
-        io.ms = io.begin_ms + ms_since(t0);
+        io.ms = io.begin_ms + now_ms() - t0;
         J.halt();
         return true;
     } catch (const std::exception& e) {
         error = e.what();
         if (job) job->halt();
         try { I.reset_state(); } catch (...) {}
-        io.ms = ms_since(t0);
+        io.ms = now_ms() - t0;
         return false;
     }
 }
