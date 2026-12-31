@@ -360,6 +360,26 @@ MAAVO_TEST(samp_spec_wrong_residual_is_detected) {
     CHECK(worst > 1e-3);
 }
 
+// The levels of the confidence gate from text (--spec-gate)
+MAAVO_TEST(samp_gate_from_text) {
+    DraftGate g;
+    CHECK(DraftGate::parse("1", g) && g.on() && g.compute == kUsualGate.compute && g.verify == kUsualGate.verify);
+    CHECK(DraftGate::parse("0", g) && !g.on() && g.describe() == "off");
+    CHECK(DraftGate::parse("0.9,0.85,0.6,0.5", g));
+    CHECK(g.compute[0] == 0.9 && g.compute[1] == 0.85 && g.verify[0] == 0.6 && g.verify[1] == 0.5);
+    const double sure[3] = {1, 1, 1};
+    CHECK(g.more(2, sure) && !g.more(3, sure));   // without a level for it there is no fourth draft, however sure the first three are
+    CHECK(DraftGate::parse("0.8,0.7,0.6,0.5,0.4,0", g));
+    CHECK(g.compute == (DraftGate::Levels{0.8, 0.7, 0.6}) && g.verify == (DraftGate::Levels{0.5, 0.4, 0}) && g.more(3, sure));
+    const DraftGate before = g;
+    for (const char* bad : {"", "2", "on", "0.9", "0.9,0.8", "0.9,0.8,0.7", "0.9,0.8,0.7,0.6,0.5", "0.9,0.8,0.7,0.6,0.5,0.4,0.3", "0.9,0.8,0.7,1.1", "0.9,0.8,0.7,-0.1", "0.9,,0.7,0.6", "0.9,0.8,0.7,0.6,",
+                            "0.9, 0.8,0.7,0.6", "0,0,0,0", "nan,0.8,0.7,0.6"}) {
+        const bool taken = DraftGate::parse(bad, g);
+        if (taken) std::printf("       '%s' was taken\n", bad);
+        CHECK(!taken && g.compute == before.compute && g.verify == before.verify);   // refused, and nothing changed
+    }
+}
+
 // The confidence gate (DraftGate): exact law of the output of a round, by enumeration of every draft path. p and q are random conditional distributions on a 3-token vocabulary, different after
 // every prefix. A round computes and verifies as many drafts as the gate says, positions after the round are drawn from p. The law must equal plain sampling. Negative control: the same
 // code with a rule that looks at the drawn token itself (keep draft 2 when q_2(x_2) is large) must differ.

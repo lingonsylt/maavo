@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <functional>
@@ -379,8 +378,8 @@ struct Engine::Impl {
     void mtp_request_rows(const std::int32_t* prompt, int n);
     // ---- sampling ----
     std::unique_ptr<GpuSampler> smp;
-    unsigned round_opts = 0;                       // task V2 (EngineOptions::round_opts)
-    // Task V2 (kRoundChain): kernels and buffers of the fused sampled round, made at its first use
+    RoundMode rounds = RoundMode::Fused;
+    // Buffers of the fused sampled round
     struct Round {
         DeviceBuffer lists;                           // [kMaxDraft] of the drafts, [kWMax] of the verification
         maavo_rnd::CandList *cd = nullptr, *cv = nullptr;
@@ -579,6 +578,7 @@ struct Engine::Impl {
             for (const auto& t : mtp_gguf->tensors())
                 if (t.name.rfind(pre, 0) != 0) std::fprintf(stderr, "engine: --mtp-file tensor %s is not a block-%d tensor and is ignored\n", t.name.c_str(), static_cast<int>(cfg.n_layer));
         }
+        if (opt.mtp && opt.verbose) std::fprintf(stderr, "engine: MTP block of %s\n", opt.mtp_file.empty() ? "the model" : opt.mtp_file.c_str());
         layers.resize(n_bind);
         expert_src.resize(n_bind);
         for (int il = 0; il < n_bind; ++il) {
@@ -1704,10 +1704,6 @@ void Engine::Impl::allocate(std::string&) {
     MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_eng), 16 * engram_row_bytes, hipHostMallocDefault));
 }
 
-// Task V2: the masks that quick_spec_round_opts covers. Any other combination of the bits is refused.
-constexpr const char* kRoundMasks = "supported: 0, 4 cut catch-up, 8 fused round, 12 both, 1036 = 12 with forced overflows, for tests only";
-constexpr bool round_opts_ok(unsigned m) { return m == 0 || m == 4 || m == 8 || m == 12 || m == (12 | kRoundDbgOverflow); }
-
 std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOptions& opt, std::string& error) {
     std::unique_ptr<Engine> m(new Engine());
     m->impl_ = std::make_unique<Impl>();
@@ -1724,14 +1720,6 @@ std::unique_ptr<Engine> Engine::open(const gguf::GgufFile& f, const EngineOption
         I.opt.kv_int8 = opt.kv_int8 ? 1 : 0;
         if (opt.verbose) std::fprintf(stderr, "engine: KV cache %s (forced by the option)\n", I.opt.kv_int8 ? "int8" : "F16");
     }
-    I.round_opts = opt.round_opts;   // task V2
-    if (const char* ev = std::getenv("MAAVO_ROUND_OPTS"); ev && *ev) {
-        const char* const end = ev + std::strlen(ev);
-        const auto r = std::from_chars(ev, end, I.round_opts);
-        if (r.ec != std::errc() || r.ptr != end) { error = std::string("MAAVO_ROUND_OPTS: expected a whole decimal number, got '") + ev + "'"; return nullptr; }
-    }
-    if (!round_opts_ok(I.round_opts)) { error = "MAAVO_ROUND_OPTS / EngineOptions::round_opts: unsupported mask " + std::to_string(I.round_opts) + " (" + kRoundMasks + ")"; return nullptr; }
-    if (I.round_opts && opt.verbose) std::fprintf(stderr, "engine: sampled round options 0x%x\n", I.round_opts);
     const auto t_open0 = std::chrono::steady_clock::now();
     auto t_ph = t_open0;
     const bool open_mem = [] { const char* e = std::getenv("MAAVO_OPEN_PROFILE"); return e && e[0] == '2'; }();
@@ -2000,7 +1988,7 @@ void Engine::Impl::setup_decode() {
     }
     trunk.open(table.data(), nullptr, mode == ExpertMode::Cache, opt.prof);
     for (int n = 1; n <= kWMax; ++n) kernels[0].window[n - 1] = std::make_unique<DecodeObject>("decode_window_n" + std::to_string(n), "decode_window", g);
-    if (mtp.on && (round_opts & kRoundChain)) setup_round();
+    if (mtp.on) setup_round();
     st.wgs = wgs;
     st.stream_pages_pass = trunk.static_pages();
     if (opt.verbose)
@@ -2169,7 +2157,7 @@ void Engine::Impl::mtp_request_rows(const std::int32_t* prompt, int n) {
 static std::runtime_error refused_drafts(const char* who, int n) {
     return std::runtime_error(std::string(who) + ": " + std::to_string(n) + " drafts (1.." + std::to_string(maavo_pk::kMaxDraft) + " supported)");
 }
-static int unlogged_steps(const maavo_pk::PTokenM& tk) { return tk.cut_catch ? tk.ncatch - (tk.nd > 0 ? 1 : 0) : 0; }
+static int unlogged_steps(const maavo_pk::PTokenM& tk) { return tk.ncatch - (tk.nd > 0 ? 1 : 0); }
 
 // Checks what a draft chain is asked for and fills in the part of the kernel's argument that every use of it has. The embeddings of the catch-up tokens stay in pinned memory, where the kernel reads
 // them: no chain may be running.
@@ -2189,7 +2177,6 @@ maavo_pk::PTokenM Engine::Impl::chain_args(const char* who, int pos0, const std:
     tk.ncatch = ncatch;
     tk.nd = nd;
     tk.prof = opt.prof;
-    tk.cut_catch = (round_opts & kRoundCutCatch) ? 1 : 0;
     tk.emb_cat = mtp.h_emb;
     tk.route_log = mtp.chain.g.route_log;
     tk.img = image_pos(pos0, who);
@@ -2663,12 +2650,10 @@ Engine::VerifyResult Engine::spec_verify(int k, const sampling::Params& sp, cons
     const GpuSampler::Verify v = I.sampler().verify(k, I.trunk.g.logits, sp, hist, n_hist, drafts, seed, index0);
     return {v.accepted, v.token, v.residual_empty};
 }
-unsigned Engine::round_opts() const { return impl_->round_opts; }
 
-// ---- fused sampled round (kRoundChain) -------------------------------------------------------------------------------------------------
+// ---- fused sampled round -------------------------------------------------------------------------------------------------
 void Engine::Impl::setup_round() {
     using namespace maavo_rnd;
-    if (rnd.mail) return;
     rnd.lists.alloc((maavo_pk::kMaxDraft + maavo_pk::kWMax) * sizeof(CandList));
     rnd.lists.zero();
     rnd.cd = rnd.lists.as<CandList>();
@@ -2714,11 +2699,11 @@ maavo_rnd::RoundVerify Engine::Impl::verification(const sampling::Params& sp, st
     return a;
 }
 bool Engine::round_ready(const sampling::Params& sp) const {
-    return (impl_->round_opts & kRoundChain) && !round_blocker(sp);
+    return impl_->rounds != RoundMode::Stepwise && !round_blocker(sp);
 }
 const char* Engine::round_blocker(const sampling::Params& sp) const {
     const Impl& I = *impl_;
-    if (!(I.round_opts & kRoundChain)) return nullptr;
+    if (I.rounds == RoundMode::Stepwise) return nullptr;
     if (I.opt.exec != ExecMode::Window || !I.mtp.on) return "it needs the window kernel and the MTP block";
     if (!I.images.empty()) return "the sequence has images";
     if (sp.greedy()) return "the request is greedy";
@@ -2745,7 +2730,6 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
     const auto t0 = std::chrono::steady_clock::now();
     PTokenM tk = I.chain_args("sampled_round", cpos0, ctoks, hsel, ncatch, k);
     GpuSampler& S = I.sampler();
-    I.setup_round();
     M.draft_epoch = M.rows_epoch;   // the fallbacks verify with spec_verify, which refuses drafts drawn with other head rows
     RoundResult out;
     maavo_rnd::RoundMail& mail = *I.rnd.mail;
@@ -2762,7 +2746,7 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
     tk.ds.mail = &mail;
     tk.ds.seq = I.rnd.seq;
     tk.ds.gate = gate ? 1 : 0;
-    if (gate) std::copy_n(gate->compute, kMaxDraft - 1, tk.ds.compute);
+    if (gate) std::copy(gate->compute.begin(), gate->compute.end(), tk.ds.compute);
     ++I.st.round_fused;
     int steps = k, keep = k;   // drafts computed, drafts verified
     double qmax[kMaxDraft] = {};
@@ -2783,7 +2767,7 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
                 I.round_wait(&mail.draft[j].tag, 32, "draft", 0);
                 const std::int32_t x = drafts[j] = win[1 + j] = static_cast<std::int32_t>(mail.draft[j].tag & 0xffffffffu);
                 if (x < 0 || static_cast<std::uint32_t>(x) >= I.cfg.n_vocab) throw std::runtime_error("sampled_round: the draft kernel returned token id " + std::to_string(x));
-                over = over || mail.draft[j].overflow || ((I.round_opts & kRoundDbgOverflow) && I.rnd.seq % 5 == 0);
+                over = over || mail.draft[j].overflow || (I.rounds == RoundMode::FusedOverflow && I.rnd.seq % 5 == 0);
                 const bool last = mail.draft[j].last != 0;
                 if (gate) {
                     const unsigned long long w = mail.draft[j].Wq;
@@ -2836,7 +2820,7 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
     a.inv_map = db.inv;
     I.eval_window({.tokens = win, .n = keep + 1, .start_pos = start_pos, .keep = sp.top_k, .staged = std::min(steps, keep + 1), .drafts = keep, .verify = a});
     if (I.opt.prof) I.st.mtp_phase_us_last = M.chain.phase_times(I.wall_khz);
-    if (mail.overflow || ((I.round_opts & kRoundDbgOverflow) && I.rnd.seq % 5 == 1)) {   // the window's logits are untouched: the general sampler repeats the verification
+    if (mail.overflow || (I.rounds == RoundMode::FusedOverflow && I.rnd.seq % 5 == 1)) {   // the window's logits are untouched: the general sampler repeats the verification
         out.fallback = true;
         ++I.st.round_fallbacks;
         out.v = spec_verify(keep, sp, hist, n_hist, drafts, seed, index0);
@@ -2863,9 +2847,7 @@ Engine::RoundResult Engine::copy_round(int cpos0, const std::int32_t* ctoks, con
     // The MTP block takes the new tokens into its cache. Every step stops once its K, V and indexer rows are stored: no expert is read, so this is no pass of the expert cache.
     // A grid barrier that times out here leaves the abort flag set, and the next draft fails on it.
     PTokenM tk = I.chain_args("copy_round", cpos0, ctoks, hsel, ncatch, 0);
-    tk.cut_catch = 1;
     I.sampler();
-    I.setup_round();
     RoundResult out;
     out.k = k;
     ++I.rnd.seq;
@@ -2885,7 +2867,7 @@ Engine::RoundResult Engine::copy_round(int cpos0, const std::int32_t* ctoks, con
         throw;
     }
     const maavo_rnd::RoundMail& mail = *I.rnd.mail;
-    if (mail.overflow || ((I.round_opts & kRoundDbgOverflow) && I.rnd.seq % 5 == 1)) {
+    if (mail.overflow || (I.rounds == RoundMode::FusedOverflow && I.rnd.seq % 5 == 1)) {
         out.fallback = true;
         ++I.st.round_fallbacks;
         out.v = verify_copied(k, sp, hist, n_hist, drafts, seed, index0);
@@ -3131,12 +3113,7 @@ void Engine::set_prefill_tap(std::function<void(int, int, int, const float*)> f)
 }
 const Engine::PrefillInfo& Engine::prefill_info() const { return impl_->pf_info; }
 
-void Engine::debug_set_round_opts(unsigned mask) {
-    Impl& I = *impl_;
-    if (!round_opts_ok(mask)) throw std::invalid_argument("debug_set_round_opts: unsupported mask " + std::to_string(mask) + " (" + kRoundMasks + ")");
-    I.round_opts = mask;
-    if ((mask & kRoundChain) && I.mtp.on) I.setup_round();
-}
+void Engine::debug_rounds(RoundMode m) { impl_->rounds = m; }
 int Engine::miss_lanes() const { return impl_->h_sched ? impl_->h_sched->lanes : 0; }
 void Engine::debug_set_miss_lanes(int lanes) {
     Impl& I = *impl_;

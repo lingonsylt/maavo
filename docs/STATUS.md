@@ -21,7 +21,7 @@ Decode speed at the server's default sampling, tokens/s (`docs/reports/round_202
 
 Since then (the table was not measured again):
 
-- Drafts copied from the text (`MAAVO_SPEC_COPY=24`): 3.24% less time per token when a reply rewrites a file, no change elsewhere (`docs/reports/drafting_2026-12.md`).
+- Drafts copied from the text (after 24 equal tokens, `--spec-copy`): 3.24% less time per token when a reply rewrites a file, no change elsewhere (`docs/reports/drafting_2026-12.md`).
 - Code, weights and missing experts of the decode window arrive ahead of time: 20.39% less time per round, 137 → 172 tokens/s on 8 prompts of 19K to 40K tokens, regular model, monitors settings (`docs/reports/task_hotpath_report.md`).
 - One set of decode kernels for every model file, window size and the draft chain: 7.09% less time per round, 172 → 185 tokens/s on the same prompts; the abliterated model 31.11% less, 96 → 140 (`docs/reports/task_decode_shell_report.md`).
 - Weights leave the caches first, faster sparse attention, the hardware's own instruction prefetch: 10.72% less time per round, 185 → 207 tokens/s on the same prompts (`docs/reports/task_cache_policy_report.md`).
@@ -104,7 +104,7 @@ Reports are in `docs/reports/`.
 - End prefill chunks and place checkpoints at multiples of 64 positions; anywhere else the recurrent scan rounds differently and prefix reuse stops being exact.
 - A persistent kernel does not share the GPU with other work.
 - The logits do not depend on the number of workgroups, on the tokens per pass or on who reads ahead. A reply that changes with one of them is a bug: that is how the last one was found (`task_read_ahead_report.md`).
-- `scripts/serve_env.sh` switches the production options of a speculative round on; the engine's own defaults stay off.
+- The programs' defaults are the production settings (`SpecConfig::usual()`, `maavo-server --help`). The launch scripts add only what depends on the machine: model files, room for the desktop, workgroups.
 - Background disk work during decode needs a rate limit and its own decode A/B.
 
 ## Historical sources (require the original Git history)

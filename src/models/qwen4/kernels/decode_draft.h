@@ -11,8 +11,8 @@
 
 // The draft that the head of a step produces
 __device__ __forceinline__ int draft_of(int step) { return step - (uniform(s_tok.ncatch) - 1); }
-// Steps before this one end when their rows are stored
-__device__ __forceinline__ int full_steps(const PTokenM& tk) { return tk.cut_catch ? tk.ncatch - (tk.nd > 0) : 0; }
+// Steps before this one end when their K, V and indexer rows are stored: nobody reads the hidden state of a catch-up step in front of the first head. They log no experts
+__device__ __forceinline__ int full_steps(const PTokenM& tk) { return tk.ncatch - (tk.nd > 0); }
 __device__ __forceinline__ int full_steps() { return uniform(full_steps(s_tok)); }
 __device__ __forceinline__ bool sampled() { return uniform((int)(s_tok.ds.mail != nullptr)) != 0; }
 

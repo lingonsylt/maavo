@@ -23,13 +23,13 @@ AGENTS=${AGENTS:-1}; MA=(--agents "$AGENTS")
 [ "${CONCURRENT:-0}" = 1 ] && MA+=(--concurrent)
 [ "${AGENT_SALT:-0}" = 1 ] && MA+=(--agent-salt)
 [ "${SESSION_HEADER:-0}" = 1 ] && MA+=(--session-header)
-# NOSPEC=1 starts the server with --no-spec (the server default is speculation ON), NOPREFIX=1 without prefix reuse
-SPECARGS="${SPECARGS-"--spec 3 --spec-adaptive --mtp-vocab 32768 --mtp-list config/draft_vocab_corpus.i32"}"; [ "${NOSPEC:-0}" = 1 ] && SPECARGS="--no-spec"
+# NOSPEC=1 starts the server without speculative decoding, NOPREFIX=1 without prefix reuse
 PREFIXARGS="--prefix-reuse"; [ "${NOPREFIX:-0}" = 1 ] && PREFIXARGS=""
 mkdir -p "$OUT"
 MODEL=$(ls "$HOME"/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf | head -1)
 SHARD2=${MODEL%00001-of-00002.gguf}00002-of-00002.gguf
 MTPF="$HOME/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf"
+SPECARGS="${SPECARGS-"--mtp-file $MTPF"}"; [ "${NOSPEC:-0}" = 1 ] && SPECARGS="--no-spec"
 state() { echo "[$(date +%T)] $1: load $(cut -d' ' -f1-3 /proc/loadavg), MemAvailable $(awk '/MemAvailable/{print $2}' /proc/meminfo) kB, model page cache: $(fincore -n -b "$(readlink -f "$MODEL")" "$(readlink -f "$SHARD2")" 2>/dev/null | awk '{s+=$1} END{print s}') B" | tee -a "$OUT/batch.log"; }
 state "batch start"
 if [[ -n ${ARM_START_LOAD:-} ]]; then
@@ -61,7 +61,7 @@ for p in sys.argv[1:]:
     # shellcheck disable=SC2086
     env $envs python3 scripts/bench/arm_hashes.py "$BIN" > "$OUT/$label.arm.json" || exit 1
     env $envs "$BIN" --model "$MODEL" --model-id qwen4-35b-a3b \
-        --exec window --experts cache --cache-profile config/expert_profile_iq4xs.bin \
+        --experts cache --cache-profile config/expert_profile_iq4xs.bin \
         --ctx 131344 $SPECARGS $PREFIXARGS --port "$PORT" $extra > "$OUT/$label.server.log" 2>&1 &
     spid=$!
     ok=0

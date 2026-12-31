@@ -373,7 +373,7 @@ void ConcurrentBackend::step() {
 
 bool ConcurrentBackend::is_bound(const Job& j) const {
     const EngineBackendOptions& bo = be_.opt_;
-    return bo.speculative && j.opt.sampling.needs_sampler() && (bo.spec_sampled_k > 0 || bo.spec_static_cost);
+    return bo.speculative && j.opt.sampling.needs_sampler() && bo.sampled_alone;
 }
 
 void ConcurrentBackend::make_live(Job& j) {
@@ -537,18 +537,11 @@ void ConcurrentBackend::solo_decode(Job& j, bool one_round, double deadline_ms) 
     hooks.cancel = [&]() { return *j.cancel && (*j.cancel)(); };
     int checks = 0;
     hooks.yield = [&]() { return one_round ? checks++ > 0 : arrival_flag_.load() || (deadline_ms > 0 && now_ms() >= deadline_ms); };   // one_round: the first check comes before the first round (spec) or token (plain resume)
-    const bool sampled_now = j.opt.sampling.needs_sampler();
-    engine::SpecConfig sc;
-    sc.k = bo.spec_k;
-    sc.kmax = bo.spec_k;
-    sc.adaptive = bo.spec_adaptive;
-    sc.static_cost = bo.spec_static_cost || bo.spec_table_cost;
-    if (sampled_now && bo.spec_sampled_k > 0) { sc.adaptive = false; sc.k = sc.kmax = std::min(bo.spec_sampled_k, bo.spec_k); }
-    if (bo.speculative && !j.ctl) j.ctl = std::make_unique<engine::DraftController>(sc);   // carried across this request's decode calls (same draft lengths as one call)
+    if (bo.speculative && !j.ctl) j.ctl = std::make_unique<engine::DraftController>(bo.spec);   // carried across this request's decode calls (same draft lengths as one call)
     gp.ctl = j.ctl.get();
     const std::vector<std::int32_t> prompt_ext = j.pending_emitted ? j.hist : *j.prompt;
     const double t0 = now_ms();
-    const engine::GenOutcome o = engine::decode(e_, prompt_ext, j.pending, gp, [this](std::int32_t id) { return be_.is_eog(id); }, bo.speculative ? &sc : nullptr, &j.ss, hooks, nullptr);
+    const engine::GenOutcome o = engine::decode(e_, prompt_ext, j.pending, gp, [this](std::int32_t id) { return be_.is_eog(id); }, bo.speculative ? &bo.spec : nullptr, &j.ss, hooks, nullptr);
     j.solo_ms += now_ms() - t0;
     j.callback_ms += o.callback_ms;
     ++j.solo_calls;
@@ -642,7 +635,7 @@ int ConcurrentBackend::shared_pass(std::vector<Job*>& ds) {
         next[i] = am[i];
         if (j.opt.sampling.needs_sampler()) srow[ns++] = static_cast<int>(i);
     }
-    if (ns >= 2 && opt_.batched_sampler) {
+    if (ns >= 2) {
         // one sampler launch for the sampled rows, each with its session's parameters, history, seed and RNG index (the draws equal per-row sample_row calls)
         const sampling::Params* sp[4];
         const std::int32_t* hp[4];

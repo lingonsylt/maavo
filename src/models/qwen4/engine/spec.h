@@ -19,17 +19,15 @@
 
 namespace maavo::engine {
 
-
 struct SpecConfig {
     int k = 2;                 // drafts of a round, 1..kMaxDrafts; not used when adaptive
-    bool adaptive = false;     // DraftController chooses them for every round, 1..kmax
+    bool adaptive = false;     // chosen for every round, 1..kmax: by the gate in sampled rounds when it is on, else by the DraftController
     int kmax = kUsualDrafts;
-    bool static_cost = false;  // adaptive: the costs of a round come from a table instead of the clock. The drafts of a round then depend on the acceptance so far only, and the same prompt and
-                               // seed give the same output in every run
-    sampling::DraftGate gate;  // sampled rounds of an adaptive configuration: replaces the controller, the confidence of the draft distributions decides per round (up to kmax drafts).
-                               // Off by default; MAAVO_SPEC_GATE (env_draft_gate) turns it on where the configuration leaves it off
+    sampling::DraftGate gate;  // the confidence of the draft distributions decides how many drafts a round computes and verifies
     int copy_min = 0;          // > 0: when the last copy_min tokens occurred before in the prompt or the output, the round verifies the (up to kmax) tokens that followed them there and the MTP
-                               // block drafts nothing. For output that repeats text, such as an edited file. 0: MAAVO_SPEC_COPY decides (off when unset); < 0: off
+                               // block drafts nothing. For output that repeats text, such as an edited file
+    static SpecConfig usual() { SpecConfig c; c.adaptive = true; c.gate = sampling::kUsualGate; c.copy_min = 24; return c; }   // of the server
+    std::string problem() const;   // why the values cannot be used; empty: they can
 };
 
 struct SpecStats {
@@ -52,26 +50,27 @@ struct SpecStats {
 
 // Chooses the number of drafts of every round without a gate: the one with the most expected tokens, 1 + a_1 + a_1 a_2 + .., per time. a_j is the acceptance of draft j as observed, estimated for
 // every number of drafts apart (the first draft is worse after rounds that drafted deeper) and shrunk towards the common estimate, plus a bonus for what has been observed rarely: a deep draft is only
-// observed in rounds that draft that deep, so its bonus grows back and it is tried again when it could pay.
+// observed in rounds that draft that deep, so its bonus grows back and it is tried again when it could pay. The times come from a table, not from the clock: the same prompt and seed then give the same
+// rounds in every run, and the slow rounds after a prefill teach nothing wrong.
 class DraftController {
 public:
-    explicit DraftController(const SpecConfig& c);
-    int choose();
-    void update(int k, int m, double draft_ms, double verify_ms);   // of the round: drafts, accepted ones, measured times
+    explicit DraftController(const SpecConfig& c) : cfg_(c) {}
+    int choose() const;
+    void update(int k, int m);   // of the round: drafts, accepted ones
     double acceptance(int j) const { return a(j); }
 private:
+    static constexpr double kMs[kMaxDrafts + 1] = {0, 6.3, 7.7, 8.75, 10.4};   // of a round with k drafts: the regular model with 150 rows of experts
     static constexpr double kDecay = 0.98;                   // of the counts per round: a window of about 50 rounds
     static constexpr double kPriorW = 2.0, kModeW = 16.0;    // weights of the priors: of a common estimate, of one for a number of drafts
+    // A draft that was not seen yet is expected to be right about as often as the one before it, so that good first drafts lead to deeper ones
     static constexpr double kBonus = 0.25;                   // times the standard deviation of an estimate
     static constexpr double kPrior[kMaxDrafts + 1] = {0, 0.85, 0.75, 0.65, 0.6};
-    double a(int j) const { return (acc_[j] + kPriorW * kPrior[j]) / (reach_[j] + kPriorW); }
+    double a(int j) const { return (acc_[j] + kPriorW * (j > 1 ? a(j - 1) * kPrior[j] / kPrior[j - 1] : kPrior[1])) / (reach_[j] + kPriorW); }
     double hopeful(int k, int j) const;                      // of draft j in rounds with k drafts, with the bonus
     double score(int k) const;
     SpecConfig cfg_;
     double acc_[kMaxDrafts + 1] = {}, reach_[kMaxDrafts + 1] = {};
     double kacc_[kMaxDrafts + 1][kMaxDrafts + 1] = {}, kreach_[kMaxDrafts + 1][kMaxDrafts + 1] = {};   // [k][j]
-    double ms_[kMaxDrafts + 1];                              // of a round with k drafts
-    bool seen_[kMaxDrafts + 1] = {};                         // ms_[k] is a measurement
 };
 
 using EogFn = std::function<bool(std::int32_t)>;
@@ -109,11 +108,6 @@ struct GenHooks {
 // its head). With mtp (start must be 0), the MTP cache is caught up per window. Returns the token after the last prompt position: the greedy argmax, or with
 // `sp` that needs the sampler a draw (RNG index 0) from the last row. The engine must be reset by the caller when start == 0.
 std::int32_t prefill_window(Engine& e, const std::vector<std::int32_t>& prompt, bool mtp, const sampling::Params* sp = nullptr, std::uint64_t seed = 0, int start = 0);
-
-// The gate of MAAVO_SPEC_GATE (off when unset). Throws on a bad value, also of MAAVO_SPEC_COPY; the server calls it at the start, so that a typing error does not fail every request later.
-const sampling::DraftGate& env_draft_gate();
-// MAAVO_SPEC_COPY, see SpecConfig::copy_min: 0 or unset off, otherwise 4..1024 tokens.
-int env_copy_min();
 
 // The decode loop after the prefill. `first` is the token that follows the prompt (from prefill_window). spec == nullptr: plain decoding (one pass per
 // token); otherwise speculative decoding with that configuration (the engine needs the MTP draft; sampled rounds need the reduced draft head). Tokens are

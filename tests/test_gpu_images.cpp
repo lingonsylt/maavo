@@ -127,7 +127,7 @@ MAAVO_TEST(image_session_reuse_exact) {
     server::EngineBackendOptions bo;
     bo.ctx = 8192;
     bo.speculative = true;
-    bo.spec_adaptive = true;
+    bo.spec = engine::SpecConfig::usual();
     bo.prefix_reuse = true;
     auto be = server::EngineBackend::create(*e, *tk, bo, err);
     CHECK(be && be->supports_images());

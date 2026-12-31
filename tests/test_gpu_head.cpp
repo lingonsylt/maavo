@@ -182,8 +182,7 @@ void screened_head(engine::Engine* e) {
 // Drafts from the same state with both heads of the MTP block are the same: those of a greedy chain, those of the general sampler, which needs a launch for each, without and with penalties, and those of
 // a fused round.
 void screened_drafts(engine::Engine* e) {
-    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); e.debug_full_head(false); } } off{*e};
-    e->debug_set_round_opts(engine::kRoundChain | engine::kRoundCutCatch);
+    struct Off { engine::Engine& e; ~Off() { e.debug_full_head(false); } } off{*e};
     CHECK(e->mtp_rows_audit() == 0);
     const std::vector<std::int32_t> prompt = {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 814, 20139, 1204, 264, 5010, 1898, 13325, 264};
     constexpr int KINDS = 4, ND = engine::kMaxDrafts;

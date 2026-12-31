@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 
 namespace maavo::sampling {
@@ -15,6 +17,46 @@ std::string Params::validate() const {
     if (!std::isfinite(presence_penalty) || !std::isfinite(frequency_penalty)) return "presence / frequency penalty must be finite";
     if (penalty_last_n < -1) return "penalty_last_n must be >= -1";
     return {};
+}
+
+bool DraftGate::parse(const std::string& s, DraftGate& out) {
+    if (s == "0") { out = {}; return true; }
+    if (s == "1") { out = kUsualGate; return true; }
+    std::array<double, 2 * (kMaxDrafts - 1)> x{};
+    std::size_t n = 0, at = 0;
+    for (;; ++at) {
+        const std::size_t end = std::min(s.find(',', at), s.size());
+        if (n == x.size()) return false;
+        const auto r = std::from_chars(s.data() + at, s.data() + end, x[n]);
+        if (r.ec != std::errc() || r.ptr != s.data() + end || !(x[n] >= 0 && x[n] <= 1)) return false;
+        ++n;
+        at = end;
+        if (at == s.size()) break;
+    }
+    if (n != x.size() && n != x.size() - 2) return false;
+    DraftGate g;
+    std::copy_n(x.begin(), n / 2, g.compute.begin());
+    std::copy_n(x.begin() + static_cast<std::ptrdiff_t>(n / 2), n / 2, g.verify.begin());
+    if (n < x.size()) g.compute.back() = 2;   // more than any probability
+    if (!g.on()) return false;
+    out = g;
+    return true;
+}
+
+std::string DraftGate::describe() const {
+    if (!on()) return "off";
+    std::string s = "computes draft 2/3/4 at";
+    const auto add = [&s](const Levels& l) {
+        for (std::size_t i = 0; i < l.size(); ++i) {
+            char b[16];
+            std::snprintf(b, sizeof b, "%g", l[i]);
+            s += (i ? "/" : " ") + (l[i] > 1 ? std::string("never") : std::string(b));
+        }
+    };
+    add(compute);
+    s += ", verifies it at";
+    add(verify);
+    return s;
 }
 
 void build_entries(const std::int32_t* hist, int end, int last_n, int n_limit, std::vector<Entry>& out) {

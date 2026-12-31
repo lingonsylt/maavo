@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Paired evaluation of maavo-round-replay outputs. Usage: round_ab.py <prefix.mode> [base arm]
-Reads <prefix>.out (S lines) and <prefix>.err (M95R lines: per-round draft / verify ms). Rounds are paired by index within a prompt; repeats of a prompt are averaged first;
+Reads <prefix>.out (S lines) and <prefix>.err (round lines, MAAVO_TRACE_ROUNDS=1: per-round draft / verify ms). Rounds are paired by index within a prompt; repeats of a prompt are averaged first;
 the interval is a 95% t interval over prompts. first8: rounds 0..7 after the prefill, rest: the others."""
 import re, sys
 from collections import defaultdict
@@ -11,7 +11,7 @@ runs, cur = {}, None
 for l in open(pre + ".err"):
     if m := re.match(r"RUN (\d+) prompt (\d+) arm (\d+) rep (-?\d+)", l):
         cur = tuple(map(int, m.groups())); runs[cur] = []
-    elif cur and (m := re.match(r"M95R P=(\d+) k=(\d) m=(\d) nc=(\d)(?: steps=\d)? draft_ms=([\d.]+) verify_ms=([\d.]+)", l)):
+    elif cur and (m := re.match(r"(?:M95R|round) P=(\d+) k=(\d) m=(\d) nc=(\d)(?: steps=\d)? draft_ms=([\d.]+) verify_ms=([\d.]+)", l)):
         g = m.groups(); runs[cur].append((int(g[1]), int(g[3]), float(g[4]), float(g[5])))
 slines = [l for l in open(pre + ".out") if l.startswith("S run")]
 bad = [l.strip() for l in open(pre + ".out") if l.startswith("MISMATCH")]
@@ -58,5 +58,5 @@ for a in arms:
     q = [l for l in slines if f" arm {a} " in l and "rep -1" not in l]
     g = lambda k: sum(float(re.search(rf" {k} ([\d.]+)", l).group(1)) for l in q)
     n = g("rounds")
-    print(f"arm {a}: rounds {n:.0f} tok/round {g('tokens') / n:.3f} sample_ms/round {g('sample_ms') / n:.3f} gather/round {g('gather_ms') / n:.3f} mtp miss/round {g('mtp_miss') / n:.2f} of {g('mtp_sel') / n:.1f}; "
+    print(f"arm {a}: rounds {n:.0f} tok/round {g('tokens') / n:.3f} sample_ms/round {g('sample_ms') / n:.3f} mtp miss/round {g('mtp_miss') / n:.2f} of {g('mtp_sel') / n:.1f}; "
           f"trunk+mtp miss/round {g('miss') / n:.2f}; decode tok/s {g('tokens') / g('decode_s'):.2f}")

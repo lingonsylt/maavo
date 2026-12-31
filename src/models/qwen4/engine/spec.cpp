@@ -1,7 +1,6 @@
 #include "models/qwen4/engine/spec.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -13,9 +12,6 @@
 #include "core/copy_draft.h"
 
 namespace maavo::engine {
-
-namespace {
-} // namespace
 
 void SpecStats::add(const SpecStats& o) {
     rounds += o.rounds;
@@ -48,10 +44,6 @@ std::string SpecStats::drafts() const {
     return a + r;
 }
 
-DraftController::DraftController(const SpecConfig& c) : cfg_(c), ms_{0, 5.98, 6.97, 7.95, 8.95} {
-    if (cfg_.static_cost) std::fill(std::begin(seen_), std::end(seen_), true);
-}
-
 double DraftController::hopeful(int k, int j) const {
     const double n = kreach_[k][j] + kModeW, x = (kacc_[k][j] + kModeW * a(j)) / n;
     return std::min(1.0, x + kBonus * std::sqrt(x * (1 - x) / n));
@@ -60,21 +52,19 @@ double DraftController::hopeful(int k, int j) const {
 double DraftController::score(int k) const {
     double e = 1, p = 1;
     for (int j = 1; j <= k; ++j) { p *= hopeful(k, j); e += p; }
-    return e / ms_[k];
+    return e / kMs[k];
 }
 
-int DraftController::choose() {
+int DraftController::choose() const {
     if (!cfg_.adaptive) return cfg_.k;
     const int kmax = std::min(kMaxDrafts, cfg_.kmax);
-    for (int k = kmax; k >= 1; --k)       // measure every number of drafts once before trusting the model
-        if (!seen_[k]) return k;
     int best = 1;
     for (int k = 2; k <= kmax; ++k)
         if (score(k) > score(best)) best = k;
     return best;
 }
 
-void DraftController::update(int k, int m, double draft_ms, double verify_ms) {
+void DraftController::update(int k, int m) {
     for (int j = 1; j <= kMaxDrafts; ++j) {
         acc_[j] *= kDecay;
         reach_[j] *= kDecay;
@@ -85,10 +75,6 @@ void DraftController::update(int k, int m, double draft_ms, double verify_ms) {
         reach_[j] += 1; acc_[j] += ok;
         kreach_[k][j] += 1; kacc_[k][j] += ok;
     }
-    if (cfg_.static_cost) return;
-    const double ms = draft_ms + verify_ms;
-    ms_[k] = seen_[k] ? ms_[k] + 0.1 * (ms - ms_[k]) : ms;
-    seen_[k] = true;
 }
 
 std::int32_t prefill_window(Engine& e, const std::vector<std::int32_t>& prompt, bool mtp, const sampling::Params* sp, std::uint64_t seed, int start) {
@@ -117,42 +103,12 @@ std::int32_t prefill_window(Engine& e, const std::vector<std::int32_t>& prompt, 
     return last;
 }
 
-const sampling::DraftGate& env_draft_gate() {
-    env_copy_min();
-    static const sampling::DraftGate g = [] {
-        sampling::DraftGate r;
-        const char* v = std::getenv("MAAVO_SPEC_GATE");
-        if (!v || !*v || std::string(v) == "0") return r;
-        if (std::string(v) == "1") r = {{0.8, 0.8, 0.9}, {0.5, 0.5, 0.8}};
-        else {
-            double x[6];
-            int end = -1;
-            const int n = std::sscanf(v, "%lf,%lf,%lf,%lf%n,%lf,%lf%n", x, x + 1, x + 2, x + 3, &end, x + 4, x + 5, &end);
-            const bool ok = (n == 4 || n == 6) && v[end] == 0 && std::all_of(x, x + n, [](double t) { return t >= 0 && t <= 1; });
-            const int half = n / 2;
-            if (ok) { std::copy_n(x, half, r.compute); std::copy_n(x + half, half, r.verify); }
-            if (ok && half == 2) r.compute[2] = 2;   // more than any probability: never a fourth
-            if (!ok || !r.on()) throw std::runtime_error("MAAVO_SPEC_GATE: expected 0, 1 or probabilities c2,c3[,c4],v2,v3[,v4], got '" + std::string(v) + "'");
-        }
-        std::fprintf(stderr, "decode: confidence gate on for sampled rounds (computes draft 2, 3, 4 at %g, %g, %g, verifies them at %g, %g, %g)\n", r.compute[0], r.compute[1], r.compute[2],
-                     r.verify[0], r.verify[1], r.verify[2]);
-        return r;
-    }();
-    return g;
-}
-
-int env_copy_min() {
-    static const int m = [] {
-        const char* v = std::getenv("MAAVO_SPEC_COPY");
-        if (!v || !*v || std::string(v) == "0") return 0;
-        const char* end = v + std::string(v).size();
-        int r = 0;
-        const auto res = std::from_chars(v, end, r);
-        if (res.ec != std::errc() || res.ptr != end || r < 4 || r > 1024) throw std::runtime_error("MAAVO_SPEC_COPY: expected 0 or the least number of matching tokens (4..1024), got '" + std::string(v) + "'");
-        std::fprintf(stderr, "decode: drafts are copied from the text after %d matching tokens\n", r);
-        return r;
-    }();
-    return m;
+std::string SpecConfig::problem() const {
+    const auto within = [](const char* what, int x, int lo, int hi) {
+        return x >= lo && x <= hi ? std::string() : std::string(what) + " must be " + std::to_string(lo) + ".." + std::to_string(hi) + ", not " + std::to_string(x);
+    };
+    if (std::string p = within("the number of drafts", adaptive ? kmax : k, 1, kMaxDrafts); !p.empty()) return p;
+    return copy_min == 0 ? std::string() : within("the match length of copied drafts", copy_min, 1, 1024);
 }
 
 GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32_t first, const GenParams& gp, const EogFn& is_eog, const SpecConfig* spec, SpecStats* stats,
@@ -162,7 +118,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     const bool sampled = sp.needs_sampler();
     if (spec) {
         if (!e.mtp_enabled()) throw std::runtime_error("decode: the engine was opened without the MTP draft");
-        if (!spec->adaptive && (spec->k < 1 || spec->k > kMaxDrafts)) throw std::runtime_error("decode: a round has 1.." + std::to_string(kMaxDrafts) + " drafts");
+        if (const std::string why = spec->problem(); !why.empty()) throw std::runtime_error("decode: " + why);
     }
     if (sampled) {
         const std::string why = sp.validate();
@@ -172,8 +128,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     auto finish = [&]() { o.decode_s = (now_ms() - t_start) * 1e-3; return o; };
     if (gp.max_new <= 0) { o.stop = GenStop::MaxTokens; return finish(); }
     std::optional<CopyFinder> copies;
-    if (spec)
-        if (const int m = spec->copy_min ? spec->copy_min : env_copy_min(); m > 0) copies.emplace(m, static_cast<std::int32_t>(e.config().n_vocab));
+    if (spec && spec->copy_min) copies.emplace(spec->copy_min, static_cast<std::int32_t>(e.config().n_vocab));
     std::vector<std::int32_t> hist;   // prompt + delivered tokens (the view of the penalties and of the copied drafts)
     const bool keep_hist = sampled || copies;
     if (keep_hist) hist = prompt;
@@ -226,7 +181,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     SpecStats& st = stats ? *stats : local;
     DraftController ctl_local(*spec);
     DraftController& ctl = gp.ctl ? *gp.ctl : ctl_local;
-    const sampling::DraftGate gate = !sampled || sp.greedy() || !spec->adaptive ? sampling::DraftGate{} : spec->gate.on() ? spec->gate : env_draft_gate();
+    const sampling::DraftGate gate = sampled && !sp.greedy() && spec->adaptive ? spec->gate : sampling::DraftGate{};
     std::int32_t pend = first;
     // catch-up list of the next MTP call
     std::int32_t ctoks[8];
@@ -348,11 +303,9 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         ds.first += t1 - t0; ++ds.second;
         auto& vs = st.verify_by_n[k + 1];
         vs.first += t2 - t1; ++vs.second;
-        {
-            static const bool r_trace = [] { const char* tv = std::getenv("MAAVO_M95B_ROUNDS"); return tv && *tv == '1'; }();
-            if (r_trace) std::fprintf(stderr, "M95R P=%d k=%d m=%d nc=%d steps=%d draft_ms=%.4f verify_ms=%.4f\n", P, k, m, nc, steps, t1 - t0, t2 - t1);   // per-round cost data for the static cost table
-        }
-        if (!copied) ctl.update(k, m, t1 - t0, t2 - t1);   // the controller learns how good the drafts of the MTP block are
+        static const bool trace = [] { const char* v = std::getenv("MAAVO_TRACE_ROUNDS"); return v && *v == '1'; }();
+        if (trace) std::fprintf(stderr, "round P=%d k=%d m=%d nc=%d steps=%d draft_ms=%.4f verify_ms=%.4f\n", P, k, m, nc, steps, t1 - t0, t2 - t1);
+        if (!copied) ctl.update(k, m);   // the controller learns how good the drafts of the MTP block are
         // next MTP call: positions P + 1 .. P + m + 1 with the true hidden states of window slots 0..m (position P was done with h_{P-1} by the previous call)
         cpos0 = P + 1;
         nc = m + 1;

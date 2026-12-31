@@ -98,7 +98,6 @@ struct PTokenM {
     int pos0;                     // position of the first token
     int ncatch, nd;               // catch-up tokens; drafts, the first one from the last catch-up token (0: only fill the caches)
     int prof;                     // stamp the phases
-    int cut_catch;                // 1: a step whose hidden state nobody reads (every catch-up step in front of the first head) ends when its K, V and indexer rows are stored; it logs no experts
     int skip_out;                 // 1: d_tok and d_row are not written
     unsigned seq;                 // as PTokenW::seq
     int top;                      // as PTokenW::top. > 0: `logits` is not null

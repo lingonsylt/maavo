@@ -24,6 +24,7 @@
 // 0 elsewhere) is accepted with probability min(1, p(x) / q(x)); on rejection the token is drawn from norm(max(0, p - q)); if all k drafts are accepted
 // the bonus token is drawn from p. p(x) / q(x) are the integer-weight ratios above; the residual weights are floor(max(0, P - Q) * 2^52) with
 // P = wp / Wp, Q = wq / Wq in double precision.
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -59,7 +60,13 @@ constexpr int kMaxDrafts = 4;      // of a speculative round
 // Exactness: whether draft j is verified depends on q_1..q_j as distributions, that is on the drafts before j, never on draft j itself or on anything computed from it, such as q_(j+1).
 // A rule that breaks this biases the output (docs/reports/task_v1_report.md, section 3).
 struct DraftGate {
-    double compute[kMaxDrafts - 1] = {}, verify[kMaxDrafts - 1] = {};   // [i]: of draft i + 2
+    using Levels = std::array<double, kMaxDrafts - 1>;   // [i]: of draft i + 2
+    Levels compute{}, verify{};
+    constexpr DraftGate() = default;                     // off: every draft is computed and verified
+    constexpr DraftGate(const Levels& c, const Levels& v) : compute(c), verify(v) {}
+    // "0": off, "1": kUsualGate, or the levels c2,c3[,c4],v2,v3[,v4] from 0 to 1; without c4 and v4 there is never a fourth draft. False: s is none of these.
+    static bool parse(const std::string& s, DraftGate& out);
+    std::string describe() const;
     bool on() const { return compute[0] > 0 || compute[1] > 0; }
     // q[0..n): largest probabilities of the n drafts computed so far
     static double all_right(int n, const double* q) {
@@ -68,10 +75,11 @@ struct DraftGate {
         return p;
     }
     // True: compute draft n + 1 (n < kMaxDrafts; the caller has its own maximum)
-    bool more(int n, const double* q) const { return all_right(n, q) >= compute[n - 1]; }
+    bool more(int n, const double* q) const { return all_right(n, q) >= compute[static_cast<std::size_t>(n - 1)]; }
     // Drafts to verify when the chain has stopped with n computed
-    int keep(int n, const double* q) const { return n < 2 || all_right(n, q) >= verify[n - 2] ? n : n - 1; }
+    int keep(int n, const double* q) const { return n < 2 || all_right(n, q) >= verify[static_cast<std::size_t>(n - 2)] ? n : n - 1; }
 };
+inline constexpr DraftGate kUsualGate{{0.8, 0.8, 0.9}, {0.5, 0.5, 0.8}};   // the server's default, from simulations on recorded replies (docs/reports/task_elastic_cache_report.md)
 
 struct Entry { std::int32_t idx; std::int32_t count; };   // penalised logit index and its occurrence count in the window
 

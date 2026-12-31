@@ -1,25 +1,21 @@
-// maavo-server: OpenAI / Anthropic compatible HTTP server. See docs/RUNBOOK_server.md.
+// maavo-server: the server program of the Qwen4 engine, with the interfaces of OpenAI and Anthropic. See docs/RUNBOOK_server.md.
 //
-//   maavo-server --fake [--port 8081]                      scripted backend, no model, no GPU (protocol checks)
-//   maavo-server --model <gguf shard1> [engine options]   the real engine (GPU build only)
+//   maavo-server --model <gguf shard1> [options]   the engine (GPU build only)
+//   maavo-server --fake [--port 8081]              a scripted backend, no model, no GPU (to check the protocol)
 #include <cstdio>
-#include <fstream>
-#include <cstdlib>
 #include <memory>
 #include <string>
 
-#include "platform/platform_net.h"
-#include "models/qwen4/chat_format.h"
-#include "server/fake_backend.h"
-#include "server/serve.h"
-
-#ifdef MAAVO_SERVER_WITH_ENGINE
+#include "core/args.h"
 #include "core/gguf/gguf.h"
 #include "core/tokenizer/tokenizer.h"
+#include "models/qwen4/chat_format.h"
 #include "models/qwen4/engine/engine.h"
 #include "models/qwen4/server/engine_backend.h"
 #include "models/qwen4/server/scheduler.h"
-#endif
+#include "platform/platform_net.h"
+#include "server/fake_backend.h"
+#include "server/serve.h"
 
 using namespace maavo;
 
@@ -29,325 +25,220 @@ struct Args {
     server::ServeOptions serve;
     std::string model;
     bool fake = false;
-    bool fake_images = false; // --fake that accepts images
-    bool fake_slow = false;   // --fake that takes its time (for trying out maavo-dashboard)
-    // engine
-    int ctx = 4096;
-    std::string experts = "auto", exec = "window";
-    int spec = 0;                     // 0 = off, else MTP drafts per round (the most with --spec-adaptive)
-    int spec_sampled_k = 0;           // M9.5
-    bool spec_static_cost = false;    // M9.5b
-    bool spec_clock_cost = false;     // M7.21b
-    bool spec_adaptive = false;
-    int mtp_vocab = 32768;
-    int mtp_request_rows = 0;         // rows of the draft head that follow the request
-    std::string mtp_list, mtp_file;
-    std::string mmproj;                // vision encoder; empty: requests with images are refused
-    bool spec_set = false, no_spec = false;   // speculative decoding is on by default (adaptive, --exec window); --spec K sets it explicitly, --no-spec / --spec 0 turn it off
-    bool no_mtp_file = false;          // do not look for the default updated MTP file
-    std::string prefill = "batched";   // batched (Engine::prefill) | teacher
-    int prefill_chunk = 4096;
-    bool prefix_reuse = false;
-    int prefix_cache_mib = 1536;   // host RAM for the engine's prefix-cache checkpoints (--prefix-reuse)
-    int prefix_interval = 2048;
-    int sessions = 1;              // max sessions (1 = off); park pool budget and checkpoints per parked session
-    int park_mib = 4096, park_ckpts = 3;
-    bool park_prealloc = false, evict_lru = false, park_full = false;
-    int spill_gib = 16, spill_ckpts = -1, spill_threads = 4;   // NVMe tier of parked sessions (0 GiB = off)
-    std::string spill_dir;
-    bool spill_explicit = false;
-    int wgs = 0, miss_lanes = 8;
-    bool screened_head = true;
-    int kv_int8 = -1;   // 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
-    int cache_slots = 0, cache_reserve = 512, vram_room = 0;
-    std::string cache_profile;
-    double cache_halflife = 125.0;
-    // concurrent scheduler (0 = off: one request at a time)
-    int concurrent = 0;
-    int conc_pool_mib = 2048, conc_chunk = 1024;
-    double conc_phi = 0.5, conc_prefill_wait_ms = 1000;
-    bool conc_batched_sampler = true;
+    bool fake_images = false;           // it accepts images
+    bool fake_slow = false;             // it takes its time
+    std::string for_engine;             // an option was given that only the engine has
+    int drafts = -1;                    // --spec; -1: not given, 0: no drafts
+    bool adaptive = false;              // --spec-adaptive
+    std::string gate;                   // --spec-gate
+    int copy_min = -1;                  // --spec-copy; -1: not given
+    engine::EngineOptions eo;
+    server::EngineBackendOptions bo;
+    server::ConcurrencyOptions co;      // max_active 0: one request at a time
+
+    Args() {
+        eo.exec = engine::ExecMode::Window;
+        eo.mtp_vocab_list = "config/draft_vocab_agent.i32";
+        eo.mtp_request_rows = 2048;
+        eo.prefix_cache_mib = 1536;
+        bo.speculative = true;
+        bo.spec = engine::SpecConfig::usual();
+        bo.spill_gib = 16;
+        co.max_active = 0;
+    }
 };
 
-void usage() {
-    std::fprintf(stderr,
-        "usage: maavo-server (--fake | --model <gguf shard1>) [options]\n%s"
-        "  --fake-slow               --fake with a longer reply, a delay per token and a chunked prefill (to try out maavo-dashboard)\n"
-        "  --fake-images             --fake that accepts images: they are checked, decoded and counted, but nothing looks at them\n"
-        "engine options (real backend):\n"
-        "  --ctx N (4096)  --experts auto|vram|host|cache  --exec ops|window (window)\n"
-        "  --wgs N           workgroups of the window kernel, 24 to 128 (0: 60, one per compute unit)\n"
-        "  --miss-lanes N    with the expert cache: this many of them compute the missing experts and keep them (8); 0: all read them, and copies refill the cache\n"
-        "  --head screened|full  screened: compute the logits only of the rows that a sketch of the output matrix (131 MiB) cannot rule out; full: all of them (screened)\n"
-        "  --spec K          speculative decoding with the MTP draft, K = 1..4 fixed (0: off); sampled requests use exact\n"
-        "                    DEFAULT (--exec window): adaptive, up to 3 drafts, with --mtp-list config/draft_vocab_corpus.i32 (relative to the working directory); --no-spec turns it off\n"
-        "                    speculative rejection sampling (--mtp-vocab 32768)\n"
-        "  --spec-static-cost  reproducible sampled output: a sampled request never shares its passes with other requests\n"
-        "  --spec-clock-cost  adaptive draft length from measured round times instead of the static cost table\n"
-        "  --spec-sampled-k N  sampled requests use a fixed draft length N (1..K) instead of the adaptive one; makes sampled output reproducible (a sampled request then never shares its passes). Greedy requests are unaffected\n"
-        "  --spec-adaptive   choose the draft length per round, 1..K (engine::DraftController)\n"
-        "  --mmproj FILE     accept images: the vision encoder of the model (mmproj-BF16.gguf); it uses no memory before the first image. Not with --concurrent\n"
-        "  --mtp-vocab V (32768)  --mtp-list FILE  --mtp-file GGUF (block 40 from this file instead of the model)\n"
-        "  --mtp-request-rows N (0)  this many of the V draft rows follow the request: they go to tokens of its prompt that the list leaves out\n"
-        "  --no-mtp-file     with --spec and no --mtp-file: do not use ~/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf (the updated MTP block) even\n"
-        "                    when it exists; by default it is used when it exists and the model's own block 40 is not already Q4_K (logged at start)\n"
-        "  --cache-slots N  --cache-reserve MiB  --cache-profile FILE  --cache-halflife X     (expert cache, --experts cache)\n"
-        "  --vram-room MiB   the expert cache takes all VRAM but this much, whoever holds the rest, and follows what other programs do: it gives memory back when they need it and takes it\n"
-        "                    again when they are done. --cache-reserve (by default the cache keeps the size it got at the start) then counts only if the driver has no counter for it\n"
-        "  --prefill batched|teacher (batched)  --prefill-chunk N (4096)   batched prefill (Engine::prefill) or teacher-forced windows\n"
-        "  --prefix-reuse    keep the engine state between requests: the longest common token prefix is reused, recurrent state from host checkpoints\n"
-        "  --prefix-cache-mib N  host RAM for the checkpoints (default 1536; one is about 66 MiB); --prefix-interval N positions between grid checkpoints (default 2048)\n"
-        "  --sessions N      up to N conversation histories (default 1 = off; needs --prefix-reuse). The live one runs in the engine, the others are parked in pinned host RAM;\n"
-        "                    requests are routed by longest prefix match or the X-Maavo-Session header\n"
-        "  --park-full       every park copies the whole image ; default: incremental park of a session that was parked before\n"
-        "  --evict-policy P  session eviction when the park pool or the session count is full: predict (default; next use from the request gaps) or lru\n"
-        "  --park-mib N      pinned budget of the park pool (default 4096; allocated in blocks of 64 MiB, ahead of the need when the server is idle; --park-prealloc: at startup)\n"
-        "  --park-ckpts N    prefix checkpoints a parked session keeps (minimum 2, default 3, about 63 MiB each, pageable)\n"
-        "  --park-spill-gib N   a session evicted from the park pool is written to a spill file (O_DIRECT) and read back when its next request comes; N GiB of disk at most\n"
-        "                    (default 16; 0 = off: evicted sessions are dropped and re-prefill). With --sessions > 1 only.\n"
-        "  --park-spill-dir D   directory of the spill files (default $XDG_CACHE_HOME/maavo/park, else ~/.cache/maavo/park; each run uses a subdirectory, removed at exit)\n"
-        "  --park-spill-ckpts N must match --park-ckpts (inherited by default); --park-spill-threads N requests in flight (default 4)\n"
-        "  --concurrent N    serve up to N (2..4) requests at once: their decode tokens share one window pass (continuous batching), prompts are prefilled in pieces\n"
-        "                    between the passes. Needs --sessions >= N (N + 2 recommended), --prefix-reuse, --spec or --no-spec as usual. Default off (one request at a time).\n"
-        "  --conc-pool-mib N    VRAM page pool of the decoding secondaries (default 2048; a 32K secondary takes 363 pages: 838 MiB F16, 476 MiB int8). The engine's\n"
-        "                    --cache-reserve is raised by this pool + the secondaries' recurrent states N x 80 MiB + 64 MiB, which the expert cache gives up.\n"
-        "  --conc-chunk N    prefill piece while other requests decode (default 1024, even)\n"
-        "  --conc-phi X      share of GPU time a prefill gets while others decode (default 0.5)\n"
-        "  --conc-prefill-wait-ms X   a new prompt waits up to X ms while others decode (default 1000, the design's W_max;\n"
-        "                    a lone decoder keeps its speculative decode meanwhile)\n",
-        server::kServeUsage);
+const char* const kUsage =
+    "usage: maavo-server (--model <gguf shard1> | --fake) [options]          (defaults in parentheses)\n%s"
+    "  --fake-slow               --fake with a longer reply, a delay per token and a prefill in chunks (to try out maavo-dashboard)\n"
+    "  --fake-images             --fake that accepts images: they are checked, decoded and counted, but nothing looks at them\n"
+    "engine:\n"
+    "  --ctx N (4096)            positions of the context\n"
+    "  --kv-int8 0|1             keys and values as F16 or int8 (int8 above 65536 positions)\n"
+    "  --wgs N                   workgroups of the decode kernels, 24 to 128 (60, one per compute unit)\n"
+    "  --exec window|ops         (window)  ops: one launch per operation, the slow reference, greedy only\n"
+    "  --prefill batched|teacher (batched)  teacher: prompts go through the decode kernels\n"
+    "  --prefill-chunk N (4096)  tokens of a prefill chunk\n"
+    "  --head screened|full      (screened)  compute only the logits that a sketch of the output matrix (194 MiB) cannot rule out, or all of them\n"
+    "  --mmproj FILE             accept images: the vision encoder of the model (mmproj-BF16.gguf). It takes no memory before the first image. Not with --concurrent\n"
+    "experts:\n"
+    "  --experts auto|vram|host|cache   (auto)  all in VRAM, all in host memory, or the most used ones in VRAM\n"
+    "  --vram-room MiB           the cache takes all VRAM but this much, whoever holds the rest: it gives memory back when other programs need it and takes it again when they are done\n"
+    "  --cache-reserve MiB (512) without --vram-room, or when the driver does not count the VRAM in use: left free at the start, the size stays\n"
+    "  --cache-slots N           a fixed number of experts per layer instead\n"
+    "  --cache-profile FILE      how often the experts are used: the first ones to load      --cache-halflife X (125)  tokens after which a use counts half\n"
+    "  --miss-lanes N (8)        this many workgroups compute the missing experts and keep them; 0: all read them, and copies refill the cache\n"
+    "speculative decoding with the model's MTP block (up to 3 drafts per round, as many as pay):\n"
+    "  --no-spec                 one token per pass\n"
+    "  --spec K                  always K drafts, 1 to 4; with --spec-adaptive: up to K\n"
+    "  --spec-gate 0|1|LEVELS    (1)  how sure the drafts of a sampled request must be to be computed and to be verified: c2,c3[,c4],v2,v3[,v4]. 0: the measured acceptance alone\n"
+    "                            decides how many there are\n"
+    "  --spec-copy N (24)        when the last N tokens occurred before, propose those that followed them there; 0: never\n"
+    "  --mtp-file GGUF           take the MTP block from this file instead of the model\n"
+    "  --mtp-vocab V (32768)     tokens that can be drafted: the first ones of --mtp-list FILE (config/draft_vocab_agent.i32), and as the last\n"
+    "  --mtp-request-rows N (2048)   of them tokens of the prompt that are not in the list\n"
+    "conversations:\n"
+    "  --prefix-reuse            keep the state of the engine between requests: a request only evaluates what its prompt does not share with the last one\n"
+    "  --prefix-cache-mib N (1536)   host memory for states inside a prompt (about 66 MiB each), one every --prefix-interval N (2048) positions\n"
+    "  --sessions N (1)          conversations to keep (with --prefix-reuse). One lives in the engine, the others are parked in pinned host memory. A request belongs to the one with\n"
+    "                            the longest common prefix, or to that of its X-Maavo-Session header\n"
+    "  --park-mib N (4096)       memory for parked ones, taken when it is needed; --park-prealloc: at the start\n"
+    "  --park-ckpts N (3)        states inside the prompt that a parked one keeps, at least 2 (about 63 MiB each, not pinned)\n"
+    "  --park-full               copy all of a conversation every time it is parked, not only what is new\n"
+    "  --evict-policy predict|lru   (predict)  which one goes when there is no room: the one whose next request is expected last, or the least recently used\n"
+    "  --park-spill-gib N (16)   it goes to a file, up to N GiB in all, and is read back with its next request; 0: it is lost\n"
+    "  --park-spill-dir DIR      ($XDG_CACHE_HOME/maavo/park or ~/.cache/maavo/park)      --park-spill-threads N (4)   reads and writes at once\n"
+    "requests side by side:\n"
+    "  --concurrent N (0)        decode up to N (2 to 4) requests in shared passes, with prefills in pieces between them. Needs --prefix-reuse and --sessions N or more (N + 2 is better)\n"
+    "  --conc-pool-mib N (2048)  VRAM for the keys and values of the others (32K positions: 838 MiB as F16, 476 MiB as int8); the expert cache gives it up\n"
+    "  --conc-chunk N (1024)     tokens of a piece, even      --conc-phi X (0.5)   share of the time that a prefill gets while others decode\n"
+    "  --conc-prefill-wait-ms X (1000)   a new prompt waits up to this long while others decode\n"
+    "  --sampled-alone           a sampled request never shares a pass, so that its reply depends on nothing but the request and its seed\n";
+
+bool fake_option(ArgReader& r, Args& a) {
+    if (r.option == "--fake") a.fake = true;
+    else if (r.option == "--fake-slow") a.fake = a.fake_slow = true;
+    else if (r.option == "--fake-images") a.fake = a.fake_images = true;
+    else if (r.option == "--ctx") r.number(a.eo.max_ctx, 1);
+    else return false;
+    return true;
 }
 
-bool parse(int argc, char** argv, Args& a) {
-    for (int i = 1; i < argc; ++i) {
-        const std::string s = argv[i];
-        auto next = [&](std::string& v) { if (i + 1 >= argc) return false; v = argv[++i]; return true; };
-        auto next_int = [&](int& v) { std::string t; if (!next(t)) return false; v = std::atoi(t.c_str()); return true; };
-        const server::OptionResult common = server::parse_serve_option(argc, argv, i, a.serve);
-        if (common == server::OptionResult::Bad) return false;
-        if (common == server::OptionResult::Ok) continue;
-        if (s == "--model") { if (!next(a.model)) return false; }
-        else if (s == "--fake") a.fake = true;
-        else if (s == "--fake-slow") a.fake = a.fake_slow = true;
-        else if (s == "--fake-images") a.fake = a.fake_images = true;
-        else if (s == "--ctx") { if (!next_int(a.ctx)) return false; }
-        else if (s == "--experts") { if (!next(a.experts)) return false; }
-        else if (s == "--exec") { if (!next(a.exec)) return false; }
-        else if (s == "--spec") { if (!next_int(a.spec)) return false; a.spec_set = true; }
-        else if (s == "--no-spec") a.no_spec = true;
-        else if (s == "--spec-adaptive") a.spec_adaptive = true;
-        else if (s == "--spec-static-cost") a.spec_static_cost = true;
-        else if (s == "--spec-clock-cost") a.spec_clock_cost = true;
-        else if (s == "--spec-sampled-k") { if (!next_int(a.spec_sampled_k)) return false; }
-        else if (s == "--mtp-vocab") { if (!next_int(a.mtp_vocab)) return false; }
-        else if (s == "--mtp-request-rows") { if (!next_int(a.mtp_request_rows)) return false; }
-        else if (s == "--mtp-list") { if (!next(a.mtp_list)) return false; }
-        else if (s == "--mtp-file") { if (!next(a.mtp_file)) return false; }
-        else if (s == "--no-mtp-file") a.no_mtp_file = true;
-        else if (s == "--mmproj") { if (!next(a.mmproj)) return false; }
-        else if (s == "--prefill") { if (!next(a.prefill)) return false; }
-        else if (s == "--prefill-chunk") { if (!next_int(a.prefill_chunk)) return false; }
-        else if (s == "--prefix-reuse") a.prefix_reuse = true;
-        else if (s == "--prefix-cache-mib" && i + 1 < argc) a.prefix_cache_mib = std::atoi(argv[++i]);
-        else if (s == "--prefix-interval" && i + 1 < argc) a.prefix_interval = std::atoi(argv[++i]);
-        else if (s == "--sessions") { if (!next_int(a.sessions) || a.sessions < 1) return false; }
-        else if (s == "--park-mib") { if (!next_int(a.park_mib) || a.park_mib < 256) return false; }
-        else if (s == "--park-ckpts") { if (!next_int(a.park_ckpts) || a.park_ckpts < 0) return false; }
-        else if (s == "--park-prealloc") a.park_prealloc = true;
-        else if (s == "--park-spill-gib") { if (!next_int(a.spill_gib) || a.spill_gib < 0) return false; a.spill_explicit = true; }
-        else if (s == "--park-spill-dir") { if (!next(a.spill_dir) || a.spill_dir.empty()) return false; a.spill_explicit = true; }
-        else if (s == "--park-spill-ckpts") { if (!next_int(a.spill_ckpts) || a.spill_ckpts < 0) return false; }
-        else if (s == "--park-spill-threads") { if (!next_int(a.spill_threads) || a.spill_threads < 1 || a.spill_threads > 16) return false; }
-        else if (s == "--park-full") a.park_full = true;
-        else if (s == "--evict-policy") { std::string v; if (!next(v) || (v != "lru" && v != "predict")) return false; a.evict_lru = v == "lru"; }
-        else if (s == "--wgs") { if (!next_int(a.wgs)) return false; }
-        else if (s == "--miss-lanes") { if (!next_int(a.miss_lanes)) return false; }
-        else if (s == "--head") { std::string v; if (!next(v) || (v != "screened" && v != "full")) return false; a.screened_head = v == "screened"; }
-        else if (s == "--kv-int8") { if (!next_int(a.kv_int8)) return false; }
-        else if (s == "--cache-slots") { if (!next_int(a.cache_slots)) return false; }
-        else if (s == "--cache-reserve") { if (!next_int(a.cache_reserve)) return false; }
-        else if (s == "--vram-room") { if (!next_int(a.vram_room)) return false; }
-        else if (s == "--cache-profile") { if (!next(a.cache_profile)) return false; }
-        else if (s == "--cache-halflife") { std::string t; if (!next(t)) return false; a.cache_halflife = std::atof(t.c_str()); }
-        else if (s == "--concurrent") { if (!next_int(a.concurrent) || a.concurrent < 0 || a.concurrent == 1 || a.concurrent > 4) return false; }
-        else if (s == "--conc-pool-mib") { if (!next_int(a.conc_pool_mib) || a.conc_pool_mib < 64) return false; }
-        else if (s == "--conc-chunk") { if (!next_int(a.conc_chunk) || a.conc_chunk < 2 || (a.conc_chunk & 1)) return false; }
-        else if (s == "--conc-phi") { std::string t; if (!next(t)) return false; a.conc_phi = std::atof(t.c_str()); if (!(a.conc_phi > 0 && a.conc_phi <= 1)) return false; }
-        else if (s == "--conc-prefill-wait-ms") { std::string t; if (!next(t)) return false; a.conc_prefill_wait_ms = std::atof(t.c_str()); if (a.conc_prefill_wait_ms < 0) return false; }
-        else if (s == "--conc-no-batched-sampler") a.conc_batched_sampler = false;
-        else return false;
-    }
-    return a.fake != !a.model.empty();   // exactly one of --fake / --model
+bool engine_option(ArgReader& r, Args& a) {
+    using namespace engine;
+    const std::string& s = r.option;
+    EngineOptions& eo = a.eo;
+    server::EngineBackendOptions& bo = a.bo;
+    int n = 0;
+    if (s == "--model") r.text(a.model);
+    else if (s == "--kv-int8") r.number(eo.kv_int8, 0, 1);
+    else if (s == "--wgs") r.number(eo.wgs, 0);
+    else if (s == "--exec") r.choice<ExecMode>(eo.exec, {{"window", ExecMode::Window}, {"ops", ExecMode::Ops}});
+    else if (s == "--prefill") r.choice<bool>(bo.batched_prefill, {{"batched", true}, {"teacher", false}});
+    else if (s == "--prefill-chunk") r.number(eo.prefill_chunk, 1);
+    else if (s == "--head") r.choice<bool>(eo.screened_head, {{"screened", true}, {"full", false}});
+    else if (s == "--mmproj") r.text(eo.mmproj);
+    else if (s == "--experts") r.choice<ExpertMode>(eo.experts, {{"auto", ExpertMode::Auto}, {"vram", ExpertMode::Vram}, {"host", ExpertMode::HostPinned}, {"cache", ExpertMode::Cache}});
+    else if (s == "--vram-room") r.number(eo.vram_room_mib, 0);
+    else if (s == "--cache-reserve") r.number(eo.cache_reserve_mib, 0);
+    else if (s == "--cache-slots") r.number(eo.cache_slots, 0);
+    else if (s == "--cache-profile") r.text(eo.cache_profile);
+    else if (s == "--cache-halflife") r.number(eo.cache_halflife, 1, 1e9);
+    else if (s == "--miss-lanes") r.number(eo.miss_lanes, 0);
+    else if (s == "--no-spec") a.drafts = 0;
+    else if (s == "--spec") r.number(a.drafts, 0, kMaxDrafts);
+    else if (s == "--spec-adaptive") a.adaptive = true;
+    else if (s == "--spec-gate") r.text(a.gate);
+    else if (s == "--spec-copy") r.number(a.copy_min, 0);
+    else if (s == "--mtp-file") r.text(eo.mtp_file);
+    else if (s == "--mtp-vocab") r.number(eo.mtp_vocab, 1);
+    else if (s == "--mtp-list") r.text(eo.mtp_vocab_list);
+    else if (s == "--mtp-request-rows") r.number(eo.mtp_request_rows, 0);
+    else if (s == "--prefix-reuse") bo.prefix_reuse = true;
+    else if (s == "--prefix-cache-mib") r.number(eo.prefix_cache_mib, 1);
+    else if (s == "--prefix-interval") r.number(eo.prefix_interval, 1);
+    else if (s == "--sessions") r.number(bo.max_sessions, 1);
+    else if (s == "--park-mib") { if (r.number(n, 256)) bo.park_mib = static_cast<std::size_t>(n); }
+    else if (s == "--park-prealloc") bo.park_prealloc = true;
+    else if (s == "--park-ckpts") r.number(bo.park_ckpts, 2);
+    else if (s == "--park-full") bo.park_incremental = false;
+    else if (s == "--evict-policy") r.choice<bool>(bo.evict_lru, {{"predict", false}, {"lru", true}});
+    else if (s == "--park-spill-gib") { if (r.number(n, 0)) { bo.spill_gib = static_cast<std::size_t>(n); bo.spill_required = n > 0; } }
+    else if (s == "--park-spill-dir") { r.text(bo.spill_dir); bo.spill_required = true; }
+    else if (s == "--park-spill-threads") r.number(bo.spill_threads, 1, 16);
+    else if (s == "--concurrent") { if (r.number(a.co.max_active, 0, 4) && a.co.max_active == 1) r.fail("--concurrent needs 2 to 4 requests, or 0 for one at a time"); }
+    else if (s == "--conc-pool-mib") { if (r.number(n, 64)) a.co.pool_mib = static_cast<std::size_t>(n); }
+    else if (s == "--conc-chunk") { if (r.number(a.co.chunk, 2) && a.co.chunk % 2) r.fail("--conc-chunk must be even"); }
+    else if (s == "--conc-phi") r.number(a.co.phi, 0.01, 1);
+    else if (s == "--conc-prefill-wait-ms") r.number(a.co.prefill_wait_ms, 0, 1e9);
+    else if (s == "--sampled-alone") bo.sampled_alone = true;
+    else return false;
+    a.for_engine = s;
+    return true;
 }
+
+// What the options mean together; returns what is wrong with them, or nothing.
+std::string settle(Args& a) {
+    if (a.fake) return a.for_engine.empty() ? "" : a.for_engine + " does nothing with --fake";
+    if (a.model.empty()) return "needs --model or --fake";
+    engine::EngineOptions& eo = a.eo;
+    server::EngineBackendOptions& bo = a.bo;
+    bo.ctx = eo.max_ctx;
+    if (!a.serve.model_id.empty()) bo.model_name = a.serve.model_id;
+    if (!bo.batched_prefill) eo.prefill_chunk = 0;
+    if (!bo.prefix_reuse) eo.prefix_cache_mib = 0;
+    if (!bo.spill_gib) bo.spill_required = false;
+    if (eo.exec == engine::ExecMode::Ops && a.drafts > 0) return "--spec needs --exec window";
+    bo.speculative = a.drafts != 0 && eo.exec == engine::ExecMode::Window;
+    engine::SpecConfig& sc = bo.spec;
+    if (a.drafts > 0) sc.k = sc.kmax = a.drafts;
+    if (a.drafts > 0 && !a.adaptive) {   // this many, whatever the drafts are worth
+        if (!a.gate.empty() && a.gate != "0") return "--spec-gate decides how many drafts there are: with --spec it needs --spec-adaptive";
+        sc.adaptive = false;
+        sc.gate = {};
+        sc.copy_min = 0;
+    }
+    if (!a.gate.empty() && !sampling::DraftGate::parse(a.gate, sc.gate)) return "--spec-gate must be 0, 1 or levels from 0 to 1 (c2,c3,v2,v3 or c2,c3,c4,v2,v3,v4), not " + a.gate;
+    if (a.copy_min >= 0) sc.copy_min = a.copy_min;
+    eo.mtp = bo.speculative;
+    if (!eo.mtp) eo.mtp_file.clear();
+    if (a.co.max_active) {
+        if (!eo.mmproj.empty()) return "--mmproj does not work with --concurrent: its scheduler has no images";
+        eo.cache_reserve_mib += static_cast<int>(a.co.pool_mib) + a.co.max_active * 80 + 64;   // what the scheduler allocates after the engine is open: the page pool, a recurrent state of 78 MiB per request
+    }
+    return "";
+}
+
+std::unique_ptr<server::GenerateBackend> fake_backend(const Args& a) {
+    const std::string line = "This is the maavo fake backend: no model is loaded.";
+    std::string reply = line;
+    for (int i = 1; a.fake_slow && i < 20; ++i) reply += " " + line;
+    auto b = std::make_unique<server::FakeBackend>(qwen4::chat_format(), [reply](const std::string&) { return reply; }, a.eo.max_ctx);
+    b->set_supports_images(a.fake_images);
+    if (a.fake_slow) { b->set_token_delay_ms(10); b->set_prefill_delay(512, 300); }
+    return b;
+}
+
+#ifdef MAAVO_SERVER_WITH_ENGINE
+int run_engine(const Args& a) {
+    std::string error;
+    const auto failed = [&](const char* what) { std::fprintf(stderr, "%s: %s\n", what, error.c_str()); return 1; };
+    const auto file = gguf::GgufFile::open(a.model, error);
+    if (!file) return failed("cannot open model");
+    const auto tokenizer = tok::Tokenizer::from_gguf(*file, error);
+    if (!tokenizer) return failed("tokenizer");
+    server::ServerOptions so;
+    if (a.eo.exec == engine::ExecMode::Window && !a.serve.no_default_sampling && !server::default_sampling_from_gguf(*file, so, error)) return failed("default sampling");
+    const auto eng = engine::Engine::open(*file, a.eo, error);
+    if (!eng) return failed("engine");
+    const auto backend = server::EngineBackend::create(*eng, *tokenizer, a.bo, error);
+    if (!backend) return failed("backend");
+    if (!a.co.max_active) return server::serve(*backend, a.serve, so);
+    const auto concurrent = server::ConcurrentBackend::create(*backend, a.co, error);
+    if (!concurrent) return failed("backend");
+    return server::serve(*concurrent, a.serve, so);
+}
+#else
+int run_engine(const Args&) {
+    std::fprintf(stderr, "this maavo-server was built without the engine (MAAVO_GPU off): only --fake is available\n");
+    return 2;
+}
+#endif
 
 } // namespace
 
 int main(int argc, char** argv) {
     Args a;
-    if (!parse(argc, argv, a)) { usage(); return 2; }
-    if (a.fake && (a.spec > 0 || a.prefix_reuse || a.sessions > 1 || a.concurrent > 1 || a.experts != "auto" || a.exec != "window" || !a.mtp_list.empty() || !a.mtp_file.empty() || !a.mmproj.empty())) {
-        std::fprintf(stderr, "engine options (--spec, --prefix-reuse, --experts, --exec, --mtp-list, --mtp-file, --mmproj) do nothing with --fake: refusing to ignore them\n");
+    ArgReader r(argc, argv);
+    while (r.next()) {
+        if (r.option == "--help") { std::printf(kUsage, server::kServeUsage); return 0; }
+        if (!server::serve_option(r, a.serve) && !fake_option(r, a) && !engine_option(r, a)) r.unknown();
+    }
+    if (r.error.empty()) r.error = settle(a);
+    if (!r.error.empty()) {
+        std::fprintf(stderr, "maavo-server: %s (--help lists the options)\n", r.error.c_str());
         return 2;
     }
-    if (a.spec_clock_cost && a.spec_static_cost) { std::fprintf(stderr, "--spec-clock-cost contradicts --spec-static-cost\n"); return 2; }
-    if (a.spec_clock_cost && (a.fake || a.no_spec || (a.spec_set && !a.spec_adaptive))) { std::fprintf(stderr, "--spec-clock-cost needs the adaptive draft length (--spec-adaptive): refusing to ignore it\n"); return 2; }
-    if (a.fake && a.no_spec) { std::fprintf(stderr, "--no-spec does nothing with --fake: refusing to ignore it\n"); return 2; }
-    if (!a.fake && a.no_spec && a.spec_set && a.spec > 0) { std::fprintf(stderr, "--no-spec contradicts --spec %d\n", a.spec); return 2; }
-    if (!a.fake && !a.spec_set && !a.no_spec && a.exec == "window") {
-        // The default: adaptive speculative decoding (measured: docs/reports/task_m5.5_report.md). Explicit and logged; every precondition that fails is an error, not a silent fallback.
-        a.spec = maavo::engine::kUsualDrafts;
-        a.spec_adaptive = true;
-        if (a.mtp_list.empty()) a.mtp_list = "config/draft_vocab_corpus.i32";
-        if (!std::ifstream(a.mtp_list).good()) {
-            std::fprintf(stderr, "default speculative decoding needs the draft vocabulary list %s (run from the repository root, pass --mtp-list, or turn it off with --no-spec)\n", a.mtp_list.c_str());
-            return 2;
-        }
-        std::fprintf(stderr, "speculative decoding: default on (adaptive, up to %d drafts, --mtp-list %s, --mtp-vocab %d); --no-spec turns it off\n", a.spec, a.mtp_list.c_str(), a.mtp_vocab);
-    }
-    if (!a.fake && a.no_spec && a.spec_set == false) a.spec = 0;
-    std::string reason;
-    if (!platform::net_available(reason)) { std::fprintf(stderr, "sockets %s\n", reason.c_str()); return 1; }
-
-    std::unique_ptr<server::GenerateBackend> backend;
-    std::unique_ptr<server::GenerateBackend> conc;   // wraps *backend (destroyed first)
-#ifdef MAAVO_SERVER_WITH_ENGINE
-    std::unique_ptr<gguf::GgufFile> file;
-    std::unique_ptr<tok::Tokenizer> tokenizer;
-    std::unique_ptr<engine::Engine> eng;
-#endif
-    if (a.fake) {
-        // Echoes a short canned reply so that clients can be pointed at it; a tool-capable client gets a plain answer.
-        const bool slow = a.fake_slow;
-        auto fb = std::make_unique<server::FakeBackend>(qwen4::chat_format(), [slow](const std::string&) {
-            const std::string line = "This is the maavo fake backend: no model is loaded.";
-            std::string out = line;
-            for (int i = 1; slow && i < 20; ++i) out += " " + line;
-            return out;
-        }, a.ctx);
-        fb->set_supports_images(a.fake_images);
-        if (slow) { fb->set_token_delay_ms(10); fb->set_prefill_delay(512, 300); }
-        backend = std::move(fb);
-    } else {
-#ifdef MAAVO_SERVER_WITH_ENGINE
-        std::string err;
-        file = gguf::GgufFile::open(a.model, err);
-        if (!file) { std::fprintf(stderr, "cannot open model: %s\n", err.c_str()); return 1; }
-        tokenizer = tok::Tokenizer::from_gguf(*file, err);
-        if (!tokenizer) { std::fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
-        engine::EngineOptions eo;
-        eo.max_ctx = a.ctx;
-        if (a.experts == "auto") eo.experts = engine::ExpertMode::Auto;
-        else if (a.experts == "vram") eo.experts = engine::ExpertMode::Vram;
-        else if (a.experts == "host") eo.experts = engine::ExpertMode::HostPinned;
-        else if (a.experts == "cache") eo.experts = engine::ExpertMode::Cache;
-        else { std::fprintf(stderr, "unknown --experts %s\n", a.experts.c_str()); return 2; }
-        if (a.exec == "ops") eo.exec = engine::ExecMode::Ops;
-        else if (a.exec == "window") eo.exec = engine::ExecMode::Window;
-        else { std::fprintf(stderr, "unknown --exec %s\n", a.exec.c_str()); return 2; }
-        if (a.spec == 0 && !a.mtp_file.empty()) { std::fprintf(stderr, "--mtp-file needs --spec\n"); return 2; }
-        if (a.spec > 0) {
-            if (a.spec > maavo::engine::kMaxDrafts) { std::fprintf(stderr, "--spec must be 1..%d\n", maavo::engine::kMaxDrafts); return 2; }
-            if (a.mtp_list.empty()) { std::fprintf(stderr, "--spec needs --mtp-list (config/draft_vocab_*.i32)\n"); return 2; }
-            if (a.mtp_file.empty() && !a.no_mtp_file) {
-                // Explicit lookup of the updated MTP block. Only for a model whose own block 40 has other experts than Q4_K (the IQ2_XXS file already has the updated block).
-                const char* home = std::getenv("HOME");
-                const std::string def = std::string(home ? home : "") + "/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf";
-                const gguf::TensorInfo* up = file->find_tensor("blk.40.ffn_up_exps.weight");
-                if (!home) std::fprintf(stderr, "mtp-file lookup: HOME is not set, no default MTP file\n");
-                else if (!std::ifstream(def).good()) std::fprintf(stderr, "mtp-file lookup: %s not present: using the MTP block of the model\n", def.c_str());
-                else if (!up || !up->type) std::fprintf(stderr, "mtp-file lookup: the model has no blk.40.ffn_up_exps.weight: not using %s\n", def.c_str());
-                else if (std::string(up->type->name) == "Q4_K") std::fprintf(stderr, "mtp-file lookup: the model's own MTP block is already Q4_K: not using %s\n", def.c_str());
-                else { a.mtp_file = def; std::fprintf(stderr, "mtp-file lookup: using the updated MTP block %s (model's own block 40 experts: %s; --no-mtp-file disables)\n", def.c_str(), up->type->name); }
-            } else if (!a.mtp_file.empty()) std::fprintf(stderr, "mtp-file: %s (--mtp-file)\n", a.mtp_file.c_str());
-            else std::fprintf(stderr, "mtp-file lookup disabled (--no-mtp-file): using the MTP block of the model\n");
-            eo.mtp = true;
-            eo.mtp_vocab = a.mtp_vocab;
-            eo.mtp_request_rows = a.mtp_request_rows;
-            eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file;
-        }
-        if (a.prefill == "batched") eo.prefill_chunk = a.prefill_chunk;
-        else if (a.prefill == "teacher") eo.prefill_chunk = 0;   // the engine's default is the batched prefill, 4096 tokens at a time
-        else if (a.prefill != "teacher") { std::fprintf(stderr, "unknown --prefill %s (batched or teacher)\n", a.prefill.c_str()); return 2; }
-        if (!a.mmproj.empty() && a.concurrent > 1) { std::fprintf(stderr, "--mmproj does not work with --concurrent: the concurrent scheduler has no images. Leave one of them out\n"); return 2; }
-        eo.mmproj = a.mmproj;
-        eo.wgs = a.wgs;
-        eo.miss_lanes = a.miss_lanes;
-        eo.screened_head = a.screened_head;
-        eo.kv_int8 = a.kv_int8;
-        eo.cache_slots = a.cache_slots;
-        eo.cache_reserve_mib = a.cache_reserve;
-        eo.vram_room_mib = a.vram_room;
-        if (a.concurrent > 1) {   // the secondaries' recurrent states (77.6 MiB each) and page pool are allocated after the open, from the VRAM the expert cache leaves free
-            const int extra = a.conc_pool_mib + a.concurrent * 80 + 64;
-            eo.cache_reserve_mib = a.cache_reserve + extra;
-            std::fprintf(stderr, "concurrent: --cache-reserve raised from %d to %d MiB (page pool %d MiB, recurrent states of %d secondaries, 64 MiB headroom)\n", a.cache_reserve, eo.cache_reserve_mib,
-                         a.conc_pool_mib, a.concurrent);
-        }
-        eo.cache_profile = a.cache_profile;
-        eo.cache_halflife = a.cache_halflife;
-        if (a.prefix_reuse) { eo.prefix_cache_mib = a.prefix_cache_mib; eo.prefix_interval = a.prefix_interval; }
-        eng = engine::Engine::open(*file, eo, err);
-        if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
-        server::EngineBackendOptions bo;
-        bo.ctx = a.ctx;
-        bo.speculative = a.spec > 0;
-        if (a.spec > 0) bo.spec_k = a.spec;
-        bo.spec_adaptive = a.spec_adaptive;
-        bo.spec_sampled_k = a.spec_sampled_k;
-        bo.spec_static_cost = a.spec_static_cost;
-        bo.spec_table_cost = !a.spec_clock_cost;
-        bo.prefix_reuse = a.prefix_reuse;
-        bo.max_sessions = a.sessions;
-        bo.park_mib = static_cast<std::size_t>(a.park_mib);
-        bo.park_ckpts = a.park_ckpts;
-        bo.park_prealloc = a.park_prealloc;
-        bo.evict_lru = a.evict_lru;
-        bo.park_incremental = !a.park_full;
-        bo.spill_gib = static_cast<std::size_t>(a.spill_gib);
-        bo.spill_dir = a.spill_dir;
-        bo.spill_required = a.spill_explicit && a.spill_gib > 0;
-        if (a.spill_ckpts >= 0 && a.spill_ckpts != a.park_ckpts) {
-            std::fprintf(stderr, "--park-spill-ckpts must match --park-ckpts for exact session restore\n");
-            return 1;
-        }
-        bo.spill_threads = a.spill_threads;
-        bo.batched_prefill = a.prefill == "batched";
-        if (!a.serve.model_id.empty()) bo.model_name = a.serve.model_id;
-        backend = server::EngineBackend::create(*eng, *tokenizer, bo, err);
-        if (!backend) { std::fprintf(stderr, "backend: %s\n", err.c_str()); return 2; }
-        if (a.sessions > 1) {
-            const engine::Engine::ParkPoolInfo pi = eng->park_pool_info();
-            std::fprintf(stderr, "sessions: up to %d, park pool budget %zu MiB, %zu MiB pinned at start (%.0f ms), %d checkpoints per parked session\n", a.sessions, pi.budget >> 20, pi.allocated >> 20,
-                         pi.alloc_ms_total, a.park_ckpts);
-            const auto* eb = static_cast<const server::EngineBackend*>(backend.get());
-            if (a.spill_gib <= 0) std::fprintf(stderr, "park spill: off (--park-spill-gib 0): evicted sessions are dropped\n");
-            else if (eb->spill_dir().empty()) std::fprintf(stderr, "park spill: %s; evicted sessions are dropped\n", eb->spill_note().c_str());
-            else std::fprintf(stderr, "park spill: up to %d GiB in %s (%s), %d checkpoint(s) per session, %d threads\n", a.spill_gib, eb->spill_dir().c_str(), eb->spill_note().c_str(), a.park_ckpts,
-                              a.spill_threads);
-        }
-        if (a.concurrent > 1) {
-            server::ConcurrencyOptions co;
-            co.max_active = a.concurrent;
-            co.pool_mib = static_cast<std::size_t>(a.conc_pool_mib);
-            co.chunk = a.conc_chunk;
-            co.phi = a.conc_phi;
-            co.prefill_wait_ms = a.conc_prefill_wait_ms;
-            co.batched_sampler = a.conc_batched_sampler;
-            conc = server::ConcurrentBackend::create(*static_cast<server::EngineBackend*>(backend.get()), co, err);
-            if (!conc) { std::fprintf(stderr, "backend: %s\n", err.c_str()); return 2; }
-        }
-#else
-        std::fprintf(stderr, "this maavo-server was built without the engine (MAAVO_GPU off): only --fake is available\n");
-        return 2;
-#endif
-    }
-
-    server::ServerOptions so;
-#ifdef MAAVO_SERVER_WITH_ENGINE
-    if (std::string err; !a.fake && !a.serve.no_default_sampling && backend->supports_sampling() && !server::default_sampling_from_gguf(*file, so, err)) {
-        std::fprintf(stderr, "%s\n", err.c_str());
-        return 1;
-    }
-#endif
-    return server::serve(conc ? *conc : *backend, a.serve, so);
+    if (std::string reason; !platform::net_available(reason)) { std::fprintf(stderr, "sockets %s\n", reason.c_str()); return 1; }
+    return a.fake ? server::serve(*fake_backend(a), a.serve) : run_engine(a);
 }

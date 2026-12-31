@@ -22,7 +22,7 @@ Do not run GPU tests while a model server (maavo or Strata) runs. Go through `sc
 | `^gpu_spec$` | 502 s |
 | `^gpu_(cache\|prefill\|vision\|variant\|backend\|images\|sampling)$` | 372 s |
 | `^gpu_spec_sampling$` | 523 s |
-| `^gpu_(gemv\|moe\|ops\|forward\|window\|scheduler\|gated_sessions\|gemma4)$` | 349 s |
+| `^gpu_(gemv\|moe\|ops\|forward\|window\|scheduler\|gemma4)$` | 349 s |
 
 ## Pull requests
 

@@ -75,7 +75,7 @@ jobs:
           test -x scripts/gpu_run.sh
           test -x scripts/maavo.sh
           test -s config/setups.tsv
-          test -s config/draft_vocab_corpus.i32
+          test -s config/draft_vocab_agent.i32
           export LD_LIBRARY_PATH="$HOME/.local/opt/rocm-sdk-7.13/lib"
           for tool in maavo-server maavo-run; do
             ldd "./$tool" | tee dependencies

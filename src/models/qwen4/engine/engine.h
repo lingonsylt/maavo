@@ -85,15 +85,13 @@ struct EngineOptions {
     // prefix_interval positions, and at the end of every prefill() call. prefix_cache_mib is the host RAM budget (0: off). See Engine::prefix_restore().
     int prefix_cache_mib = 0;
     int prefix_interval = 2048;
-    // Task V2, sampled speculative rounds: bit mask of the round-path changes (kRound* below). 0: off. MAAVO_ROUND_OPTS=<mask> in the environment overrides it at open (logged).
-    // Supported: 0, 4, 8, 12, and 1036 for tests. Any other value, or one that is not a whole decimal number, is an open error.
-    unsigned round_opts = 0;
 };
-constexpr unsigned kRoundCutCatch = 4;      // MTP catch-up steps before the first head stop once their K / V / indexer rows are stored
-constexpr unsigned kRoundChain = 8;         // fused rounds: the drafts are drawn inside one MTP launch and published to the host one by one, which gathers the window's rows meanwhile; the window
-                                            // pass verifies them itself, from candidate lists (no penalties, 1 <= top_k <= grid; other requests use the ordinary path), and its reply goes
-                                            // through pinned memory without the DMA engine
-constexpr unsigned kRoundDbgOverflow = 1024; // test: every fifth fused round behaves as if the draft's candidate list had overflowed, the next one as if the verification's had
+
+// How a sampled speculative round runs. Fused, always outside of tests: the drafts are drawn inside one launch of the MTP block, which publishes them one by one to the host, and the host gathers the
+// window's rows meanwhile; the window pass verifies them itself, from candidate lists, and its reply goes through pinned memory without the DMA engine. Rounds that cannot run like that
+// (Engine::round_blocker) and all rounds of the mode Stepwise take one launch per step. FusedOverflow: every fifth fused round behaves as if the draft's candidate list had overflowed, the next one as
+// if the verification's had. The tokens are the same in every mode.
+enum class RoundMode { Fused, Stepwise, FusedOverflow };
 
 struct EngineStats {
     std::uint64_t launches_last_eval = 0;   // kernel launches of the last eval()
@@ -141,8 +139,8 @@ struct EngineStats {
     // of them while its draft runs, so little of this time is on the critical path. wait_ms: from the moment the host has nothing left to do for the pass to its end; post_ms: route report after that;
     // total_ms: the whole call
     std::uint64_t win_calls = 0, win_rows = 0;
-    // task V2, counted while kRoundChain is on: sampled rounds that ran fused; of these, rounds that needed the ordinary path after all (candidate list overflow); sampled rounds that ran on
-    // the ordinary path because the request or the engine does not allow the fused one (Engine::round_blocker; every reason is logged once)
+    // Sampled rounds that ran fused; of these, rounds that needed the ordinary path after all (candidate list overflow); sampled rounds that ran on the ordinary path because the request or the
+    // engine does not allow the fused one (Engine::round_blocker; every reason is logged once)
     std::uint64_t round_fused = 0, round_fallbacks = 0, round_ordinary = 0;
     double win_gather_ms = 0, win_wait_ms = 0, win_post_ms = 0, win_total_ms = 0;
     unsigned long long win_gather_major = 0, win_gather_minor = 0;
@@ -202,7 +200,7 @@ public:
     int prefill(const std::int32_t* tokens, int n, std::int32_t* argmax_last = nullptr, const PrefillLogits* want = nullptr, const std::vector<ImageInput>* images = nullptr);
     // Directly after a prefill that was not cut short: draws the token behind its last position like sample_row() that of a window pass. Needs the window exec mode.
     std::int32_t first_token(const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed, std::uint64_t index);
-    void debug_set_round_opts(unsigned mask);   // task V2: see EngineOptions::round_opts (A/B of both arms on one engine)
+    void debug_rounds(RoundMode m);
     int miss_lanes() const;                      // workgroups that serve missing experts in window passes (EngineOptions::miss_lanes)
     void debug_set_miss_lanes(int lanes);        // A/B on one engine; needs the expert cache
     void debug_set_streamers(const Streamers& s);   // A/B on one engine: EngineOptions::streamers
@@ -479,9 +477,8 @@ public:
     // Exact speculative rejection sampling of the last eval_window_keep pass (window [pending, drafts[0..k)], k + 1 rows) against the drafts of the last
     // mtp_draft_sampled call: accepts the longest prefix, then draws the residual (accepted < k) or the bonus token. index0 = index of the first token of the round.
     VerifyResult spec_verify(int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0);
-    unsigned round_opts() const;
     // One whole sampled round (mtp_draft_sampled or mtp_draft_gated, eval_window_keep, spec_verify) with overlapped host work; same tokens as the three calls. round_ready():
-    // kRoundChain is set and the engine and the sampling parameters allow it. The window is [pend, drafts[0..k)] at start_pos. gate: k is the most drafts the round may use; the kernel
+    // the engine and the sampling parameters allow it. The window is [pend, drafts[0..k)] at start_pos. gate: k is the most drafts the round may use; the kernel
     // decides after every draw whether it computes the next one (the host checks the decision against DraftGate).
     struct RoundResult {
         VerifyResult v;
@@ -491,7 +488,7 @@ public:
         bool fallback = false;      // a candidate list overflowed: (part of) the round ran on the ordinary path
     };
     bool round_ready(const sampling::Params& sp) const;
-    const char* round_blocker(const sampling::Params& sp) const;   // why a sampled round cannot run fused (null: it can, or kRoundChain is off)
+    const char* round_blocker(const sampling::Params& sp) const;   // why a sampled round cannot run fused (null: it can, or RoundMode::Stepwise)
     void note_round_ordinary(const char* why);                     // counts such a round; logs each reason once
     RoundResult sampled_round(int cpos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
                               std::uint64_t index0, std::int32_t pend, int start_pos, std::int32_t* drafts, const sampling::DraftGate* gate = nullptr);

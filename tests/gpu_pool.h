@@ -68,6 +68,14 @@ inline maavo::engine::EngineOptions iq2w_options(int mtp_vocab = 8192) {
     return eo;
 }
 
+// The ways a sampled speculative round can run. The first one is the reference of the others; an engine runs the second one unless a test says otherwise, which a RoundModes undoes at its end.
+struct RoundModes {
+    static constexpr maavo::engine::RoundMode all[] = {maavo::engine::RoundMode::Stepwise, maavo::engine::RoundMode::Fused, maavo::engine::RoundMode::FusedOverflow};
+    static const char* name(maavo::engine::RoundMode m) { return m == all[0] ? "stepwise" : m == all[1] ? "fused" : "fused with overflows"; }
+    maavo::engine::Engine& e;
+    ~RoundModes() { e.debug_rounds(maavo::engine::RoundMode::Fused); }
+};
+
 struct Pool {
     std::string model, key;
     std::unique_ptr<maavo::gguf::GgufFile> file;
@@ -82,7 +90,7 @@ inline Pool& pool() { static Pool p; return p; }
 // Every field a test may vary (the string is compared, so a field missing here would make two different engines look equal: add new EngineOptions fields).
 inline std::string options_key(const maavo::engine::EngineOptions& o) {
     std::ostringstream s;
-    s << o.max_ctx << '|' << static_cast<int>(o.experts) << '|' << static_cast<int>(o.exec) << '|' << o.wgs << o.prof << o.miss_lanes << '|' << o.streamers.workgroups << '|' << o.streamers.depth << '|' << o.streamers.mib << '|' << o.round_opts << '|' << o.mtp << '|' << o.mtp_vocab << '|' << o.mtp_request_rows << '|'
+    s << o.max_ctx << '|' << static_cast<int>(o.experts) << '|' << static_cast<int>(o.exec) << '|' << o.wgs << o.prof << o.miss_lanes << '|' << o.streamers.workgroups << '|' << o.streamers.depth << '|' << o.streamers.mib << '|' << o.mtp << '|' << o.mtp_vocab << '|' << o.mtp_request_rows << '|'
       << o.mtp_file << '|' << o.mtp_vocab_list << '|' << o.cache_slots << '|' << o.mtp_slots << '|' << o.cache_reserve_mib << '|' << o.vram_room_mib << '|' << o.cache_halflife << '|' << o.cache_profile << '|'
       << o.cache_audit << '|' << o.cache_admit_margin << '|' << o.prefill_chunk << '|' << o.prefill_prof << '|' << o.kv_int8 << '|' << o.kv_int8_auto_ctx << '|'
       << o.kv_initial_positions << '|' << o.kv_grow_step << '|' << o.prefix_cache_mib << '|' << o.prefix_interval << '|' << o.mmproj;

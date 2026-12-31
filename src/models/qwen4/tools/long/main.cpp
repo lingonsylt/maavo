@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "core/args.h"
 #include "core/gguf/gguf.h"
 #include "core/sampling.h"
 #include "models/qwen4/chat_template.h"
@@ -48,74 +49,81 @@ namespace {
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 struct Args {
-    std::string model, mode = "depth", text = "bench/long/long_corpus.txt", cache_profile, mtp_file, mtp_list = "config/draft_vocab_corpus.i32";
+    std::string model, mode = "depth", text = "bench/long/long_corpus.txt", cache_profile, mtp_file, mtp_list = "config/draft_vocab_agent.i32";
     std::string save_state, load_state, state_dir, qprompts = "bench/prompts/chat_1.txt,bench/prompts/code_1.txt,bench/prompts/math_1.txt", summary_file;
     std::string ns = "1,2,3,4", lens = "4096", out, in1, in2, vram_file, positions = "0.1,0.5,0.9", script, ab;
     double halflife = 125.0;
     int fixk = 0, warm = 32, n = 256, runs = 2, ctx = 0, cache_slots = 0, dump_n = 128, chunk = 4096, kv_int8 = -1, prefix_mib = 0, prefix_interval = 2048, reuse = 1, text_off = 0, cache_reserve = 512, vram_room = 0, dump_win = 0, wgs = 0, top = 20, qprefill = 16384, qdepth = 32768;
-    bool spec = true, plain = true, mtp = true, prof = false, wg_prof = false, hash_logits = false;
+    int turns = 5, tool_chars = 12000, sys_chars = 6000;
+    bool spec = true, plain = true, mtp = true, prof = false, wg_prof = false, hash_logits = false, extend = false;
     engine::Streamers streamers;
 };
 
 bool parse(int argc, char** argv, Args& a) {
-    for (int i = 1; i < argc; ++i) {
-        const std::string s = argv[i];
-        auto nx = [&](std::string& v) { if (i + 1 >= argc) return false; v = argv[++i]; return true; };
-        auto ni = [&](int& v) { if (i + 1 >= argc) return false; v = std::atoi(argv[++i]); return true; };
-        if (s == "--model") { if (!nx(a.model)) return false; }
-        else if (s == "--mode") { if (!nx(a.mode)) return false; }
-        else if (s == "--text") { if (!nx(a.text)) return false; }
-        else if (s == "--text-off") { if (!ni(a.text_off)) return false; }
-        else if (s == "--cache-profile") { if (!nx(a.cache_profile)) return false; }
-        else if (s == "--mtp-file") { if (!nx(a.mtp_file)) return false; }
-        else if (s == "--mtp-list") { if (!nx(a.mtp_list)) return false; }
-        else if (s == "--save-state") { if (!nx(a.save_state)) return false; }
-        else if (s == "--load-state") { if (!nx(a.load_state)) return false; }
-        else if (s == "--state-dir") { if (!nx(a.state_dir)) return false; }
-        else if (s == "--qprompts") { if (!nx(a.qprompts)) return false; }
-        else if (s == "--summary-file") { if (!nx(a.summary_file)) return false; }
-        else if (s == "--qprefill") { if (!ni(a.qprefill)) return false; }
-        else if (s == "--qdepth") { if (!ni(a.qdepth)) return false; }
-        else if (s == "--cache-halflife") { std::string t; if (!nx(t)) return false; a.halflife = std::atof(t.c_str()); }
-        else if (s == "--ns") { if (!nx(a.ns)) return false; }
-        else if (s == "--ab") { if (!nx(a.ab)) return false; }
-        else if (s == "--top") { if (!ni(a.top)) return false; }
-        else if (s == "--fixk") { if (!ni(a.fixk)) return false; }
-        else if (s == "--warm") { if (!ni(a.warm)) return false; }
-        else if (s == "--lens") { if (!nx(a.lens)) return false; }
-        else if (s == "--out") { if (!nx(a.out)) return false; }
-        else if (s == "--in1") { if (!nx(a.in1)) return false; }
-        else if (s == "--in2") { if (!nx(a.in2)) return false; }
-        else if (s == "--vram-file") { if (!nx(a.vram_file)) return false; }
-        else if (s == "--positions") { if (!nx(a.positions)) return false; }
-        else if (s == "--script") { if (!nx(a.script)) return false; }
-        else if (s == "--n") { if (!ni(a.n)) return false; }
-        else if (s == "--runs") { if (!ni(a.runs)) return false; }
-        else if (s == "--ctx") { if (!ni(a.ctx)) return false; }
-        else if (s == "--cache-slots") { if (!ni(a.cache_slots)) return false; }
-        else if (s == "--wgs") { if (!ni(a.wgs)) return false; }     // workgroups of the window kernel (0: the engine default)
+    ArgReader r(argc, argv);
+    while (r.next()) {
+        const std::string& s = r.option;
+        if (s == "--model") r.text(a.model);
+        else if (s == "--mode") r.text(a.mode);
+        else if (s == "--text") r.text(a.text);
+        else if (s == "--text-off") r.number(a.text_off);
+        else if (s == "--cache-profile") r.text(a.cache_profile);
+        else if (s == "--mtp-file") r.text(a.mtp_file);
+        else if (s == "--mtp-list") r.text(a.mtp_list);
+        else if (s == "--save-state") r.text(a.save_state);
+        else if (s == "--load-state") r.text(a.load_state);
+        else if (s == "--state-dir") r.text(a.state_dir);
+        else if (s == "--qprompts") r.text(a.qprompts);
+        else if (s == "--summary-file") r.text(a.summary_file);
+        else if (s == "--qprefill") r.number(a.qprefill);
+        else if (s == "--qdepth") r.number(a.qdepth);
+        else if (s == "--cache-halflife") r.number(a.halflife);
+        else if (s == "--ns") r.text(a.ns);
+        else if (s == "--ab") r.text(a.ab);
+        else if (s == "--top") r.number(a.top);
+        else if (s == "--fixk") r.number(a.fixk);
+        else if (s == "--warm") r.number(a.warm);
+        else if (s == "--lens") r.text(a.lens);
+        else if (s == "--out") r.text(a.out);
+        else if (s == "--in1") r.text(a.in1);
+        else if (s == "--in2") r.text(a.in2);
+        else if (s == "--vram-file") r.text(a.vram_file);
+        else if (s == "--positions") r.text(a.positions);
+        else if (s == "--script") r.text(a.script);
+        else if (s == "--n") r.number(a.n);
+        else if (s == "--runs") r.number(a.runs);
+        else if (s == "--ctx") r.number(a.ctx);
+        else if (s == "--cache-slots") r.number(a.cache_slots);
+        else if (s == "--wgs") r.number(a.wgs);     // workgroups of the window kernel (0: the engine default)
         else if (s == "--streamers") {   // WORKGROUPS[:DEPTH[:MIB]]: EngineOptions::streamers
             std::string t;
-            if (!nx(t) || std::sscanf(t.c_str(), "%d:%d:%d", &a.streamers.workgroups, &a.streamers.depth, &a.streamers.mib) < 1) return false;
+            if (r.text(t) && std::sscanf(t.c_str(), "%d:%d:%d", &a.streamers.workgroups, &a.streamers.depth, &a.streamers.mib) < 1) r.fail("--streamers needs WORKGROUPS[:DEPTH[:MIB]], not " + t);
         }
-        else if (s == "--cache-reserve") { if (!ni(a.cache_reserve)) return false; }
-        else if (s == "--vram-room") { if (!ni(a.vram_room)) return false; }
-        else if (s == "--dump-n") { if (!ni(a.dump_n)) return false; }
-        else if (s == "--dump-win") { if (!ni(a.dump_win)) return false; }
-        else if (s == "--chunk") { if (!ni(a.chunk)) return false; }
-        else if (s == "--kv-int8") { if (!ni(a.kv_int8)) return false; }
-        else if (s == "--prefix-mib") { if (!ni(a.prefix_mib)) return false; }
-        else if (s == "--prefix-interval") { if (!ni(a.prefix_interval)) return false; }
-        else if (s == "--reuse") { if (!ni(a.reuse)) return false; }
+        else if (s == "--cache-reserve") r.number(a.cache_reserve);
+        else if (s == "--vram-room") r.number(a.vram_room);
+        else if (s == "--dump-n") r.number(a.dump_n);
+        else if (s == "--dump-win") r.number(a.dump_win);
+        else if (s == "--chunk") r.number(a.chunk);
+        else if (s == "--kv-int8") r.number(a.kv_int8);
+        else if (s == "--prefix-mib") r.number(a.prefix_mib);
+        else if (s == "--prefix-interval") r.number(a.prefix_interval);
+        else if (s == "--reuse") r.number(a.reuse);
         else if (s == "--no-spec") a.spec = false;
         else if (s == "--no-plain") a.plain = false;
         else if (s == "--no-mtp") a.mtp = false;
         else if (s == "--prof") a.prof = true;
         else if (s == "--wg-prof") a.prof = a.wg_prof = true;
         else if (s == "--hash-logits") a.hash_logits = true;   // mode passes: hash of the logits of all replayed positions (the same set for every N); the times then include the logits
-        else return false;
+        else if (s == "--turns") r.number(a.turns, 1);               // mode prefix: tool results, the characters of each, those of the system prompt; --extend: the next prompt keeps the
+        else if (s == "--tool-chars") r.number(a.tool_chars, 1);     // generated tokens as they are, else the template writes the reply
+        else if (s == "--sys-chars") r.number(a.sys_chars, 0);
+        else if (s == "--extend") a.extend = true;
+        else r.unknown();
     }
-    return !a.model.empty() || a.mode == "cmp";
+    if (a.model.empty() && a.mode != "cmp") r.fail("needs --model");
+    if (r.error.empty()) return true;
+    std::fprintf(stderr, "maavo-long: %s\n", r.error.c_str());
+    return false;
 }
 
 std::vector<int> split_ints(const std::string& s) {
@@ -193,7 +201,7 @@ bool open_all(Ctx& c, int max_ctx, bool want_mtp, std::string& err) {
     eo.cache_profile = a.cache_profile;
     eo.cache_halflife = a.halflife;
     eo.prefill_chunk = a.chunk;
-    if (want_mtp) { eo.mtp = true; eo.mtp_vocab = 32768; eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file; }
+    if (want_mtp) { eo.mtp = true; eo.mtp_vocab = 32768; eo.mtp_request_rows = 2048; eo.mtp_vocab_list = a.mtp_list; eo.mtp_file = a.mtp_file; }
     eo.kv_int8 = a.kv_int8;
     eo.prof = a.prof;
     eo.prefix_cache_mib = a.prefix_mib;
@@ -277,9 +285,8 @@ int run_depth(Ctx& c) {
                 std::vector<double> stamp;   // time of every delivered token
                 engine::GenHooks hk;
                 hk.on_token = [&](std::int32_t) { stamp.push_back(now_s()); return true; };
-                engine::SpecConfig sc;
-                sc.adaptive = a.fixk == 0;
-                if (a.fixk > 0) sc.k = a.fixk;
+                engine::SpecConfig sc = engine::SpecConfig::usual();
+                if (a.fixk > 0) { sc = {}; sc.k = a.fixk; }
                 engine::SpecStats ss;
                 std::vector<std::int32_t> out;
                 const engine::GenOutcome o = engine::decode(e, prompt, am, gp, eog, mode == 1 ? &sc : nullptr, &ss, hk, &out);
@@ -479,11 +486,8 @@ int run_cmp(Ctx& c) {
 int run_prefix(Ctx& c) {
     Args& a = c.a;
     if (a.reuse && a.prefix_mib <= 0) a.prefix_mib = 1024;
-    int turns = 5, tool_chars = 12000, sys_chars = 6000;
-    if (const char* v = std::getenv("TURNS")) turns = std::atoi(v);
-    if (const char* v = std::getenv("TOOL_CHARS")) tool_chars = std::atoi(v);
-    if (const char* v = std::getenv("SYS_CHARS")) sys_chars = std::atoi(v);
-    const bool extend = std::getenv("EXTEND") != nullptr;   // next prompt = previous prompt + generated tokens + the new tool result (the template keeps the reply as generated)
+    const int turns = a.turns, tool_chars = a.tool_chars, sys_chars = a.sys_chars;
+    const bool extend = a.extend;   // next prompt = previous prompt + generated tokens + the new tool result (the template keeps the reply as generated)
     const std::string text = read_file(a.text);
     std::string err;
     const int est = (sys_chars + turns * tool_chars) / 3 + 4096;
@@ -550,8 +554,7 @@ int run_prefix(Ctx& c) {
             engine::GenParams gp;
             gp.max_new = 48;
             gp.ctx_limit = e.n_past() + 64;
-            engine::SpecConfig sc;
-            sc.adaptive = true;
+            const engine::SpecConfig sc = engine::SpecConfig::usual();
             engine::decode(e, prompt, first, gp, eog, a.mtp && a.spec ? &sc : nullptr, nullptr, {}, &r.gen);
             if (reuse) e.prefix_checkpoint();
             std::printf("  pass %s turn %d: prompt %d tokens, kept %d (%s), restore %.1f ms, prefill %.1f ms, TTFT %.1f ms, generated %zu tokens\n", reuse ? "REUSE" : "FULL", t + 1, r.n_prompt, r.kept,
@@ -865,8 +868,7 @@ int run_quick(Ctx& c) {
         for (int r = 0; r <= a.runs; ++r) {
             engine::GenParams gp;
             gp.max_new = a.n;
-            engine::SpecConfig sc;
-            sc.adaptive = true;
+            const engine::SpecConfig sc = engine::SpecConfig::usual();
             engine::SpecStats ss;
             std::vector<std::int32_t> out;
             const engine::GenOutcome o = engine::generate(e, ids, gp, eog, &sc, &ss, {}, &out);
@@ -939,8 +941,7 @@ int run_quick(Ctx& c) {
                 engine::GenParams gp;
                 gp.max_new = a.n;
                 gp.ctx_limit = e.n_past() + a.n + 8;
-                engine::SpecConfig sc;
-                sc.adaptive = true;
+                const engine::SpecConfig sc = engine::SpecConfig::usual();
                 engine::SpecStats ss;
                 std::vector<std::int32_t> out;
                 const engine::GenOutcome o = engine::decode(e, prompt, am, gp, [](std::int32_t) { return false; }, mode == 1 ? &sc : nullptr, mode == 1 ? &ss : nullptr, {}, &out);
@@ -1002,8 +1003,7 @@ int run_statecheck(Ctx& c) {
         engine::GenParams gp;
         gp.max_new = 64;
         gp.ctx_limit = e.n_past() + 64 + 8;
-        engine::SpecConfig sc;
-        sc.adaptive = true;
+        const engine::SpecConfig sc = engine::SpecConfig::usual();
         engine::SpecStats ss;
         std::vector<std::int32_t> out;
         engine::decode(e, prompt, first, gp, [](std::int32_t) { return false; }, &sc, &ss, {}, &out);

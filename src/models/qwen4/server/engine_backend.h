@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "core/tokenizer/tokenizer.h"
-#include "models/qwen4/engine/engine.h"
+#include "models/qwen4/engine/spec.h"
 #include "models/qwen4/chat_format.h"
 #include "server/backend.h"
 
@@ -28,11 +28,8 @@ struct EngineBackendOptions {
     std::string model_name = "qwen4-35b-a3b";
     int ctx = 4096;               // = EngineOptions::max_ctx the engine was opened with
     bool speculative = false;     // MTP draft + verify (engine opened with mtp = true, ExecMode::Window)
-    int spec_k = engine::kUsualDrafts;   // drafts per round (fixed), the most when spec_adaptive
-    bool spec_static_cost = false;   // adaptive controller with a static cost table (deterministic k), and a sampled request never shares its passes: reproducible output
-    bool spec_table_cost = true;     // the adaptive controller uses the static cost table; false: measured times (one slow first round then fixes the draft length)
-    int spec_sampled_k = 0;       // > 0: sampled requests use this fixed draft length instead of the adaptive controller (a sampled request then never shares its passes, and its output is reproducible)
-    bool spec_adaptive = false;   // adaptive draft length (engine::DraftController), 1..spec_k
+    engine::SpecConfig spec;      // how it drafts
+    bool sampled_alone = false;   // --concurrent: a sampled request never shares its passes with other requests, so that its output is reproducible
     bool batched_prefill = true;  // Engine::prefill (the engine must be opened with prefill_chunk > 0); false: teacher-forced windows
     bool prefix_reuse = false;    // needs EngineOptions::prefix_cache_mib
     // Sessions (needs prefix_reuse with the engine's prefix cache, window mode): several conversation histories, one live in the engine, the others parked in a pinned
@@ -57,7 +54,7 @@ struct EngineBackendOptions {
 class EngineBackend final : public GenerateBackend {
 public:
     // `engine` and `tokenizer` must outlive the backend. Returns nullptr + error when the options do not match the engine
-    // (speculative without MTP or window mode, spec_k out of range).
+    // (speculative without MTP or window mode, a wrong SpecConfig).
     static std::unique_ptr<EngineBackend> create(engine::Engine& engine, const tok::Tokenizer& tokenizer, const EngineBackendOptions& opt, std::string& error);
 
     std::string model_name() const override { return opt_.model_name; }

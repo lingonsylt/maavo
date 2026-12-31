@@ -1,96 +1,96 @@
-# Runbook: maavo-server (task M9.1)
+# Runbook: maavo-server
 
-Status: the server, the fake backend and the CPU tests exist and pass. **The real-engine path ran end to end in task M9.2** (`docs/reports/task_m9.2_report.md`; script `bench/results/m9.2/start_server.sh`: UD-IQ4_XS, expert cache, adaptive MTP speculation, batched prefill, ctx 20480, port 8081).
+The server program of the Qwen4 engine: an OpenAI and an Anthropic interface to one model on one graphics card.
 
-## Quick start (2026-12-15, current defaults)
+## Start and stop
+
+```
+maavo start                       # picks the settings from the monitors on the graphics card; `maavo start monitors` or `headless` chooses them
+maavo status | logs | restart | stop
+```
+
+`maavo` is a link to `scripts/maavo.sh`. It runs `scripts/serve.sh` as the user service `maavo-server`: port 8081 on 127.0.0.1, 131344 positions, the most used experts in VRAM, speculative decoding, four conversations kept between requests. The server holds the GPU lock while it runs, so GPU tests and benchmarks wait. The log line `listening on` marks the end of the start. A restart drops all conversations.
+
+By hand, with more options behind the build directory: `scripts/serve.sh build_release --host 0.0.0.0 --api-key KEY`. `maavo-server --help` lists all of them. There is no TLS: do not expose the server.
+
+One run with another value than the server's own, until the next start:
+
+| Variable | Option | Effect |
+| --- | --- | --- |
+| `MAAVO_SPEC_GATE=0 maavo restart` | `--spec-gate` | the drafts of a sampled request are not judged one by one; their number follows the measured acceptance |
+| `MAAVO_SPEC_COPY=0` | `--spec-copy` | no drafts copied from the text. Another number is the length of the match that starts a copy (24) |
+| `MAAVO_MISS_LANES=0` | `--miss-lanes` | all workgroups read the missing experts over the bus, and copies refill the cache |
+| `MAAVO_HEAD=full` | `--head` | compute all 248,320 logits in every pass, not only those that a sketch of the output matrix cannot rule out ([report](reports/task_screened_head_report.md)) |
+| `MAAVO_IMAGE_REUSE=1` | none | keep preprocessed images, see "Images" |
+
+`maavo start` refuses them when the server already runs in the requested mode; `maavo restart` applies them.
+
+## Models
+
+`maavo models` lists the tested models (`config/setups.tsv`). `maavo start --model abliterated` starts the second one, `maavo start` the regular one, `maavo restart` keeps the one that runs. Only one fits in RAM at a time.
+
+Each model names its engine, and each engine is a server program of its own ([new models](RUNBOOK_new_model.md)). This page describes the one of Qwen4. `maavo models --all` also lists models whose engine is correct but not fast yet, now Gemma 4 (`maavo start --model gemma4`): text only, one request at a time, no drafting, a context of 32768.
+
+## Memory
+
+With monitors, `maavo start` passes `--vram-room 3072`: the expert cache takes all VRAM but 3072 MiB and keeps it that way. It reads the driver's counter of the VRAM in use between two passes, and ten times a second when idle. When less is free, it gives back whole rows (67 MiB each) until the room is there again. When more has been free for 30 seconds, it takes rows again, 8 at a time. It never gives back the rows that the KV cache and the prefill may need, 48 per layer at 128K context. The log has a line for every change, and `cache_slots` in the timing line of a request is the number of experts per layer at its end.
+
+Without the option (headless, or a driver without the counter) the cache keeps the size it got at the start, and `--cache-reserve` is what it left free then.
+
+The experts lie in about 17 GB of pinned host memory. `maavo start` forbids the service to swap (`MemorySwapMax=0`): the driver stops the whole engine while a page comes back.
+
+## Speculative decoding
+
+The model's MTP block drafts up to three tokens per round, one pass verifies them. The text of a greedy request is that of plain decoding; the tokens of a sampled one have the same distribution. `--no-spec` turns it off, `--spec K` always takes K drafts (1 to 4).
+
+- **How many drafts.** In a sampled request the confidence of the draft decides (`--spec-gate`): a draft is computed, and verified, when the drafts up to it are likely enough to be right. A greedy request takes the number with the most expected tokens per time, from the acceptance so far.
+- **Copies.** When the last 24 tokens occurred before in the prompt or the reply, the round proposes those that followed them there (`--spec-copy`).
+- **MTP block.** `--mtp-file` takes it from another file. `scripts/serve.sh` uses the updated one, `mtp-Qwen4-35B-A3B-Q4_K.gguf`, when it is there. The log says which one is used.
+- **Vocabulary.** The draft can be one of 32,768 tokens: 30,720 from `config/draft_vocab_agent.i32` and 2,048 that follow the prompt (`--mtp-list`, `--mtp-vocab`, `--mtp-request-rows`).
+- **Penalties.** A request with a penalty, or with `top_k` off or above 48, runs each step of a round as a launch of its own, which is slower. The log says so once.
+
+## Conversations
+
+With `--prefix-reuse --sessions 4` (as in production) a request only evaluates what its prompt does not share with an earlier one. One conversation lives in the engine. The others are parked in pinned host memory (`--park-mib`: 2 GiB with monitors, 4 GiB headless), and when that is full, in files below `~/.cache/maavo/park` (`--park-spill-gib`, 16 GiB). A request belongs to the conversation with the longest common prefix, or to the one in its `X-Maavo-Session` header.
+
+The server compares token ids. A prefix can be taken up where a state was kept: at the end of a prompt or a reply, and every 2,048 positions of a long prompt. In the log, `restore_lcp` is the common prefix and `restore_kept` what was reused; the client sees it as `prompt_tokens_details.cached_tokens`. A tool list or a reasoning block that is written differently from one request to the next shortens the common prefix.
+
+A prefill works in rows of the expert cache that it borrows while it runs (`pf_scratch_bytes`), as many as its longest chunk needs.
+
+## Requests side by side
+
+One request runs at a time, the others wait in the order of their arrival (`/health` shows `queued`). `--concurrent N` lets up to four share the passes. It is off by default because it takes VRAM from the expert cache and drafts nothing while requests share a pass. A sampled request then gets another text with every mixture of requests, unless `--sampled-alone` keeps it out of the shared passes.
+
+## Build and checks
 
 ```
 cmake -S . -B build_release -DCMAKE_BUILD_TYPE=Release -DMAAVO_GPU=ON -DMAAVO_REF_MARCH=znver4 -DMAAVO_ROCM=$HOME/.local/opt/rocm-sdk-7.13
-cmake --build build_release -j4
-systemd-run --user --unit=maavo-server --working-directory=$PWD scripts/serve.sh      # stop: systemctl --user stop maavo-server
-```
-`scripts/serve.sh` runs UD-IQ4_XS with the expert cache, adaptive MTP speculation, batched prefill (chunk 4096), ctx 131344 and prefix reuse across turns, on 127.0.0.1:8081 (extra arguments are passed on, e.g. `--host 0.0.0.0 --api-key KEY`). It holds the GPU lock while it runs, so GPU tests and benchmarks wait. Open takes about 21 s. Checked 2026-12-15: chat, tool calls, Anthropic streaming, a 20,558-token prompt (8.8 s cold) and its follow-up turn with 20,558 tokens reused (0.77 s).
-It also switches on the changes of 2026-12-24 (`scripts/serve_env.sh`, `docs/reports/round_2026-12.md`). To turn one off until the next start, for example: `MAAVO_SPEC_GATE=0 maavo restart`. The others are `MAAVO_ROUND_OPTS=0`, `MAAVO_SPEC_COPY=0` (drafts copied from the text, `docs/reports/drafting_2026-12.md`; a number from 4 to 1024 is the match length, 24 in production) `MAAVO_MISS_LANES=0` (missing experts are read by all workgroups and refilled by copies) and `MAAVO_HEAD=full` (every pass computes all 248,320 logits, instead of only those that a sketch of the output matrix cannot rule out; frees the 131 MiB of the sketch, costs about 0.4 ms per round, `docs/reports/task_screened_head_report.md`). A restart drops all sessions.
-Clients: OpenAI base URL `http://127.0.0.1:8081/v1`, Anthropic base URL `http://127.0.0.1:8081`, any API key. One request at a time (FIFO queue).
-
-## Two models
-
-`scripts/maavo.sh models` lists the tested models (`config/setups.tsv`). `maavo start --model abliterated` starts the second one, `maavo start` the regular one; `maavo restart` keeps the one that runs. Only one fits in RAM at a time. Clients use the model name `auto` and need no change when you switch, see "Model name".
-
-Each model names its engine in `config/setups.tsv`, and each engine is a server program of its own (`docs/RUNBOOK_new_model.md`). This page describes the one of Qwen4, `maavo-server`. `maavo models --all` also lists models whose engine is correct but not fast yet, now Gemma 4 (`maavo start --model gemma4`): text only, one request at a time, no drafting, a context of 32768.
-
-## Build
-
-```
-cmake -S . -B build_m91 -G Ninja -DMAAVO_GPU=OFF          # CPU only: server with --fake, and the tests
-cmake -S . -B build/linux-release -G Ninja                 # GPU build: MAAVO_GPU defaults to ON when the user-level ROCm SDK exists
-cmake --build <dir> --target maavo-server -j4
+scripts/build_run.sh cmake --build build_release -j4
 ```
 
-`maavo-server` links the engine only in the GPU configuration (`MAAVO_SERVER_WITH_ENGINE`). A CPU-only binary answers `--model` with an error and runs `--fake`.
-
-## Tests (CPU, no GPU, no model)
+With `-DMAAVO_GPU=OFF` the server has only its scripted backend. That is enough to check the protocol, without a model or a graphics card; its reply is one sentence, and its tokens are bytes:
 
 ```
-ctest --test-dir build_m91 -R server_api --output-on-failure        # 37 tests, prefix srv_
-build_m91/maavo_tests srv_                                          # same, direct
+build/cpu/maavo-server --fake --port 8082 &
+curl -s localhost:8082/v1/models
+curl -s localhost:8082/v1/chat/completions -d '{"messages":[{"role":"user","content":"hi"}],"enable_thinking":false}'
+curl -sN localhost:8082/v1/messages -d '{"max_tokens":50,"stream":true,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
-## Protocol check without the GPU
+`ctest -R server_api` runs the tests of the server. After a start with a model:
 
-```
-build_m91/maavo-server --fake --port 8081 &
-curl -s localhost:8081/v1/models
-curl -s localhost:8081/v1/chat/completions -d '{"messages":[{"role":"user","content":"hi"}],"enable_thinking":false}'
-curl -sN localhost:8081/v1/chat/completions -d '{"messages":[{"role":"user","content":"hi"}],"stream":true}'
-curl -sN localhost:8081/v1/messages -d '{"max_tokens":50,"stream":true,"messages":[{"role":"user","content":"hi"}]}'
-```
-
-The fake answers one canned sentence, tokenised byte by byte. Its "prompt tokens" are bytes, not model tokens.
-
-## First run with the real engine (GPU free, no other model server running)
-
-All GPU commands go through `scripts/gpu_run.sh`. Model: UD-IQ4_XS shard 1 (the path used by the M5 scripts: `~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/*/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`).
-
-Plain greedy decode, the configuration closest to what `maavo-run` tested in M2.2:
-```
-scripts/gpu_run.sh build/linux-release/maavo-server --model "$MODEL" --exec window --experts auto --ctx 4096 --port 8081
-```
-
-**Defaults since M5.5 (real engine, `--exec window`):** speculative decoding is ON (adaptive, up to 3 drafts per round; 4 are possible and no faster, `--mtp-list config/draft_vocab_corpus.i32` relative to the working directory, `--mtp-vocab 32768`); `--no-spec` or `--spec 0` turns it off, `--spec K` selects a fixed k. The updated MTP block (M5.4) is looked up explicitly: with speculative decoding on and no `--mtp-file`, `~/ai/models/gguf/unsloth-qwen4/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf` is used when it exists and the model's own block 40 experts are not already Q4_K (the IQ2_XXS file has the updated block); every decision is logged at start (`mtp-file lookup: ...`); `--no-mtp-file` disables the lookup. A client disconnect or cancel aborts a long batched prefill between chunks (about 0.8 s at 16K context).
-
-Speculative decode (MTP, k = 3), the M5.2 configuration:
-```
-scripts/gpu_run.sh build/linux-release/maavo-server --model "$MODEL" --exec window --experts auto --ctx 4096 \
-    --spec 3 --mtp-vocab 32768 --mtp-list config/draft_vocab_corpus.i32 --port 8081
-```
-
-Adaptive draft length (M5.3): add `--spec-adaptive` (draft length 1..K chosen per round by `engine::DraftController`; K is the `--spec` value). Since M7.21b it weighs the draft lengths with a fixed cost table; `--spec-clock-cost` uses measured times as before. `--spec-static-cost` additionally keeps a sampled request out of passes shared with other requests, so that its output is reproducible.
-
-Expert cache (M4.1): add `--experts cache --cache-profile config/expert_profile_iq4xs.bin` (plus `--cache-slots N`, `--cache-reserve MiB` or `--vram-room MiB` if needed).
-
-`--vram-room 3072` (what `maavo start monitors` uses): the cache takes all VRAM but 3072 MiB and keeps it that way. It reads the driver's counter of the VRAM in use between two passes and ten times a second when idle. Is less free, it gives back whole rows (67 MiB each) until the room is there again. When more has been free for 30 seconds it takes rows again, 8 at a time. What it never gives back: the rows that the KV cache and the prefill may need, 48 per layer at 128K context. The log has a line for every change, and `cache_slots` in a request's timing line is the number of slots at its end. Without the option the cache keeps the size it got at the start, and `--cache-reserve` is what it leaves free then.
-
-Smoke test after start (the model load takes a while; the log line `listening on` marks readiness):
 ```
 curl -s localhost:8081/health
-curl -s localhost:8081/v1/chat/completions -d '{"messages":[{"role":"user","content":"What is 17*23? Answer with the number only."}],"enable_thinking":false,"max_tokens":16}'
-```
-Then compare with `maavo-run --prompt "..." --no-think --n 16` on the same prompt: the generated text must be identical (both are greedy over the same template and tokenizer). Run the same prompt with and without `--spec 3`: M5.2 says the outputs are identical (greedy requests, `temperature` absent or 0).
-
-Sampled request (M5.3), reproducible through `seed` (same prompt, parameters, seed and decode mode give the same text; the plain and the speculative decode mode draw from the same distribution but not the same text):
-```
-curl -s localhost:8081/v1/chat/completions -d '{"messages":[{"role":"user","content":"Tell me a joke."}],"enable_thinking":false,"max_tokens":64,"temperature":0.7,"top_p":0.95,"top_k":20,"seed":42}'
+curl -s localhost:8081/v1/chat/completions -d '{"messages":[{"role":"user","content":"What is 17*23? Answer with the number only."}],"enable_thinking":false,"max_tokens":16,"temperature":0}'
 ```
 
-## Limits that apply today (read before judging a failure)
+`maavo-run --model GGUF --exec window --prompt "..." --no-think --n 16` gives the same text for a greedy request.
 
-- **Context.** `--ctx N` is the engine's KV capacity (default 4096; `scripts/serve.sh` passes 131344). The server refuses prompts of N tokens or more (400 `context_length_exceeded`) and ends a generation with finish_reason `length` when the context is full.
-- **Prefill** is batched (`Engine::prefill`, `--prefill batched`, the default; `--prefill-chunk 4096`); `--prefill teacher` selects teacher-forced windows of 4. Measured on 2026-12-31 with the regular model: about 5,600 tokens/s for long prompts, 73 ms for 40 new tokens behind 30,000 and 143 ms for 200 (`docs/reports/task_prefill_speed_report.md`). A sampled request draws its first token on the host from the last position's logits.
-- **Default sampling.** A request that omits a sampling parameter takes the GGUF's `general.sampling.*` value (temp 1.0, top_k 20, top_p 0.95 for this model); `temperature: 0` is greedy. `--no-default-sampling` restores greedy defaults.
-- **One request at a time.** Others wait in a FIFO queue (`/health` shows `queued`).
-- **Prefix reuse is off by default.** The production launcher enables it with engine checkpoints. See "Prefix reuse".
-- **Text and images.** Images need `--mmproj`, see "Images". Audio and video content parts are refused with 400.
+## Limits
+
+- **Context:** a prompt of `--ctx` tokens or more is refused (400 `context_length_exceeded`), and a reply ends with finish_reason `length` when the context is full.
+- **Not supported**, refused with 400 `unsupported_parameter`: `n > 1`, `best_of > 1`, `logprobs`, `top_logprobs`, `logit_bias`, a `response_format` other than text, `echo`, `suffix`. Audio and video parts are refused too.
+- **Cancelling:** a client that disconnects ends its request, also during a prefill: between two chunks of 4,096 tokens.
 
 ## Model name
 
@@ -128,7 +128,7 @@ Add this entry under `providers` in `~/.pi/agent/models.json`. Preserve any exis
 ```
 Set `contextWindow` to the server's `--ctx` (a window larger than the engine's context only produces 400s).
 
-For a repeatable check with the installed Pi CLI, see [Pi follow-up measurements](reports/pi_short_workspace.md). Its isolated provider uses greedy tool calls and disables thinking. Check the following settings for your normal session.
+For a repeatable check with the installed Pi CLI, see [Pi follow-up measurements](reports/pi_short_workspace.md). Its isolated provider uses greedy tool calls and disables thinking. For a normal session:
 1. Omit `temperature`, `top_p` and `top_k` to use the GGUF defaults. Test with `pi --provider maavo --model auto -p "..."`.
 2. pi reads thinking from `reasoning_content` (what the server sends); if it expects another field name it will show no thinking. The server's `--thinking on|off` sets the default for requests that do not say.
 3. Tool calls: the model's `<tool_call>` text is turned into `tool_calls` (non-streaming and streaming). A call that cannot be parsed comes back as content text and the log line ends with `MALFORMED-TOOL-CALL`.
@@ -138,13 +138,13 @@ For a repeatable check with the installed Pi CLI, see [Pi follow-up measurements
 | Endpoint | Notes |
 | --- | --- |
 | `GET /v1/models`, `GET /health` | `/health` is never queued and needs no API key. |
-| `GET /metrics?since=SEQ` | Numbers for `maavo-dashboard` (M13.1): running requests with live progress, and those finished after sequence number SEQ (the last 256 are kept), and the `--profile` name the server was started with ("custom" without one). Never queued, no API key, no request text; answers only programs on this PC (403 for other hosts and for web pages). |
-| `POST /cancel?id=N` | Stops running request N (the `id` in `/metrics`); its client gets the text written so far as a cut-off reply. Same access rule as `/metrics` (M13.2). |
+| `GET /metrics?since=SEQ` | Numbers for `maavo-dashboard`: running requests with live progress, and those finished after sequence number SEQ (the last 256 are kept), and the `--profile` name the server was started with ("custom" without one). Never queued, no API key, no request text; answers only programs on this PC (403 for other hosts and for web pages). |
+| `POST /cancel?id=N` | Stops running request N (the `id` in `/metrics`); its client gets the text written so far as a cut-off reply. Same access rule as `/metrics`. |
 | `POST /v1/chat/completions` | messages, tools, tool_calls, streaming (SSE, `stream_options.include_usage`), `reasoning_content`, `max_tokens` / `max_completion_tokens`, `stop`. |
 | `POST /v1/completions` | raw prompt (string, one-element array, or token ids), no template, output not interpreted, streaming. |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | Anthropic: system, text / tool_use / tool_result / thinking blocks, tools, streaming events (`message_start`, `ping`, `content_block_*`, `message_delta`, `message_stop`), `stop_sequences`, `thinking`. |
 
-Options: `--api-key KEY` (checked as `Authorization: Bearer` or `x-api-key`), `--host` (default 127.0.0.1; there is no TLS: do not expose it), `--max-tokens-cap N`, `--quiet`.
+Options: `--api-key KEY` (checked as `Authorization: Bearer` or `x-api-key`), `--host` (127.0.0.1), `--max-tokens-cap N`, `--quiet`.
 
 ### Thinking control
 
@@ -156,11 +156,11 @@ Tools are rendered by the Qwen4 template (`<tools>` block, call format `<tool_ca
 
 ### Sampling
 
-A request is **greedy** when `temperature` is absent or 0 and no penalty is set (`top_p`, `top_k`, `min_p` cannot change the argmax then and are accepted). Otherwise it is sampled on the GPU (M5.3; semantics in `src/core/sampling.h`):
+A parameter that the request leaves out takes the model file's value (`general.sampling.*`: temperature 1.0, `top_k` 20, `top_p` 0.95); with `--no-default-sampling` the request is greedy instead. A request is **greedy** when the temperature is 0 and no penalty is set. Otherwise it is sampled on the GPU (`src/core/sampling.h`):
 
 | Parameter | Meaning |
 | --- | --- |
-| `temperature` | > 0 samples, 0 or absent is greedy (default greedy; the server does not apply OpenAI's default of 1.0). |
+| `temperature` | > 0 samples, 0 is greedy. |
 | `top_k` | keep the k largest logits (ties at the boundary are kept); 0 or negative = off. |
 | `top_p` | smallest set of the largest logits with mass >= top_p (ties kept); 1 = off. |
 | `min_p` | keep tokens with probability >= min_p x the maximum; 0 = off. |
@@ -171,11 +171,9 @@ A request is **greedy** when `temperature` is absent or 0 and no penalty is set 
 
 Order: penalties, temperature, top_k, top_p, min_p, then the draw. Invalid values (negative temperature, `top_p` > 1, a negative repeat penalty, a non-integer seed, ...) are refused with 400 `invalid_value`, never clamped.
 
-With `--spec K` a sampled request uses exact speculative rejection sampling against the MTP draft head (`--mtp-vocab 32768 --mtp-list ...`: any multiple of 4 up to the whole vocabulary; 0, which once stood for the whole vocabulary, is refused): the tokens have the same distribution as plain sampling, the acceptance rate falls with the temperature (see docs/reports/task_m5.3_report.md for numbers).
+The same prompt, parameters and seed give the same text, as long as the speculation options and `--concurrent` stay the same.
 
-Still refused with 400 (`unsupported_parameter`): `n > 1`, `best_of > 1`, `logprobs` / `top_logprobs`, `logit_bias`, `response_format` other than text, `echo`, `suffix`.
-
-`--allow-greedy-fallback` only matters when the backend cannot sample (the engine was not started with `--exec window`): such a server answers a request for `temperature > 0` or a penalty with 400 `unsupported_sampling`; with the flag it runs greedily instead and the response says so (`X-Maavo-Notes` header, `maavo.notes` array in JSON bodies, a log line). A window-mode server never uses it.
+`--allow-greedy-fallback` only matters when the backend cannot sample (`--exec ops`, or an engine without a sampler): such a server answers a request for `temperature > 0` or a penalty with 400 `unsupported_sampling`; with the flag it runs greedily instead and the response says so (`X-Maavo-Notes` header, `maavo.notes` array in JSON bodies, a log line).
 
 ## Images
 
@@ -207,20 +205,10 @@ EOF
 - **Error codes** (OpenAI format): `invalid_image`, `too_many_images`, `unsupported_content`.
 - **Log:** the timing line of a request with images ends with `images`, `image_bytes`, `image_pixels`, `image_tokens`, `image_wait_ms` (waiting for another image to be decoded), `image_decode_ms` and `image_resize_ms`. The engine adds `pf_encode_ms`, `pf_images_encoded` and `pf_image_tokens_encoded`: the images that this request really encoded. Image content is never logged.
 
+For a **trusted single-user server**, `MAAVO_IMAGE_REUSE=1 maavo restart` also keeps the result of the preprocessing. All clients share this cache, across conversations. It holds the exact base64 and the normalized pixels in RAM until they are evicted or the server ends, even if the request later fails or disconnects: at most 16 entries and 64 MiB, so only two images of the largest size. In the one measured chart a hit skipped 14 to 18 ms of CPU work, and no speedup of a whole session was established ([report](reports/pi_image_reuse.md)). The log has `image_reuse_hits`, `image_reuse_ms` and `image_reuse_held_bytes`; decode and resize times exclude hits.
+
 `build/maavo-image decode IN OUT.ppm` shows an image as the server sees it before the resize; `build/maavo-image time 5 FILE...` measures decoding and resizing.
-
-## Short follow-ups and repeated screenshots
-
-A prefill works in rows of the expert cache that it borrows for as long as it runs, as many as its longest chunk needs: few for a short follow-up, the most for a chunk of 4,096 tokens or when an image has to be encoded. Tokens that are read again behind a restored checkpoint count too. The timing field `pf_scratch_bytes` reports the memory of the call.
-
-For a **trusted single-user server**, `MAAVO_IMAGE_REUSE=1 maavo restart` also caches successful CPU preprocessing. All clients of the process share this cache, including across sessions. A hit is visible in timing. It retains the exact base64 and normalized pixels in RAM until eviction or server exit, even if the request later fails or disconnects. The limit is 16 entries and 64 MiB of payload, separate from the engine's encoded rows. At the largest image sizes only two images fit, and later ones are processed again on every request. In the one measured chart a hit skipped 14 to 18 ms of CPU work, and no whole-session speedup was established ([report](reports/pi_image_reuse.md)). The default is off. When enabled, check `image_reuse_hits`, `image_reuse_ms` and `image_reuse_held_bytes`. Decode and resize times exclude hits.
-
-`maavo start` refuses the switches when the server already runs in the requested mode; `maavo restart` applies them. A shell override applies to that launch only. Both switches accept 0 or 1. With a direct `systemd-run`, pass `--setenv=NAME=VALUE`.
-
-## Prefix reuse
-
-The production launcher enables `--prefix-reuse` with engine checkpoints. These also support MTP speculation. The server compares token IDs and restores a usable prefix before evaluating the suffix. In the timing log, compare `restore_lcp` (common prefix) with `restore_kept` (positions kept). The usage field `prompt_tokens_details.cached_tokens` reports the reuse visible to the client. A changed tool serialization or reasoning block can shorten the common prefix.
 
 ## Log lines
 
-One line per request on stderr: `[req N] POST /v1/chat/completions stream=1 prompt=P (reused R) gen=G finish=stop prefill=…ms decode=…ms total=…ms`. `decode` is the backend's own time from the end of prefill to the last token; the HTTP and JSON work is in `total` only. Tokens per second from these lines include the callback work (piece decoding, parsing, SSE write), so compare with `maavo-run`'s tok/s only after measuring that overhead.
+One line per request on stderr: `[req N] POST /v1/chat/completions stream=1 prompt=P (reused R) gen=G finish=stop prefill=…ms decode=…ms total=…ms`, then the timing fields of the engine. `decode` is the time from the end of the prefill to the last token, with the work per token (text, parsing, stream) in it; the rest of the HTTP and JSON work is in `total` only.

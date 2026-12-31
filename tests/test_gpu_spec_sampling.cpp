@@ -223,7 +223,7 @@ MAAVO_TEST(specsmp_spec_distribution_equals_plain) {
 
 // The confidence gate (SpecConfig::gate) leaves the distribution alone. The thresholds are low, because the draft distributions of this prompt are flat, so that rounds of every
 // length occur. Negative control at the end: a rule that decides after looking at the drawn token must be rejected.
-// fused: the same test with the gate inside the fused round (EngineOptions::round_opts). That round exists only with a top-k and without penalties, so it has a setting of its own, and the
+// fused: the same test with the gate inside the fused round. That round exists only with a top-k and without penalties, so it has a setting of its own, and the
 // test fails when a round ran on the ordinary path. The controls keep the ordinary path.
 static void gate_distribution_case(bool fused) {
     Fx f;
@@ -246,19 +246,18 @@ static void gate_distribution_case(bool fused) {
     B.presence_penalty = 0.5f;
     engine::SpecConfig sc;
     sc.adaptive = true; sc.kmax = engine::kMaxDrafts;
-    sc.static_cost = true;
     const Sample pA = collect(f, prompt, A, false, sc, n, fused ? 21000000 : 11000000), pB = fused ? Sample{} : collect(f, prompt, B, false, sc, n, 13000000);
     sc.gate = {{0.15, 0.05, 0.02}, {0.02, 0.02, 0.01}};
     const std::uint64_t f0 = e.stats().round_fused, b0 = e.stats().round_fallbacks;
-    if (fused) e.debug_set_round_opts(engine::kRoundChain | engine::kRoundCutCatch);
-    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); } } off{e};
+    const gputest::RoundModes modes{e};
+    e.debug_rounds(fused ? engine::RoundMode::Fused : engine::RoundMode::Stepwise);
     const Sample gA = collect(f, prompt, A, true, sc, n, fused ? 22000000 : 12000000), gB = fused ? Sample{} : collect(f, prompt, B, true, sc, n, 14000000);
     if (fused) {
         std::printf("fused rounds: %llu of %ld, %llu of them repeated on the ordinary path\n", static_cast<unsigned long long>(e.stats().round_fused - f0), gA.rounds,
                     static_cast<unsigned long long>(e.stats().round_fallbacks - b0));
         CHECK(e.stats().round_fused - f0 == static_cast<std::uint64_t>(gA.rounds));
         CHECK((e.stats().round_fallbacks - b0) * 100 < static_cast<std::uint64_t>(gA.rounds));
-        e.debug_set_round_opts(0);
+        e.debug_rounds(engine::RoundMode::Stepwise);
     }
     for (const Sample* s : {&gA, &gB}) {
         if (fused && s == &gB) continue;
@@ -339,7 +338,7 @@ MAAVO_TEST(specsmp_gate_fused_distribution) { gate_distribution_case(true); }
 // A gated round must be the ungated round of the same length. Every decode runs twice with the same seed: gated, recording how many drafts each round kept, then with
 // mtp_draft_sampled at exactly those lengths. Drafts, accept counts and final tokens must be identical in every round, which fails if a computed and dropped draft leaves anything
 // behind (sampler states, MTP cache rows, catch-up, penalty history, the RNG). Also: a context limit cuts the gated round, and the request ends where plain sampling ends.
-// fused: the gated decode runs in fused rounds (the kernel decides), the ungated one on the ordinary path without any round option, so the two also check the fused round itself.
+// fused: the gated decode runs in fused rounds (the kernel decides), the ungated one takes its rounds step by step, so the two also check the fused round itself.
 // Every other fused decode has streamers: fewer workgroups compute then than verify.
 static void gate_replays_ungated_case(bool fused) {
     Fx f;
@@ -350,14 +349,15 @@ static void gate_replays_ungated_case(bool fused) {
         return;
     }
     engine::Engine& e = *f.eng;
-    struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); e.debug_set_streamers({}); } } off{e};
-    const unsigned mask = fused ? engine::kRoundChain | engine::kRoundCutCatch : 0u;
+    struct Off { engine::Engine& e; ~Off() { e.debug_set_streamers({}); } } off{e};
+    const gputest::RoundModes modes{e};
+    const engine::RoundMode mode = fused ? engine::RoundMode::Fused : engine::RoundMode::Stepwise;
     const std::uint64_t fused0 = e.stats().round_fused;
     constexpr int K = engine::kMaxDrafts;
     struct Round { int k = 0, steps = 0, m = 0; std::int32_t d[K] = {}, token = -1; };
     auto run = [&](const std::vector<std::int32_t>& prompt, const sampling::Params& sp, std::uint64_t seed, int kmax, const sampling::DraftGate* gate, const std::vector<Round>* schedule) {
         std::vector<Round> rs;
-        e.debug_set_round_opts(gate ? mask : 0u);
+        e.debug_rounds(gate ? mode : engine::RoundMode::Stepwise);
         e.debug_set_streamers({gate && fused && seed % 2 ? 8 : 0});
         e.reset();
         std::vector<std::int32_t> hist = prompt;
@@ -449,7 +449,6 @@ static void gate_replays_ungated_case(bool fused) {
     const std::vector<std::int32_t> prompt = f.tk->encode(texts[1], false, false);
     engine::SpecConfig sc;
     sc.adaptive = true; sc.kmax = engine::kMaxDrafts;
-    sc.static_cost = true;
     sc.gate = {{0.2, 0.05, 0.02}, {0.02, 0.02, 0.01}};
     auto never = [](std::int32_t) { return false; };
     for (int space = 0; space <= 9; ++space) {
@@ -459,9 +458,8 @@ static void gate_replays_ungated_case(bool fused) {
         gp.seed = 22000000 + static_cast<std::uint64_t>(space);
         gp.ctx_limit = static_cast<int>(prompt.size()) + space;
         std::vector<std::int32_t> op, og;
-        e.debug_set_round_opts(0);
         const auto pl = engine::generate(e, prompt, gp, never, nullptr, nullptr, {}, &op);
-        e.debug_set_round_opts(mask);
+        e.debug_rounds(mode);
         const int np = e.n_past();
         const auto ga = engine::generate(e, prompt, gp, never, &sc, nullptr, {}, &og);
         if (!(ga.stop == pl.stop && ga.context_limited == pl.context_limited && og.size() == op.size() && e.n_past() == np && e.mtp_past() == np))

@@ -42,7 +42,6 @@ struct ConcurrencyOptions {
     int chunk = 1024;               // prefill piece while sessions decode (an even number)
     double prefill_wait_ms = 1000;  // bounded wait W_max (design 3.3): a new prompt waits up to this long while sessions decode (a lone decoder keeps its speculative solo decode); 0: at once
     double srpt_aging = 3.0;        // SRPT key = remaining prompt tokens - srpt_aging x wait ms (wait-time credit against starvation)
-    bool batched_sampler = true;    // sampled rows of a shared pass: one sampler launch for all rows (false: one launch per row)
     std::size_t hidden_log_max = 16384;   // hidden-state rows logged per session for the MTP catch-up (32 KiB each); full logs require catch-up before another shared row
 };
 

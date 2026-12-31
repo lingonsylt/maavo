@@ -23,9 +23,7 @@ std::unique_ptr<EngineBackend> EngineBackend::create(engine::Engine& engine, con
     if (opt.speculative) {
         if (engine.exec_mode() != engine::ExecMode::Window) { error = "speculative decoding needs --exec window"; return nullptr; }
         if (!engine.mtp_enabled()) { error = "speculative decoding needs the engine to be opened with the MTP draft"; return nullptr; }
-        const std::string most = std::to_string(engine::kMaxDrafts);
-        if (opt.spec_k < 1 || opt.spec_k > engine::kMaxDrafts) { error = "spec_k must be 1.." + most; return nullptr; }
-        if (opt.spec_sampled_k < 0 || opt.spec_sampled_k > engine::kMaxDrafts) { error = "spec_sampled_k must be 0.." + most; return nullptr; }
+        if (error = opt.spec.problem(); !error.empty()) return nullptr;
     }
     if (const cpu::ref::VisionConfig* vc = engine.vision_config()) {   // the server preprocesses images without the vision file: both must mean the same picture
         const cpu::ref::VisionConfig& ip = qwen4::image_preprocessing();
@@ -34,10 +32,6 @@ std::unique_ptr<EngineBackend> EngineBackend::create(engine::Engine& engine, con
         if (!opt.batched_prefill) { error = "images (--mmproj) need the batched prefill"; return nullptr; }
     }
     if (opt.prefix_reuse && !engine.prefix_cache_enabled()) { error = "prefix reuse needs the engine's prefix cache (EngineOptions::prefix_cache_mib)"; return nullptr; }
-    if (opt.speculative && opt.spec_adaptive) {   // a bad MAAVO_SPEC_GATE stops the start instead of failing every sampled request
-        try { (void)engine::env_draft_gate(); }
-        catch (const std::exception& e) { error = e.what(); return nullptr; }
-    }
     std::unique_ptr<EngineBackend> be(new EngineBackend(engine, tokenizer, opt));
     if (opt.max_sessions > 1) {   // refused with the reason when the engine cannot park (no silent single-session fallback)
         if (!opt.prefix_reuse) { error = "sessions (max_sessions > 1) need prefix reuse (--prefix-reuse)"; return nullptr; }
@@ -492,7 +486,13 @@ std::string EngineBackend::piece(std::int32_t id) const {
 
 std::string EngineBackend::describe() const {
     std::string d = opt_.model_name + ", ctx " + std::to_string(opt_.ctx);
-    d += opt_.speculative ? ", speculative (MTP k=" + std::to_string(opt_.spec_k) + (opt_.spec_adaptive ? (opt_.spec_static_cost ? " adaptive, static cost table, sampled requests alone" : opt_.spec_table_cost ? " adaptive, static cost table" : " adaptive, measured cost") : "") + (opt_.spec_sampled_k > 0 ? ", sampled requests fixed k=" + std::to_string(std::min(opt_.spec_sampled_k, opt_.spec_k)) : "") + ")" : ", plain";
+    if (const engine::SpecConfig& sc = opt_.spec; !opt_.speculative) {
+        d += ", plain";
+    } else {
+        d += sc.adaptive ? ", speculative (up to " + std::to_string(sc.kmax) + " drafts, gate " + sc.gate.describe() : ", speculative (" + std::to_string(sc.k) + " drafts";
+        if (sc.copy_min) d += ", copies after " + std::to_string(sc.copy_min) + " equal tokens";
+        d += opt_.sampled_alone ? ", sampled requests alone)" : ")";
+    }
     d += supports_sampling() ? ", sampling on" : ", greedy only (sampling needs --exec window)";
     if (supports_images()) d += ", images on";
     d += opt_.prefix_reuse ? ", prefix reuse on" : ", prefix reuse off";
@@ -633,18 +633,11 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
         engine::GenHooks hooks;
         hooks.on_token = on_token;
         hooks.cancel = cancel;
-        const bool sampled_now = opt.sampling.needs_sampler();
-        engine::SpecConfig sc;
-        sc.k = opt_.spec_k;
-        sc.kmax = opt_.spec_k;
-        sc.adaptive = opt_.spec_adaptive;
-        sc.static_cost = opt_.spec_static_cost || opt_.spec_table_cost;
-        if (sampled_now && opt_.spec_sampled_k > 0) { sc.adaptive = false; sc.k = sc.kmax = std::min(opt_.spec_sampled_k, opt_.spec_k); }   // reproducible sampled output
         engine::SpecStats ss;
         const engine::EngineStats sd0 = e_.stats();
         const bool cached = e_.expert_mode() == engine::ExpertMode::Cache;
         const engine::ExpertCacheStats ec0 = cached ? e_.cache_stats() : engine::ExpertCacheStats{};
-        const engine::GenOutcome o = engine::decode(e_, prompt, first, gp, [this](std::int32_t id) { return tk_.is_eog(id); }, opt_.speculative ? &sc : nullptr, &ss, hooks, nullptr);
+        const engine::GenOutcome o = engine::decode(e_, prompt, first, gp, [this](std::int32_t id) { return tk_.is_eog(id); }, opt_.speculative ? &opt_.spec : nullptr, &ss, hooks, nullptr);
         {
             const engine::EngineStats& sd1 = e_.stats();
             T("dec_callback_ms", o.callback_ms);
@@ -672,11 +665,9 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
                 T("dec_drafted", static_cast<double>(drafted));
                 T("dec_accepted", static_cast<double>(accepted));
                 T("dec_draft_steps", static_cast<double>(ss.draft_steps));
-                if (e_.round_opts() & engine::kRoundChain) {   // task V2
-                    T("dec_rounds_fused", static_cast<double>(sd1.round_fused - sd0.round_fused));
-                    T("dec_rounds_fused_repeated", static_cast<double>(sd1.round_fallbacks - sd0.round_fallbacks));
-                    T("dec_rounds_not_fused", static_cast<double>(sd1.round_ordinary - sd0.round_ordinary));
-                }
+                T("dec_rounds_fused", static_cast<double>(sd1.round_fused - sd0.round_fused));
+                T("dec_rounds_fused_repeated", static_cast<double>(sd1.round_fallbacks - sd0.round_fallbacks));
+                T("dec_rounds_not_fused", static_cast<double>(sd1.round_ordinary - sd0.round_ordinary));
             }
             if (cached) {
                 const engine::ExpertCacheStats ec1 = e_.cache_stats();

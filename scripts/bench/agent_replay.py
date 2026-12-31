@@ -16,7 +16,7 @@ Per turn the client records TTFT (first nonempty text, reasoning or tool delta),
 usage (prompt, cached, completion tokens) and the
 generated text. With --server-log the server's "[req N] ..." and "[req N] timing ..." lines are joined per turn (prefill / decode ms,
 the full time accounting, page faults per phase). Output: one JSON object per turn in --out (jsonl) and a summary table on stdout.
-For a single agent, MAAVO_M95B_ROUNDS=1 on the server adds the first eight draft and verification timings to the record.
+For a single agent, MAAVO_TRACE_ROUNDS=1 on the server adds the first eight draft and verification timings to the record.
 
 Multi-agent mode: --agents N (2..4) runs N such sessions against one server. Agent 0 is the single-agent session above; agent i > 0
 gets its own first task and its own tool-result file sequence (RNG seeded with --seed + 7919 * i), and the same system prompt (several instances of
@@ -203,7 +203,7 @@ def parse_server_log(path, offset=0, *, capture_rounds=False):
     with open(path, errors="replace") as f:
         f.seek(offset)
         for line in f:
-            if capture_rounds and line.startswith("M95R "):
+            if capture_rounds and line.startswith("round P="):
                 fields = dict(item.split("=", 1) for item in line.split()[1:])
                 rounds.append({"k": int(fields["k"]), "draft_ms": float(fields["draft_ms"]),
                                "verify_ms": float(fields["verify_ms"])})
@@ -319,7 +319,7 @@ def main():
     # join the server log
     if a.server_log:
         time.sleep(0.5)
-        # M95R has no request ID, so only join it with a single outstanding request.
+        # The lines of the rounds have no request ID, so only join them with a single outstanding request.
         reqs, tim = parse_server_log(a.server_log, log_start, capture_rounds=a.agents == 1)
         ids = sorted(reqs)
         if len(ids) != len(turns) or any(rid not in tim for rid in ids):

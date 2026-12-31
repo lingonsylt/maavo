@@ -176,7 +176,7 @@ MAAVO_TEST(cache_spec_exact) {
         CHECK(ref.size() >= 16);
         for (int k : {2, 3, 0}) {
             engine::SpecConfig sc;
-            if (k) sc.k = k; else sc.adaptive = true;
+            if (k) sc.k = k; else sc = engine::SpecConfig::usual();
             engine::SpecStats st;
             const std::vector<std::int32_t> out = engine::generate_spec(*e, ids, 96, eog, sc, st);
             rounds += st.rounds;
@@ -281,8 +281,7 @@ MAAVO_TEST(cache_follows_the_free_vram) {
         gp.sampling.top_k = 20;
         gp.sampling.top_p = 0.95f;
         gp.seed = 7;
-        engine::SpecConfig sc;
-        sc.adaptive = sc.static_cost = true;   // the reply does not depend on the clock
+        const engine::SpecConfig sc = engine::SpecConfig::usual();
         engine::SpecStats st;
         engine::GenHooks hooks;
         hooks.on_token = [&](std::int32_t) { look(); next(); return true; };

@@ -127,7 +127,7 @@ if(MAAVO_GPU)
     # One ctest entry per area. A leading ^ in the filter means a prefix match, so that an area does not also run the tests whose names merely contain its prefix.
     # Each skips with a reason when no free gfx1101 is present.
     set(_areas gemv:gemv_ moe:moe_ ops:ops_ forward:forward_ window:window_ spec:spec_ cache:cache_ prefill:prefill_ vision:vision_ variant:variant_
-               backend:backend_ scheduler:sched_ gated_sessions:gated_sessions_ images:image_ sampling:smpgpu_ spec_sampling:specsmp_)
+               backend:backend_ scheduler:sched_ images:image_ sampling:smpgpu_ spec_sampling:specsmp_)
     foreach(area ${_areas})
         string(REPLACE ":" ";" area "${area}")
         list(GET area 0 _name)
@@ -136,8 +136,6 @@ if(MAAVO_GPU)
                  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
         set_tests_properties(gpu_${_name} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:" RUN_SERIAL TRUE LABELS "full")
     endforeach()
-    # V1: the scheduler with the confidence gate; MAAVO_SPEC_GATE is read once per process
-    set_tests_properties(gpu_gated_sessions PROPERTIES ENVIRONMENT "MAAVO_SPEC_GATE=1")
     # Full tier, production configuration: 1000 runs per set and the production MTP draft head of 32768 rows. The quick tier does not run this entry;
     # its one specsmp subtest (specsmp_window_rows_follow_the_model) keeps the test's own defaults, 500 and 8192 rows (tests/test_gpu_spec_sampling.cpp).
     set_tests_properties(gpu_spec_sampling PROPERTIES ENVIRONMENT "MAAVO_SPECSMP_N=1000;MAAVO_SPECSMP_VOCAB=32768")

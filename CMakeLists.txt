@@ -108,6 +108,7 @@ target_link_libraries(doctor PRIVATE maavo_platform)
 
 add_executable(maavo_tests
     tests/test_main.cpp
+    tests/test_args.cpp
     tests/test_json.cpp
     tests/test_stats.cpp
     tests/test_parsers.cpp
