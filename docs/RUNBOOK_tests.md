@@ -5,7 +5,7 @@
 | command | what runs | time |
 |---|---|---|
 | `ctest -L quick` | the CPU tests plus `gpu_quick` | about 4 minutes |
-| `ctest -L full` | the CPU tests plus every per-area GPU entry | about 35 minutes |
+| `ctest -L full` | the CPU tests plus every per-area GPU entry | about 30 minutes |
 
 `gpu_quick` is ONE `maavo_gpu_tests` process with a curated, ordered subtest list (`MAAVO_GPU_QUICK_FILTER` in CMakeLists.txt). It has at least one GPU test per subsystem
 (gemv, moe, ops, prefill kernels, sampling, window, spec, backend, forward, cache). It is a smoke tier, not a replacement for `full`: run `full` once on the final build.
@@ -15,14 +15,14 @@ Test engines that size themselves by the free VRAM leave room for the desktop, a
 When other programs need much RAM, run `ctest` in a unit without swap: `scripts/gpu_run.sh systemd-run --user --pipe --wait -q -p MemorySwapMax=0 --working-directory=$PWD ctest ...`. Otherwise the driver stops the queues while pages of the engine are swapped out, and tests that take a minute time out after 15.
 
 Do not run GPU tests while a model server (maavo or Strata) runs. Go through `scripts/gpu_run.sh`, for example
-`scripts/gpu_run.sh ctest -L quick` (from the build directory: `../scripts/gpu_run.sh ctest -L quick`). Include `gpu_gemma4` in the last group to cover both engines. Keep one lock hold under about 15 minutes. `full` takes four of them; a job that is killed at a time limit can leave a test process behind that still holds memory, so check `pgrep maavo_gpu_tests` before the next one:
+`scripts/gpu_run.sh ctest -L quick` (from the build directory: `../scripts/gpu_run.sh ctest -L quick`). Keep one lock hold under about 15 minutes. `full` takes four of them; a job that is killed at a time limit can leave a test process behind that still holds memory, so check `pgrep maavo_gpu_tests` before the next one:
 
-| `ctest -R` | measured 2026-12-29 |
+| `ctest -R` | measured 2026-12-31 |
 |---|---|
-| `^gpu_spec$` | 633 s |
-| `^gpu_(cache\|prefill\|vision\|variant\|backend\|images\|sampling)$` | 505 s |
-| `^gpu_spec_sampling$` | 694 s |
-| `^gpu_(gemv\|moe\|ops\|forward\|window\|scheduler\|gated_sessions)$` and the CPU tests | 256 s |
+| `^gpu_spec$` | 502 s |
+| `^gpu_(cache\|prefill\|vision\|variant\|backend\|images\|sampling)$` | 372 s |
+| `^gpu_spec_sampling$` | 523 s |
+| `^gpu_(gemv\|moe\|ops\|forward\|window\|scheduler\|gated_sessions\|gemma4)$` | 349 s |
 
 ## Pull requests
 
@@ -41,7 +41,7 @@ A change that makes a kernel faster is kept when all of these hold:
 - it passes the KL gate against `bench/results/m2.3/ref-f32/base.kld`: mean KLD at most 0.021615 and top-1 at least 96.590%. `maavo-run --kl-base` tests only the batched prefill; for decode kernels add `--prefill teacher --kl-window 4`, and run the old and the new kernels;
 - the needles pass, and prefix reuse gives the same output as a full prefill;
 - `kernels_unchanged_<engine>` is updated in the same commit (`scripts/tools/kernel_fingerprint.py update BUILD ENGINE`). It fails when the compiled code of an engine changes, also through a shared header. When it fails for an engine you did not mean to change, undo that, or run this list for that engine too;
-- a paired, interleaved A/B in one hold of the lock shows a gain whose 95% confidence interval excludes zero. Use `scripts/timing_run.sh`, and run the batch in a unit with `MemorySwapMax=0` (`systemd-run --user --pipe --wait -p MemorySwapMax=0 ...`), because swapping ruins the times. One valid A B B A batch per mode is enough for effects of 0.5 ms per round or more.
+- a paired, interleaved A/B in one hold of the lock shows a gain whose 95% confidence interval excludes zero (for the prefill: `scripts/bench/prefill_ab.py`). Use `scripts/timing_run.sh`, and run the batch in a unit with `MemorySwapMax=0` (`systemd-run --user --pipe --wait -p MemorySwapMax=0 ...`), because swapping ruins the times. One valid A B B A batch per mode is enough for effects of 0.5 ms per round or more.
 
 ## The kernels without the graphics card
 
