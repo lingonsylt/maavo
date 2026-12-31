@@ -408,15 +408,13 @@ void ConcurrentBackend::admit(Job& j) {
         }
         const bool resumed = j.run_set;
         be_.route(*j.prompt, j.opt.session, r);   // M10.2: the request's session is live afterwards
-        int start = e_.prefix_restore(j.prompt->data(), j.n_prompt);
-        be_.fed_.assign(j.prompt->begin(), j.prompt->begin() + start);
+        const int start = e_.prefix_restore(j.prompt->data(), j.n_prompt);
         const engine::Engine::PrefixInfo pi = e_.prefix_info();
         r.restore = pi.how;
         T("restore_ms", pi.restore_ms);
         T("restore_lcp", pi.lcp);
         T("restore_kept", pi.kept);
         T("ckpts", pi.n_ckpt);
-        if (start == 0) be_.fed_.clear();
         if (!resumed || start < j.run.pos0 || ((start - j.run.pos0) & 1) != 0) {
             if (resumed) r.tags.emplace_back("conc_note", "\"resumed prefill restarted at " + std::to_string(start) + " (run start " + std::to_string(j.run.pos0) + ")\"");
             j.run.pos0 = start;
@@ -434,7 +432,6 @@ void ConcurrentBackend::admit(Job& j) {
         ++cnt_.admitted;
     } catch (const std::exception& ex) {
         r.error = ex.what();
-        be_.fed_.clear();
         try { e_.reset(); } catch (...) {}
         if (be_.sessions_.count(be_.active_)) be_.sessions_.erase(be_.active_);
         be_.active_.clear();
@@ -494,7 +491,6 @@ void ConcurrentBackend::finish_prefill(Job& j, std::int32_t first) {
     if (first < 0) throw std::runtime_error("prefill produced no token");
     j.t_end_pf = now_ms();
     j.r.prefill_ms = j.t_end_pf - j.t_admitted;
-    be_.fed_.assign(j.prompt->begin(), j.prompt->end());
     if (j.opt.max_tokens <= 0) { finish(j, StopReason::MaxTokens); return; }
     j.phase = Job::Phase::Decode;
     j.pending = first;

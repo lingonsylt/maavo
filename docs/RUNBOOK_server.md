@@ -217,7 +217,7 @@ For a **trusted single-user server**, `MAAVO_IMAGE_REUSE=1 maavo restart` also c
 
 ## Prefix reuse
 
-The production launcher enables `--prefix-reuse` with engine checkpoints. These also support MTP speculation. The server compares token IDs and restores a usable prefix before evaluating the suffix. In the timing log, compare `restore_lcp` (common prefix) with `restore_kept` (positions kept). The usage field `prompt_tokens_details.cached_tokens` reports the reuse visible to the client. A changed tool serialization or reasoning block can shorten the common prefix. Without engine checkpoints the live-state path in `src/models/qwen4/server/prefix_plan.cpp` is limited to plain decode.
+The production launcher enables `--prefix-reuse` with engine checkpoints. These also support MTP speculation. The server compares token IDs and restores a usable prefix before evaluating the suffix. In the timing log, compare `restore_lcp` (common prefix) with `restore_kept` (positions kept). The usage field `prompt_tokens_details.cached_tokens` reports the reuse visible to the client. A changed tool serialization or reasoning block can shorten the common prefix.
 
 ## Log lines
 

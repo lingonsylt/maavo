@@ -1,10 +1,9 @@
 # The Qwen4-35B-A3B engine: kernels, libraries, the server program maavo-server, tools and tests. Included from the top-level CMakeLists.txt.
 
-# Text format, model config and session planning: CPU only.
+# Text format and model config: CPU only.
 add_library(maavo_qwen4_text STATIC
     src/models/qwen4/config.cpp
-    src/models/qwen4/chat_template.cpp
-    src/models/qwen4/server/prefix_plan.cpp)
+    src/models/qwen4/chat_template.cpp)
 target_link_libraries(maavo_qwen4_text PUBLIC maavo_formats maavo_tokenizer)
 
 # CPU reference forward pass (M2.1): the F32 oracle.

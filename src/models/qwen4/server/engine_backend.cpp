@@ -12,7 +12,6 @@
 #include "models/qwen4/engine/spec.h"
 #include "platform/platform.h"
 #include "platform/platform_spill.h"
-#include "models/qwen4/server/prefix_plan.h"
 
 namespace maavo::server {
 
@@ -27,7 +26,6 @@ std::unique_ptr<EngineBackend> EngineBackend::create(engine::Engine& engine, con
         const std::string most = std::to_string(engine::kMaxDrafts);
         if (opt.spec_k < 1 || opt.spec_k > engine::kMaxDrafts) { error = "spec_k must be 1.." + most; return nullptr; }
         if (opt.spec_sampled_k < 0 || opt.spec_sampled_k > engine::kMaxDrafts) { error = "spec_sampled_k must be 0.." + most; return nullptr; }
-        if (opt.prefix_reuse && !engine.prefix_cache_enabled()) { error = "prefix reuse together with the MTP draft needs the engine's prefix cache (EngineOptions::prefix_cache_mib)"; return nullptr; }
     }
     if (const cpu::ref::VisionConfig* vc = engine.vision_config()) {   // M11.3b: the server preprocesses images without the vision file: both must mean the same picture
         const cpu::ref::VisionConfig& ip = qwen4::image_preprocessing();
@@ -35,14 +33,14 @@ std::unique_ptr<EngineBackend> EngineBackend::create(engine::Engine& engine, con
         if (tokenizer.encode("<|image_pad|>", true, false) != std::vector<std::int32_t>{kImagePadId}) { error = "the model's vocabulary has no <|image_pad|> with id " + std::to_string(kImagePadId) + ": it does not take images"; return nullptr; }
         if (!opt.batched_prefill) { error = "images (--mmproj) need the batched prefill"; return nullptr; }
     }
-    // prefix reuse without window mode is allowed: Continue works in every mode, Rollback is only planned in window mode (window_start()).
+    if (opt.prefix_reuse && !engine.prefix_cache_enabled()) { error = "prefix reuse needs the engine's prefix cache (EngineOptions::prefix_cache_mib)"; return nullptr; }
     if (opt.speculative && opt.spec_adaptive) {   // a bad MAAVO_SPEC_GATE stops the start instead of failing every sampled request
         try { (void)engine::env_draft_gate(); }
         catch (const std::exception& e) { error = e.what(); return nullptr; }
     }
     std::unique_ptr<EngineBackend> be(new EngineBackend(engine, tokenizer, opt));
     if (opt.max_sessions > 1) {   // M10.2: refused with the reason when the engine cannot park (no silent single-session fallback)
-        if (!opt.prefix_reuse || !engine.prefix_cache_enabled()) { error = "sessions (max_sessions > 1) need prefix reuse with the engine's prefix cache (--prefix-reuse)"; return nullptr; }
+        if (!opt.prefix_reuse) { error = "sessions (max_sessions > 1) need prefix reuse (--prefix-reuse)"; return nullptr; }
         if (opt.park_ckpts < 2) { error = "park_ckpts must be >= 2 for prompt and settled decode"; return nullptr; }
         if (!engine.park_configure(opt.park_mib << 20, opt.park_prealloc, error)) { error = "sessions: " + error; return nullptr; }
         be->park_ok_ = true;
@@ -483,7 +481,7 @@ std::string EngineBackend::describe() const {
     d += opt_.speculative ? ", speculative (MTP k=" + std::to_string(opt_.spec_k) + (opt_.spec_adaptive ? (opt_.spec_static_cost ? " adaptive, static cost table, sampled requests alone" : opt_.spec_table_cost ? " adaptive, static cost table" : " adaptive, measured cost") : "") + (opt_.spec_sampled_k > 0 ? ", sampled requests fixed k=" + std::to_string(std::min(opt_.spec_sampled_k, opt_.spec_k)) : "") + ")" : ", plain";
     d += supports_sampling() ? ", sampling on" : ", greedy only (sampling needs --exec window)";
     if (supports_images()) d += ", images on";
-    d += opt_.prefix_reuse ? (e_.prefix_cache_enabled() ? ", prefix reuse ON (engine checkpoints)" : ", prefix reuse ON (experimental, live state only)") : ", prefix reuse off";
+    d += opt_.prefix_reuse ? ", prefix reuse on" : ", prefix reuse off";
     if (sessions_on()) d += ", sessions " + std::to_string(opt_.max_sessions) + " (park pool " + std::to_string(opt_.park_mib) + " MiB" + (opt_.park_prealloc ? " preallocated" : " on demand") +
                             ", " + std::to_string(opt_.park_ckpts) + " checkpoints per parked session)";
     else d += ", sessions off";
@@ -522,7 +520,6 @@ std::int32_t EngineBackend::prefill(const std::vector<std::int32_t>& prompt, int
             last = am;
         }
     }
-    fed_.assign(prompt.begin(), prompt.end());
     return last;
 }
 
@@ -552,31 +549,18 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
         if (opt_.batched_prefill && !e_.prefill_available()) throw std::runtime_error("batched prefill requested but the engine was opened without a prefill scratch");
         int start = 0;
         if (sessions_on()) route(prompt, opt.session, r);   // M10.2: the request's session is live in the engine afterwards
-        if (opt_.prefix_reuse && e_.prefix_cache_enabled()) {
+        if (opt_.prefix_reuse) {
             // M7.1: the engine finds the longest usable common prefix (live state or a host checkpoint of the recurrent state) and resets itself when there is none
             start = e_.prefix_restore(prompt.data(), r.n_prompt);
-            fed_.assign(prompt.begin(), prompt.begin() + start);
             const engine::Engine::PrefixInfo pi = e_.prefix_info();
             r.restore = pi.how;
             T("restore_ms", pi.restore_ms);
             T("restore_lcp", pi.lcp);
             T("restore_kept", pi.kept);
             T("ckpts", pi.n_ckpt);
-        } else if (opt_.prefix_reuse && !opt_.speculative && static_cast<int>(fed_.size()) == e_.n_past()) {
-            const bool window = e_.exec_mode() == engine::ExecMode::Window;
-            const PrefixPlan plan = plan_prefix(fed_, window ? e_.window_start() : -1, prompt);
-            if (plan.action == PrefixPlan::Action::Rollback) {
-                e_.rollback(plan.keep);
-                fed_.resize(static_cast<std::size_t>(plan.keep));
-                start = plan.keep;
-            } else if (plan.action == PrefixPlan::Action::Continue) {
-                start = plan.keep;
-            }
-        }
-        if (start == 0) {
+        } else {
             const double tr = now_ms();
-            if (!(opt_.prefix_reuse && e_.prefix_cache_enabled())) e_.reset();
-            fed_.clear();
+            e_.reset();
             T("reset_ms", now_ms() - tr);
         }
         r.n_prompt_reused = start;
@@ -621,7 +605,6 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
         faults("prefill");
         if (cancelled) {   // aborted between prefill chunks: the engine holds a partial sequence, the next request starts from a reset
             r.stop = StopReason::Cancelled;
-            fed_.clear();
             if (sessions_on() && sessions_.count(active_)) sessions_[active_].anchor = std::min(r.n_prompt, e_.n_past());   // M10.2: the prefix evaluated so far
             return r;
         }
@@ -642,12 +625,11 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
         sc.adaptive = opt_.spec_adaptive;
         sc.static_cost = opt_.spec_static_cost || opt_.spec_table_cost;
         if (sampled_now && opt_.spec_sampled_k > 0) { sc.adaptive = false; sc.k = sc.kmax = std::min(opt_.spec_sampled_k, opt_.spec_k); }   // M9.5: reproducible sampled output
-        std::vector<std::int32_t> gen;
         engine::SpecStats ss;
         const engine::EngineStats sd0 = e_.stats();
         const bool cached = e_.expert_mode() == engine::ExpertMode::Cache;
         const engine::ExpertCacheStats ec0 = cached ? e_.cache_stats() : engine::ExpertCacheStats{};
-        const engine::GenOutcome o = engine::decode(e_, prompt, first, gp, [this](std::int32_t id) { return tk_.is_eog(id); }, opt_.speculative ? &sc : nullptr, &ss, hooks, &gen);
+        const engine::GenOutcome o = engine::decode(e_, prompt, first, gp, [this](std::int32_t id) { return tk_.is_eog(id); }, opt_.speculative ? &sc : nullptr, &ss, hooks, nullptr);
         {
             const engine::EngineStats& sd1 = e_.stats();
             T("dec_callback_ms", o.callback_ms);
@@ -697,16 +679,10 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
             case engine::GenStop::Cancelled: r.stop = StopReason::Cancelled; break;
             case engine::GenStop::Yield: r.stop = StopReason::Cancelled; break;   // M10.4: not reached (generate() sets no yield hook; the scheduler does)
         }
-        // tokens the engine has evaluated: the prompt, then the generated tokens up to the engine's position (the last delivered token is not evaluated yet)
-        if (opt_.speculative) fed_.clear();
-        else {
-            const std::size_t extra = static_cast<std::size_t>(std::max(0, e_.n_past() - static_cast<int>(prompt.size())));
-            fed_.insert(fed_.end(), gen.begin(), gen.begin() + static_cast<std::ptrdiff_t>(std::min(extra, gen.size())));
-        }
         r.decode_ms = now_ms() - t1;
         faults("decode");
         const double t2 = now_ms();
-        if (opt_.prefix_reuse && e_.prefix_cache_enabled()) {
+        if (opt_.prefix_reuse) {
             const bool took = e_.prefix_checkpoint();   // end of the turn (declined when the MTP cache lags behind: the prompt-end checkpoint stays)
             T("end_ckpt", took ? 1 : 0);
         }
@@ -716,8 +692,7 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
     } catch (const std::exception& ex) {
         r.stop = StopReason::Error;
         r.error = ex.what();
-        fed_.clear();   // the engine state is unknown after a failure: the next request starts from a reset
-        if (opt_.prefix_reuse && e_.prefix_cache_enabled()) { try { e_.reset(); } catch (...) {} }
+        try { e_.reset(); } catch (...) {}   // the engine state is unknown after a failure
     }
     return r;
 }

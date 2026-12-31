@@ -10,8 +10,7 @@
 // the token distribution equals plain sampling. Sampling needs ExecMode::Window (the sampler reads the window pass's head logits).
 // Prefill: ONE function, EngineBackend::prefill(). Default (M9.2): batched Engine::prefill (needs EngineOptions::prefill_chunk > 0), then Engine::first_token for a sampled request.
 // Selectable: teacher-forced windows of 4 positions (eval_window) in window mode, token by token otherwise.
-// Prefix reuse: see prefix_plan.h; only without the MTP draft (the MTP cache would need the matching hidden states), and only
-// when enabled explicitly. Default: every request resets the engine and prefills the whole prompt.
+// Prefix reuse (off by default): a request goes on from the longest prefix of its prompt that the engine can restore (Engine::prefix_restore). Without it every request starts from a reset.
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -35,7 +34,7 @@ struct EngineBackendOptions {
     int spec_sampled_k = 0;       // M9.5: > 0: sampled requests use this fixed draft length instead of the adaptive controller (a sampled request then never shares its passes, and its output is reproducible)
     bool spec_adaptive = false;   // adaptive draft length (engine::DraftController), 1..spec_k
     bool batched_prefill = true;  // M9.2: Engine::prefill (the engine must be opened with prefill_chunk > 0); false: teacher-forced windows
-    bool prefix_reuse = false;    // experimental, see prefix_plan.h
+    bool prefix_reuse = false;    // needs EngineOptions::prefix_cache_mib
     // M10.2 sessions (needs prefix_reuse with the engine's prefix cache, window mode): several conversation histories, one live in the engine, the others parked in a pinned
     // host pool (Engine::park). Requests are routed by longest prefix match or the X-Maavo-Session header (docs/design/m10_concurrency.md section 5.1). max_sessions <= 1: off
     // (one timeline, the behaviour before M10.2).
@@ -89,7 +88,6 @@ private:
     engine::Engine& e_;
     const tok::Tokenizer& tk_;
     EngineBackendOptions opt_;
-    std::vector<std::int32_t> fed_;   // tokens the engine has evaluated, in order (what prefix reuse compares against)
     // ---- M10.2 sessions ----
     struct Session {
         std::string id;

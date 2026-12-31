@@ -16,7 +16,6 @@
 #include "server/http.h"
 #include "models/qwen4/reply_parser.h"
 #include "server/output_parser.h"
-#include "models/qwen4/server/prefix_plan.h"
 #include "models/qwen4/server/scheduler_detail.h"
 #include "server_test_util.h"
 #include "test_framework.h"
@@ -198,34 +197,6 @@ MAAVO_TEST(srv_parser_malformed_tool_call_is_not_dropped) {
     q.finish(e2);
     CHECK_EQ(q.malformed(), 1);
     CHECK(join(e2, ParseEvent::Kind::Content).find("<function=foo>") != std::string::npos);
-}
-
-MAAVO_TEST(srv_prefix_plan) {
-    const std::vector<std::int32_t> fed = {1, 2, 3, 4, 5, 6};
-    // pure extension: continue
-    auto p = plan_prefix(fed, 4, {1, 2, 3, 4, 5, 6, 7, 8});
-    CHECK(p.action == PrefixPlan::Action::Continue);
-    CHECK_EQ(p.keep, 6);
-    // diverges inside the last window: rollback
-    p = plan_prefix(fed, 4, {1, 2, 3, 4, 9, 9});
-    CHECK(p.action == PrefixPlan::Action::Rollback);
-    CHECK_EQ(p.keep, 4);
-    // diverges before the rollback floor: reset
-    p = plan_prefix(fed, 4, {1, 2, 9, 9});
-    CHECK(p.action == PrefixPlan::Action::Reset);
-    // no rollback available: reset
-    p = plan_prefix(fed, -1, {1, 2, 3, 4, 9, 9});
-    CHECK(p.action == PrefixPlan::Action::Reset);
-    // the new prompt is a prefix of the state: at least one token stays to be evaluated
-    p = plan_prefix(fed, 4, {1, 2, 3, 4, 5});
-    CHECK(p.action == PrefixPlan::Action::Rollback);
-    CHECK_EQ(p.keep, 4);
-    // identical prompt: the last token is re-evaluated
-    p = plan_prefix(fed, 5, {1, 2, 3, 4, 5, 6});
-    CHECK(p.action == PrefixPlan::Action::Rollback);
-    CHECK_EQ(p.keep, 5);
-    p = plan_prefix({}, 0, {1, 2});
-    CHECK(p.action == PrefixPlan::Action::Reset);
 }
 
 // ---- HTTP + API ---------------------------------------------------------------------------------------------------------
