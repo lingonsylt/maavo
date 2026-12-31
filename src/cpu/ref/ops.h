@@ -1,5 +1,5 @@
 #pragma once
-// CPU reference ops (docs/spec/engine_architecture.md section 6): F32 activations
+// CPU reference ops (docs/spec/engine_architecture.md section 8): F32 activations
 // and accumulation, weights dequantized per row on the fly, std::thread over output
 // rows. Simplicity over speed, but a batched matmul so that prefill is practical.
 // Platform-independent, no HIP.

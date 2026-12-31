@@ -3,8 +3,7 @@
 // over explicit weights and state so that it can be unit-tested at tiny dimensions
 // (the dimensions come from ModelConfig, never from constants).
 // Math: docs/spec/qwen4exp_model.md section 3; reference: ref/llama.cpp
-// src/models/qwen4exp.cpp. F32 activations and accumulation (spec section 6 of
-// docs/spec/engine_architecture.md).
+// src/models/qwen4exp.cpp. F32 activations and accumulation (docs/spec/engine_architecture.md section 8).
 #include <cstdint>
 #include <functional>
 #include <vector>

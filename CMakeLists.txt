@@ -68,7 +68,7 @@ add_library(maavo_ref STATIC
 target_include_directories(maavo_ref PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(maavo_ref PUBLIC maavo_formats)
 if(NOT MSVC)
-    # explicit target, no -march=native (docs/spec/engine_architecture.md section 1);
+    # explicit target, no -march=native;
     # -O3 so that the 16-lane dot loops vectorise.
     set(MAAVO_REF_MARCH "znver4" CACHE STRING "-march for the CPU reference (empty: compiler default)")
     target_compile_options(maavo_ref PRIVATE -O3)

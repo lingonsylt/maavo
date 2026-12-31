@@ -1,7 +1,6 @@
 #pragma once
 // Read-only, mmap-based GGUF v3 reader with multi-shard support
-// (docs/spec/engine_architecture.md section 3). Platform-independent: files are
-// mapped through platform::map_file_readonly (src/platform/platform.h).
+// Platform-independent: files are mapped through platform::map_file_readonly (src/platform/platform.h).
 //
 // Format reference (MIT): ref/llama.cpp/ggml/include/gguf.h (magic, version,
 // default alignment 32) and the GGUF spec it implements.

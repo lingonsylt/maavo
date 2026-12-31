@@ -1,5 +1,5 @@
 #pragma once
-// main() of a GPU test program: runs the registered tests, or skips with a reason when no free gfx1101 device is present (docs/spec/engine_architecture.md section 8).
+// main() of a GPU test program: runs the registered tests, or skips with a reason when no free gfx1101 device is present (docs/spec/engine_architecture.md section 9).
 #include <cstdio>
 #include <string>
 

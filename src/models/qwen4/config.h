@@ -1,7 +1,6 @@
 #pragma once
 // ModelConfig: every hyperparameter of qwen4exp (Qwen4-35B-A3B), filled from GGUF
-// KV pairs (docs/spec/qwen4exp_model.md section 1, docs/spec/engine_architecture.md
-// section 5). The layer-type pattern comes from the KVs, never hard-coded.
+// KV pairs (docs/spec/qwen4exp_model.md section 1). The layer-type pattern comes from the KVs, never hard-coded.
 // validate() fails loudly on anything that is not the supported architecture.
 // Platform-independent, no HIP.
 #include <cstdint>

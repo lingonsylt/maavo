@@ -1,6 +1,6 @@
 #pragma once
 // Error handling for the host-side GPU runtime (src/gpu). Only src/gpu, src/models
-// and src/tools may include HIP headers (docs/spec/engine_architecture.md section 2).
+// and src/tools may include HIP headers (docs/spec/engine_architecture.md section 1).
 #include <stdexcept>
 #include <string>
 
