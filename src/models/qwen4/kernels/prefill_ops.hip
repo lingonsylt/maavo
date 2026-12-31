@@ -33,15 +33,6 @@ extern "C" __global__ __launch_bounds__(256) void pf_hc_scale(const float* H, fl
     if (l == 0) rs[row] = 1.0f / sqrtf(ss / (float)E + eps);
 }
 
-// Behind the down projection: z is the sum of the parts of the four streams [T][ldz], which are pitch elements apart. lo16[t][k] = f16(silu(z / 4)) for k < 256, inj[t][s] = z[256 + s] / 4, if there are
-// more than 256 values. grid = T.
-extern "C" __global__ __launch_bounds__(256) void pf_hc_lo(const float* z, int ldz, int nz, unsigned long long pitch, f16* lo16, float* inj) {
-    const int t = blockIdx.x, k = threadIdx.x;
-    const auto sum = [&](int i) { const float* p = z + (size_t)t * ldz + i; return p[0] + p[pitch] + p[2 * pitch] + p[3 * pitch]; };
-    lo16[(size_t)t * 256 + k] = (f16)silu_f(sum(k) * 0.25f);
-    if (k < nz - 256) inj[t * 4 + k] = sum(256 + k) * 0.25f;
-}
-
 // H[t][s] += y[t] 2 sigmoid(inj[t][s]), for a block that has no hyper-connection behind it. grid = T.
 extern "C" __global__ __launch_bounds__(256) void pf_combine(float* H, const float* y, const float* inj) {
     const int t = blockIdx.x;

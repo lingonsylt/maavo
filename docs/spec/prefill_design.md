@@ -23,6 +23,7 @@ The caller can also have the logits of a range of positions, the greedy token be
 3. **No kernel waits for the host or for another kernel.** The host launches a chunk as a whole and only the order of the streams counts. Even the feed (section 5) only looks whether the routes of its layer are known and goes on without them.
 4. **A row is 256 bytes longer than its contents** (`row16`, `row32`). The L2 cache has 16 channels that take turns every 256 bytes. With rows a multiple of 4 KB apart, a tile that reads a few columns of 128 rows would get them all from one channel.
 5. **Loads far ahead of their use.** A wave that waits for each load from VRAM would mostly wait. The large kernels issue the loads for the next step (products) or the next 6 to 12 fragments (attention, scan) before they compute.
+6. **Nothing that a launch writes may lie in rows that it reads for nothing.** Tiles are computed as a whole, also where the chunk ends inside them, and what a workgroup reads behind the end stays in the cache of its shader array. If another workgroup writes there and a third one needs it, that one may see the old contents. So the residual has 64 spare rows.
 
 ## 3. A layer
 
@@ -30,7 +31,7 @@ All kernels run one after the other on the stream of the engine. T is the number
 
 | step | kernels | what they do |
 |---|---|---|
-| hyper-connection | `pf_hc_in`, `pf_hc_lo`, `pf_hc_upmix` | `pf_hc_in` adds the output of the block before to the residual, normalises the four streams and multiplies them with the down matrix, all in one pass over the residual. `pf_hc_upmix` multiplies with the up matrix and mixes the streams into the input of the next block. Without a block right before it, `pf_hc_scale` and `pf_hc_first` do the first part |
+| hyper-connection | `pf_hc_<type>_<type>` | everything between two blocks in one launch: the output of the block before is added to the residual, the four streams are normalised and multiplied with the down matrix, the sum with the up matrix, and the streams are mixed into the input of the next block. The first block of a chunk needs `pf_hc_scale` in front of it. Where the residual is wanted right behind a block (at the end, in front of the PLE), `pf_combine` adds the output |
 | GDN | `pf_gemm` (q, k, v, output gate), `pf_gdn_conv`, `pf_gdn_prep`, `pf_gdn_scan`, `pf_gdn_out`, `pf_gemm` | see section 4 |
 | QSA | five `pf_gemm`, `pf_qsa_prep`, `pf_qsa_pool`, `pf_qsa_score`, `pf_qsa_topk`, `pf_qsa_union`, `pf_qsa_attn`, `pf_gemm` | keys and values go to the KV cache, then every token attends to the 512 best blocks of 4 positions. Two neighbouring tokens (2k, 2k + 1) attend together: they share most of their blocks and so most of the loads. The scores and the top 512 are computed only beyond 2048 positions |
 | experts | `pf_gemm_router`, `pf_route`, `pf_sort_count`, `pf_moe_plan`, `pf_sort_scatter`, `pf_moe_gu`, `pf_moe_dn`, `pf_moe_combine`, `pf_shared_gu`, `pf_gemm` | see section 5 |
@@ -39,6 +40,8 @@ All kernels run one after the other on the stream of the engine. T is the number
 Behind the last layer: the head for the positions whose logits are wanted, and the KV cache of the MTP block (`fill_mtp`).
 
 **The matrix product** (`pf_gemm_<type>`) cuts the result into tiles of 128 tokens and 128 rows of the matrix (`_s`: 64 tokens, when there are few tiles). A tile goes through the columns 64 at a time: weights are unpacked to F16 into LDS, the activations are copied beside them, and the WMMA units multiply. While one step computes, the data of the next one arrives.
+
+**The hyper-connection** reads and writes the residual, 134 MB for 4096 tokens, more than anything else in a layer. Its workgroups take parts of three kinds from a counter: the first product for 64 tokens of one stream (`in`), the sum of the four streams (`low`), and the second product with the mix for 128 tokens (`out`). `out` runs 40 parts behind `in`: near enough to find the residual in the Infinity Cache, far enough not to wait for it.
 
 ## 4. The recurrence of the GDN layers
 
