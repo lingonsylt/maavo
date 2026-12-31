@@ -50,9 +50,10 @@ int net_accept(const NetSocket& listener, int timeout_ms, NetSocket& conn, std::
     socklen_t len = sizeof sa;
     const int fd = ::accept4(fd_of(listener), reinterpret_cast<sockaddr*>(&sa), &len, SOCK_CLOEXEC);
     if (fd < 0) {
-        if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED) return 0;
+        const int e = errno;
+        if (e == EINTR || e == EAGAIN || e == ECONNABORTED) return 0;
         error = errno_text("accept");
-        return -1;
+        return e == EBADF || e == EINVAL || e == ENOTSOCK || e == EFAULT ? -1 : 0;   // the rest passes: a failed connection, or no room for another one (EMFILE, ENOBUFS)
     }
     int one = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);   // SSE chunks must not wait for Nagle

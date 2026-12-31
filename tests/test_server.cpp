@@ -9,6 +9,7 @@
 
 #include "core/json.h"
 #include "platform/platform.h"
+#include "platform/platform_ext.h"
 #include "platform/platform_net.h"
 #include "server/api.h"
 #include "server/fake_backend.h"
@@ -854,6 +855,32 @@ MAAVO_TEST(srv_m93_platform_faults_and_mapping) {
     maavo::platform::unmap_file(mr.file);
     std::string derr;
     maavo::platform::delete_file(path, derr);
+}
+
+// The dashboard runs a command for every status question, for weeks: nothing may stay open behind one.
+MAAVO_TEST(srv_run_command) {
+    using maavo::platform::run_command;
+    const auto open_files = [] {
+        std::vector<std::string> names;
+        std::string err;
+        maavo::platform::system_fs().list("/proc/self/fd", names, err);
+        return names.size();
+    };
+    const maavo::platform::CommandResult both = run_command("sh", {"-c", "printf '%s|' \"$@\"; echo err >&2; exit 3", "sh", "a b", "it's", ""});
+    CHECK(!both.ok);
+    CHECK_EQ(both.exit_code, 3);
+    CHECK_EQ(both.output, std::string("a b|it's||err\n"));
+    CHECK_EQ(both.error, std::string("exit code 3"));
+    const std::size_t before = open_files();
+    for (int i = 0; i < 5; ++i) {
+        const maavo::platform::CommandResult r = run_command("sh", {"-c", "head -c 200000 /dev/zero"});
+        CHECK(r.ok && r.exit_code == 0 && r.error.empty());
+        CHECK_EQ(r.output.size(), std::size_t(200000));
+    }
+    const maavo::platform::CommandResult none = run_command("/no/such/program", {});
+    CHECK(!none.ok);
+    CHECK(none.error.find("/no/such/program") != std::string::npos);
+    CHECK_EQ(open_files(), before);
 }
 
 MAAVO_TEST(srv_scheduler_completion_and_catchup_failure) {
