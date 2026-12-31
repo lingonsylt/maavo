@@ -4,6 +4,13 @@
 
 namespace maavo_pf {
 
+// A row of a matrix in the scratch memory is 256 bytes longer than its contents. The L2 cache has 16 channels, which take turns every 256 bytes: if the rows were a multiple of 4 KB apart, the few columns
+// that a tile of a product reads of its 64 or 128 rows at a time would all come from the same channel.
+constexpr int row32(int n) { return n + 64; }    // of F32
+constexpr int row16(int n) { return n + 128; }   // of F16 or BF16
+// The residual [tokens][4][2048]
+constexpr int kStream = row32(2048), kToken = row32(4 * kStream);
+
 // The routed experts of a layer. Its (token, choice) pairs are sorted by expert and cut into tiles, up to 128 pairs of one expert each.
 struct Tile { int expert, first, rows, pad; };
 

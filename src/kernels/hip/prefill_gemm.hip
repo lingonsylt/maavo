@@ -14,6 +14,11 @@
 
 namespace pf {
 
+using maavo_pf::kStream;
+using maavo_pf::kToken;
+using maavo_pf::row16;
+using maavo_pf::row32;
+
 constexpr int BK = 64, LDK = 72;   // k per step; LDS row pitch in halves (144 B, so that the rows stay 16-byte aligned)
 
 // A tile of BM x BN results. Its 8 waves are WGM rows x WGN columns of waves, each with TM x TN accumulators of 16 x 16.
@@ -218,11 +223,11 @@ template <int M> __device__ __forceinline__ float of_lane_xor(float v) { return 
 template <class DQ, bool ADD>
 __device__ __forceinline__ void hc_in(float* H, const float* y, const float* inj, const float* gamma, const uint8_t* W, int N, float* z, int ldz, unsigned long long pitch, float* rs, float eps) {
 #pragma clang fp contract(off)
-    constexpr int K = 2048, HD = 4 * K, R = 64;
+    constexpr int K = 2048, R = 64;
     __shared__ __attribute__((aligned(16))) f16 X[2][R * LDK], G[4 * K];   // the rows for two steps; the weights of the gates
     const int s = blockIdx.x, m0 = blockIdx.y * R, tid = threadIdx.x, lane = tid & 15, half = (tid >> 4) & 1;
     const int w = __builtin_amdgcn_readfirstlane(tid >> 5);
-    const size_t row = (size_t)(HD / DQ::BE) * DQ::BB;
+    const size_t row = (size_t)(4 * K / DQ::BE) * DQ::BB;
     const uint8_t* const Ws = W + (size_t)(s * K / DQ::BE) * DQ::BB;
     const bool gates = N > 256;
     if (gates) {
@@ -235,9 +240,9 @@ __device__ __forceinline__ void hc_in(float* H, const float* y, const float* inj
     }
     // of the rows, the thread has 4 columns in each of r0 + 16 i
     const int r0 = tid >> 4, c = lane * 4;
-    float* const Hs = H + (size_t)m0 * HD + s * K;
-    const float *const ys = y + (size_t)m0 * K, *const gs = gamma + s * K;
-    uint32_t ho = (r0 * HD + c) * 4, yo = (r0 * K + c) * 4, go = c * 4;
+    float* const Hs = H + (size_t)m0 * kToken + s * kStream;
+    const float *const ys = y + (size_t)m0 * row32(K), *const gs = gamma + s * K;
+    uint32_t ho = (r0 * kToken + c) * 4, yo = (r0 * row32(K) + c) * 4, go = c * 4;
     float pre[4], add[4], ss[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -253,10 +258,10 @@ __device__ __forceinline__ void hc_in(float* H, const float* y, const float* inj
     auto load = [&](int k0) __attribute__((always_inline)) {
         here(ho, yo, go, wo);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) hx[i] = *at<const f32x4>(Hs + i * 16 * HD + k0, ho);
+        for (int i = 0; i < 4; ++i) hx[i] = *at<const f32x4>(Hs + i * 16 * kToken + k0, ho);
         if constexpr (ADD)
 #pragma unroll
-            for (int i = 0; i < 4; ++i) yx[i] = *at<const f32x4>(ys + i * 16 * K + k0, yo);
+            for (int i = 0; i < 4; ++i) yx[i] = *at<const f32x4>(ys + i * 16 * row32(K) + k0, yo);
         gx = *at<const f32x4>(gs + k0, go);
 #pragma unroll
         for (int j = 0; j < 2; ++j) DQ::load(at<const uint8_t>(w0 + 16 * j * row + (size_t)(k0 / DQ::BE) * DQ::BB, wo), DQ::BE == 32 ? 0 : (k0 % DQ::BE >> 5) + half, raw[j]);
@@ -271,7 +276,7 @@ __device__ __forceinline__ void hc_in(float* H, const float* y, const float* inj
             if constexpr (ADD) {
 #pragma unroll
                 for (int e = 0; e < 4; ++e) h[e] = __builtin_fmaf(yx[i][e], add[i], h[e]);
-                *at<f32x4>(Hs + i * 16 * HD + k0, ho) = h;
+                *at<f32x4>(Hs + i * 16 * kToken + k0, ho) = h;
             }
 #pragma unroll
             for (int e = 0; e < 4; ++e) ss[i] = __builtin_fmaf(h[e], h[e], ss[i]);
@@ -391,7 +396,7 @@ __device__ __forceinline__ void hc_upmix(const f16* lo16, const uint8_t* Wu, int
 #pragma unroll
         for (int j = 0; j < 2; ++j)
 #pragma unroll
-            for (int s = 0; s < 4; ++s) hx[j][s] = *reinterpret_cast<const f32x4*>(H + (size_t)min(m0 + hh * 64 + (tid >> 3) + j * 32, T - 1) * (4 * NI) + s * NI + i);
+            for (int s = 0; s < 4; ++s) hx[j][s] = *reinterpret_cast<const f32x4*>(H + (size_t)min(m0 + hh * 64 + (tid >> 3) + j * 32, T - 1) * kToken + s * kStream + i);
     };
     load(0);
     TT::Acc acc{};
@@ -420,7 +425,7 @@ __device__ __forceinline__ void hc_upmix(const f16* lo16, const uint8_t* Wu, int
             }
             a *= 0.25f;
             if (t < T) {
-                const size_t o = (size_t)t * NI + i;
+                const size_t o = (size_t)t * row16(NI) + i;
                 *reinterpret_cast<uint2*>(a16 + o) = make_uint2(pack2(a.x, a.y), pack2(a.z, a.w));
                 if (abf) *reinterpret_cast<uint2*>(abf + o) = make_uint2(f2bf_bits(a.x) | (uint32_t)f2bf_bits(a.y) << 16, f2bf_bits(a.z) | (uint32_t)f2bf_bits(a.w) << 16);
             }
@@ -449,7 +454,7 @@ __device__ __forceinline__ void gate_up(const f16* a16, const Tok& tok, const ui
     const int tid = threadIdx.x, w = tid >> 5, l = tid & 31, wm = w / T::WGN, wn = w % T::WGN;
     const f16* ap[T::AV];
 #pragma unroll
-    for (int i = 0; i < T::AV; ++i) ap[i] = a16 + (size_t)tok(r0 + min((tid >> 3) + i * 32, cnt - 1)) * 2048;
+    for (int i = 0; i < T::AV; ++i) ap[i] = a16 + (size_t)tok(r0 + min((tid >> 3) + i * 32, cnt - 1)) * row16(2048);
     const int brow = tid >> 1, grp = brow >> 4;
     const uint8_t* bp = (grp & 1 ? up : gate) + (size_t)(n0 + (grp >> 1) * 16 + (brow & 15)) * ((size_t)(2048 / DQ::BE) * DQ::BB);
     T::Acc acc{};
@@ -460,7 +465,7 @@ __device__ __forceinline__ void gate_up(const f16* a16, const Tok& tok, const ui
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int r = wm * (T::BM / T::WGM) + tm * 16 + 2 * i + (l >> 4);
-            if (r < cnt) h16[(size_t)(r0 + r) * 512 + n] = (f16)(silu_f(acc[tm][0][i]) * acc[tm][1][i]);
+            if (r < cnt) h16[(size_t)(r0 + r) * row16(512) + n] = (f16)(silu_f(acc[tm][0][i]) * acc[tm][1][i]);
         }
 }
 
@@ -499,14 +504,14 @@ __device__ __forceinline__ void moe_dn(const f16* h16, const maavo_pf::Tile* til
     const int tid = threadIdx.x, w = tid >> 5, l = tid & 31, wm = w / T::WGN, wn = w % T::WGN;
     const f16* ap[T::AV];
 #pragma unroll
-    for (int i = 0; i < T::AV; ++i) ap[i] = h16 + (size_t)(r0 + min((tid >> 3) + i * 32, cnt - 1)) * 512;
+    for (int i = 0; i < T::AV; ++i) ap[i] = h16 + (size_t)(r0 + min((tid >> 3) + i * 32, cnt - 1)) * row16(512);
     const uint8_t* bp = reinterpret_cast<const uint8_t*>(where[t.expert * 3 + 2]) + (size_t)(c0 + n0 + (tid >> 1)) * ((size_t)(512 / DQ::BE) * DQ::BB);
     T::Acc acc{};
     multiply<DQ, false, T, kAhead<DQ>>(ap, bp, 512, smem, smem + T::BM * LDK, acc, cnt);
     // 32 rows x 32 columns of a wave at a time through its own part of LDS, so that a thread stores 8 results of one row
     constexpr int P = 36;
     float* tl = reinterpret_cast<float*>(smem) + w * (32 * P);
-    f16* out = ypair + (size_t)r0 * nc;
+    f16* out = ypair + (size_t)r0 * row16(nc);
 #pragma unroll
     for (int th = 0; th < T::TM / 2; ++th) {
         __syncthreads();
@@ -522,7 +527,7 @@ __device__ __forceinline__ void moe_dn(const f16* h16, const maavo_pf::Tile* til
             const int r = (l >> 2) + 8 * k, c = (l & 3) * 8, m = wm * (T::BM / T::WGM) + th * 32 + r;
             const float4 a = *reinterpret_cast<const float4*>(tl + r * P + c), b = *reinterpret_cast<const float4*>(tl + r * P + c + 4);
             if (m < cnt)
-                *reinterpret_cast<u32x4*>(out + (size_t)m * nc + n0 + wn * (T::BN / T::WGN) + c) = u32x4{pack2(a.x * 0.125f, a.y * 0.125f), pack2(a.z * 0.125f, a.w * 0.125f),
+                *reinterpret_cast<u32x4*>(out + (size_t)m * row16(nc) + n0 + wn * (T::BN / T::WGN) + c) = u32x4{pack2(a.x * 0.125f, a.y * 0.125f), pack2(a.z * 0.125f, a.w * 0.125f),
                                                                                                            pack2(b.x * 0.125f, b.y * 0.125f), pack2(b.z * 0.125f, b.w * 0.125f)};
         }
     }

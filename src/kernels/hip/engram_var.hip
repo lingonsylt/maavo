@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "prefill_common.h"
+#include "prefill_params.h"
 
 using namespace pf;
 
@@ -25,8 +26,8 @@ extern "C" __global__ __launch_bounds__(256) void engram_dequant_q4_1(const uint
 extern "C" __global__ __launch_bounds__(256) void pf_engram_deq_q4_1(const uint8_t* rows, int row_bytes, float* Eg, unsigned short* E16, int half) {
     const int t = blockIdx.x >> 3, idx = (blockIdx.x & 7) * 256 + threadIdx.x;
     const float v = engram_q4_1(rows + (size_t)t * 16 * row_bytes, row_bytes, idx);
-    Eg[(size_t)t * 2048 + idx] = v;
-    E16[(size_t)t * 2048 + idx] = half ? f2h_bits(v) : f2bf_bits(v);
+    Eg[(size_t)t * maavo_pf::row32(2048) + idx] = v;
+    E16[(size_t)t * maavo_pf::row16(2048) + idx] = half ? f2h_bits(v) : f2bf_bits(v);
 }
 
 // batched prefill, IQ4_NL table with quantized PLE projections: pf_engram_deq with an F16 copy
@@ -36,6 +37,6 @@ extern "C" __global__ __launch_bounds__(256) void pf_engram_deq_f16(const uint8_
     const uint8_t* b = rows + ((size_t)t * 16 + h) * row_bytes + blk * 18;
     const uint8_t q = b[2 + (jj & 15)];
     const float v = ldh(b) * (float)kv_iq4nl_c[jj < 16 ? (q & 15) : (q >> 4)];
-    Eg[(size_t)t * 2048 + idx] = v;
-    E16[(size_t)t * 2048 + idx] = f2h_bits(v);
+    Eg[(size_t)t * maavo_pf::row32(2048) + idx] = v;
+    E16[(size_t)t * maavo_pf::row16(2048) + idx] = f2h_bits(v);
 }

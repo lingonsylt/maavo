@@ -22,6 +22,7 @@
 #include "gpu/device.h"
 #include "gpu/ops.h"
 #include "gpu/prefill_launch.h"
+#include "kernels/hip/prefill_params.h"
 #include "test_framework.h"
 
 using namespace maavo;
@@ -61,16 +62,19 @@ MAAVO_TEST(variant_engram_kernels_vs_cpu) {
         const auto raw = random_rows(T, bb, q41 ? 2 : 1, 121 + type);
         std::vector<float> want(std::size_t(T) * E);
         quant::dequantize(type, raw.data(), want.data(), want.size());
-        DeviceBuffer drows(raw.size()), dE(want.size() * 4), d16(want.size() * 2);
+        using maavo_pf::row16, maavo_pf::row32;
+        DeviceBuffer drows(raw.size()), dE(std::size_t(T) * row32(E) * 4), d16(std::size_t(T) * row16(E) * 2);
         drows.upload(raw.data(), raw.size());
         const std::uint8_t* rows = drows.as<std::uint8_t>();
         for (int half = q41 ? 0 : 1; half < 2; ++half) {
             if (q41) ev.launch("pf_engram_deq_q4_1", dim3(T * 8), 256, nullptr, rows, rb, dE.as<float>(), d16.as<std::uint16_t>(), half);
             else ev.launch("pf_engram_deq_f16", dim3(T * 8), 256, nullptr, rows, rb, dE.as<float>(), d16.as<std::uint16_t>());
-            const auto got = down<float>(dE, want.size());
-            const auto g16 = down<std::uint16_t>(d16, want.size());
-            CHECK(std::memcmp(got.data(), want.data(), want.size() * 4) == 0);
-            for (std::size_t i = 0; i < want.size(); ++i) CHECK_EQ(g16[i], half ? quant::float_to_half(want[i]) : quant::float_to_bf16(want[i]));
+            const auto got = down<float>(dE, std::size_t(T) * row32(E));
+            const auto g16 = down<std::uint16_t>(d16, std::size_t(T) * row16(E));
+            for (std::size_t i = 0; i < want.size(); ++i) {
+                CHECK(std::memcmp(&got[i / E * row32(E) + i % E], &want[i], 4) == 0);
+                CHECK_EQ(g16[i / E * row16(E) + i % E], half ? quant::float_to_half(want[i]) : quant::float_to_bf16(want[i]));
+            }
         }
         if (q41) {   // the one-token op, for every token
             for (int t = 0; t < T; ++t) {

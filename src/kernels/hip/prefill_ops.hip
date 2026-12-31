@@ -13,6 +13,8 @@
 #include "prefill_prep.h"
 
 using namespace pf;
+using maavo_pf::kStream;
+using maavo_pf::kToken;
 
 constexpr int E = 2048, HD = 8192;
 
@@ -28,7 +30,7 @@ __device__ __forceinline__ float dpp_xm(float v) {   // the value of lane l ^ M,
 extern "C" __global__ __launch_bounds__(256) void pf_hc_scale(const float* H, float eps, int nrows, float* rs) {
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5), l = threadIdx.x & 31;
     if (row >= nrows) return;
-    const f32x4* x = reinterpret_cast<const f32x4*>(H + (size_t)row * E) + l;
+    const f32x4* x = reinterpret_cast<const f32x4*>(H + (size_t)(row >> 2) * kToken + (row & 3) * kStream) + l;
     float ss = 0.f;
 #pragma unroll
     for (int j = 0; j < 16; ++j) { const f32x4 v = x[j * 32]; ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w; }
@@ -51,10 +53,10 @@ extern "C" __global__ __launch_bounds__(256) void pf_combine(float* H, const flo
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int i = j * 1024 + threadIdx.x * 4;
-        const f32x4 v = *reinterpret_cast<const f32x4*>(y + (size_t)t * E + i);
+        const f32x4 v = *reinterpret_cast<const f32x4*>(y + (size_t)t * row32(E) + i);
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
-            f32x4* const h = reinterpret_cast<f32x4*>(H + (size_t)t * HD + s * E + i);
+            f32x4* const h = reinterpret_cast<f32x4*>(H + (size_t)t * kToken + s * kStream + i);
             const float w = 2.0f * sigm(inj[t * 4 + s]);
             f32x4 x = *h;
 #pragma unroll
@@ -74,8 +76,8 @@ extern "C" __global__ __launch_bounds__(256) void pf_engram_deq(const uint8_t* r
     const uint8_t q = b[2 + (jj & 15)];
     const int nib = jj < 16 ? (q & 15) : (q >> 4);
     const float v = d * (float)kv_iq4nl_c[nib];
-    Eg[(size_t)t * E + idx] = v;
-    Ebf[(size_t)t * E + idx] = f2bf_bits(v);
+    Eg[(size_t)t * row32(E) + idx] = v;
+    Ebf[(size_t)t * row16(E) + idx] = f2bf_bits(v);
 }
 
 // The gate of every stream, G = value * gate, Nn = rmsnorm(G) * nc. key [T][8192], value [T][2048]. grid = 4 T.
@@ -88,8 +90,8 @@ extern "C" __global__ __launch_bounds__(256) void pf_ple_gate(const float* key, 
     float sk = 0.f, sq = 0.f;
     for (int m = 0; m < PER; ++m) {
         const int i = tid + 256 * m;
-        kr[m] = key[(size_t)t * HD + s * E + i];
-        hr[m] = H[(size_t)t * HD + s * E + i];
+        kr[m] = key[(size_t)t * row32(HD) + s * E + i];
+        hr[m] = H[(size_t)t * kToken + s * kStream + i];
         sk += kr[m] * kr[m];
         sq += hr[m] * hr[m];
     }
@@ -111,36 +113,36 @@ extern "C" __global__ __launch_bounds__(256) void pf_ple_gate(const float* key, 
     float g[PER];
     float sg = 0.f;
     for (int m = 0; m < PER; ++m) {
-        g[m] = value[(size_t)t * E + tid + 256 * m] * gate;
+        g[m] = value[(size_t)t * row32(E) + tid + 256 * m] * gate;
         sg += g[m] * g[m];
     }
     sg = block_sum(sg, sh);
     const float gs = 1.0f / sqrtf(sg / (float)E + eps);
     for (int m = 0; m < PER; ++m) {
         const int ch = s * E + tid + 256 * m;
-        G[(size_t)t * HD + ch] = g[m];
-        Nn[(size_t)t * HD + ch] = g[m] * gs * nc[ch];
+        G[(size_t)t * row32(HD) + ch] = g[m];
+        Nn[(size_t)t * row32(HD) + ch] = g[m] * gs * nc[ch];
     }
 }
 
 // H += G + silu(c), c the causal convolution of Nn with 4 taps, 3 tokens apart. hist [9][8192]: the 9 vectors in front of the chunk, oldest first. grid = (32, T).
 extern "C" __global__ __launch_bounds__(256) void pf_ple_conv(float* H, const float* G, const float* Nn, const float* hist, const float* conv_w) {
     const int t = blockIdx.y, ch = blockIdx.x * 256 + threadIdx.x;
-    auto src = [&](int tt) -> float { return tt >= 0 ? Nn[(size_t)tt * HD + ch] : hist[(size_t)(9 + tt) * HD + ch]; };
+    auto src = [&](int tt) -> float { return tt >= 0 ? Nn[(size_t)tt * row32(HD) + ch] : hist[(size_t)(9 + tt) * HD + ch]; };
     float sum = 0.f;
     sum += conv_w[ch * 4 + 0] * src(t - 9);
     sum += conv_w[ch * 4 + 1] * src(t - 6);
     sum += conv_w[ch * 4 + 2] * src(t - 3);
     sum += conv_w[ch * 4 + 3] * src(t);
-    const size_t o = (size_t)t * HD + ch;
-    H[o] = H[o] + (G[o] + silu_f(sum));
+    float& h = H[(size_t)t * kToken + (ch >> 11) * kStream + (ch & 2047)];
+    h = h + (G[(size_t)t * row32(HD) + ch] + silu_f(sum));
 }
 
 // The history behind the first T tokens. grid = (32, 9).
 extern "C" __global__ __launch_bounds__(256) void pf_ple_hist(const float* Nn, const float* hist_in, float* hist_out, int T) {
     const int j = blockIdx.y, ch = blockIdx.x * 256 + threadIdx.x;
     const int tt = T - 9 + j;
-    hist_out[(size_t)j * HD + ch] = tt >= 0 ? Nn[(size_t)tt * HD + ch] : hist_in[(size_t)(9 + tt) * HD + ch];
+    hist_out[(size_t)j * HD + ch] = tt >= 0 ? Nn[(size_t)tt * row32(HD) + ch] : hist_in[(size_t)(9 + tt) * HD + ch];
 }
 
 // ---- GDN (spec 3.5) ------------------------------------------------------------------------------------------------------------------------------------------
@@ -150,7 +152,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_conv(const float* qkvz,
                                                               const float* dt, const float* A, float* beta, float* gdec, int T, float eps) {
     __shared__ float sh[8];
     const int t = blockIdx.y, ch = blockIdx.x * 256 + threadIdx.x;
-    auto samp = [&](int tt) -> float { return tt >= 0 ? qkvz[(size_t)tt * 12288 + ch] : conv_in[(size_t)ch * 3 + 3 + tt]; };
+    auto samp = [&](int tt) -> float { return tt >= 0 ? qkvz[(size_t)tt * row32(12288) + ch] : conv_in[(size_t)ch * 3 + 3 + tt]; };
     float sum = 0.f;
     sum += conv_w[ch * 4 + 0] * samp(t - 3);
     sum += conv_w[ch * 4 + 1] * samp(t - 2);
@@ -169,7 +171,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_conv(const float* qkvz,
         for (int i = 0; i < 4; ++i) r += sh[h0 + i];
         v = v * (1.0f / sqrtf(r / (float)D + eps / (float)D)) * (1.0f / sqrtf((float)D));
     }
-    u[(size_t)t * 8192 + ch] = v;
+    u[(size_t)t * row32(8192) + ch] = v;
     if (t == 0)
         for (int j = 0; j < 3; ++j) conv_out[(size_t)ch * 3 + j] = samp(T - 3 + j);
     if (blockIdx.x == 0 && threadIdx.x < 32) {
@@ -186,7 +188,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_convstate(const float* 
     const int ch = blockIdx.x * 256 + threadIdx.x;
     for (int j = 0; j < 3; ++j) {
         const int tt = Tm - 3 + j;
-        conv_out[(size_t)ch * 3 + j] = tt >= 0 ? qkvz[(size_t)tt * 12288 + ch] : conv_in[(size_t)ch * 3 + 3 + tt];
+        conv_out[(size_t)ch * 3 + j] = tt >= 0 ? qkvz[(size_t)tt * row32(12288) + ch] : conv_in[(size_t)ch * 3 + 3 + tt];
     }
 }
 
@@ -231,7 +233,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_gdn_c1(const float* __restr
 #pragma unroll
     for (int m = 0; m < 16; ++m) {
         const int idx = tid + 256 * m, p = idx >> 6, qk = (idx >> 5) & 1, v4 = idx & 31, t = ch * 64 + p - a0;
-        xin[m] = (t >= 0 && t < T) ? *reinterpret_cast<const float4*>(u + (size_t)t * 8192 + (qk ? 2048 : 0) + kh * D + v4 * 4) : make_float4(0.f, 0.f, 0.f, 0.f);
+        xin[m] = (t >= 0 && t < T) ? *reinterpret_cast<const float4*>(u + (size_t)t * row32(8192) + (qk ? 2048 : 0) + kh * D + v4 * 4) : make_float4(0.f, 0.f, 0.f, 0.f);
     }
 #pragma unroll
     for (int m = 0; m < 16; ++m) {
@@ -392,7 +394,7 @@ extern "C" __global__ __launch_bounds__(128) GC_OCC void pf_gdn_c2(const float* 
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int t = min(max(ch * 64 + 16 * w + 2 * r + hi - a0, 0), T - 1);
-                vv[ct][r] = *gc_at(u, (unsigned)((t * 8192 + 4096 + j * D + c0 + 16 * ct + lr) * 4));
+                vv[ct][r] = *gc_at(u, (unsigned)((t * row32(8192) + 4096 + j * D + c0 + 16 * ct + lr) * 4));
             }
         const float sg0 = *gc_at(gsc, (unsigned)(((ch * 32 + j) * 192 + tid) * 4));
         const float sg1 = tid < 64 ? *gc_at(gsc, (unsigned)(((ch * 32 + j) * 192 + 128 + tid) * 4)) : 0.f;
@@ -462,7 +464,7 @@ extern "C" __global__ __launch_bounds__(128) GC_OCC void pf_gdn_c2(const float* 
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int t = ch * 64 + 16 * w + 2 * r + hi - a0;
-                if (t >= 0 && t < T) *gc_atw(o, (unsigned)((t * 4096 + j * D + c0 + 16 * ct + lr) * 4)) = Z[ct][r] * isq;
+                if (t >= 0 && t < T) *gc_atw(o, (unsigned)((t * row32(4096) + j * D + c0 + 16 * ct + lr) * 4)) = Z[ct][r] * isq;
             }
         }
         half16 fu[4];
@@ -493,11 +495,11 @@ extern "C" __global__ __launch_bounds__(128) void pf_gdn_out(const float* o, con
     __shared__ float sh[32];
     constexpr int D = 128;
     const int t = blockIdx.x >> 5, j = blockIdx.x & 31, c = threadIdx.x;
-    const float v = o[(size_t)t * 4096 + j * D + c];
+    const float v = o[(size_t)t * row32(4096) + j * D + c];
     const float so = block_sum(v * v, sh);
     const float nsc = 1.0f / sqrtf(so / (float)D + eps);
-    const float z = qkvz[(size_t)t * 12288 + 8192 + j * D + c];
-    og16[(size_t)t * 4096 + j * D + c] = (f16)((v * nsc * ssm_norm[c]) * sigm(z));
+    const float z = qkvz[(size_t)t * row32(12288) + 8192 + j * D + c];
+    og16[(size_t)t * row16(4096) + j * D + c] = (f16)((v * nsc * ssm_norm[c]) * sigm(z));
 }
 
 // ---- QSA (spec 3.6) ------------------------------------------------------------------------------------------------------------------------------------------
@@ -525,7 +527,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_qsa_score(const float* IQn,
     for (int i = threadIdx.x; i < 16 * 512 / 8; i += 256) {
         const int row = i / 64, h = (i / 16) & 3, d = (i & 15) * 8;
         float8 x = {};
-        if (t0 + row < T) __builtin_memcpy(&x, IQn + (size_t)t0 * 512 + i * 8, sizeof x);
+        if (t0 + row < T) __builtin_memcpy(&x, IQn + (size_t)(t0 + row) * row32(512) + (i & 63) * 8, sizeof x);
         const h8 hi = __builtin_convertvector(x, h8);
         const h8 lo = __builtin_convertvector(x - __builtin_convertvector(hi, float8), h8);
         *reinterpret_cast<h8*>(&q[h][0][row * QP + (d ^ ((row & 7) * 16))]) = hi;
@@ -758,7 +760,7 @@ __device__ __forceinline__ void qsa_attn(const float* Qn, const float* Qf, const
     for (int i = tid; i < nu; i += 256) ubs[i] = ub[i];
     for (int i = tid; i < 16 * 256; i += 256) {
         const int row = i >> 8, q = row >> 3, h = row & 7, d = i & 255;
-        Qs[row * QP + d] = (t0 + q < T) ? (f16)Qn[(size_t)(t0 + q) * 4096 + (g * 8 + h) * 256 + d] : (f16)0;
+        Qs[row * QP + d] = (t0 + q < T) ? (f16)Qn[(size_t)(t0 + q) * row32(4096) + (g * 8 + h) * 256 + d] : (f16)0;
     }
     __syncthreads();
     const int ncell = nu * 4, nchunk = (ncell + 15) >> 4;
@@ -914,8 +916,8 @@ __device__ __forceinline__ void qsa_attn(const float* Qn, const float* Qf, const
         float M = -INFINITY, L = 0.f;
         for (int v = 0; v < 8; ++v) M = fmaxf(M, wm_s[v][row]);
         for (int v = 0; v < 8; ++v) L += wm_s[v][row] == -INFINITY ? 0.f : wl_s[v][row] * expf(wm_s[v][row] - M);
-        const float gate = Qf[(size_t)tq * 8192 + (g * 8 + h) * 256 * 2 + 256 + d];
-        O16[(size_t)tq * 4096 + (g * 8 + h) * 256 + d] = (f16)((Of[i] / L) * sigm(gate));
+        const float gate = Qf[(size_t)tq * row32(8192) + (g * 8 + h) * 256 * 2 + 256 + d];
+        O16[(size_t)tq * row16(4096) + (g * 8 + h) * 256 + d] = (f16)((Of[i] / L) * sigm(gate));
     }
 }
 
@@ -983,7 +985,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_route(const float* logits, 
 #pragma unroll
     for (int q = 0; q < 8; ++q) {
         const int i = q * 256 + l * 8;
-        const f16x4* const a = reinterpret_cast<const f16x4*>(a16 + (size_t)t * E + i);
+        const f16x4* const a = reinterpret_cast<const f16x4*>(a16 + (size_t)t * row16(E) + i);
         const f32x4* const g = reinterpret_cast<const f32x4*>(gate_w + i);
 #pragma unroll
         for (int e = 0; e < 8; ++e) s = __builtin_fmaf((float)a[e >> 2][e & 3], g[e >> 2][e & 3], s);
@@ -1195,7 +1197,7 @@ extern "C" __global__ __launch_bounds__(256) void pf_moe_combine(const f16* ypai
     size_t rowp[8];
     float wk[8];
 #pragma unroll
-    for (int k = 0; k < 8; ++k) { rowp[k] = (size_t)slot_pos[t * 8 + k] * nc; wk[k] = wts[t * 8 + k]; }
+    for (int k = 0; k < 8; ++k) { rowp[k] = (size_t)slot_pos[t * 8 + k] * row16(nc); wk[k] = wts[t * 8 + k]; }
     const float sg = sgate[t];
     for (int i = threadIdx.x * 2; i < nc; i += 512) {
         uint32_t v[8];
@@ -1207,32 +1209,38 @@ extern "C" __global__ __launch_bounds__(256) void pf_moe_combine(const f16* ypai
             o0 = o0 + h2f(v[k] & 0xffffu) * 8.0f * wk[k];
             o1 = o1 + h2f(v[k] >> 16) * 8.0f * wk[k];
         }
-        const float2 sh = *reinterpret_cast<const float2*>(shout + (size_t)t * E + c0 + i);
-        *reinterpret_cast<float2*>(y + (size_t)t * E + c0 + i) = make_float2(o0 + sh.x * sg, o1 + sh.y * sg);
+        const float2 sh = *reinterpret_cast<const float2*>(shout + (size_t)t * row32(E) + c0 + i);
+        *reinterpret_cast<float2*>(y + (size_t)t * row32(E) + c0 + i) = make_float2(o0 + sh.x * sg, o1 + sh.y * sg);
     }
 }
 
 // ---- MTP cache fill (spec 7) ---------------------------------------------------------------------------------------------------------------------------------
-// X[(t * 4 + s)][4096] = F16 [ rmsnorm(emb_t) * enorm | (rmsnorm(h_{t-1} over all 8192) * hnorm)[s] ] with h_{-1} = hprev (the hidden state of the
-// position before the chunk; zeros at position 0). emb: [T][2048] F32 token embeddings, H: [T][8192] final residual of the chunk. grid = T, block 256.
-extern "C" __global__ __launch_bounds__(256) void pf_mtp_prep(const float* emb, const float* H, const float* hprev, const float* enorm, const float* hnorm, float eps, f16* X) {
+// X[s][t][4096] = F16 [ rmsnorm(emb_t) * enorm | (rmsnorm(h_{t-1} over all 8192) * hnorm)[s] ] with h_{-1} = hprev [8192] (the hidden state of the position before the chunk; zeros at position 0).
+// emb [T][2048]: token embeddings, H: final residual of the chunk. grid = T, block 256.
+extern "C" __global__ __launch_bounds__(256) void pf_mtp_prep(const float* emb, const float* H, const float* hprev, const float* enorm, const float* hnorm, float eps, f16* X, int T) {
     __shared__ float sh[32];
     const int t = blockIdx.x;
     float ss = 0.f;
-    for (int i = threadIdx.x; i < E; i += 256) ss += emb[(size_t)t * E + i] * emb[(size_t)t * E + i];
+    for (int i = threadIdx.x; i < E; i += 256) ss += emb[(size_t)t * row32(E) + i] * emb[(size_t)t * row32(E) + i];
     ss = block_sum(ss, sh);
     const float es = 1.0f / sqrtf(ss / (float)E + eps);
-    const float* hrow = t == 0 ? hprev : H + (size_t)(t - 1) * HD;
+    const float* const hrow = t == 0 ? hprev : H + (size_t)(t - 1) * kToken;
+    const int stream = t == 0 ? E : kStream;
     float sq = 0.f;
-    for (int i = threadIdx.x; i < HD; i += 256) sq += hrow[i] * hrow[i];
+#pragma unroll
+    for (int s = 0; s < 4; ++s)
+        for (int i = threadIdx.x; i < E; i += 256) { const float v = hrow[s * stream + i]; sq += v * v; }
     sq = block_sum(sq, sh);
     const float hs = 1.0f / sqrtf(sq / (float)HD + eps);
     for (int i = threadIdx.x; i < E; i += 256) {
-        const f16 v = (f16)(emb[(size_t)t * E + i] * es * enorm[i]);
+        const f16 v = (f16)(emb[(size_t)t * row32(E) + i] * es * enorm[i]);
 #pragma unroll
-        for (int s = 0; s < 4; ++s) X[((size_t)t * 4 + s) * 4096 + i] = v;
+        for (int s = 0; s < 4; ++s) {
+            f16* const x = X + ((size_t)s * T + t) * row16(2 * E) + i;
+            x[0] = v;
+            x[E] = (f16)(hrow[s * stream + i] * hs * hnorm[s * E + i]);
+        }
     }
-    for (int i = threadIdx.x; i < HD; i += 256) X[((size_t)t * 4 + (i >> 11)) * 4096 + E + (i & 2047)] = (f16)(hrow[i] * hs * hnorm[i]);
 }
 
 // ---- input and output ----------------------------------------------------------------------------------------------------------------------------------------
@@ -1245,8 +1253,8 @@ extern "C" __global__ __launch_bounds__(256) void pf_embed(const float* rows, fl
     for (int i = threadIdx.x; i < E / 4; i += 256) {
         const u32x4 v = reinterpret_cast<const u32x4*>(rows + (size_t)t * E)[i];
 #pragma unroll
-        for (int s = 0; s < 4; ++s) reinterpret_cast<u32x4*>(H + (size_t)t * HD + s * E)[i] = v;
-        if (emb) reinterpret_cast<u32x4*>(emb + (size_t)t * E)[i] = v;
+        for (int s = 0; s < 4; ++s) reinterpret_cast<u32x4*>(H + (size_t)t * kToken + s * kStream)[i] = v;
+        if (emb) reinterpret_cast<u32x4*>(emb + (size_t)t * row32(E))[i] = v;
     }
 }
 

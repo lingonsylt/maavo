@@ -3,8 +3,12 @@
 // prefill_image.hip, which differ in the rotary positions only.
 #include "kv_guard.h"
 #include "prefill_common.h"
+#include "prefill_params.h"
 
 namespace pf {
+
+using maavo_pf::row16;
+using maavo_pf::row32;
 
 __device__ __forceinline__ float block_sum(float v, float* sh) {
     for (int m = 16; m > 0; m >>= 1) v += __shfl_xor(v, m);
@@ -41,22 +45,22 @@ __device__ __forceinline__ void qsa_prep(const float* Qf, const float* Kp, const
     const int b = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, pos = pos0 + t;
     if (kv_only && (b < 16 || (b >= 18 && b < 22))) return;
     if (b < 16) {
-        const float v = Qf[(size_t)t * 8192 + b * 512 + tid];
+        const float v = Qf[(size_t)t * row32(8192) + b * 512 + tid];
         xs[tid] = rms_block(v, qn[tid], 256, eps, sh);
         __syncthreads();
         rope_lds(xs, n_rot, pos_of(pos), theta_scale);
         __syncthreads();
-        Qn[(size_t)t * 4096 + b * 256 + tid] = xs[tid];
+        Qn[(size_t)t * row32(4096) + b * 256 + tid] = xs[tid];
     } else if (b < 18) {
         const int g = b - 16;
-        const float v = Kp[(size_t)t * 512 + g * 256 + tid];
+        const float v = Kp[(size_t)t * row32(512) + g * 256 + tid];
         xs[tid] = rms_block(v, kn[tid], 256, eps, sh);
         __syncthreads();
         rope_lds(xs, n_rot, pos_of(pos), theta_scale);
         __syncthreads();
         if (tid == 0) KVG(1, pos);
         if (kv_i8) {   // int8 rows, one F16 scale per position and group = f16(largest magnitude / 127), as the window kernel
-            const float kx = xs[tid], vx = Vp[(size_t)t * 512 + g * 256 + tid];
+            const float kx = xs[tid], vx = Vp[(size_t)t * row32(512) + g * 256 + tid];
             float ka = fabsf(kx), va = fabsf(vx);
             for (int m = 16; m > 0; m >>= 1) { ka = fmaxf(ka, __shfl_xor(ka, m)); va = fmaxf(va, __shfl_xor(va, m)); }
             __syncthreads();
@@ -71,20 +75,20 @@ __device__ __forceinline__ void qsa_prep(const float* Qf, const float* Kp, const
             if (tid == 0) { Ks[(size_t)pos * 2 + g] = ksf; Vs[(size_t)pos * 2 + g] = vsf; }
         } else {
             Kc[(size_t)pos * 512 + g * 256 + tid] = (f16)xs[tid];
-            Vc[(size_t)pos * 512 + g * 256 + tid] = (f16)Vp[(size_t)t * 512 + g * 256 + tid];
+            Vc[(size_t)pos * 512 + g * 256 + tid] = (f16)Vp[(size_t)t * row32(512) + g * 256 + tid];
         }
     } else if (b < 22) {
         const int h = b - 18;
-        const float v = tid < 128 ? Iq[(size_t)t * 512 + h * 128 + tid] : 0.f;
+        const float v = tid < 128 ? Iq[(size_t)t * row32(512) + h * 128 + tid] : 0.f;
         const float y = rms_block(v, tid < 128 ? iqn[tid] : 0.f, 128, eps, sh);
         xs[tid] = y;
         __syncthreads();
         rope_lds(xs, n_rot, pos_of(pos), theta_scale);
         __syncthreads();
-        if (tid < 128) IQn[(size_t)t * 512 + h * 128 + tid] = xs[tid];
+        if (tid < 128) IQn[(size_t)t * row32(512) + h * 128 + tid] = xs[tid];
     } else {
         if (tid == 0) KVG(2, pos);
-        if (tid < 128) idxraw[(size_t)pos * 128 + tid] = (f16)Ik[(size_t)t * 128 + tid];
+        if (tid < 128) idxraw[(size_t)pos * 128 + tid] = (f16)Ik[(size_t)t * row32(128) + tid];
     }
 }
 

@@ -25,6 +25,10 @@
 namespace maavo::engine {
 
 using gpu::PfLauncher;
+using maavo_pf::kStream;
+using maavo_pf::kToken;
+using maavo_pf::row16;
+using maavo_pf::row32;
 using maavo_pf::Tile;
 using maavo_pf::TileRange;
 using maavo_pf::TileRanges;
@@ -82,6 +86,7 @@ struct Shape {
 struct Scratch {
     int cap, slice, stride, head_rows;      // of the shape; tokens whose scores are computed at a time, and the blocks in a row of them; positions whose logits are computed at a time
     std::uint8_t* stage[2];                 // experts for the layers with even and with odd numbers
+    // Behind most of the rows is a gap: see row16, row32, kStream and kToken in prefill_params.h
     float *H, *z, *rs, *inj, *y;            // residual [cap][4][E]; [4][cap][kZ]; scales of its norm [cap][4]; gates of the block's output [cap][4]; output of the block [cap][E]
     half *lo, *a16, *abf;                   // [cap][256]; the input of the block [cap][E], as F16 and as BF16
     float* emb;                             // embeddings for the MTP block [cap][E]
@@ -93,6 +98,7 @@ struct Scratch {
     struct { float *qkvz, *ba, *u, *beta, *decay, *o, *scale; half *o16, *k, *kt, *q, *t, *p; } gdn;
     struct { float *Q, *K, *V, *Ik, *Iq, *Qn, *IQn, *scores; int *sel, *nsel, *nub; unsigned* ub; half* O; } qsa;
     struct { float *logits, *wts, *gate, *shared; int *hist, *first, *pair_tok, *slot; Tile* tiles; TileRanges* ranges; half *h, *sh, *y; } moe;
+    struct { half* X; } mtp;                // [4][cap][2 E]
     struct { float* logits; int* tok; } head;
 };
 
@@ -271,15 +277,15 @@ struct Prefiller::Impl {
         const std::size_t T = static_cast<std::size_t>(z.cap), groups = T / 64, pairs = 8 * T, sorted = (pairs + 1023) / 1024 * kExperts;
         s.cap = z.cap;
         for (auto& p : s.stage) p = m.take<std::uint8_t>(z.stage);
-        s.H = m.take<float>(T * HD);
+        s.H = m.take<float>(T * kToken);
         s.z = m.take<float>(4 * T * kZ);
         s.rs = m.take<float>(T * 4);
         s.lo = m.take<half>(T * 256);
         s.inj = m.take<float>(T * 4);
-        s.a16 = m.take<half>(T * E);
-        s.abf = m.take<half>(T * E);
-        s.y = m.take<float>(T * E);
-        s.emb = m.take<float>(b.mtp_hprev ? T * E : 0);
+        s.a16 = m.take<half>(T * row16(E));
+        s.abf = m.take<half>(T * row16(E));
+        s.y = m.take<float>(T * row32(E));
+        s.emb = m.take<float>(b.mtp_hprev ? T * row32(E) : 0);
         s.gram = m.take<std::uint8_t>(T * kGram * b.engram_row_bytes);
         s.ids = m.take<int>(cfg.n_layer * T * 8);
         s.rope = m.take<int>((T + 4) * 3);
@@ -287,38 +293,38 @@ struct Prefiller::Impl {
         s.conv = m.take<float>(maavo_pk::kCSlot);
         const std::size_t block = m.used;
         const auto next = [&] { m.used = block; };
-        s.ple.Eg = m.take<float>(T * E);
-        s.ple.E16 = m.take<half>(T * E);
-        s.ple.key = m.take<float>(T * HD);
-        s.ple.value = m.take<float>(T * E);
-        s.ple.G = m.take<float>(T * HD);
-        s.ple.N = m.take<float>(T * HD);
+        s.ple.Eg = m.take<float>(T * row32(E));
+        s.ple.E16 = m.take<half>(T * row16(E));
+        s.ple.key = m.take<float>(T * row32(HD));
+        s.ple.value = m.take<float>(T * row32(E));
+        s.ple.G = m.take<float>(T * row32(HD));
+        s.ple.N = m.take<float>(T * row32(HD));
         next();
-        s.gdn.qkvz = m.take<float>(T * 12288);
+        s.gdn.qkvz = m.take<float>(T * row32(12288));
         s.gdn.ba = m.take<float>(T * 64);
-        s.gdn.u = m.take<float>(T * HD);
+        s.gdn.u = m.take<float>(T * row32(HD));
         s.gdn.beta = m.take<float>(T * 32);
         s.gdn.decay = m.take<float>(T * 32);
-        s.gdn.o = m.take<float>(T * 4096);
-        s.gdn.o16 = m.take<half>(T * 4096);
+        s.gdn.o = m.take<float>(T * row32(4096));
+        s.gdn.o16 = m.take<half>(T * row16(4096));
         for (half** p : {&s.gdn.k, &s.gdn.kt, &s.gdn.q}) *p = m.take<half>(groups * 16 * 64 * 128);
         for (half** p : {&s.gdn.t, &s.gdn.p}) *p = m.take<half>(groups * 32 * 10 * 256);
         s.gdn.scale = m.take<float>(groups * 32 * 192);
         next();
         s.stride = z.blocks;
         s.slice = z.blocks <= kTop ? z.cap : std::clamp(static_cast<int>(kScores / 4 / static_cast<std::size_t>(z.blocks)) & ~15, 16, z.cap);
-        s.qsa.Q = m.take<float>(T * HD);
-        s.qsa.K = m.take<float>(T * 512);
-        s.qsa.V = m.take<float>(T * 512);
-        s.qsa.Ik = m.take<float>(T * 128);
-        s.qsa.Iq = m.take<float>(T * 512);
-        s.qsa.Qn = m.take<float>(T * 4096);
-        s.qsa.IQn = m.take<float>(T * 512);
+        s.qsa.Q = m.take<float>(T * row32(HD));
+        s.qsa.K = m.take<float>(T * row32(512));
+        s.qsa.V = m.take<float>(T * row32(512));
+        s.qsa.Ik = m.take<float>(T * row32(128));
+        s.qsa.Iq = m.take<float>(T * row32(512));
+        s.qsa.Qn = m.take<float>(T * row32(4096));
+        s.qsa.IQn = m.take<float>(T * row32(512));
         s.qsa.sel = m.take<int>(T * kSel);
         s.qsa.nsel = m.take<int>(T);
         s.qsa.ub = m.take<unsigned>(T / 2 * kUnion);
         s.qsa.nub = m.take<int>(T / 2);
-        s.qsa.O = m.take<half>(T * 4096);
+        s.qsa.O = m.take<half>(T * row16(4096));
         s.qsa.scores = m.take<float>(z.blocks <= kTop ? 0 : static_cast<std::size_t>(s.slice) * static_cast<std::size_t>(z.blocks));
         next();
         s.moe.logits = m.take<float>(T * kExperts);
@@ -330,10 +336,12 @@ struct Prefiller::Impl {
         s.moe.slot = m.take<int>(pairs);
         s.moe.tiles = m.take<Tile>(pairs / 128 + kExperts);
         s.moe.ranges = m.take<TileRanges>(1);
-        s.moe.h = m.take<half>(pairs * FF);
-        s.moe.sh = m.take<half>(T * FF);
-        s.moe.shared = m.take<float>(T * E);
-        s.moe.y = m.take<half>(std::min<std::size_t>(T, kPassTokens) * 8 * E);
+        s.moe.h = m.take<half>(pairs * row16(FF));
+        s.moe.sh = m.take<half>(T * row16(FF));
+        s.moe.shared = m.take<float>(T * row32(E));
+        s.moe.y = m.take<half>(std::min<std::size_t>(T, kPassTokens) * 8 * E + pairs * row16(0));
+        next();
+        s.mtp.X = m.take<half>(b.mtp_hprev ? 4 * T * row16(2 * E) : 0);
         next();
         s.head.tok = m.take<int>(kHeadRows);
         s.head_rows = std::clamp(static_cast<int>((m.most - m.used) / (cfg.n_vocab * std::size_t(4))), 1, kHeadRows);
@@ -445,8 +453,8 @@ struct Prefiller::Impl {
         if (b.engram_type == kQ4_1) gram_ops->launch("pf_engram_deq_q4_1", dim3(T * 8), 256, st, s.gram, row, p.Eg, p.E16, quant ? 1 : 0);
         else if (quant) gram_ops->launch("pf_engram_deq_f16", dim3(T * 8), 256, st, s.gram, row, p.Eg, p.E16);
         else op("pf_engram_deq", dim3(T * 8), 256, s.gram, row, p.Eg, p.E16);
-        product(L.ple_key, p.E16, E, T, p.key, HD);
-        product(L.ple_value, p.E16, E, T, p.value, E);
+        product(L.ple_key, p.E16, row16(E), T, p.key, row32(HD));
+        product(L.ple_value, p.E16, row16(E), T, p.value, row32(E));
         op("pf_ple_gate", dim3(T * 4), 256, p.key, p.value, s.H, L.ple_nk, L.ple_nq, L.ple_nc, eps, p.G, p.N);
         copy(s.hist, b.state->history(b.state->slot(pos0 - 1)), std::size_t(maavo_pk::kHistSlot) * 4);   // the new one may go to the same place
         op("pf_ple_conv", dim3(HD / 256, T), 256, s.H, p.G, p.N, s.hist, L.ple_conv);
@@ -459,8 +467,8 @@ struct Prefiller::Impl {
     void gdn(const LayerW& L, int T, int pos0) {
         const int g = L.gdn_index, lead = pos0 & 63, groups = div_up(lead + T, 64);   // of 64 positions
         auto& x = s.gdn;
-        product(L.qkvz, s.a16, E, T, x.qkvz, 12288);
-        product(L.beta_alpha, s.a16, E, T, x.ba, 64);
+        product(L.qkvz, s.a16, row16(E), T, x.qkvz, row32(12288));
+        product(L.beta_alpha, s.a16, row16(E), T, x.ba, 64);
         tick("gdn in");
         copy(s.conv, b.state->conv(g, b.state->slot(pos0 - 1)), std::size_t(maavo_pk::kCSlot) * 4);
         op("pf_gdn_conv", dim3(HD / 256, T), 256, x.qkvz, L.conv1d, s.conv, b.state->conv(g, b.state->slot(pos0 + T - 1)), x.u, x.ba, L.dt, L.A, x.beta, x.decay, T, eps);
@@ -472,7 +480,7 @@ struct Prefiller::Impl {
            saved > 0 ? (lead + saved - 1) >> 6 : -1);
         tick("gdn scan");
         op("pf_gdn_out", dim3(T * 32), 128, x.o, x.qkvz, L.ssm_norm, eps, x.o16);
-        product(L.ssm_out, x.o16, 4096, T, s.y, E);
+        product(L.ssm_out, x.o16, row16(4096), T, s.y, row32(E));
         tick("gdn out");
     }
 
@@ -491,17 +499,17 @@ struct Prefiller::Impl {
 
     void qsa(const LayerW& L, int T, int pos0) {
         auto& x = s.qsa;
-        product(L.q, s.a16, E, T, x.Q, HD);
-        product(L.k, s.a16, E, T, x.K, 512);
-        product(L.v, s.a16, E, T, x.V, 512);
-        product(L.idx_k, s.abf, E, T, x.Ik, 128);
-        product(L.idx_q, s.abf, E, T, x.Iq, 512);
+        product(L.q, s.a16, row16(E), T, x.Q, row32(HD));
+        product(L.k, s.a16, row16(E), T, x.K, row32(512));
+        product(L.v, s.a16, row16(E), T, x.V, row32(512));
+        product(L.idx_k, s.abf, row16(E), T, x.Ik, row32(128));
+        product(L.idx_q, s.abf, row16(E), T, x.Iq, row32(512));
         tick("qsa in");
         fill_caches(L, T, pos0, false);
         tick("qsa caches");
         for (int t = 0; t < T; t += s.slice) {   // the blocks that every token attends to
             const int n = std::min(s.slice, T - t), blocks = (pos0 + t + n) / 4;
-            if (blocks > kTop) op("pf_qsa_score", dim3(div_up(blocks, 256), div_up(n, 16)), 256, x.IQn + std::size_t(t) * 512, L.pooled, x.scores, s.stride, pos0 + t, kTop, n);
+            if (blocks > kTop) op("pf_qsa_score", dim3(div_up(blocks, 256), div_up(n, 16)), 256, x.IQn + std::size_t(t) * row32(512), L.pooled, x.scores, s.stride, pos0 + t, kTop, n);
             op("pf_qsa_topk", dim3(n), 1024, x.scores, s.stride, pos0 + t, kTop, x.sel + std::size_t(t) * kSel, kSel, x.nsel + t);
         }
         op("pf_qsa_union", dim3(div_up(T, 2)), 256, x.sel, kSel, x.nsel, T, pos0, x.ub, kUnion, x.nub);
@@ -509,7 +517,7 @@ struct Prefiller::Impl {
         op(b.kv_i8 ? "pf_qsa_attn_i8" : "pf_qsa_attn_f16", dim3(div_up(T, 2), 2), 256, x.Qn, x.Q, L.Kc, L.Vc, x.ub, kUnion, x.nub, x.O, T, pos0, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), L.Ks,
            L.Vs);
         tick("qsa attention");
-        product(L.o, x.O, 4096, T, s.y, E);
+        product(L.o, x.O, row16(4096), T, s.y, row32(E));
         tick("qsa out");
     }
 
@@ -557,7 +565,7 @@ struct Prefiller::Impl {
         auto& x = s.moe;
         const int pairs = 8 * T, nb = div_up(pairs, 1024), gone = n_away[l];
         int* const ids = s.ids + l * static_cast<std::size_t>(s.cap) * 8;
-        gemm.launch("pf_gemm_router", dim3(kExperts / 128, div_up(T, 64)), 256, st, s.a16, E, L.router.w, T, kExperts, E, x.logits, kExperts);
+        gemm.launch("pf_gemm_router", dim3(kExperts / 128, div_up(T, 64)), 256, st, s.a16, row16(E), L.router.w, T, kExperts, E, x.logits, kExperts);
         op("pf_route", dim3(div_up(T, 8)), 256, x.logits, L.shexp_gate, s.a16, T, ids, x.wts, x.gate);
         tick("router");
         op("pf_sort_count", dim3(nb), 256, ids, pairs, x.hist);
@@ -578,7 +586,7 @@ struct Prefiller::Impl {
         }
         tick("experts");
         gemm.launch(kernel_for("pf_shared_gu_", L.sh_gate).c_str(), dim3(div_up(T, 128), FF / 64), 256, st, s.a16, L.sh_gate.w, L.sh_up.w, T, x.sh);
-        product(L.sh_down, x.sh, FF, T, x.shared, E);
+        product(L.sh_down, x.sh, row16(FF), T, x.shared, row32(E));
         tick("shared expert");
         if (gone > 0) {
             fed[il & 1].hold(st);
@@ -608,9 +616,10 @@ struct Prefiller::Impl {
         const LayerW* next = il + 1 < n_layer ? &L + 1 : nullptr;
         add_output(T, next && !next->has_ple ? &next->hc_attn : nullptr);
         if (tap) {
-            std::vector<float> h(static_cast<std::size_t>(T) * HD);
+            std::vector<float> h(static_cast<std::size_t>(T) * kToken);
             MAAVO_HIP(hipStreamSynchronize(st));
             MAAVO_HIP(hipMemcpy(h.data(), s.H, h.size() * 4, hipMemcpyDeviceToHost));
+            for (std::size_t i = 0; i < static_cast<std::size_t>(T) * 4; ++i) std::memmove(&h[i * E], &h[i / 4 * kToken + i % 4 * kStream], E * 4);
             tap(il, T, pos0, h.data());
         }
     }
@@ -618,16 +627,18 @@ struct Prefiller::Impl {
     // The KV cache of the MTP block. Its input at a position is made of the embedding there and the hidden state behind the position in front of it. Overwrites the residual
     void fill_mtp(int T, int pos0) {
         const LayerW& L = layers.back();
-        half* const X = reinterpret_cast<half*>(s.qsa.Q);   // [T][4][2 E]
-        op("pf_mtp_prep", dim3(T), 256, s.emb, s.H, b.mtp_hprev, b.mtp_enorm, b.mtp_hnorm, eps, X);
-        if (saved > 0) copy(b.image + StateImage::size(b.state->blocks()), s.H + std::size_t(saved - 1) * HD, HD * 4);
-        copy(b.mtp_hprev, s.H + std::size_t(T - 1) * HD, HD * 4);
-        product(b.mtp_eh, X, 2 * E, 4 * T, s.H, E);
+        const auto keep = [&](void* to, int tokens) {   // the hidden state behind so many tokens of the chunk
+            op("pf_copy_rows", dim3(2, 4), 256, to, s.H + std::size_t(tokens - 1) * kToken, E * 4ull, E * 4ull, kStream * 4ull);
+        };
+        op("pf_mtp_prep", dim3(T), 256, s.emb, s.H, b.mtp_hprev, b.mtp_enorm, b.mtp_hnorm, eps, s.mtp.X, T);
+        if (saved > 0) keep(b.image + StateImage::size(b.state->blocks()), saved);
+        keep(b.mtp_hprev, T);
+        for (int i = 0; i < 4; ++i) product(b.mtp_eh, s.mtp.X + std::size_t(i) * T * row16(2 * E), row16(2 * E), T, s.H + i * kStream, kToken);
         summed = false;
         mix(L.hc_attn, s.H, T, s.abf);
-        product(L.k, s.a16, E, T, s.qsa.K, 512);
-        product(L.v, s.a16, E, T, s.qsa.V, 512);
-        product(L.idx_k, s.abf, E, T, s.qsa.Ik, 128);
+        product(L.k, s.a16, row16(E), T, s.qsa.K, row32(512));
+        product(L.v, s.a16, row16(E), T, s.qsa.V, row32(512));
+        product(L.idx_k, s.abf, row16(E), T, s.qsa.Ik, row32(128));
         fill_caches(L, T, pos0, true);
         tick("mtp");
     }
@@ -704,8 +715,8 @@ struct Prefiller::Impl {
     // Logits and greedy tokens behind n rows of the residual
     void head(int row, int n) {
         summed = false;
-        mix(b.head_hc, s.H + static_cast<std::size_t>(row) * HD, n, nullptr);
-        product(b.output, s.a16, E, n, s.head.logits, n_vocab);
+        mix(b.head_hc, s.H + static_cast<std::size_t>(row) * kToken, n, nullptr);
+        product(b.output, s.a16, row16(E), n, s.head.logits, n_vocab);
         op("pf_argmax_rows", dim3(n), 1024, s.head.logits, n_vocab, s.head.tok);
         tick("head");
     }
