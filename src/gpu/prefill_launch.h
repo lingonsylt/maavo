@@ -1,5 +1,5 @@
 #pragma once
-// Typed launcher for the batched prefill code objects (src/kernels/hip/prefill_gemm.hip, prefill_ops.hip; M6.1). Same conventions as OpsLauncher
+// Typed launcher for the batched prefill code objects (src/models/qwen4/kernels/prefill_gemm.hip, prefill_ops.hip; M6.1). Same conventions as OpsLauncher
 // (parameter types must match the device signature exactly) but with 3-D grids and a code object chosen by name.
 #include <cstdint>
 #include <string>

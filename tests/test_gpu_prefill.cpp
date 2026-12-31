@@ -10,17 +10,17 @@
 #include <vector>
 
 #include "core/gguf/gguf.h"
-#include "core/model/config.h"
+#include "models/qwen4/config.h"
 #include "core/quant/dequant.h"
-#include "cpu/ref/layers.h"
+#include "models/qwen4/ref/layers.h"
 #include "cpu/ref/ops.h"
-#include "engine/engine.h"
+#include "models/qwen4/engine/engine.h"
 #include "gpu/device.h"
 #include "gpu/gemv.h"
 #include "gpu/prefill_launch.h"
 #include "gpu_pool.h"
-#include "kernels/hip/decode_params.h"
-#include "kernels/hip/prefill_params.h"
+#include "models/qwen4/kernels/decode_params.h"
+#include "models/qwen4/kernels/prefill_params.h"
 #include "test_framework.h"
 
 using namespace maavo;

@@ -11,6 +11,8 @@
 
 #include "core/image_ids.h"
 #include "platform/platform.h"
+#include "models/qwen4/chat_format.h"
+#include "models/qwen4/chat_template.h"
 #include "server/image_input.h"
 #include "server_test_util.h"
 #include "test_framework.h"
@@ -520,7 +522,7 @@ MAAVO_TEST(srv_img_order_and_typed_markers) {
     CHECK(tok::parse_chat_request(R"({"messages":[{"role":"assistant","content":[{"type":"text","text":"  "},{"type":"image"}],"tool_calls":[{"id":"1","type":"function","function":{"name":"f","arguments":{}}},{"id":"2","type":"function","function":{"name":"f","arguments":{}}}]},
         {"role":"tool","tool_call_id":"2","content":"B"},{"role":"tool","tool_call_id":"1","content":"A"},{"role":"user","content":[{"type":"image"},{"type":"text","text":"<|image_pad|>"},{"type":"image"}]}]})", q, err));
     std::vector<tok::ImageSlot> slots;
-    CHECK(tok::render_chat(q, text, err, &slots));
+    CHECK(qwen4::render_chat(q, text, err, &slots));
     CHECK(text.find("A\n<|im_end|>") < text.find("B\n<|im_end|>"));
     CHECK_EQ(slots.size(), std::size_t(3));
     for (int i = 0; i < 3; ++i) {
@@ -638,7 +640,7 @@ MAAVO_TEST(srv_img_reuse_entries) {
     std::vector<std::size_t> size;
     auto load = [&](const Bytes& f) {
         text.push_back(b64(f));
-        im.push_back(load_image(text.back()));
+        im.push_back(load_image(qwen4::chat_format(), text.back()));
         size.push_back(text.back().size() + im.back().image->pixels.capacity() * sizeof(float));
     };
     for (int seed = 1; seed <= 3; ++seed) load(rgb_png(256, 256, seed));
@@ -660,7 +662,7 @@ MAAVO_TEST(srv_img_reuse_entries) {
         for (const std::size_t i : {std::size_t(0), std::size_t(3)}) {
             const std::optional<LoadedImage> hit = r.find(text[i]);
             CHECK(hit.has_value());
-            const LoadedImage fresh = load_image(text[i]);
+            const LoadedImage fresh = load_image(qwen4::chat_format(), text[i]);
             CHECK(hit->image->pixels == fresh.image->pixels && hit->image->size.w == fresh.image->size.w && hit->image->size.h == fresh.image->size.h);
             CHECK(hit->image->grid_w == fresh.image->grid_w && hit->image->grid_h == fresh.image->grid_h && hit->hash == fresh.hash);
             CHECK(hit->w == fresh.w && hit->h == fresh.h && hit->file_bytes == fresh.file_bytes && hit->broken_exif == fresh.broken_exif);
@@ -792,7 +794,7 @@ MAAVO_TEST(srv_img_reuse_requests) {
 }
 
 MAAVO_TEST(srv_img_reuse_memory) {
-    std::weak_ptr<const cpu::ref::PreprocessedImage> ref;
+    std::weak_ptr<const PreprocessedImage> ref;
     {
         ImageServer s(100000, true);
         s.backend.set_script([](const std::string&) { return std::string(2000, 'z'); });

@@ -12,8 +12,10 @@
 
 Test engines that size themselves by the free VRAM leave room for the desktop, as `maavo start monitors` does (`tests/gpu_room.h`): what other programs hold plus 3072 MiB, at least 5120 MiB. They run on 52 workgroups. `MAAVO_TEST_RESERVE_MIB=512` and `MAAVO_TEST_WGS=60` test the headless settings, only for a card without a desktop: on 2026-12-29 a test without this room took the VRAM of the compositor, and the desktop session ended.
 
+When other programs need much RAM, run `ctest` in a unit without swap: `scripts/gpu_run.sh systemd-run --user --pipe --wait -q -p MemorySwapMax=0 --working-directory=$PWD ctest ...`. Otherwise the driver stops the queues while pages of the engine are swapped out, and tests that take a minute time out after 15.
+
 Do not run GPU tests while a model server (maavo or Strata) runs. Go through `scripts/gpu_run.sh`, for example
-`scripts/gpu_run.sh ctest -L quick` (from the build directory: `../scripts/gpu_run.sh ctest -L quick`). Keep one lock hold under about 15 minutes. `full` takes four of them; a job that is killed at a time limit can leave a test process behind that still holds memory, so check `pgrep maavo_gpu_tests` before the next one:
+`scripts/gpu_run.sh ctest -L quick` (from the build directory: `../scripts/gpu_run.sh ctest -L quick`). Include `gpu_gemma4` in the last group to cover both engines. Keep one lock hold under about 15 minutes. `full` takes four of them; a job that is killed at a time limit can leave a test process behind that still holds memory, so check `pgrep maavo_gpu_tests` before the next one:
 
 | `ctest -R` | measured 2026-12-29 |
 |---|---|
@@ -38,6 +40,7 @@ A change that makes a kernel faster is kept when all of these hold:
 - the output is the same from run to run, and speculation is exact against plain decode of the same build;
 - it passes the KL gate against `bench/results/m2.3/ref-f32/base.kld`: mean KLD at most 0.021615 and top-1 at least 96.590%. `maavo-run --kl-base` tests only the batched prefill; for decode kernels add `--prefill teacher --kl-window 4`, and run the old and the new kernels;
 - the needles pass, and prefix reuse gives the same output as a full prefill;
+- `kernels_unchanged_<engine>` is updated in the same commit (`scripts/tools/kernel_fingerprint.py update BUILD ENGINE`). It fails when the compiled code of an engine changes, also through a shared header. When it fails for an engine you did not mean to change, undo that, or run this list for that engine too;
 - a paired, interleaved A/B in one hold of the lock shows a gain whose 95% confidence interval excludes zero. Use `scripts/timing_run.sh`, and run the batch in a unit with `MemorySwapMax=0` (`systemd-run --user --pipe --wait -p MemorySwapMax=0 ...`), because swapping ruins the times. One valid A B B A batch per mode is enough for effects of 0.5 ms per round or more.
 
 ## The kernels without the graphics card
@@ -65,7 +68,7 @@ A GPU reset may interrupt the desktop. Obtain permission before attempting recov
 ## Sampled-speculation test settings
 
 `specsmp_spec_distribution_equals_plain` takes its sample count and MTP draft head from the environment: `MAAVO_SPECSMP_N` (default 500) and `MAAVO_SPECSMP_VOCAB` (default 8192, the quick settings).
-The `full` ctest entry `gpu_spec_sampling` sets the production values, N 1000 and 32768 rows (cmake/maavo_sampling.cmake). The quick tier does not run that entry; its specsmp subtest (`specsmp_window_rows_follow_the_model`) uses the defaults.
+The `full` ctest entry `gpu_spec_sampling` sets the production values, N 1000 and 32768 rows (src/models/qwen4/engine.cmake). The quick tier does not run that entry; its specsmp subtest (`specsmp_window_rows_follow_the_model`) uses the defaults.
 
 ## Running subtests directly
 
@@ -87,7 +90,7 @@ The spec output must equal the plain output (the `exact` column).
 
 ## Comparing two builds of the decode kernels
 
-`maavo-long --mode ab --ab DIR[,DIR]` loads other builds of the decode kernels (`decode_window_n1.co` .. `decode_window_n4.co`, `decode_mtp.co`; a directory needs only the objects that differ) beside the built-in ones and alternates between them pass by pass on the same state. Every counted pass has an uncounted one of the same build in front of it, because a build inherits what the one before it left in the caches. The word `full` instead of a directory stands for the built-in kernels with the full output head. The tool prints the difference per window size with a 95% interval and what a missing expert costs; `--prof` adds the time per phase, `--hash-logits` counts windows with other logits. The options are listed at the top of `src/tools/long/main.cpp`.
+`maavo-long --mode ab --ab DIR[,DIR]` loads other builds of the decode kernels (`decode_window_n1.co` .. `decode_window_n4.co`, `decode_mtp.co`; a directory needs only the objects that differ) beside the built-in ones and alternates between them pass by pass on the same state. Every counted pass has an uncounted one of the same build in front of it, because a build inherits what the one before it left in the caches. The word `full` instead of a directory stands for the built-in kernels with the full output head. The tool prints the difference per window size with a 95% interval and what a missing expert costs; `--prof` adds the time per phase, `--hash-logits` counts windows with other logits. The options are listed at the top of `src/models/qwen4/tools/long/main.cpp`.
 
 ## maavo-long state files
 

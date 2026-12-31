@@ -1,5 +1,5 @@
 #pragma once
-// Error handling for the host-side GPU runtime (src/gpu). Only src/gpu, src/engine
+// Error handling for the host-side GPU runtime (src/gpu). Only src/gpu, src/models
 // and src/tools may include HIP headers (docs/spec/engine_architecture.md section 2).
 // Standard headers first: the HIP headers define __noinline__ as a macro, which
 // breaks libstdc++ headers included after them.

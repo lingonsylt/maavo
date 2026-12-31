@@ -1,6 +1,6 @@
 #pragma once
 // Host side of the decode-path quantized GEMV kernels (M3.1): module loading, kernel selection,
-// launch geometry. Device code: src/kernels/hip/gemv_*.hip, quantize_x.hip, moe_gemv.hip.
+// launch geometry. Device code: src/kernels/hip/gemv_*.hip, quantize_x.hip.
 //
 //   y[n][row] = sum_col W[row][col] * x[n][col]   for n < ntok (1..8), F32 output, F32 accumulation.
 //

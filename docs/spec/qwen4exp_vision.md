@@ -1,6 +1,6 @@
 # Vision input of Qwen4-35B-A3B (spec, task M11.1)
 
-What happens between an RGB image and the text model, precise enough to write a GPU version and to check it. The CPU reference that follows this document is `src/cpu/ref/vision.{h,cpp}`.
+What happens between an RGB image and the text model, precise enough to write a GPU version and to check it. The CPU reference that follows this document is `src/models/qwen4/ref/vision.{h,cpp}`.
 
 ## 0. Sources and notation
 
@@ -204,7 +204,7 @@ There are **no extra outputs**: no deepstack layer, so the width is 2048 and not
 
 ### 7.1 Markers and token count
 
-- The chat template writes `<|vision_start|><|image_pad|><|vision_end|>` for a content part of type `image` or `image_url` ([M] `docs/spec/qwen4exp_chat_template.jinja:24-25`, `src/core/tokenizer/chat_template.cpp:329`). There is no text such as "Picture 1:" and no newline around it.
+- The chat template writes `<|vision_start|><|image_pad|><|vision_end|>` for a content part of type `image` or `image_url` ([M] `docs/spec/qwen4exp_chat_template.jinja:24-25`, `src/core/tokenizer/chat_request.cpp:328`). There is no text such as "Picture 1:" and no newline around it.
 - Ids: `<|vision_start|>` 248053, `<|vision_end|>` 248054, `<|image_pad|>` 248056, `<|video_pad|>` 248057 ([HF] `config.json`; [M] `docs/spec/qwen4exp_model.md`, token table).
 - The one `<|image_pad|>` stands for nx * ny positions ([HF] `processing_qwen4.py:164-169`). llama.cpp puts the same markers around the embeddings (`mtmd/mtmd.cpp:1126-1132`).
 

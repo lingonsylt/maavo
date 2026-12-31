@@ -2,7 +2,7 @@
 
 Status: written 2026-12-12 by the M6.1 implementation agent before the code. Numbers marked
 [ESTIMATE] are derived here, not measured; section 9 says which ones the report replaces with measurements.
-Spec of the math: `docs/spec/qwen4exp_model.md` section 3. Numeric ground truth: `src/cpu/ref/layers.cpp` (already batched over T).
+Spec of the math: `docs/spec/qwen4exp_model.md` section 3. Numeric ground truth: `src/models/qwen4/ref/layers.cpp` (already batched over T).
 
 ## 1. Scope and interface
 
@@ -11,7 +11,7 @@ Spec of the math: `docs/spec/qwen4exp_model.md` section 3. Numeric ground truth:
 
 | state | what prefill leaves | who reads it |
 |---|---|---|
-| GDN S (30 layers) | the state after position `p_last`, in place; the sequence then has no factors (`Recurrent::rebase`, `src/engine/recurrent.h`) | decode / window kernel |
+| GDN S (30 layers) | the state after position `p_last`, in place; the sequence then has no factors (`Recurrent::rebase`, `src/models/qwen4/engine/recurrent.h`) | decode / window kernel |
 | conv state (30 layers), PLE history (9 x 8192) | the state after position `p_last` in ring slot `p_last mod kRing` | decode / window kernel |
 | KV (F16 `Kc`, `Vc`), indexer raw keys (F16), pooled keys (F16) of the 10 QSA layers | every position `0..p_last`; pooled keys of every completed block | decode / window kernel |
 | `n_past`, `history` (token list for the engram n-gram hash) | updated | engine |
@@ -229,7 +229,7 @@ explicitly (the report says which).
 
 ## 8. Test plan
 
-1. **Per-op GPU tests** (`tests/test_gpu_prefill.cpp`, ctest `gpu_prefill`, run through `scripts/gpu_run.sh`): each kernel against the CPU reference functions of `src/cpu/ref` or an F64 host computation, on real weights
+1. **Per-op GPU tests** (`tests/test_gpu_prefill.cpp`, ctest `gpu_prefill`, run through `scripts/gpu_run.sh`): each kernel against the CPU reference functions of `src/cpu/ref` and `src/models/qwen4/ref` or an F64 host computation, on real weights
    where a model file is present (skipped with a message otherwise): WMMA fragment layout probe; dense GEMM for each weight type with random A and real rows; grouped expert GEMM against `moe_forward`;
    GDN scan against `gdn_forward` (T = 70 over a non-zero initial state); QSA prep/pool/score/topk/attention against `qsa_forward` incl. positions beyond 2048 for top-k;
    PLE against `ple_forward`; hc mix against `hc_mix`.

@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "core/image_span.h"
-#include "cpu/ref/vision.h"
+#include "models/qwen4/ref/vision.h"
 #include "gguf_writer.h"
 #include "test_framework.h"
 

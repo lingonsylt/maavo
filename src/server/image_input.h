@@ -1,5 +1,5 @@
 #pragma once
-// Images of a chat request (task M11.3a): inline base64 -> PNG or JPEG file -> RGB8 -> the resized, normalised image of cpu/ref/vision.h. CPU only.
+// Images of a chat request (task M11.3a): inline base64 -> PNG or JPEG file -> RGB8 -> the resized, normalised image the engine asks for (ChatFormat). CPU only.
 // Nothing here fetches anything, and no message contains file content.
 #include <cstdint>
 #include <memory>
@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-#include "cpu/ref/vision.h"
+#include "server/chat_format.h"
 
 namespace maavo::server {
 
@@ -22,7 +22,7 @@ struct RgbImage {
 };
 
 struct LoadedImage {
-    std::shared_ptr<const cpu::ref::PreprocessedImage> image;
+    std::shared_ptr<const PreprocessedImage> image;
     std::uint64_t hash = 0;          // image_content_hash
     std::size_t file_bytes = 0;
     int w = 0, h = 0;                // of the file, upright
@@ -35,7 +35,7 @@ struct LoadedImage {
 std::string_view data_url_payload(std::string_view url);          // the base64 text of "data:image/...;base64,..."; any other URL is refused
 std::vector<std::uint8_t> decode_base64(std::string_view text);   // standard alphabet; line breaks are skipped, the padding may be missing
 RgbImage decode_image(const std::uint8_t* file, std::size_t n);   // transparency on white, EXIF orientation applied (JPEG)
-LoadedImage load_image(std::string_view base64);
+LoadedImage load_image(const ChatFormat& format, std::string_view base64);
 
 // Experiment, off unless MAAVO_IMAGE_REUSE=1: clients resend every earlier screenshot of a conversation with each turn, and load_image() would decode and resize it again.
 // Keeps successful results in memory together with their base64 text and finds them only by comparing that whole text. The caller serialises all calls.
@@ -65,9 +65,5 @@ private:
 };
 
 bool image_reuse_from_env();   // MAAVO_IMAGE_REUSE is "1"
-
-// The constants of the preprocessing (patch 16, merge 2, mean and std 0.5: docs/spec/qwen4exp_vision.md section 2.1). The server has no vision file open. A backend that has
-// one compares its own values with these before it says supports_images().
-const cpu::ref::VisionConfig& image_preprocessing();
 
 } // namespace maavo::server

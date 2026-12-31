@@ -35,7 +35,7 @@
 #include <vector>
 
 #include "core/gguf/gguf.h"
-#include "core/tokenizer/chat_template.h"
+#include "models/qwen4/chat_template.h"
 #include "core/tokenizer/tokenizer.h"
 
 using namespace maavo;
@@ -174,7 +174,7 @@ int main(int argc, char** argv) {
         while (std::getline(in, line)) {
             tok::ChatRequest req;
             std::string rendered, e2;
-            if (!tok::parse_chat_request(line, req, e2) || !tok::render_chat(req, rendered, e2)) {
+            if (!tok::parse_chat_request(line, req, e2) || !qwen4::render_chat(req, rendered, e2)) {
                 std::fputs("ERROR\n", stdout);
                 continue;
             }
@@ -243,7 +243,7 @@ int main(int argc, char** argv) {
             req.reasoning_effort = effort_arg == "none" ? "" : effort_arg;
             req.has_reasoning_effort = effort_arg != "none";
         }
-        if (!tok::render_chat(req, text, err)) {
+        if (!qwen4::render_chat(req, text, err)) {
             std::fprintf(stderr, "error: render: %s\n", err.c_str());
             return 1;
         }

@@ -11,7 +11,7 @@
 
 namespace maavo::gpu {
 
-// Defined in the CMake-generated maavo_gpu_registry.cpp.
+// Defined in the registry_<engine>.cpp that CMake generates (cmake/maavo_gpu.cmake).
 extern "C" const EmbeddedCode* const maavo_embedded_codes[];
 extern "C" const unsigned maavo_embedded_code_count;
 

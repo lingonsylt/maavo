@@ -14,9 +14,10 @@
 #include "server/api.h"
 #include "server/fake_backend.h"
 #include "server/http.h"
+#include "models/qwen4/reply_parser.h"
 #include "server/output_parser.h"
-#include "server/prefix_plan.h"
-#include "server/scheduler_detail.h"
+#include "models/qwen4/server/prefix_plan.h"
+#include "models/qwen4/server/scheduler_detail.h"
 #include "server_test_util.h"
 #include "test_framework.h"
 
@@ -123,7 +124,7 @@ std::string join(const std::vector<ParseEvent>& evs, ParseEvent::Kind k) {
 }
 
 MAAVO_TEST(srv_parser_reasoning_and_content) {
-    OutputParser p(true, {});
+    qwen4::ReplyParser p(true, {});
     std::vector<ParseEvent> evs;
     p.feed("\n  Let me think.\nStep 2 </th", evs);
     p.feed("ink>\n\nThe answer is 4.\n\n", evs);
@@ -131,14 +132,14 @@ MAAVO_TEST(srv_parser_reasoning_and_content) {
     CHECK_EQ(join(evs, ParseEvent::Kind::Reasoning), std::string("Let me think.\nStep 2"));
     CHECK_EQ(join(evs, ParseEvent::Kind::Content), std::string("The answer is 4."));
     // thinking off: the output is content from the start
-    OutputParser q(false, {});
+    qwen4::ReplyParser q(false, {});
     std::vector<ParseEvent> e2;
     q.feed("Hello <b>world</b>", e2);
     q.finish(e2);
     CHECK_EQ(join(e2, ParseEvent::Kind::Content), std::string("Hello <b>world</b>"));
     CHECK(join(e2, ParseEvent::Kind::Reasoning).empty());
     // unfinished reasoning (max_tokens inside <think>) stays reasoning
-    OutputParser r(true, {});
+    qwen4::ReplyParser r(true, {});
     std::vector<ParseEvent> e3;
     r.feed("still thinking", e3);
     r.finish(e3);
@@ -152,7 +153,7 @@ MAAVO_TEST(srv_parser_tool_call_split_anywhere) {
     const std::string text = std::string("Checking.\n\n") + kToolCallText + "\n" + kToolCallText;
     std::string reference;
     for (std::size_t step : {text.size(), std::size_t(1), std::size_t(3), std::size_t(7)}) {
-        OutputParser p(false, ts);
+        qwen4::ReplyParser p(false, ts);
         std::vector<ParseEvent> evs;
         for (std::size_t i = 0; i < text.size(); i += step) p.feed(text.substr(i, step), evs);
         p.finish(evs);
@@ -182,7 +183,7 @@ MAAVO_TEST(srv_parser_parameter_types) {
 }
 
 MAAVO_TEST(srv_parser_malformed_tool_call_is_not_dropped) {
-    OutputParser p(false, {});
+    qwen4::ReplyParser p(false, {});
     std::vector<ParseEvent> evs;
     p.feed("<tool_call>\nthis is not a call\n</tool_call>after", evs);
     p.finish(evs);
@@ -191,7 +192,7 @@ MAAVO_TEST(srv_parser_malformed_tool_call_is_not_dropped) {
     const std::string content = join(evs, ParseEvent::Kind::Content);
     CHECK(content.find("this is not a call") != std::string::npos);
     // cut off by max_tokens
-    OutputParser q(false, {});
+    qwen4::ReplyParser q(false, {});
     std::vector<ParseEvent> e2;
     q.feed("<tool_call>\n<function=foo>\n<parameter=a>\nhal", e2);
     q.finish(e2);

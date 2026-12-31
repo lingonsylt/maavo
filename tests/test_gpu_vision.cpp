@@ -9,8 +9,8 @@
 
 #include "core/quant/dequant.h"
 #include "cpu/ref/ops.h"
-#include "cpu/ref/vision.h"
-#include "engine/vision_gpu.h"
+#include "models/qwen4/ref/vision.h"
+#include "models/qwen4/engine/vision_gpu.h"
 #include "gguf_writer.h"
 #include "test_framework.h"
 

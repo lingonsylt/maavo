@@ -5,7 +5,6 @@
 #include <thread>
 
 #include "core/image_ids.h"
-#include "cpu/ref/vision.h"
 #include "platform/platform.h"
 
 namespace maavo::server {

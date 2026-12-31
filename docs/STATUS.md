@@ -1,12 +1,13 @@
 # Status
 
-Last updated 2026-12-30. Keep this page short: change a line when your work changes it, and put the details in a report. The full history is section 14 of `docs/archive/MASTER_PLAN.md`; "log" below means that section.
+Last updated 2026-12-31. Keep this page short and put detailed evidence in reports. “Log” refers to the selected experiments in [section 14](archive/MASTER_PLAN.md#14-revision-log).
 
 ## Done
 
 - **Engine:** loader and tokenizer, correct forward pass, expert cache, speculative decoding with MTP, batched prefill, 128K context, prefix reuse (M0 to M7).
 - **Server:** OpenAI and Anthropic endpoints, `maavo` launcher, two models (regular and abliterated), image input (M9, M11, M12). Concurrent decode exists but is opt-in (M10).
 - **Dashboard** with controls, history and an MCP server for agents (M13).
+- **More than one engine:** each model has its own in `src/models/<name>/`, and `docs/RUNBOOK_new_model.md` is the way to add one, with a gate per step. Tried out with Gemma 4 26B-A4B up to step 2: correct, not optimised, hidden from the menus (`docs/reports/multi_model.md`).
 - **Installer and releases** up to v0.1.0-rc.3 (`docs/RELEASES.md`).
 - **Pull request tests** on GitHub: CPU tests and a compile of the GPU code, no GPU tests (`docs/RUNBOOK_tests.md`).
 
@@ -39,6 +40,8 @@ The original target was a median of 180 tokens/s on short prompts. Short prompts
 
 These items are unscheduled.
 
+- **The next model:** candidates are at the end of `docs/RUNBOOK_new_model.md`. Or steps 3 and 4 for Gemma 4, against llama.cpp, because Strata does not support it.
+- **Strata as the baseline for Qwen4:** on the same 11 requests maavo is faster in each, but Strata's numbers are of 2026-12-11 with an older version (`docs/reports/multi_model.md`). A run in turns against the newest Strata is open.
 - **56 or 60 workgroups with monitors:** untested, needs somebody at the screen.
 - **Snapshots of the recurrent state (V5):** stopped early, no result.
 - **Abliterated model:** uses the regular model's expert profile.

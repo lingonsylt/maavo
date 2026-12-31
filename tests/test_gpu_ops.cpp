@@ -1,4 +1,4 @@
-// GPU op tests (M2.2): every device op of src/kernels/hip/ops.hip against the matching src/cpu/ref op.
+// GPU op tests (M2.2): every device op of src/models/qwen4/kernels/ops.hip against the matching src/cpu/ref op.
 // Inputs are random but realistic (unit-scale activations, N(0,1/sqrt(n_in)) weights); F32 weights where the op
 // takes F32, so the tolerances are tight (float rounding only). The real-weight forward pass is test_gpu_forward.
 #include <algorithm>
@@ -8,9 +8,9 @@
 #include <random>
 #include <vector>
 
-#include "core/model/config.h"
+#include "models/qwen4/config.h"
 #include "core/quant/dequant.h"
-#include "cpu/ref/layers.h"
+#include "models/qwen4/ref/layers.h"
 #include "cpu/ref/ops.h"
 #include "gpu/device.h"
 #include "gpu/ops.h"

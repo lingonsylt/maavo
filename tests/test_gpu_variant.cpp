@@ -17,12 +17,12 @@
 #include "core/quant/dequant.h"
 #include "core/quant/types.h"
 #include "core/tokenizer/tokenizer.h"
-#include "engine/engine.h"
+#include "models/qwen4/engine/engine.h"
 #include "gpu_pool.h"
 #include "gpu/device.h"
 #include "gpu/ops.h"
 #include "gpu/prefill_launch.h"
-#include "kernels/hip/prefill_params.h"
+#include "models/qwen4/kernels/prefill_params.h"
 #include "test_framework.h"
 
 using namespace maavo;

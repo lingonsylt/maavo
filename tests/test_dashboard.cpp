@@ -15,6 +15,7 @@
 #include "dashboard/mcp.h"
 #include "dashboard/sensors.h"
 #include "dashboard/store.h"
+#include "models/qwen4/chat_format.h"
 #include "platform/platform.h"
 #include "platform/platform_net.h"
 #include "platform/platform_spill.h"
@@ -97,7 +98,7 @@ struct Engine {   // maavo-server with the fake backend
     server::FakeBackend be;
     server::ApiServer api;
     Web web;
-    explicit Engine(std::string reply, std::string profile = "") : be([reply](const std::string&) { return reply; }), api(be, [&] { server::ServerOptions o; o.log_requests = false; o.profile = profile; return o; }()),
+    explicit Engine(std::string reply, std::string profile = "") : be(qwen4::chat_format(), [reply](const std::string&) { return reply; }), api(be, [&] { server::ServerOptions o; o.log_requests = false; o.profile = profile; return o; }()),
                                          web([this](const server::HttpRequest& q, server::ResponseWriter& w) { api.handle(q, w); }, true) {}
     ~Engine() { api.shutdown(); }
 };

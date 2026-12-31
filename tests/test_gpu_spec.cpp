@@ -11,10 +11,10 @@
 #include <vector>
 
 #include "core/gguf/gguf.h"
-#include "core/tokenizer/chat_template.h"
+#include "models/qwen4/chat_template.h"
 #include "core/tokenizer/tokenizer.h"
-#include "engine/engine.h"
-#include "engine/spec.h"
+#include "models/qwen4/engine/engine.h"
+#include "models/qwen4/engine/spec.h"
 #include "gpu_pool.h"
 #include "test_framework.h"
 
@@ -86,7 +86,7 @@ std::vector<std::int32_t> prompt_ids(Fx& f, const std::string& path) {
     req.messages.push_back(m);
     req.add_generation_prompt = true;
     std::string text, err;
-    CHECK(tok::render_chat(req, text, err));
+    CHECK(qwen4::render_chat(req, text, err));
     return f.tk->encode(text, true, false);
 }
 
@@ -745,7 +745,7 @@ MAAVO_TEST(spec_copied_drafts) {
     req.messages.push_back(m);
     req.add_generation_prompt = true;
     std::string text;
-    CHECK(tok::render_chat(req, text, err));
+    CHECK(qwen4::render_chat(req, text, err));
     const std::vector<std::int32_t> ids = f.tk->encode(text, true, false);
     engine::SpecConfig sc;
     sc.adaptive = sc.static_cost = true;
