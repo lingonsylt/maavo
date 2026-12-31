@@ -106,12 +106,12 @@ __device__ __forceinline__ unsigned* row_list() { return reinterpret_cast<unsign
 #endif
 __device__ __forceinline__ unsigned list_entry(int code, int held) { return (unsigned)code | min((unsigned)held, (unsigned)kNotHeld) << 16; }
 // Of the row with the best estimate of a wave: the estimate, [wave][token]
-__device__ __forceinline__ float* wave_estimate() { return s_sum + 32; }
+__device__ __forceinline__ float* wave_estimate() { return s_sum + 16; }
 
 // The upper plane of the activations, which the estimates are made with: the 64 columns of the lane
 template <int NT>
 struct Plane {
-    static constexpr int NS = NT == 3 ? 4 : NT;
+    static constexpr int NS = pow2(NT);
     u32x4 q[NT][4], m[NT];               // and the records of the lane
     float d[NT][2];                      // steps of the plane in the lane's two blocks of 32 columns,
     int sum[NT][2];                      // and the sums of the blocks
@@ -154,7 +154,8 @@ struct Plane {
 template <int NT>
 struct Screen {
     static constexpr int NS = Plane<NT>::NS, M = kSketchRows * NS;         // a step has M sums, [row][NS]; lane l ends up with sum l % M
-    struct Raw { u32x4 code[kSketchRows]; u32x2 step, row; };
+    static constexpr int PER = M > 32 ? M / 32 : 1, APART = 32 / NS;       // and with the sums l + 32 .. : those of its token APART rows further on
+    struct Raw { u32x4 code[kSketchRows]; u32x2 step, row[PER]; };
     const Here& me;
     const uint8_t PK_AS* const base;
     const int first, stride, last;       // blocks of this wave
@@ -171,15 +172,16 @@ struct Screen {
           at_step(byte_off(kSketchSteps + h.lane * 8)), at_row(byte_off(kSketchUnits + h.lane % M / NS * 8)) {}
     __device__ __forceinline__ int block(int i) const { return min(first + i * stride, last); }
     __device__ __forceinline__ bool more(int i) const { return first + i * stride <= last; }
-    template <int SL, int... R>
-    __device__ __forceinline__ void load(const uint8_t PK_AS* b, std::integer_sequence<int, R...>) { ((raw[SL].code[R] = at<u32x4, R * kSketchCodes>(b, at_code)), ...); }
+    template <int SL, int... R, int... P>
+    __device__ __forceinline__ void load(const uint8_t PK_AS* b, std::integer_sequence<int, R...>, std::integer_sequence<int, P...>) {
+        ((raw[SL].code[R] = at<u32x4, R * kSketchCodes>(b, at_code)), ...);
+        raw[SL].step = at<u32x2>(b, at_step);
+        ((raw[SL].row[P] = at<u32x2, P * APART * 8>(b, at_row)), ...);
+        issued();
+    }
     template <int SL>
     __device__ __forceinline__ void load(int i) {
-        const uint8_t PK_AS* const b = base + (size_t)block(i) * kSketchBlock;
-        load<SL>(b, std::make_integer_sequence<int, kSketchRows>{});
-        raw[SL].step = at<u32x2>(b, at_step);
-        raw[SL].row = at<u32x2>(b, at_row);
-        issued();
+        load<SL>(base + (size_t)block(i) * kSketchBlock, std::make_integer_sequence<int, kSketchRows>{}, std::make_integer_sequence<int, PER>{});
     }
     __device__ __forceinline__ void ready() {
         reach = x.ready(me);
@@ -211,10 +213,14 @@ struct Screen {
 #pragma unroll
             for (int n = 0; n < NT; ++n) need(v.v[r * NS + n]);
         }
-        const float z = lane_sums<5, 1, Grid<NT, kSketchRows>::have()>(v).v[0] * as_f((int)w.row.x);
-        const int r = me.lane % M / NS, n = me.lane % NS;
-        if (me.lane < M && n < NT) bound[(size_t)n * ys + (unsigned)(block(i) * kSketchRows + r)] = __builtin_fmaf(reach, as_f((int)w.row.y), z);
-        take_better(bv, bi, z, (me.wave + 8 * i) * kSketchRows + r);
+        const auto sums = lane_sums<5, 1, Grid<NT, kSketchRows>::have()>(v);
+#pragma unroll
+        for (int p = 0; p < PER; ++p) {
+            const float z = sums.v[p] * as_f((int)w.row[p].x);
+            const int r = me.lane % M / NS + p * APART, n = me.lane % NS;
+            if (me.lane < M && n < NT) bound[(size_t)n * ys + (unsigned)(block(i) * kSketchRows + r)] = __builtin_fmaf(reach, as_f((int)w.row[p].y), z);
+            take_better(bv, bi, z, (me.wave + 8 * i) * kSketchRows + r);
+        }
     }
 };
 // Leaves the bound of every row in `bound`, and the row with the best estimate of every wave in row_list(), [wave][token]
@@ -247,11 +253,11 @@ __device__ __forceinline__ void phase_screen(const PGlobalW* G, float PK_AS* bou
 }
 
 #if !DRAFT
-// The second look: better estimates of the rows on look_list(), eight per wave and step. The rows whose bounds still reach the floor of a token go to row_list(). The others get their new bounds, so that
+// The second look: better estimates of the rows on look_list(), a few per wave and step. The rows whose bounds still reach the floor of a token go to row_list(). The others get their new bounds, so that
 // no logit but those of computed rows is above the floors.
 template <int NT>
 struct Look {
-    static constexpr int NS = Plane<NT>::NS, R = 8, M = R * NS;          // sums as in Screen
+    static constexpr int NS = Plane<NT>::NS, R = min_cx(8, 32 / NS), M = R * NS;   // rows of a step; sums as in Screen
     struct Raw {
         u32x2 bits[R], step[R], sketch, fine;
         float bound;
@@ -462,7 +468,7 @@ __device__ __forceinline__ void phase_exact(const PGlobalW* G, float PK_AS* logi
 #pragma unroll
         for (int k = 0; k < NT; ++k) floor[k] = as_f(uniform(as_i(s_floor[k])));
         // the rows of this workgroup whose bounds reach that. A thread takes half a block
-        constexpr int K = 5;
+        constexpr int K = NT > 4 ? 4 : 5;
 #pragma unroll 1
         for (int at0 = 0; at0 < 2 * blocks; at0 += 256 * K) {
             u32x4 z[K][NT];

@@ -24,8 +24,9 @@ std::unique_ptr<EngineBackend> EngineBackend::create(engine::Engine& engine, con
     if (opt.speculative) {
         if (engine.exec_mode() != engine::ExecMode::Window) { error = "speculative decoding needs --exec window"; return nullptr; }
         if (!engine.mtp_enabled()) { error = "speculative decoding needs the engine to be opened with the MTP draft"; return nullptr; }
-        if (opt.spec_k < 1 || opt.spec_k > 3) { error = "spec_k must be 1..3"; return nullptr; }
-        if (opt.spec_sampled_k < 0 || opt.spec_sampled_k > 3) { error = "spec_sampled_k must be 0..3"; return nullptr; }
+        const std::string most = std::to_string(engine::kMaxDrafts);
+        if (opt.spec_k < 1 || opt.spec_k > engine::kMaxDrafts) { error = "spec_k must be 1.." + most; return nullptr; }
+        if (opt.spec_sampled_k < 0 || opt.spec_sampled_k > engine::kMaxDrafts) { error = "spec_sampled_k must be 0.." + most; return nullptr; }
         if (opt.prefix_reuse && !engine.prefix_cache_enabled()) { error = "prefix reuse together with the MTP draft needs the engine's prefix cache (EngineOptions::prefix_cache_mib)"; return nullptr; }
     }
     if (const cpu::ref::VisionConfig* vc = engine.vision_config()) {   // M11.3b: the server preprocesses images without the vision file: both must mean the same picture
@@ -670,7 +671,7 @@ GenResult EngineBackend::generate(const std::vector<std::int32_t>& prompt, const
             // M13.1: draft acceptance and expert cache hits of this decode. The cache's policy thread counts a pass shortly after it ran, so the last passes of a request may be counted in the next one.
             if (opt_.speculative) {
                 long drafted = 0, accepted = 0;
-                for (int j = 1; j <= 3; ++j) { drafted += j * ss.rounds_k[j]; accepted += ss.accepted[j]; }
+                for (int j = 1; j <= engine::kMaxDrafts; ++j) { drafted += j * ss.rounds_k[j]; accepted += ss.accepted[j]; }
                 T("dec_drafted", static_cast<double>(drafted));
                 T("dec_accepted", static_cast<double>(accepted));
                 T("dec_draft_steps", static_cast<double>(ss.draft_steps));

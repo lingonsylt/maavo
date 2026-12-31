@@ -108,14 +108,15 @@ void screened_head(engine::Engine* e) {
         e->eval_window_keep(&text.back(), 1, pos, best(40), &am);
         text.push_back(e->sample_row(0, best(40), nullptr, 0, 11, static_cast<std::uint64_t>(pos)));
     }
-    std::vector<float> full(4 * V), part(4 * V), z(V);
-    for (int N = 1; N <= 4; ++N) {
+    constexpr int W = engine::kMaxWindow;
+    std::vector<float> full(W * V), part(W * V), z(V);
+    for (int N = 1; N <= W; ++N) {
         std::size_t rows = 0, bits = 0, above = 0, low = 0, computed = 0, argmax = 0, draws = 0;
         start();
         for (int pos = n0, i = 0; pos + N <= static_cast<int>(text.size()); pos += N, ++i) {
             const sampling::Params sp = std::vector<sampling::Params>{best(20), best(1), best(100), best(20, true), best(1, true)}[static_cast<std::size_t>(i % 5)];
             const int top = rows_needed(sp);
-            std::int32_t am[2][4], tok[2][4];
+            std::int32_t am[2][W], tok[2][W];
             for (int h = 0; h < 2; ++h) {
                 e->debug_full_head(h == 0);
                 e->eval_window_keep(text.data() + pos, N, pos, sp, am[h]);
@@ -185,7 +186,7 @@ void screened_drafts(engine::Engine* e) {
     e->debug_set_round_opts(engine::kRoundChain | engine::kRoundCutCatch);
     CHECK(e->mtp_rows_audit() == 0);
     const std::vector<std::int32_t> prompt = {248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 814, 20139, 1204, 264, 5010, 1898, 13325, 264};
-    constexpr int KINDS = 4, ND = 3;
+    constexpr int KINDS = 4, ND = engine::kMaxDrafts;
     int drafts = 0, other[KINDS] = {};
     e->reset();
     std::vector<std::int32_t> text = prompt;
@@ -195,7 +196,7 @@ void screened_drafts(engine::Engine* e) {
         const std::int32_t token = text.back();
         const std::uint64_t index = static_cast<std::uint64_t>(pos);
         const sampling::Params sp = best(std::vector<int>{20, 48, 2}[static_cast<std::size_t>(i % 3)]);
-        std::int32_t d[2][KINDS][ND], am[4];
+        std::int32_t d[2][KINDS][ND], am = 0;
         for (int h = 0; h < 2; ++h) {
             e->debug_full_head(h == 0);
             e->mtp_draft(pos, &token, &kept, 1, ND, d[h][0]);
@@ -208,7 +209,7 @@ void screened_drafts(engine::Engine* e) {
             for (int k = 0; k < KINDS; ++k) other[k] += d[0][k][j] != d[1][k][j];
             CHECK(d[0][1][j] == d[0][2][j]);
         }
-        e->eval_window_keep(&token, 1, pos, sp, am);
+        e->eval_window_keep(&token, 1, pos, sp, &am);
         e->mtp_keep_hidden(0);
         text.push_back(e->sample_row(0, sp, nullptr, 0, 3, index));
     }

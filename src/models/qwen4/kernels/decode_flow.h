@@ -15,6 +15,7 @@
 
 #include "decode_types.h"
 
+__host__ __device__ constexpr int min_cx(int a, int b) { return a < b ? a : b; }
 __host__ __device__ constexpr int lcm_cx(int a, int b) {
     int m = a;
     while (m % b) m += a;
@@ -71,16 +72,13 @@ template <class X> __host__ __device__ constexpr bool one_ahead() { return sizeo
 template <class T, int COLS, int N>
 struct LdsX {
     using Sh = RowShape<T, COLS>;
-    static constexpr int STEP = Sh::BPI * T::BE, TURNS = STEP % kStagePeriod ? 2 : 1;   // columns of a step; steps after which the order of the words repeats
-    static_assert(TURNS * STEP % kStagePeriod == 0);
+    static constexpr int STEP = Sh::BPI * T::BE;   // columns
+    static_assert(STEP % kStagePeriod == 0);
     struct Slot {};
-    const XAt<T> first, second;      // offsets for even and odd steps
-    __device__ __forceinline__ explicit LdsX(int lane) : first(Sh::block(lane), Sh::part(lane), true), second(Sh::block(lane) + (TURNS - 1) * Sh::BPI, Sh::part(lane), true) {}
+    const XAt<T> xa;
+    __device__ __forceinline__ explicit LdsX(int lane) : xa(Sh::block(lane), Sh::part(lane), true) {}
     template <int IT> __device__ __forceinline__ void load(Slot&) const {}
-    template <int IT> __device__ __forceinline__ typename XAt<T>::X get(Slot&, int n) const {
-        constexpr int COL = IT / TURNS * TURNS * STEP;
-        return (IT % TURNS ? second : first).staged(n * 2 * COLS + COL, COLS, N * 2 * COLS + n * rec_bytes(COLS) + rec_bytes(COL));
-    }
+    template <int IT> __device__ __forceinline__ typename XAt<T>::X get(Slot&, int n) const { return xa.staged(n * 2 * COLS + IT * STEP, COLS, N * 2 * COLS + n * rec_bytes(COLS) + rec_bytes(IT * STEP)); }
 };
 // Floats in memory, token n at x + n * stride:
 template <class T, int COLS, int N>
@@ -108,6 +106,7 @@ struct MemX {
 // ---------------------------------------------------------------------------------------------
 // Src: the wave's list of row groups; MASKED: some of them concern only some of the tokens. more(g): group g exists; bases(g, b): addresses of its RPW x NMAT rows (uniform; valid for any g); mask(g): tokens that need it (uniform).
 //      A lane finishes one row and token: store(g, i, n, v, aux) has the results of row i for token n, v[matrix]. Aux, load_aux(g, i, n, aux): what it needs from memory for that.
+//      place(g), if there is one: what store() needs and is the same on all lanes; store() gets it instead of g. Not all lanes are active there, so it must not call lane_of().
 template <class T, int COLS, int N, int RPW, int NMAT, int DEP, class Src, class Act = LdsX<T, COLS, N>>
 struct Flow {
     using L = LaneAt<T>;
@@ -169,7 +168,8 @@ struct Flow {
             v[m] = lane_sums<Sh::LL, 1, Out::have()>(a).v[0];
         }
         const int i = lane % Out::K, n = only < 0 ? Out::token(i) : only;
-        if (lane < Out::K && Out::token(i) < M) src.store(g, Out::row(i), n, v, x);
+        const auto to = [&] { if constexpr (requires { src.place(g); }) return src.place(g); else return g; }();
+        if (lane < Out::K && Out::token(i) < M) src.store(to, Out::row(i), n, v, x);
     }
     template <int J>
     __device__ __forceinline__ void compute(int g, const char* tab) {
@@ -383,6 +383,7 @@ struct Shot {
     using L = LaneAt<T>;
     using Sh = RowShape<T, COLS>;
     static constexpr int RPW = ROWS / Sh::RS;
+    static constexpr int PART = Grid<N, RPW>::K <= 1 << Sh::LL ? RPW : (RPW + 1) / 2;   // rows whose results the lanes of a row slot can take at once
     static_assert(Sh::NIT == 1 && RPW * Sh::RS == ROWS);
     const int lane;
     const L la;
@@ -403,6 +404,22 @@ struct Shot {
         activations(pin((const uint8_t PK_AS*)q), pin((const uint8_t PK_AS*)m), std::make_integer_sequence<int, N>{});
         issued();
     }
+    // The sums of the rows from FROM on
+    template <int FROM, class Store>
+    __device__ __forceinline__ void finish(const float (&acc)[RPW * N], const Store& store) {
+        constexpr int COUNT = min_cx(PART, RPW - FROM);
+        using Res = Grid<N, COUNT>;
+        static_assert(Res::K <= 1 << Sh::LL);
+        Floats<Res::K> a = {};
+#pragma unroll
+        for (int r = 0; r < COUNT; ++r)
+#pragma unroll
+            for (int n = 0; n < N; ++n) a.v[Res::index(n, r)] = acc[(FROM + r) * N + n];
+        const float v = lane_sums<Sh::LL, 1, Res::have()>(a).v[0];
+        const int n = Res::token(Sh::place(lane)), r = Res::row(Sh::place(lane));
+        if (n < N && r < COUNT) store(n, (FROM + r) * Sh::RS + Sh::slot(lane), v);
+        if constexpr (FROM + COUNT < RPW) finish<FROM + COUNT>(acc, store);
+    }
     // store(n, r, v): value of token n in row r of the ROWS, called by the lane that has it
     template <class Store>
     __device__ __forceinline__ void compute(const char* tab, const Store& store) {
@@ -420,16 +437,7 @@ struct Shot {
 #pragma unroll
             for (int r = 0; r < RPW; ++r) L::add(wu[r], x[n], acc[r * N + n]);
         }
-        using Res = Grid<N, RPW>;
-        static_assert(Res::K <= 1 << Sh::LL);
-        Floats<Res::K> a = {};
-#pragma unroll
-        for (int r = 0; r < RPW; ++r)
-#pragma unroll
-            for (int n = 0; n < N; ++n) a.v[Res::index(n, r)] = acc[r * N + n];
-        const float v = lane_sums<Sh::LL, 1, Res::have()>(a).v[0];
-        const int n = Res::token(Sh::place(lane)), r = Res::row(Sh::place(lane));
-        if (n < N && r < RPW) store(n, r * Sh::RS + Sh::slot(lane), v);
+        finish<0>(acc, store);
     }
 };
 

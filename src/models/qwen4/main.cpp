@@ -34,7 +34,7 @@ struct Args {
     // engine
     int ctx = 4096;
     std::string experts = "auto", exec = "window";
-    int spec = 0;                     // 0 = off, 1..3 = MTP draft length (the maximum with --spec-adaptive)
+    int spec = 0;                     // 0 = off, else MTP drafts per round (the most with --spec-adaptive)
     int spec_sampled_k = 0;           // M9.5
     bool spec_static_cost = false;    // M9.5b
     bool spec_clock_cost = false;     // M7.21b
@@ -43,7 +43,7 @@ struct Args {
     int mtp_request_rows = 0;         // V7
     std::string mtp_list, mtp_file;
     std::string mmproj;                // M11.3b: vision encoder; empty: requests with images are refused
-    bool spec_set = false, no_spec = false;   // M5.5: speculative decoding is on by default (adaptive k <= 3, --exec window); --spec K sets it explicitly, --no-spec / --spec 0 turn it off
+    bool spec_set = false, no_spec = false;   // M5.5: speculative decoding is on by default (adaptive, --exec window); --spec K sets it explicitly, --no-spec / --spec 0 turn it off
     bool no_mtp_file = false;          // M5.5: do not look for the default updated MTP file
     std::string prefill = "batched";   // M9.2: batched (Engine::prefill) | teacher
     int prefill_chunk = 4096;
@@ -85,8 +85,8 @@ void usage() {
         "  --wgs N           workgroups of the window kernel, 24 to 128 (0: 60, one per compute unit)\n"
         "  --miss-lanes N    with the expert cache: this many of them compute the missing experts and keep them (8); 0: all read them, and copies refill the cache\n"
         "  --head screened|full  screened: compute the logits only of the rows that a sketch of the output matrix (131 MiB) cannot rule out; full: all of them (screened)\n"
-        "  --spec K          speculative decoding with the MTP draft, K = 1..3 fixed (0: off); sampled requests use exact\n"
-        "                    DEFAULT (M5.5, --exec window): adaptive k <= 3 with --mtp-list config/draft_vocab_corpus.i32 (relative to the working directory); --no-spec turns it off\n"
+        "  --spec K          speculative decoding with the MTP draft, K = 1..4 fixed (0: off); sampled requests use exact\n"
+        "                    DEFAULT (--exec window): adaptive, up to 3 drafts, with --mtp-list config/draft_vocab_corpus.i32 (relative to the working directory); --no-spec turns it off\n"
         "                    speculative rejection sampling (--mtp-vocab 32768)\n"
         "  --spec-static-cost  reproducible sampled output: a sampled request never shares its passes with other requests\n"
         "  --spec-clock-cost  adaptive draft length from measured round times instead of the static cost table (the default before M7.21b)\n"
@@ -210,14 +210,14 @@ int main(int argc, char** argv) {
     if (!a.fake && a.no_spec && a.spec_set && a.spec > 0) { std::fprintf(stderr, "--no-spec contradicts --spec %d\n", a.spec); return 2; }
     if (!a.fake && !a.spec_set && !a.no_spec && a.exec == "window") {
         // M5.5 default: adaptive speculative decoding (measured: docs/reports/task_m5.5_report.md). Explicit and logged; every precondition that fails is an error, not a silent fallback.
-        a.spec = 3;
+        a.spec = maavo::engine::kUsualDrafts;
         a.spec_adaptive = true;
         if (a.mtp_list.empty()) a.mtp_list = "config/draft_vocab_corpus.i32";
         if (!std::ifstream(a.mtp_list).good()) {
             std::fprintf(stderr, "default speculative decoding needs the draft vocabulary list %s (run from the repository root, pass --mtp-list, or turn it off with --no-spec)\n", a.mtp_list.c_str());
             return 2;
         }
-        std::fprintf(stderr, "speculative decoding: default on (adaptive k <= 3, --mtp-list %s, --mtp-vocab %d); --no-spec turns it off\n", a.mtp_list.c_str(), a.mtp_vocab);
+        std::fprintf(stderr, "speculative decoding: default on (adaptive, up to %d drafts, --mtp-list %s, --mtp-vocab %d); --no-spec turns it off\n", a.spec, a.mtp_list.c_str(), a.mtp_vocab);
     }
     if (!a.fake && a.no_spec && a.spec_set == false) a.spec = 0;
     std::string reason;
@@ -261,7 +261,7 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "unknown --exec %s\n", a.exec.c_str()); return 2; }
         if (a.spec == 0 && !a.mtp_file.empty()) { std::fprintf(stderr, "--mtp-file needs --spec\n"); return 2; }
         if (a.spec > 0) {
-            if (a.spec > 3) { std::fprintf(stderr, "--spec must be 1..3\n"); return 2; }
+            if (a.spec > maavo::engine::kMaxDrafts) { std::fprintf(stderr, "--spec must be 1..%d\n", maavo::engine::kMaxDrafts); return 2; }
             if (a.mtp_list.empty()) { std::fprintf(stderr, "--spec needs --mtp-list (config/draft_vocab_*.i32)\n"); return 2; }
             if (a.mtp_file.empty() && !a.no_mtp_file) {
                 // M5.5: explicit lookup of the updated MTP block (M5.4). Only for a model whose own block 40 has other experts than Q4_K (the IQ2_XXS file already has the updated block).
@@ -310,7 +310,7 @@ int main(int argc, char** argv) {
         server::EngineBackendOptions bo;
         bo.ctx = a.ctx;
         bo.speculative = a.spec > 0;
-        bo.spec_k = a.spec > 0 ? a.spec : 3;
+        if (a.spec > 0) bo.spec_k = a.spec;
         bo.spec_adaptive = a.spec_adaptive;
         bo.spec_sampled_k = a.spec_sampled_k;
         bo.spec_static_cost = a.spec_static_cost;

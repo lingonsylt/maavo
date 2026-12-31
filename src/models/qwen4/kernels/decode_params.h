@@ -17,14 +17,15 @@ constexpr int kE = 2048, kHC = 4, kHD = kHC * kE, kFF = 512;   // embedding, res
 constexpr int kNV = 32, kGH = 128, kCD = 8192;                 // GDN: heads, channels of a head, channels of the causal convolution
 constexpr int kMix = 4096;                                     // channels of a token mixer's output in front of its projection
 
-constexpr int kWMax = 4;             // tokens per pass
-constexpr int kRing = 5;             // snapshots of the short recurrent states: the one after position p lies in slot p mod kRing
+constexpr int kWMax = 5;             // tokens per pass: a pending one and
+constexpr int kMaxDraft = kWMax - 1; // drafts
+constexpr int kRing = kWMax + 1;     // snapshots of the short recurrent states: the one after position p lies in slot p mod kRing
 constexpr int kCSlot = kCD * 3, kHistSlot = 9 * kHD;   // floats of a snapshot: convolution of a GDN block, PLE history
 // The long one, a matrix S [channel][key] per head of a GDN block. Every token takes S to decay * S + delta k^T. Writing it back after every token would cost more than all the rest of the block, so
 // memory holds S as it was in front of an earlier position, the base, and the factors decay, delta and k of the tokens since. A pass takes the same steps again, in the same order: S has the same
 // bits as if it had never left the registers. When the ring of factors is nearly full, a pass writes S back and becomes the base.
 constexpr int kSSlot = kNV * kGH * kGH;       // floats of S
-constexpr int kFactors = 16, kReplay = kFactors - kWMax;     // tokens in the ring: the factors of position p lie in slot p mod kFactors; most tokens between the base and a pass
+constexpr int kReplay = 12, kFactors = kReplay + kWMax;      // most tokens between the base and a pass; tokens in the ring: the factors of position p lie in slot p mod kFactors
 constexpr int kKeyHeads = 16;        // heads j and j + 16 have the same key
 constexpr int kFDelta = kKeyHeads * kGH, kFDecay = kFDelta + kNV * kGH, kFSlot = kFDecay + 64;   // floats of a slot: keys [kKeyHeads][spread_at(key)], deltas [kNV][kGH], decays [kNV]
 constexpr int spread_at(int i) { return (i & 15) * 8 + (i >> 4); }   // a lane of the wave reads its share of a key in one piece (decode_gdn.h)
@@ -312,6 +313,7 @@ struct PGlobalW {
 
 // ---- a pass over tokens of several sequences (decode_window_ms*.hip) ------------------------------------------------------------------------------------------------
 // The tokens of a sequence are neighbours in the window and have consecutive positions. Only the addresses of the state differ from a pass over one sequence.
+constexpr int kMsTokens = 4;         // tokens per pass
 constexpr int kMsSlots = 8;          // sequences per engine (0: the primary one, whose K and V are flat)
 constexpr int kMsPage = 1024;        // positions per page
 // A page of the pool: 1024 rows of K, 1024 of V, 1024 indexer rows, 256 pooled blocks. mK = bytes of a page / bytes of a K row, mI = mP = bytes of a page / 256. The scales lie apart.
@@ -321,10 +323,10 @@ struct PSessDesc {
     const PState PK_AS * L;          // [n_layer + 1], the MTP block last
 };
 struct PTokMs {
-    int pos[kWMax], sid[kWMax];      // of token n: position, sequence
+    int pos[kMsTokens], sid[kMsTokens];      // of token n: position, sequence
     int nrun, pad0, pad1, pad2;      // sequences in the pass
-    int run_b[kWMax], run_w[kWMax];  // of run r: first token, tokens
-    PFold fold[kWMax];               // (PTokenW::fold is not used)
+    int run_b[kMsTokens], run_w[kMsTokens];  // of run r: first token, tokens
+    PFold fold[kMsTokens];           // (PTokenW::fold is not used)
     const PSessDesc PK_AS * sess;    // [kMsSlots]
 };
 

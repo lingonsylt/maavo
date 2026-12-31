@@ -43,7 +43,9 @@ __device__ __forceinline__ int draw_draft(const PGlobalW* G, const PMtp* M, int 
     bool last = fin;
     if (!fin && D.gate) {
         const auto qmax = [](unsigned long long W) { return W <= 1 ? 1.0 : 17592186044416.0 / (double)W; };   // 2^44 / W
-        last = !(di == 0 ? qmax(c.W) >= D.first : qmax(D.qst[di - 1].W) * qmax(c.W) >= D.second);
+        double sure = qmax(di ? D.qst[0].W : c.W);
+        for (int i = 1; i <= di; ++i) sure *= qmax(i < di ? D.qst[i].W : c.W);
+        last = !(sure >= D.compute[di]);
     }
     if (publish && me.t == 0) {
         put_draft(M, di, row);

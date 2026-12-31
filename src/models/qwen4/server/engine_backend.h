@@ -29,7 +29,7 @@ struct EngineBackendOptions {
     std::string model_name = "qwen4-35b-a3b";
     int ctx = 4096;               // = EngineOptions::max_ctx the engine was opened with
     bool speculative = false;     // MTP draft + verify (engine opened with mtp = true, ExecMode::Window)
-    int spec_k = 3;               // draft length 1..3 (fixed), the maximum when spec_adaptive
+    int spec_k = engine::kUsualDrafts;   // drafts per round (fixed), the most when spec_adaptive
     bool spec_static_cost = false;   // M9.5b: adaptive controller with a static cost table (deterministic k), and a sampled request never shares its passes: reproducible output
     bool spec_table_cost = true;     // M7.21b: the adaptive controller uses the static cost table; false: measured times (one slow first round then fixes the draft length)
     int spec_sampled_k = 0;       // M9.5: > 0: sampled requests use this fixed draft length instead of the adaptive controller (a sampled request then never shares its passes, and its output is reproducible)

@@ -90,12 +90,12 @@ MAAVO_TEST(window_matches_sequential) {
             next = am;
         }
     }
-    for (int N = 2; N <= 4; ++N) {
+    for (int N = 2; N <= engine::kMaxWindow; ++N) {
         prefill(f);
         std::size_t bit_equal_rows = 0, rows = 0, same_am = 0;
         double worst = 0;
         for (int j = 0; j + N <= 24; j += N) {
-            std::int32_t am[4];
+            std::int32_t am[engine::kMaxWindow];
             std::vector<float> lg(std::size_t(N) * f.V);
             f.eng->eval_window(cont.data() + j, N, P + j, am, lg.data());
             CHECK(f.eng->n_past() == P + j + N);
@@ -112,15 +112,15 @@ MAAVO_TEST(window_matches_sequential) {
         CHECK(same_am == rows);
         CHECK(bit_equal_rows == rows);
     }
-    // windows of mixed sizes (the 3-token window runs the 4-token instantiation)
+    // windows of mixed sizes
     {
         prefill(f);
-        const int sizes[] = {3, 1, 4, 2, 2, 3, 4, 1, 4};
+        const int sizes[] = {3, 1, 5, 2, 4, 5, 3, 1};
         int j = 0;
         std::size_t rows = 0, eq = 0;
         for (int N : sizes) {
             if (j + N > 24) break;
-            std::int32_t am[4];
+            std::int32_t am[engine::kMaxWindow];
             std::vector<float> lg(std::size_t(N) * f.V);
             f.eng->eval_window(cont.data() + j, N, P + j, am, lg.data());
             for (int i = 0; i < N; ++i) {
@@ -140,8 +140,10 @@ MAAVO_TEST(window_rollback) {
     std::string err;
     if (!open_fx(f, err)) { CHECK(err.empty()); return; }
     const int P = static_cast<int>(kPrompt.size());
-    // window A = 4 tokens, keep 1 (rollback to P + 1), then a different window B of 3 tokens; reference = fresh sequential run of {a0, b0, b1, b2}
-    const std::vector<std::int32_t> A = {760, 1156, 6587, 449}, B = {15673, 314, 1204};
+    // the largest window A, keep 1 token (rollback to P + 1), then a different window B of 3 tokens; reference = fresh sequential run of {a0, b0, b1, b2}
+    constexpr int W = engine::kMaxWindow;
+    const std::vector<std::int32_t> A = {760, 1156, 6587, 449, 264}, B = {15673, 314, 1204};
+    static_assert(W == 5);
     std::vector<std::int32_t> seq = {A[0], B[0], B[1], B[2]};
     prefill(f);
     std::vector<std::int32_t> ref_am;
@@ -149,10 +151,10 @@ MAAVO_TEST(window_rollback) {
     seq_eval(f, seq, P, ref_am, ref_lg);
 
     prefill(f);
-    std::int32_t am[4];
-    std::vector<float> lg(4 * f.V);
-    f.eng->eval_window(A.data(), 4, P, am, lg.data());
-    CHECK(f.eng->n_past() == P + 4);
+    std::int32_t am[W];
+    std::vector<float> lg(W * f.V);
+    f.eng->eval_window(A.data(), W, P, am, lg.data());
+    CHECK(f.eng->n_past() == P + W);
     f.eng->rollback(P + 1);
     CHECK(f.eng->n_past() == P + 1);
     std::vector<float> lg2(3 * f.V);
@@ -167,7 +169,7 @@ MAAVO_TEST(window_rollback) {
     }
     // the first token of the first window is still the one evaluated before the rollback: its logits are those of the sequential run
     const std::size_t bad0 = count_bit_diff(lg.data(), ref_lg.data(), f.V, w) != 0 || am[0] != ref_am[0];
-    std::printf("       rollback 4 -> 1, then window of 3: mismatching rows %zu (+%zu for the kept token), worst |diff| %.3e\n", bad, bad0, worst);
+    std::printf("       rollback 5 -> 1, then window of 3: mismatching rows %zu (+%zu for the kept token), worst |diff| %.3e\n", bad, bad0, worst);
     CHECK(bad == 0);
     CHECK(bad0 == 0);
 
@@ -180,7 +182,7 @@ MAAVO_TEST(window_rollback) {
     std::vector<float> ref2_lg;
     seq_eval(f, seq2, P, ref2, ref2_lg);
     prefill(f);
-    f.eng->eval_window(A.data(), 4, P, am, nullptr);
+    f.eng->eval_window(A.data(), W, P, am, nullptr);
     f.eng->rollback(P);
     CHECK(f.eng->n_past() == P);
     std::vector<std::int32_t> got(seq2.size());
@@ -192,7 +194,7 @@ MAAVO_TEST(window_rollback) {
         bad2 += got[i] != ref2[i];
         bad2 += count_bit_diff(got_lg.data() + i * f.V, ref2_lg.data() + i * f.V, f.V, w) != 0;
     }
-    std::printf("       rollback 4 -> 0, then windows 2 + 3: mismatching rows %zu\n", bad2);
+    std::printf("       rollback 5 -> 0, then windows 2 + 3: mismatching rows %zu\n", bad2);
     CHECK(bad2 == 0);
 
     // errors are loud
@@ -206,7 +208,8 @@ MAAVO_TEST(window_rollback) {
     try { f.eng->eval_window(A.data(), 4, P + 3, am, nullptr); } catch (const std::exception&) { threw = true; }   // does not continue the sequence
     CHECK(threw);
     threw = false;
-    try { f.eng->eval_window(A.data(), 5, P + 5, am, nullptr); } catch (const std::exception&) { threw = true; }
+    const std::vector<std::int32_t> many(W + 1, 760);
+    try { f.eng->eval_window(many.data(), W + 1, P + 5, am, nullptr); } catch (const std::exception&) { threw = true; }
     CHECK(threw);
 }
 
@@ -347,11 +350,11 @@ MAAVO_TEST(window_long_context_topk) {
     std::vector<std::int32_t> ref_am;
     std::vector<float> ref_lg;
     seq_eval(f, toks, P, ref_am, ref_lg);
-    for (int N = 2; N <= 4; ++N) {
+    for (int N = 2; N <= engine::kMaxWindow; ++N) {
         fill();
         std::size_t rows = 0, eq = 0;
         for (int j = 0; j + N <= G; j += N) {
-            std::int32_t am[4];
+            std::int32_t am[engine::kMaxWindow];
             std::vector<float> lg(std::size_t(N) * f.V);
             f.eng->eval_window(toks.data() + j, N, P + j, am, lg.data());
             for (int i = 0; i < N; ++i) {

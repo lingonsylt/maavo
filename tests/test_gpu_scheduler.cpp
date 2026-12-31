@@ -273,7 +273,6 @@ std::vector<std::vector<std::vector<std::int32_t>>> run_agents(Env& v, const std
         server::EngineBackendOptions bo;
         bo.ctx = 4096;
         bo.speculative = spec;
-        bo.spec_k = 3;
         bo.spec_adaptive = spec;
         bo.spec_sampled_k = sampled_k;
         bo.spec_static_cost = static_cost;
@@ -412,7 +411,6 @@ MAAVO_TEST(sched_concurrent_exact) {
         server::EngineBackendOptions bo;
         bo.ctx = 4096;
         bo.speculative = true;
-        bo.spec_k = 3;
         bo.spec_adaptive = true;
         bo.prefix_reuse = true;
         bo.max_sessions = 5;
@@ -604,7 +602,6 @@ MAAVO_TEST(sched_resource_boundaries) {
     server::EngineBackendOptions bo;
     bo.ctx = 4096;
     bo.speculative = true;
-    bo.spec_k = 3;
     bo.prefix_reuse = true;
     bo.max_sessions = 4;
     bo.park_mib = 1024;
@@ -761,7 +758,7 @@ bool r2_same(const R2Turn& a, const R2Turn& b) {
 engine::SpecConfig r2_spec(bool gate) {
     engine::SpecConfig sc;
     sc.adaptive = sc.static_cost = true;
-    if (gate) sc.gate = {0.5, 0.25, 0.1, 0.2};
+    if (gate) sc.gate = {{0.5, 0.25, 0.1}, {0.1, 0.2, 0.2}};
     return sc;
 }
 bool r2_open(Env& v) {

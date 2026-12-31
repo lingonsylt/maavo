@@ -43,6 +43,8 @@
 
 namespace maavo::engine {
 
+static_assert(kMaxWindow == maavo_pk::kWMax && kMaxDrafts == maavo_pk::kMaxDraft);
+
 using gpu::DeviceBuffer;
 using gpu::ExpertPtrsHost;
 using gpu::MoeKind;
@@ -448,7 +450,7 @@ struct Engine::Impl {
     struct Ms {
         bool on = false;
         int S = 0, R = 0;                          // secondaries (descriptor slots 1..S), their ring slots
-        std::unique_ptr<DecodeObject> window[maavo_pk::kWMax];
+        std::unique_ptr<DecodeObject> window[maavo_pk::kMsTokens];
         DeviceBuffer rings, pool, scales, pt, desc, hprev;
         std::size_t page_bytes = 0, ring_bytes = 0, rowb = 0;
         int npages = 0, maxpg = 0, nq = 0;
@@ -2182,6 +2184,9 @@ void Engine::Impl::mtp_request_rows(const std::int32_t* prompt, int n) {
 }
 
 // Steps of a chain that end before the experts and log none
+static std::runtime_error refused_drafts(const char* who, int n) {
+    return std::runtime_error(std::string(who) + ": " + std::to_string(n) + " drafts (1.." + std::to_string(maavo_pk::kMaxDraft) + " supported)");
+}
 static int unlogged_steps(const maavo_pk::PTokenM& tk) { return tk.cut_catch ? tk.ncatch - (tk.nd > 0 ? 1 : 0) : 0; }
 
 // Checks what a draft chain is asked for and fills in the part of the kernel's argument that every use of it has. The embeddings of the catch-up tokens stay in pinned memory, where the kernel reads
@@ -2407,7 +2412,7 @@ int Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const i
                                     std::uint64_t seed, std::uint64_t index0, std::int32_t* drafts, const sampling::DraftGate* gate, int* n_steps) {
     using namespace maavo_pk;
     Mtp& M = mtp;
-    if (nd < 1 || nd > 3) throw std::runtime_error("mtp_draft_sampled: " + std::to_string(nd) + " drafts (1..3 supported)");
+    if (nd < 1 || nd > kMaxDraft) throw refused_drafts("mtp_draft_sampled", nd);
     const auto t0 = std::chrono::steady_clock::now();
     PTokenM first = chain_args("mtp_draft_sampled", pos0, ctoks, hsel, ncatch, nd);
     first.nd = 1;
@@ -2434,7 +2439,7 @@ int Engine::Impl::mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const i
     PTokenM next = first;
     next.ncatch = 1;
     next.hsrc[0] = M.chain.g.Hb + std::size_t(kWMax) * HD;
-    double qmax[3] = {};   // largest probability of every draft distribution, for the gate
+    double qmax[kMaxDraft] = {};   // largest probability of every draft distribution, for the gate
     for (int j = 1; j < nd; ++j) {
         const bool pen = sp.has_penalties();   // the history of draft j contains draft j - 1: one host round trip per step
         if (pen) MAAVO_HIP(hipMemcpyAsync(M.chain.reply->tokens + (j - 1), M.d_tok + (j - 1), sizeof(*M.d_tok), hipMemcpyDeviceToHost, stream));
@@ -2682,7 +2687,7 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
     Impl& I = *impl_;
     Impl::Mtp& M = I.mtp;
     if (!round_ready(sp)) throw std::logic_error("sampled_round: not available for this engine or these sampling parameters");
-    if (k < 1 || k > 3) throw std::runtime_error("sampled_round: 1..3 drafts");
+    if (k < 1 || k > kMaxDraft) throw refused_drafts("sampled_round", k);
     if (start_pos != I.n_past || cpos0 + ncatch != start_pos + 1) throw std::runtime_error("sampled_round: the draft does not end at the window's first position");
     if (pend < 0 || static_cast<std::uint32_t>(pend) >= I.cfg.n_vocab) throw std::runtime_error("sampled_round: token id outside the vocabulary");
     const auto t0 = std::chrono::steady_clock::now();
@@ -2705,10 +2710,10 @@ Engine::RoundResult Engine::sampled_round(int cpos0, const std::int32_t* ctoks, 
     tk.ds.mail = &mail;
     tk.ds.seq = I.rnd.seq;
     tk.ds.gate = gate ? 1 : 0;
-    if (gate) { tk.ds.first = gate->first; tk.ds.second = gate->second; }
+    if (gate) std::copy_n(gate->compute, kMaxDraft - 1, tk.ds.compute);
     ++I.st.round_fused;
     int steps = k, keep = k;   // drafts computed, drafts verified
-    double qmax[3] = {};
+    double qmax[kMaxDraft] = {};
     if (I.cache) I.cache->check();
     bool over = false;
     std::int32_t win[kWMax] = {pend};
@@ -2795,7 +2800,7 @@ Engine::RoundResult Engine::copy_round(int cpos0, const std::int32_t* ctoks, con
     Impl& I = *impl_;
     Impl::Mtp& M = I.mtp;
     if (!round_ready(sp)) throw std::logic_error("copy_round: not available for this engine or these sampling parameters");
-    if (k < 1 || k > 3) throw std::runtime_error("copy_round: 1..3 drafts");
+    if (k < 1 || k > kMaxDraft) throw refused_drafts("copy_round", k);
     if (start_pos != I.n_past || cpos0 + ncatch != start_pos + 1) throw std::runtime_error("copy_round: the catch-up does not end at the window's first position");
     std::int32_t win[kWMax] = {pend};
     std::copy_n(drafts, k, win + 1);
@@ -2837,7 +2842,8 @@ Engine::RoundResult Engine::copy_round(int cpos0, const std::int32_t* ctoks, con
     return out;
 }
 Engine::VerifyResult Engine::verify_copied(int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0) {
-    if (k < 1 || k > 3 || impl_->win_n != k + 1) throw std::runtime_error("verify_copied: the last window pass must be an eval_window_keep of the pending token and 1..3 drafts");
+    if (k < 1 || k > maavo_pk::kMaxDraft) throw refused_drafts("verify_copied", k);
+    if (impl_->win_n != k + 1) throw std::runtime_error("verify_copied: the last window pass must be an eval_window_keep of the pending token and the drafts");
     std::vector<std::int32_t> h;   // the penalties' view; row j sees the drafts before it
     prepare_penalty_history(h, sp, hist, n_hist, k);
     VerifyResult v;
@@ -4526,7 +4532,7 @@ void Engine::Impl::ms_setup(int S, int R, std::size_t pool_bytes) {
     if (need > free_b)
         throw std::runtime_error("unavailable: ms_configure needs " + std::to_string(need >> 20) + " MiB of VRAM (rings " + std::to_string(ms.ring_bytes >> 20) + " MiB, pool " +
                                  std::to_string((std::size_t(ms.npages) * ms.page_bytes) >> 20) + " MiB), " + std::to_string(free_b >> 20) + " MiB free");
-    for (int n = 1; n <= kWMax; ++n)
+    for (int n = 1; n <= kMsTokens; ++n)
         if (!ms.window[n - 1]) ms.window[n - 1] = std::make_unique<DecodeObject>("decode_window_ms" + std::to_string(n), "decode_window_ms", trunk.g);
     ms.rings.alloc(ms.ring_bytes);
     MAAVO_HIP(hipMemset(ms.rings.data(), 0, ms.ring_bytes));
@@ -4865,7 +4871,7 @@ void Engine::eval_ms_keep(const MsRun* runs, int nruns, std::int32_t* argmax) {
 void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* argmax, float* host_logits, int keep) {
     using namespace maavo_pk;
     if (!ms.on) throw std::runtime_error("eval_ms: ms_configure first");
-    if (nruns < 1 || nruns > kWMax) throw std::runtime_error("eval_ms: 1.." + std::to_string(kWMax) + " runs");
+    if (nruns < 1 || nruns > kMsTokens) throw std::runtime_error("eval_ms: 1.." + std::to_string(kMsTokens) + " runs");
     int N = 0;
     int needed = 0;
     bool seen[kMsSlots] = {};
@@ -4883,7 +4889,7 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
             if (x.tokens[i] < 0 || static_cast<std::uint32_t>(x.tokens[i]) >= cfg.n_vocab) throw std::runtime_error("eval_ms: token id outside the vocabulary");
         N += x.n;
     }
-    if (N > kWMax) throw std::runtime_error("eval_ms: " + std::to_string(N) + " tokens (at most " + std::to_string(kWMax) + " per pass)");
+    if (N > kMsTokens) throw std::runtime_error("eval_ms: " + std::to_string(N) + " tokens (at most " + std::to_string(kMsTokens) + " per pass)");
     if (needed > static_cast<int>(ms.free_pages.size()))
         throw std::runtime_error("unavailable: eval_ms: insufficient multi-session pages");
     // Reserve the entire pass before uploading any new page table. A failed
@@ -4936,7 +4942,7 @@ void Engine::Impl::eval_ms(const Engine::MsRun* runs, int nruns, std::int32_t* a
     }
     tm.nrun = nruns;
     tm.sess = ms.desc_dev();
-    Position t[kWMax];
+    Position t[kMsTokens];
     for (int r = 0, i = 0; r < nruns; ++r) {
         const MsRun& x = runs[r];
         Position at = before(x.sid == 0 ? history : ms.sess[x.sid].history, tm.pos[i]);   // the predecessors of a token are those of its own session

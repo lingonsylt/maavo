@@ -1,7 +1,7 @@
 // maavo-long (task M7.1): long-context and prefix-cache measurements on the real engine.
 //   --mode depth    batched prefill of L corpus tokens, then plain and speculative decoding at that depth (tok/s, VRAM, cache hit rate)
 //   --mode needle   needle-in-a-haystack: a fact hidden at a relative depth in L tokens of corpus text, asked after the text
-//   --mode dump     teacher-forced logits of the last --dump-n positions of an L-token prompt to a file (parity F16 vs int8 KV); --dump-win W (1..4): those
+//   --mode dump     teacher-forced logits of the last --dump-n positions of an L-token prompt to a file (parity F16 vs int8 KV); --dump-win W (1..5): those
 //                   positions go through the decode window kernel in windows of W tokens instead of the batched prefill (M7.3)
 //   --mode cmp      compares two dump files: mean KL, top-1 agreement, max |logit error|
 //   --mode prefix   multi-turn agentic replay with and without prefix reuse
@@ -9,8 +9,8 @@
 //                   with --load-state every run restores it instead of prefilling (M7.5; bit-exact, see --mode statecheck)
 //   --mode spillcheck  M10.6a: spill / restore times at depth --lens L1,L2 (from VRAM, from the pool, restore through staging and into the pool) and exactness (logits of 32 steps)
 //   --mode statecheck  prefill L tokens, save the state, decode 32 tokens and hash their logits; reset, load the state, decode again: the logits and tokens must be bit-identical
-//   --mode passes   M7.7: ms per window pass at fixed N (--ns 1,2,3,4) at depth --lens L, replaying the greedy continuation (all drafts "accepted"), with cache counters and, with --prof,
-//                   the per-phase profile; --fixk K (1..3) in depth mode runs fixed-k speculation and prints draft / verify ms per round
+//   --mode passes   M7.7: ms per window pass at fixed N (--ns 1,2,3,4,5) at depth --lens L, replaying the greedy continuation (all drafts "accepted"), with cache counters and, with --prof,
+//                   the per-phase profile; --fixk K (1..4) in depth mode runs fixed-k speculation and prints draft / verify ms per round
 //   --mode ab       paired comparison of kernel builds in one process: --ab DIR[,DIR..] names directories with other builds of the decode objects; the word `full` in the list is the engine's own
 //                   build with the full output head, `stream:WORKGROUPS[:DEPTH[:MIB]]` the same build with that many streamers (Engine::debug_set_streamers).
 //                   Every pass of the replay runs once cold (its experts may be missing) and then once per build from the same state, in rotated order;
@@ -277,7 +277,6 @@ int run_depth(Ctx& c) {
                 hk.on_token = [&](std::int32_t) { stamp.push_back(now_s()); return true; };
                 engine::SpecConfig sc;
                 sc.adaptive = a.fixk == 0;
-                sc.kmax = 3;
                 if (a.fixk > 0) sc.k = a.fixk;
                 engine::SpecStats ss;
                 std::vector<std::int32_t> out;
@@ -290,7 +289,7 @@ int run_depth(Ctx& c) {
                 if (mode == 1) spec_tpr.push_back(ss.rounds ? double(ss.committed) / ss.rounds : 0.0);
                 std::printf("  L=%d %s run %d: %s %.1f ms (%.1f tok/s), decode %.2f tok/s (%ld tokens in %.3f s; per 128 tokens: %s)%s", L, mode == 0 ? "plain" : "spec-adaptive", r + 1, a.load_state.empty() ? "prefill" : "state load", tp, L / (tp / 1000.0), tps,
                             o.n_generated, o.decode_s, win.c_str(), mode == 1 ? "" : "\n");
-                if (mode == 1) std::printf(", %.3f committed/round over %ld rounds, rounds by k: %ld/%ld/%ld\n", ss.rounds ? double(ss.committed) / ss.rounds : 0.0, ss.rounds, ss.rounds_k[1], ss.rounds_k[2], ss.rounds_k[3]);
+                if (mode == 1) std::printf(", %.3f committed/round over %ld rounds, %s\n", ss.rounds ? double(ss.committed) / ss.rounds : 0.0, ss.rounds, ss.drafts().c_str());
                 if (mode == 1 && ss.rounds > 0) {   // M7.7: cost of a round split into the MTP draft and the verify window
                     std::printf("    rounds: %ld, mean %.3f ms per round = draft %.3f + verify %.3f + rollback %.3f ms; verify by N:", ss.rounds, (ss.draft_ms + ss.verify_ms + ss.rollback_ms) / ss.rounds, ss.draft_ms / ss.rounds, ss.verify_ms / ss.rounds, ss.rollback_ms / ss.rounds);
                     for (const auto& kv : ss.verify_by_n) std::printf(" N=%d %.3f ms (x%ld)", kv.first, kv.second.first / kv.second.second, kv.second.second);
@@ -396,10 +395,10 @@ int run_dump(Ctx& c) {
     const double t0 = now_s();
     if (a.dump_win > 0) {
         // M7.3: the last cnt positions teacher-forced through the decode (window) kernel in windows of dump_win tokens, logits of every position
-        const int W = std::min(4, a.dump_win);
+        const int W = std::min(engine::kMaxWindow, a.dump_win);
         if (L - cnt > 0) e.prefill(prompt.data(), L - cnt, &first);
         std::vector<float> lg(std::size_t(W) * V);
-        std::int32_t am[4];
+        std::int32_t am[engine::kMaxWindow];
         for (int i = L - cnt; i < L; i += W) {
             const int nw = std::min(W, L - i);
             e.eval_window(prompt.data() + i, nw, i, am, lg.data());
@@ -551,7 +550,6 @@ int run_prefix(Ctx& c) {
             gp.ctx_limit = e.n_past() + 64;
             engine::SpecConfig sc;
             sc.adaptive = true;
-            sc.kmax = 3;
             engine::decode(e, prompt, first, gp, eog, a.mtp && a.spec ? &sc : nullptr, nullptr, {}, &r.gen);
             if (reuse) e.prefix_checkpoint();
             std::printf("  pass %s turn %d: prompt %d tokens, kept %d (%s), restore %.1f ms, prefill %.1f ms, TTFT %.1f ms, generated %zu tokens\n", reuse ? "REUSE" : "FULL", t + 1, r.n_prompt, r.kept,
@@ -763,21 +761,21 @@ int run_passes(Ctx& c) {
                 int measured = 0;
                 int fed = 0;
                 const int warm_passes = (a.warm + N - 1) / N;
-                const int nhash = a.hash_logits ? total / 12 * 12 : 0;   // a multiple of every N
+                const int nhash = a.hash_logits ? total / 60 * 60 : 0;   // a multiple of every N
                 std::vector<float> hl(nhash > 0 ? static_cast<std::size_t>(N) * e.config().n_vocab : 0);
                 std::uint64_t lhash = 1469598103934665603ull;
                 long mism = 0;
                 const unsigned pages = e.stats().stream_pages;
                 for (int p = 0; fed + N <= total; ++p) {
                     if (p == warm_passes && e.has_expert_cache()) { e.cache_sync(); e.cache_reset_stats(); }
-                    std::int32_t am4[4] = {};
+                    std::int32_t am_n[engine::kMaxWindow] = {};
                     const double t0 = now_s();
-                    e.eval_window(seq.data() + fed, N, e.n_past(), am4, nhash > 0 ? hl.data() : nullptr);
+                    e.eval_window(seq.data() + fed, N, e.n_past(), am_n, nhash > 0 ? hl.data() : nullptr);
                     const double dt = (now_s() - t0) * 1000.0;
                     if (fed + N <= nhash) {
                         const auto* b = reinterpret_cast<const std::uint8_t*>(hl.data());
                         for (std::size_t q = 0; q < hl.size() * sizeof(float); ++q) { lhash ^= b[q]; lhash *= 1099511628211ull; }
-                        for (int i = 0; i < N; ++i) mism += am4[i] != seq[static_cast<std::size_t>(fed + i) + 1];
+                        for (int i = 0; i < N; ++i) mism += am_n[i] != seq[static_cast<std::size_t>(fed + i) + 1];
                     }
                     fed += N;
                     if (p < warm_passes) continue;
@@ -1140,8 +1138,8 @@ int run_spillcheck(Ctx& c) {
 // ---- ab: kernel builds against each other in one process ---------------------------------------------------------------------------------------------------------------
 // The replay of --mode passes, but every pass runs 1 + 2 K times from the same state (rollback in between): first cold by the builds in turn, then by all K builds in rotated order with every
 // expert of the pass resident, twice each, and the second one counts: it finds in the caches of the card what a pass of the same build left there, as in production. The runs are paired, so a
-// few hundred passes resolve differences of some tens of microseconds. Then the same for the draft chain (one catch-up token, three drafts), behind a chain and a window pass of the same build.
-// --ab: directories with decode_window_n1..n4.co and decode_mtp.co (Engine::debug_add_kernels), `full` for the full output head, or `stream:WORKGROUPS[:DEPTH[:MIB]]` for passes with so many
+// few hundred passes resolve differences of some tens of microseconds. Then the same for the draft chain (one catch-up token, three drafts or --fixk), behind a chain and a window pass of the same build.
+// --ab: directories with decode_window_n1..n5.co and decode_mtp.co (Engine::debug_add_kernels), `full` for the full output head, or `stream:WORKGROUPS[:DEPTH[:MIB]]` for passes with so many
 // streamers (Engine::debug_set_streamers); build 0 is the engine's own. All others have the streamers of --streamers.
 int run_ab(Ctx& c) {
     const Args& a = c.a;
@@ -1193,7 +1191,7 @@ int run_ab(Ctx& c) {
     const std::size_t V = e.config().n_vocab;
     std::vector<float> ref, got;   // logits of the cold and of the last run of a group
 
-    struct Run { double ms = 0; std::int32_t tokens[4] = {-1, -1, -1, -1}; };
+    struct Run { double ms = 0; std::int32_t tokens[engine::kMaxWindow] = {}; };
     // Groups of launches: next(g) prepares group g, launch() does it once and can be repeated, before() runs in front of a launch that counts. `skip`: groups that only warm up
     const auto compare = [&](const std::string& what, int groups, int skip, const auto& next, const auto& before, const auto& launch, const auto& profile_of) {
         struct Arm { std::vector<double> warm, cold; double missing = 0, miss_ms = 0, pages = 0; tools::PhaseProfile profile; long token_diff = 0, logit_diff = 0; double logit_max = 0; };
@@ -1220,7 +1218,7 @@ int run_ab(Ctx& c) {
                     first.miss_ms += first.cold.back() - r.ms;
                 }
                 if (a.prof) profile_of(arm.profile);
-                arm.token_diff += !std::equal(r.tokens, r.tokens + 4, cold.tokens);
+                arm.token_diff += !std::equal(std::begin(r.tokens), std::end(r.tokens), cold.tokens);
                 if (ref.empty() || std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0) continue;
                 ++arm.logit_diff;
                 for (std::size_t i = 0; i < ref.size(); ++i) arm.logit_max = std::max(arm.logit_max, double(std::fabs(ref[i] - got[i])));
@@ -1286,7 +1284,7 @@ int run_ab(Ctx& c) {
         };
         const auto chain = [&] {
             Run r;
-            e.mtp_draft(L + at, &seq[static_cast<std::size_t>(at)], &row, 1, 3, r.tokens);
+            e.mtp_draft(L + at, &seq[static_cast<std::size_t>(at)], &row, 1, a.fixk ? a.fixk : 3, r.tokens);
             r.ms = e.stats().mtp_ms_last;
             return r;
         };

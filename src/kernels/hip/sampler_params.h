@@ -5,7 +5,7 @@
 
 namespace maavo_smp {
 
-constexpr int kMaxRows = 5;      // distributions per launch: up to 4 target rows (a verify window) or 1 draft / plain row
+constexpr int kMaxRows = 5;      // distributions per launch: the target rows of a verify window, or 1 draft / plain row
 constexpr int kMaxWg = 64;       // workgroups per launch (partial-sum slots)
 constexpr int kBins = 256;
 

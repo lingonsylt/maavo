@@ -38,8 +38,13 @@ struct ConvJob {
     // The value of the token K before the lane's
     template <int K>
     __device__ __forceinline__ static float before(float x) {
-        constexpr int QUAD = K == 1 ? 0x90 : K == 2 ? 0x40 : 0x00;   // lane n of four takes lane max(n - K, 0)
-        return as_f(__builtin_amdgcn_update_dpp(0, as_i(x), QUAD, 0xF, 0xF, false));
+        if constexpr (N > 4) {
+            constexpr auto from = [](int n) { return (unsigned)(n > K ? n - K : 0) << (3 * n); };   // lane n of eight takes lane max(n - K, 0)
+            return as_f((int)__builtin_amdgcn_mov_dpp8((unsigned)as_i(x), from(0) | from(1) | from(2) | from(3) | from(4) | from(5) | from(6) | from(7)));
+        } else {
+            constexpr int QUAD = K == 1 ? 0x90 : K == 2 ? 0x40 : 0x00;   // the same for four
+            return as_f(__builtin_amdgcn_update_dpp(0, as_i(x), QUAD, 0xF, 0xF, false));
+        }
     }
     __device__ __forceinline__ void store(int row0, int i, int n, float x, const Aux& a) const {
         if (row0 >= kCD) { put(z, byte_off((unsigned)(n * kMix + row0 - kCD + i) * 4), x); return; }
@@ -110,7 +115,7 @@ __device__ __forceinline__ void phase_gdn_in(const PGlobalW* G, const PLayer* Ly
         const int before = dense_flow<T, kE, NT, 2, 3>(job, G->xq_a, G->xm_a, me, me.wg, me.nwg, gate);
         dense_more<PolQ8_0, kE, NT, 1, 2>(ba, me, next_tile(me.wg, me.nwg, before), me.nwg);
     } else {
-        constexpr int ROWS = NT == 4 ? 2 : 4;
+        constexpr int ROWS = NT < 4 ? 4 : 2;
         static_assert(kLateRows % ROWS == 0 && kLateRows <= kMix);
         const GdnDeal deal(G, me);
         const GdnReady ready(G, tag + 1, gate, me);
@@ -130,7 +135,7 @@ __device__ __forceinline__ void phase_gdn_in(const PGlobalW* G, const PLayer* Ly
 // The state S of a head over the tokens of a sequence (delta rule with decay). For every token: S = decay * S; delta = (v - S k) * beta; S += delta k^T; output S q.
 //
 // A workgroup takes a head at a time. Waves 0..3 hold its S, thread c row c, in registers from the first load to the last output. Waves 4..7 make the factors: they bring those of the tokens
-// between the base and the pass (PFold), and form those of the pass from the projections, a wave per token. What the rows need of each other goes through LDS.
+// between the base and the pass (PFold), and form those of the pass from the projections, a wave per token (the first one also those of a fifth). What the rows need of each other goes through LDS.
 //
 // Everything that does not come from the phase before is requested in front of the grid barrier. S arrives in the order of its columns, and the rows work on a quarter as soon as it is there.
 
@@ -185,15 +190,16 @@ __device__ __forceinline__ void gdn_factors(const PGlobalW* G, const PLayer* Ly,
 #pragma clang fp contract(off)
     constexpr int M = (kReplay + 3) / 4;
     HeadShare<NT>& x = *reinterpret_cast<HeadShare<NT>*>(s_x);
-    const int n = me.wave - 4, l = me.lane, key = (j % kKeyHeads) * kGH, past = seq.pos - run.base;
+    constexpr int SETS = (NT + 3) / 4;                              // tokens of the pass per wave
+    const int w = me.wave - 4, l = me.lane, key = (j % kKeyHeads) * kGH, past = seq.pos - run.base;
     float PK_AS* const ring = pin(seq.st->gdn_F);
     const auto slot = [&](int p) { return ring + (size_t)((unsigned)p % kFactors) * kFSlot; };
     float4 pk[M], pd[M];
     float pe[M];
 #pragma unroll
     for (int m = 0; m < M; ++m) {
-        if (n + 4 * m >= past) continue;
-        const float PK_AS* const f = slot(run.base + n + 4 * m);
+        if (w + 4 * m >= past) continue;
+        const float PK_AS* const f = slot(run.base + w + 4 * m);
         pk[m] = four(f + key, l);
         pd[m] = four(f + kFDelta + j * kGH, l);
         pe[m] = f[kFDecay + j];
@@ -201,41 +207,46 @@ __device__ __forceinline__ void gdn_factors(const PGlobalW* G, const PLayer* Ly,
     const float dt = CONST_MEM(float, Ly->dt)[j], A = CONST_MEM(float, Ly->A)[j];
     issued();
     come();
-    const bool mine = n < run.count;   // a token of the pass
-    float4 q, k, v;
-    float a, b;
-    if (mine) {
+    float4 q[SETS], k[SETS], v[SETS];
+    float a[SETS], b[SETS];
+#pragma unroll
+    for (int s = 0; s < SETS; ++s) {
+        const int n = w + 4 * s;
+        if (n >= run.count) continue;
         const float PK_AS* const u = G->u + (size_t)(run.first + n) * kCD;
         const float PK_AS* const ba = G->ba + (size_t)(run.first + n) * 2 * kNV + j;
-        q = four(u + key, l);
-        k = four(u + 2048 + key, l);
-        v = four(u + 4096 + j * kGH, l);
-        b = ba[0];
-        a = ba[kNV];
+        q[s] = four(u + key, l);
+        k[s] = four(u + 2048 + key, l);
+        v[s] = four(u + 4096 + j * kGH, l);
+        b[s] = ba[0];
+        a[s] = ba[kNV];
         issued();
     }
 #pragma unroll
     for (int m = 0; m < M; ++m) {
-        const int r = n + 4 * m;
+        const int r = w + 4 * m;
         if (r >= past) continue;
         reinterpret_cast<float4*>(x.past_k[r])[l] = pk[m];
         reinterpret_cast<float4*>(x.past_d[r])[l] = pd[m];
         if (l == 0) x.past_decay[r] = pe[m];
     }
-    if (mine) {
+#pragma unroll
+    for (int s = 0; s < SETS; ++s) {
+        const int n = w + 4 * s;
+        if (n >= run.count) continue;
         const float isq = 1.0f / sqrtf((float)kGH), eps = G->rms_eps / (float)kGH;
-        const float qs = 1.0f / sqrtf(sum_squares(q) / (float)kGH + eps), ks = 1.0f / sqrtf(sum_squares(k) / (float)kGH + eps);
+        const float qs = 1.0f / sqrtf(sum_squares(q[s]) / (float)kGH + eps), ks = 1.0f / sqrtf(sum_squares(k[s]) / (float)kGH + eps);
         float PK_AS* const f = slot(seq.pos + n);
-        reinterpret_cast<float4*>(x.v[n])[l] = v;
+        reinterpret_cast<float4*>(x.v[n])[l] = v[s];
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
             const int i = spread_at(4 * l + e);
-            const float kn = k[e] * ks * isq;
-            x.q[n][i] = q[e] * qs * isq;
+            const float kn = k[s][e] * ks * isq;
+            x.q[n][i] = q[s][e] * qs * isq;
             x.k[n][i] = kn;
             if (j < kKeyHeads) f[key + i] = kn;
         }
-        const float alpha = a + dt, beta = sigm(b);
+        const float alpha = a[s] + dt, beta = sigm(b[s]);
         const float decay = expf((alpha > 20.f ? alpha : log1pf(expf(alpha))) * A);
         if (l == 0) {
             x.beta[n] = beta;

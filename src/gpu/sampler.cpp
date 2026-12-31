@@ -231,7 +231,7 @@ double GpuSampler::draft_max_prob(int di) const {
 
 GpuSampler::Verify GpuSampler::verify(int k, float* z, const sampling::Params& p, const std::int32_t* hist, int n_hist, const std::int32_t* drafts, std::uint64_t seed, std::uint64_t index0) {
     Impl& I = *impl_;
-    if (k < 1 || k > 3) throw std::runtime_error("sampler: verify needs 1..3 drafts");
+    if (k < 1 || k > sampling::kMaxDrafts) throw std::runtime_error("sampler: verify of " + std::to_string(k) + " drafts (1.." + std::to_string(sampling::kMaxDrafts) + " supported)");
     SmpArgs a{};
     a.mode = 1;
     a.nrows = k + 1;

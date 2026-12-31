@@ -31,7 +31,7 @@ static_assert(sizeof(DraftMail) == 64, "DraftMail is one cache line");
 
 // Host-coherent pinned memory written by the kernels and polled by the host.
 struct RoundMail {
-    DraftMail draft[4];
+    DraftMail draft[maavo_pk::kMaxDraft];
     int mtp_routes[16 * 8];       // PTokenM::route_log
     unsigned mtp_bad_ptr;         // Ctl::bad_ptr of the draft kernel's control block before the last draft was published
     unsigned _p0[15];
@@ -52,14 +52,14 @@ struct DraftSample {
     CandList* cand;               // [draft]
     RoundMail* mail;
     unsigned seq;
-    unsigned gate;                // 1: sampling::DraftGate::more with the two thresholds below decides after every draw whether the next draft is computed
-    double first, second;
+    unsigned gate;                // 1: sampling::DraftGate::more with the thresholds below decides after every draw whether the next draft is computed
+    double compute[maavo_pk::kMaxDraft - 1];
 };
 
 // The verification at the end of a window pass whose tokens are a pending one and drafts (decode_verify.h): how many drafts are accepted, and the token behind them
 struct RoundVerify {
     maavo_smp::Prm prm;
-    int point, pt[3];             // point = 1: the drafts are the tokens pt[], not draws from a draft distribution (dtok, drow, qst and inv_map are not read)
+    int point, pt[maavo_pk::kMaxDraft];   // point = 1: the drafts are the tokens pt[], not draws from a draft distribution (dtok, drow, qst and inv_map are not read)
     const int* dtok; const int* drow;
     const maavo_smp::State* qst;
     const int* inv_map;
@@ -91,7 +91,6 @@ struct PTokenW {                     // argument of a window pass
 };
 
 constexpr int kMaxCatch = 8;      // catch-up tokens per launch of the draft chain
-constexpr int kMaxDraft = 4;      // drafts per launch
 
 // Argument of a draft chain. A step runs the MTP block once: for a token and the hidden state of the position before it. The first ncatch steps take known tokens with the hidden states of the trunk
 // (catch-up), the later ones the draft of the step before with the block's own hidden state.

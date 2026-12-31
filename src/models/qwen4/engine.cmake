@@ -59,10 +59,13 @@ if(MAAVO_GPU)
     # the first such loop got slower (docs/reports/task_cache_policy_report.md). The other kernels keep them: prefill shows no difference.
     set(_decode_flags -mllvm -amdgpu-disable-loop-alignment)
     set(MAAVO_HIP_FLAGS_decode_mtp ${_decode_flags})
-    foreach(n 1 2 3 4)   # the window kernels: one object per number of tokens in a pass, for one sequence and for several
-        list(APPEND MAAVO_QWEN4_KERNELS decode_window_n${n} decode_window_ms${n})
+    foreach(n 1 2 3 4 5)   # the window kernels: one object per number of tokens in a pass,
+        list(APPEND MAAVO_QWEN4_KERNELS decode_window_n${n})
         set(MAAVO_HIP_SOURCE_decode_window_n${n} decode_window)
         set(MAAVO_HIP_FLAGS_decode_window_n${n} -DTOKENS=${n} ${_decode_flags})
+    endforeach()
+    foreach(n 1 2 3 4)     # and for tokens of several sequences
+        list(APPEND MAAVO_QWEN4_KERNELS decode_window_ms${n})
         set(MAAVO_HIP_SOURCE_decode_window_ms${n} decode_window)
         set(MAAVO_HIP_FLAGS_decode_window_ms${n} -DTOKENS=${n} -DMULTI=1 ${_decode_flags})
     endforeach()

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cxxabi.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -191,21 +192,48 @@ void describe(const Launch& a, const std::vector<std::unique_ptr<Group>>& groups
 }
 
 // Calls and time per kernel, printed at the end when MAAVO_EMU_STATS is set. With MAAVO_EMU_STATS=2 also what a workgroup costs on the card: a lower limit of the time of a kernel is
-// workgroups x clocks / (120 SIMDs or 120 LDS ports x 2.43 GHz), or its bytes at 580 GB/s
+// workgroups x clocks / (120 SIMDs or 30 LDS pipelines x 2.43 GHz), or its bytes at 580 GB/s. And for the functions that a kernel calls what a wave does in a call, and how much code ran at all.
+// LDS clocks: how long the LDS is busy; best: how long it would be if no two lanes wanted different words of a bank at the same time. MAAVO_EMU_STATS=3 lists the instructions that lose most by that.
 struct Stats {
-    struct Row { u64 launches = 0, groups = 0, instructions = 0, us = 0, alu = 0, lds = 0, load = 0, store = 0; };
+    struct Row { u64 launches = 0, groups = 0, instructions = 0, us = 0, alu = 0, lds = 0, best = 0, load = 0, store = 0; };
     std::map<std::string, Row> rows;
     const int level = setting("MAAVO_EMU_STATS", 0);
     const bool on = level > 0;
     std::map<const Code*, std::vector<Cost>> costs;
-    void add(Row& r, const Code& code, const std::vector<u64>& hits) {
+    struct Object {                              // one whose kernel calls functions; it may be unloaded before the end
+        const Kernel* kernel;
+        std::string name;
+        std::vector<Program::Function> functions;
+        std::vector<u32> at;                     // of the instructions
+        std::vector<Cost> cost;
+        std::vector<Tally> ran;
+        std::vector<std::string> text;           // with MAAVO_EMU_STATS=3
+        u64 launches = 0;
+    };
+    std::vector<Object> objects;
+    void add(Row& r, const Kernel& k, const std::vector<Tally>& ran) {
+        const Code& code = k.program->code();
         std::vector<Cost>& c = costs[&code];
         if (c.empty()) for (const Inst& i : code.inst) c.push_back(cost(i.text));
-        for (std::size_t i = 0; i < hits.size(); ++i) {
-            r.alu += hits[i] * c[i].alu;
-            r.lds += hits[i] * c[i].lds;
-            r.load += hits[i] * c[i].load;
-            r.store += hits[i] * c[i].store;
+        if (k.program->functions().size() > 1) {
+            auto o = std::find_if(objects.begin(), objects.end(), [&](const Object& x) { return x.kernel == &k && x.ran.size() == ran.size(); });
+            if (o == objects.end()) {
+                o = objects.insert(o, {&k, k.name, k.program->functions(), {}, c, std::vector<Tally>(ran.size()), {}});
+                for (const Inst& i : code.inst) {
+                    o->at.push_back(i.at);
+                    if (level > 2) o->text.emplace_back(i.text);
+                }
+            }
+            ++o->launches;
+            for (std::size_t i = 0; i < ran.size(); ++i) { o->ran[i].hits += ran[i].hits; o->ran[i].lds += ran[i].lds; }
+        }
+        for (std::size_t i = 0; i < ran.size(); ++i) {
+            const u64 n = ran[i].hits;
+            r.alu += n * c[i].alu;
+            r.lds += ran[i].lds;
+            r.best += n * c[i].lds;
+            r.load += n * c[i].load;
+            r.store += n * c[i].store;
         }
     }
     ~Stats() {
@@ -215,10 +243,46 @@ struct Stats {
         std::fprintf(stderr, "%-28s %9s %11s %14s %9s\n", "kernel", "launches", "workgroups", "instructions", "seconds");
         for (const auto& [name, r] : v) std::fprintf(stderr, "%-28s %9llu %11llu %14llu %9.2f\n", name.c_str(), static_cast<unsigned long long>(r.launches), static_cast<unsigned long long>(r.groups), static_cast<unsigned long long>(r.instructions), static_cast<double>(r.us) * 1e-6);
         if (level < 2) return;
-        std::fprintf(stderr, "%-28s %11s %11s %11s %11s   per workgroup\n", "kernel", "ALU clocks", "LDS clocks", "bytes read", "written");
+        std::fprintf(stderr, "%-28s %11s %11s %11s %11s %11s   per workgroup\n", "kernel", "ALU clocks", "LDS clocks", "best", "bytes read", "written");
         for (const auto& [name, r] : v) {
             const double n = static_cast<double>(r.groups);
-            std::fprintf(stderr, "%-28s %11.0f %11.0f %11.0f %11.0f\n", name.c_str(), static_cast<double>(r.alu) / n, static_cast<double>(r.lds) / n, static_cast<double>(r.load) / n, static_cast<double>(r.store) / n);
+            std::fprintf(stderr, "%-28s %11.0f %11.0f %11.0f %11.0f %11.0f\n", name.c_str(), static_cast<double>(r.alu) / n, static_cast<double>(r.lds) / n, static_cast<double>(r.best) / n, static_cast<double>(r.load) / n, static_cast<double>(r.store) / n);
+        }
+        for (const Object& o : objects) functions(o);
+    }
+    // code: KB of the function's lines of 64 bytes that ran. fetched: KB of the lines a wave went through, those of a loop every time.
+    static void functions(const Object& o) {
+        std::fprintf(stderr, "%s, %llu launches of an object with %.0f KB of code\n%-28s %11s %11s %11s %11s %11s %11s %11s %11s %11s %11s   per wave\n", o.name.c_str(), static_cast<unsigned long long>(o.launches),
+                     (o.at.back() - o.at.front()) / 1024.0, "function", "calls", "instructions", "ALU clocks", "LDS clocks", "best", "bytes read", "written", "size, KB", "code, KB", "fetched, KB");
+        for (const Program::Function& f : o.functions) {
+            const auto from = static_cast<std::size_t>(std::lower_bound(o.at.begin(), o.at.end(), f.at) - o.at.begin());
+            const u64 calls = from < o.ran.size() ? o.ran[from].hits : 0;
+            if (calls == 0) continue;
+            double all = 0, alu = 0, lds = 0, best = 0, load = 0, store = 0;
+            std::map<u32, u64> lines;            // of 64 bytes: how often a wave went through
+            std::vector<std::pair<double, std::size_t>> lost;
+            for (std::size_t i = from; i < o.at.size() && o.at[i] < f.at + f.bytes; ++i) {
+                const double n = static_cast<double>(o.ran[i].hits), busy = static_cast<double>(o.ran[i].lds), needed = n * o.cost[i].lds;
+                all += n; alu += n * o.cost[i].alu; lds += busy; best += needed; load += n * o.cost[i].load; store += n * o.cost[i].store;
+                if (busy > needed) lost.push_back({busy - needed, i});
+                u64& l = lines[o.at[i] / 64];
+                l = std::max(l, o.ran[i].hits);
+            }
+            double ran = 0, fetched = 0;
+            for (const auto& [at, n] : lines) { ran += n > 0; fetched += static_cast<double>(n); }
+            int bad = 0;
+            char* const plain = abi::__cxa_demangle(f.name.c_str(), nullptr, nullptr, &bad);
+            const std::string name = plain ? std::string(plain, std::strcspn(plain, "(")) : f.name;
+            std::free(plain);
+            const double n = static_cast<double>(calls);
+            std::fprintf(stderr, "%-28s %11llu %11.0f %11.0f %11.0f %11.0f %11.0f %11.0f %11.1f %11.1f %11.1f\n", name.c_str(), static_cast<unsigned long long>(calls), all / n, alu / n, lds / n, best / n, load / n, store / n,
+                         static_cast<double>(f.bytes) / 1024, ran / 16, fetched / n / 16);
+            if (o.text.empty()) continue;
+            std::sort(lost.begin(), lost.end(), std::greater<>());
+            for (std::size_t k = 0; k < std::min<std::size_t>(lost.size(), 6); ++k) {
+                const std::size_t i = lost[k].second;
+                std::fprintf(stderr, "    %8.0f lost, %.1f times %.1f clocks: %06x %s\n", lost[k].first / n, static_cast<double>(o.ran[i].hits) / n, static_cast<double>(o.ran[i].lds) / static_cast<double>(o.ran[i].hits), o.at[i], o.text[i].c_str());
+            }
         }
     }
 };
@@ -310,9 +374,12 @@ void Program::load() {
         const u8* const h = sh + k * 64;
         const u8* const data = f + get<u64>(h + 24);
         const u64 size = get<u64>(h + 32);
+        const auto names = [&] { return reinterpret_cast<const char*>(f + get<u64>(sh + get<u32>(h + 40) * 64 + 24)); };
         if (get<u32>(h + 4) == 11) {   // dynamic symbols
-            const char* const names = reinterpret_cast<const char*>(f + get<u64>(sh + get<u32>(h + 40) * 64 + 24));
-            for (u64 at = 0; at + 24 <= size; at += 24) symbols_[names + get<u32>(data + at)] = {get<u64>(data + at + 8), get<u64>(data + at + 16)};
+            for (u64 at = 0; at + 24 <= size; at += 24) symbols_[names() + get<u32>(data + at)] = {get<u64>(data + at + 8), get<u64>(data + at + 16)};
+        } else if (get<u32>(h + 4) == 2) {   // all symbols
+            for (u64 at = 0; at + 24 <= size; at += 24)
+                if ((data[at + 4] & 15) == 2) functions_.push_back({get<u64>(data + at + 8), get<u64>(data + at + 16), names() + get<u32>(data + at)});
         } else if (get<u32>(h + 4) == 7) {   // notes
             for (u64 at = 0; at + 12 <= size;) {
                 const u64 name = get<u32>(data + at), desc = get<u32>(data + at + 4);
@@ -450,17 +517,17 @@ void launch(const Kernel& k, const u32 (&grid)[3], const u32 (&block)[3], void**
         }
     };
     std::atomic<u64> count{0};
-    std::vector<u64> ran(g_stats.level > 1 ? a->code->inst.size() : 0);   // how often each instruction ran
+    std::vector<Tally> ran(g_stats.level > 1 ? a->code->inst.size() : 0);
     std::mutex ran_m;
     struct Counting {   // of one thread
-        std::vector<u64>& all;
+        std::vector<Tally>& all;
         std::mutex& m;
-        std::vector<u64> mine{std::vector<u64>(all.size())};
-        Counting(std::vector<u64>& a, std::mutex& l) : all(a), m(l) { hits = all.empty() ? nullptr : mine.data(); }
+        std::vector<Tally> mine{std::vector<Tally>(all.size())};
+        Counting(std::vector<Tally>& a, std::mutex& l) : all(a), m(l) { tally = all.empty() ? nullptr : mine.data(); }
         ~Counting() {
-            hits = nullptr;
+            tally = nullptr;
             const std::lock_guard lock(m);
-            for (std::size_t i = 0; i < all.size(); ++i) all[i] += mine[i];
+            for (std::size_t i = 0; i < all.size(); ++i) { all[i].hits += mine[i].hits; all[i].lds += mine[i].lds; }
         }
     };
     if (!together) {
@@ -555,7 +622,7 @@ void launch(const Kernel& k, const u32 (&grid)[3], const u32 (&block)[3], void**
         r.groups += n;
         r.instructions += count;
         r.us += microseconds() - t0;
-        if (g_stats.level > 1) g_stats.add(r, *a->code, ran);
+        if (g_stats.level > 1) g_stats.add(r, k, ran);
     }
 }
 

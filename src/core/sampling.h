@@ -51,18 +51,26 @@ struct Params {
     std::string validate() const;
 };
 
+constexpr int kMaxDrafts = 4;      // of a speculative round
+
 // Confidence gate of a sampled draft chain: how many drafts of a round are computed and how many of them are verified, decided step by step from the largest probability q_j of every draft
-// distribution (after the filters). Draft 1 is always verified. Draft 2 is computed when q_1 >= first, draft 3 when also q_1 q_2 >= second. The last of two computed drafts is verified when
-// q_1 q_2 >= two, the last of three when q_1 q_2 q_3 >= three; the drafts before it always are.
+// distribution (after the filters). Draft 1 is always computed and verified. Draft n + 1 is computed when q_1 .. q_n is at least `compute`. The last of n > 1 computed drafts is verified when
+// q_1 .. q_n is at least `verify`; the drafts before it always are.
 // Exactness: whether draft j is verified depends on q_1..q_j as distributions, that is on the drafts before j, never on draft j itself or on anything computed from it, such as q_(j+1).
 // A rule that breaks this biases the output (docs/reports/task_v1_report.md, section 3).
 struct DraftGate {
-    double first = 0, second = 0, two = 0, three = 0;
-    bool on() const { return first > 0 || second > 0; }
-    // q[0..n): largest probabilities of the n drafts computed so far. True: compute draft n + 1 (n = 1 or 2; the caller has its own maximum).
-    bool more(int n, const double* q) const { return n == 1 ? q[0] >= first : q[0] * q[1] >= second; }
+    double compute[kMaxDrafts - 1] = {}, verify[kMaxDrafts - 1] = {};   // [i]: of draft i + 2
+    bool on() const { return compute[0] > 0 || compute[1] > 0; }
+    // q[0..n): largest probabilities of the n drafts computed so far
+    static double all_right(int n, const double* q) {
+        double p = q[0];
+        for (int i = 1; i < n; ++i) p *= q[i];
+        return p;
+    }
+    // True: compute draft n + 1 (n < kMaxDrafts; the caller has its own maximum)
+    bool more(int n, const double* q) const { return all_right(n, q) >= compute[n - 1]; }
     // Drafts to verify when the chain has stopped with n computed
-    int keep(int n, const double* q) const { return n < 2 ? n : (n == 2 ? q[0] * q[1] >= two : q[0] * q[1] * q[2] >= three) ? n : n - 1; }
+    int keep(int n, const double* q) const { return n < 2 || all_right(n, q) >= verify[n - 2] ? n : n - 1; }
 };
 
 struct Entry { std::int32_t idx; std::int32_t count; };   // penalised logit index and its occurrence count in the window

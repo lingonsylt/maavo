@@ -67,7 +67,7 @@ using Seq = std::vector<std::int32_t>;   // kNew tokens, -1 after an end-of-gene
 struct Sample {
     std::vector<Seq> runs;
     long rounds = 0, committed = 0, drafted_accepted = 0, drafted = 0;
-    long by_k[4] = {}, steps = 0;   // rounds per number of verified drafts, drafts computed
+    long by_k[engine::kMaxDrafts + 1] = {}, steps = 0;   // rounds per number of verified drafts, drafts computed
     double seconds = 0;
 };
 
@@ -88,8 +88,8 @@ Sample collect(Fx& f, const std::vector<std::int32_t>& prompt, const sampling::P
         s.rounds += st.rounds;
         s.committed += st.committed;
         s.steps += st.draft_steps;
-        for (int k = 0; k < 4; ++k) s.by_k[k] += st.rounds_k[k];
-        for (int j = 1; j <= 3; ++j) { s.drafted += st.reached[j]; s.drafted_accepted += st.accepted[j]; }
+        for (int k = 0; k <= engine::kMaxDrafts; ++k) s.by_k[k] += st.rounds_k[k];
+        for (int j = 1; j <= engine::kMaxDrafts; ++j) { s.drafted += st.reached[j]; s.drafted_accepted += st.accepted[j]; }
     }
     s.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return s;
@@ -177,7 +177,7 @@ MAAVO_TEST(specsmp_spec_distribution_equals_plain) {
         std::printf("seeded runs reproduce: plain %s, speculative %s\n", p1.runs == p2.runs ? "yes" : "NO", s1.runs == s2.runs ? "yes" : "NO");
     }
 
-    // A: temperature 1, no filters; fixed k = 2.  B: filters and penalties; adaptive k up to 3.
+    // A: temperature 1, no filters; fixed k = 2.  B: filters and penalties; adaptive k.
     sampling::Params A;
     A.temperature = 1.0f;
     sampling::Params B;
@@ -190,8 +190,7 @@ MAAVO_TEST(specsmp_spec_distribution_equals_plain) {
     B.repeat_penalty = 1.1f;
     engine::SpecConfig kA, kB;
     kA.k = 2;
-    kB.adaptive = true;
-    kB.kmax = 3;
+    kB.adaptive = true; kB.kmax = engine::kMaxDrafts;
 
     const Sample pA = collect(f, prompt, A, false, kA, n, 1000000), sA = collect(f, prompt, A, true, kA, n, 2000000);
     const Sample pB = collect(f, prompt, B, false, kB, n, 3000000), sB = collect(f, prompt, B, true, kB, n, 4000000);
@@ -222,8 +221,8 @@ MAAVO_TEST(specsmp_spec_distribution_equals_plain) {
     CHECK(zc > 3.5);
 }
 
-// V1: the confidence gate (SpecConfig::gate) leaves the distribution alone. The thresholds are low, because the draft distributions of this prompt are flat, so that rounds of one and of
-// three verified drafts both occur. Negative control at the end: a rule that decides after looking at the drawn token must be rejected.
+// V1: the confidence gate (SpecConfig::gate) leaves the distribution alone. The thresholds are low, because the draft distributions of this prompt are flat, so that rounds of every
+// length occur. Negative control at the end: a rule that decides after looking at the drawn token must be rejected.
 // fused (task V2): the same test with the gate inside the fused round (EngineOptions::round_opts). That round exists only with a top-k and without penalties, so it has a setting of its own, and the
 // test fails when a round ran on the ordinary path. The controls keep the ordinary path.
 static void gate_distribution_case(bool fused) {
@@ -246,11 +245,10 @@ static void gate_distribution_case(bool fused) {
     B.top_p = 0.95f;
     B.presence_penalty = 0.5f;
     engine::SpecConfig sc;
-    sc.adaptive = true;
-    sc.kmax = 3;
+    sc.adaptive = true; sc.kmax = engine::kMaxDrafts;
     sc.static_cost = true;
     const Sample pA = collect(f, prompt, A, false, sc, n, fused ? 21000000 : 11000000), pB = fused ? Sample{} : collect(f, prompt, B, false, sc, n, 13000000);
-    sc.gate = {0.15, 0.05, 0.02, 0.02};
+    sc.gate = {{0.15, 0.05, 0.02}, {0.02, 0.02, 0.01}};
     const std::uint64_t f0 = e.stats().round_fused, b0 = e.stats().round_fallbacks;
     if (fused) e.debug_set_round_opts(engine::kRoundChain | engine::kRoundCutCatch);
     struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); } } off{e};
@@ -264,9 +262,9 @@ static void gate_distribution_case(bool fused) {
     }
     for (const Sample* s : {&gA, &gB}) {
         if (fused && s == &gB) continue;
-        std::printf("gated: %ld rounds with %ld / %ld / %ld verified drafts, %ld computed, %.3f tokens per round\n", s->rounds, s->by_k[1], s->by_k[2], s->by_k[3], s->steps,
+        std::printf("gated: %ld rounds, 1 / 2 / 3 / 4 drafts verified in %ld / %ld / %ld / %ld, %ld computed, %.3f tokens per round\n", s->rounds, s->by_k[1], s->by_k[2], s->by_k[3], s->by_k[4], s->steps,
                     static_cast<double>(s->committed) / static_cast<double>(s->rounds));
-        CHECK(s->by_k[1] > n / 20 && s->by_k[3] > n / 20);
+        CHECK(s->by_k[1] > n / 20 && s->by_k[3] + s->by_k[4] > n / 20);
     }
     const double zA = compare("A gated vs plain", pA, gA), zB = fused ? 0.0 : compare("B gated vs plain", pB, gB);
     CHECK(zA < 3.5);
@@ -355,7 +353,8 @@ static void gate_replays_ungated_case(bool fused) {
     struct Off { engine::Engine& e; ~Off() { e.debug_set_round_opts(0); e.debug_set_streamers({}); } } off{e};
     const unsigned mask = fused ? engine::kRoundChain | engine::kRoundCutCatch : 0u;
     const std::uint64_t fused0 = e.stats().round_fused;
-    struct Round { int k = 0, steps = 0, m = 0; std::int32_t d[3] = {-1, -1, -1}, token = -1; };
+    constexpr int K = engine::kMaxDrafts;
+    struct Round { int k = 0, steps = 0, m = 0; std::int32_t d[K] = {}, token = -1; };
     auto run = [&](const std::vector<std::int32_t>& prompt, const sampling::Params& sp, std::uint64_t seed, int kmax, const sampling::DraftGate* gate, const std::vector<Round>* schedule) {
         std::vector<Round> rs;
         e.debug_set_round_opts(gate ? mask : 0u);
@@ -364,8 +363,8 @@ static void gate_replays_ungated_case(bool fused) {
         std::vector<std::int32_t> hist = prompt;
         const int n0 = static_cast<int>(prompt.size());
         hist.push_back(engine::prefill_window(e, prompt, true, &sp, seed));
-        std::int32_t ctoks[4] = {hist.back()}, d[4] = {}, am[4];
-        int hsel[4] = {-1}, nc = 1, cpos = n0, P = n0;
+        std::int32_t ctoks[K + 1] = {hist.back()}, d[K] = {}, am[K + 1];
+        int hsel[K + 1] = {-1}, nc = 1, cpos = n0, P = n0;
         while (gate ? static_cast<int>(hist.size()) < n0 + 48 : rs.size() < schedule->size()) {
             const std::uint64_t index = hist.size() - prompt.size();
             const int nh = static_cast<int>(hist.size());
@@ -379,7 +378,7 @@ static void gate_replays_ungated_case(bool fused) {
                 v = rr.v;
             } else if (gate) r.k = e.mtp_draft_gated(cpos, ctoks, hsel, nc, kmax, sp, hist.data(), nh, seed, index, *gate, d, &r.steps);
             else { r.k = r.steps = (*schedule)[rs.size()].k; e.mtp_draft_sampled(cpos, ctoks, hsel, nc, r.k, sp, hist.data(), nh, seed, index, d); }
-            std::int32_t win[4] = {hist.back()};
+            std::int32_t win[K + 1] = {hist.back()};
             for (int j = 0; j < r.k; ++j) win[1 + j] = r.d[j] = d[j];
             if (!whole) {
                 e.eval_window_keep(win, r.k + 1, P, sp, am);
@@ -415,12 +414,12 @@ static void gate_replays_ungated_case(bool fused) {
     }
     const sampling::Params* sets[3] = {&A, &B, &C};
     const char* texts[2] = {"The best way to spend a rainy afternoon is", "for (int i = 0; i < 10; ++i) { sum += i; }\nfor (int i = 0; i < 10; ++i) { sum += i; }\nfor (int i = 0;"};
-    long rounds = 0, bad = 0, kept[4] = {}, dropped = 0, rejected_after_drop = 0, bad_state = 0;
+    long rounds = 0, bad = 0, kept[K + 1] = {}, dropped = 0, rejected_after_drop = 0, bad_state = 0;
     std::uint64_t seed = 21000000;
     for (const char* text : texts)
         for (const sampling::Params* sp : sets)
-            for (const sampling::DraftGate gate : {sampling::DraftGate{0.9, 0.85, 0.6, 0.5}, sampling::DraftGate{0.4, 0.4, 0.2, 0.3}})
-                for (int kmax : {3, 2, 1}) {
+            for (const sampling::DraftGate gate : {sampling::DraftGate{{0.9, 0.85, 0.7}, {0.6, 0.5, 0.6}}, sampling::DraftGate{{0.4, 0.4, 0.3}, {0.2, 0.3, 0.3}}})
+                for (int kmax = K; kmax >= 1; --kmax) {
                     const std::vector<std::int32_t> prompt = f.tk->encode(text, false, false);
                     ++seed;
                     const std::vector<Round> a = run(prompt, *sp, seed, kmax, &gate, nullptr);
@@ -440,18 +439,18 @@ static void gate_replays_ungated_case(bool fused) {
                         if (a[i].m != b[i].m || a[i].token != b[i].token || std::memcmp(a[i].d, b[i].d, sizeof a[i].d) != 0) ++bad;
                     }
                 }
-    std::printf("gated against ungated at the same lengths: %ld rounds (%ld / %ld / %ld drafts verified), %ld with a dropped draft, draft 1 rejected in %ld of those; %ld rounds differ, %ld end states differ\n",
-                rounds, kept[1], kept[2], kept[3], dropped, rejected_after_drop, bad, bad_state);
+    std::printf("gated against ungated at the same lengths: %ld rounds (1 / 2 / 3 / 4 drafts verified in %ld / %ld / %ld / %ld), %ld with a dropped draft, draft 1 rejected in %ld of those; %ld rounds differ, %ld end states differ\n",
+                rounds, kept[1], kept[2], kept[3], kept[4], dropped, rejected_after_drop, bad, bad_state);
     CHECK(bad == 0);
     CHECK(bad_state == 0);
-    CHECK(kept[1] > 0 && kept[2] > 0 && kept[3] > 0 && dropped > 0 && rejected_after_drop > 0);
+    CHECK(kept[1] > 0 && kept[2] > 0 && kept[3] > 0 && kept[4] > 0 && dropped > 0 && rejected_after_drop > 0);
     CHECK(e.stats().round_fused - fused0 == static_cast<std::uint64_t>(fused ? rounds : 0));
-    // context limit: k is cut to 2, 1 and 0 near it
+    // context limit: k is cut near it, to 0 at last
     const std::vector<std::int32_t> prompt = f.tk->encode(texts[1], false, false);
     engine::SpecConfig sc;
-    sc.adaptive = true;
+    sc.adaptive = true; sc.kmax = engine::kMaxDrafts;
     sc.static_cost = true;
-    sc.gate = {0.2, 0.05, 0.02, 0.02};
+    sc.gate = {{0.2, 0.05, 0.02}, {0.02, 0.02, 0.01}};
     auto never = [](std::int32_t) { return false; };
     for (int space = 0; space <= 9; ++space) {
         engine::GenParams gp;

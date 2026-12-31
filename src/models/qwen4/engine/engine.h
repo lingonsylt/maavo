@@ -1,5 +1,5 @@
 #pragma once
-// Engine: Qwen4-35B-A3B on one GPU. One live sequence, decoded by the window kernel (1..4 positions per pass) and fed by the batched prefill; around it the expert cache,
+// Engine: Qwen4-35B-A3B on one GPU. One live sequence, decoded by the window kernel (1..kMaxWindow positions per pass) and fed by the batched prefill; around it the expert cache,
 // the MTP draft, sampling, the prefix cache and parked sessions. Spec: docs/spec/qwen4exp_model.md; CPU oracle: src/models/qwen4/ref.
 #include <cstdint>
 #include <functional>
@@ -19,11 +19,15 @@ namespace maavo::cpu::ref { struct VisionConfig; }
 
 namespace maavo::engine {
 
+using sampling::kMaxDrafts;                       // of a round
+constexpr int kUsualDrafts = 3;                   // by default: the fourth costs as much time as it saves (docs/reports/task_fourth_draft_report.md)
+constexpr int kMaxWindow = kMaxDrafts + 1;        // tokens of a window pass: a pending one and the drafts behind it
+
 // Cache (M4.1, window mode only): every expert in pinned host memory, a VRAM arena of S slots per layer, a device table expert -> slot or host copy that
 // the window and MTP kernels read, and a policy thread that refills the slots (src/models/qwen4/engine/expert_cache.h). Auto: Vram when all experts fit, else Cache in
 // window mode, else HostPinned (everything read zero-copy).
 enum class ExpertMode { Auto, Vram, HostPinned, Cache };
-// How decode runs. Window: a pass of 1..4 consecutive positions is one launch of a persistent kernel (decode_window.hip, all phases over one grid of workgroups), and the
+// How decode runs. Window: a pass of 1..kMaxWindow consecutive positions is one launch of a persistent kernel (decode_window.hip, all phases over one grid of workgroups), and the
 // tokens of the last pass can be taken back. Ops: one kernel launch per operation, one position at a time: slow, the reference the window kernel is tested against.
 enum class ExecMode { Ops, Window };
 
@@ -357,7 +361,7 @@ public:
     struct StateTensor { std::string name; int layer = -1; std::vector<float> data; };
     std::vector<StateTensor> state_snapshot(bool mtp = false) const;   // mtp: also the K / V / indexer rows of the MTP block, as layer n_layer, [mtp_past()] rows
     // Window mode (ExecMode::Window): evaluates tokens[0..n) at positions start_pos .. start_pos + n - 1 (start_pos must equal n_past(),
-    // n = 1..4). Writes the greedy token after every
+    // n = 1..kMaxWindow). Writes the greedy token after every
     // position to argmax[0..n) (lower id on ties) and, if logits != nullptr, n_vocab floats per position. Throws on error.
     void eval_window(const std::int32_t* tokens, int n, int start_pos, std::int32_t* argmax, float* logits = nullptr);
     // Window mode: discards the positions >= to_pos (KV length and the recurrent states are those after position to_pos - 1).
@@ -473,7 +477,7 @@ public:
     void sample_rows(const int* rows, int n, const sampling::Params* const* sp, const std::int32_t* const* hist, const int* n_hist, const std::uint64_t* seed, const std::uint64_t* index,
                      std::int32_t* out);
     // Like mtp_draft, but the drafts are drawn from the draft distribution q (temperature, filters and penalties of `sp` applied to the draft head's logits) by the
-    // GPU sampler. nd = 1..3. hist includes the pending token; draft j sees hist + the drafts before it. The draw of draft j uses RNG index
+    // GPU sampler. nd = 1..kMaxDrafts. hist includes the pending token; draft j sees hist + the drafts before it. The draw of draft j uses RNG index
     // index0 + j (role 1). The chain runs without host round trips (with penalties: one per step, the next history needs the previous draft).
     void mtp_draft_sampled(int pos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int nd, const sampling::Params& sp, const std::int32_t* hist, int n_hist,
                            std::uint64_t seed, std::uint64_t index0, std::int32_t* drafts);
@@ -501,7 +505,7 @@ public:
     void note_round_ordinary(const char* why);                     // counts such a round; logs each reason once
     RoundResult sampled_round(int cpos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
                               std::uint64_t index0, std::int32_t pend, int start_pos, std::int32_t* drafts, const sampling::DraftGate* gate = nullptr);
-    // A round whose k (1..3) drafts are given: tokens copied from the text (core/copy_draft.h) instead of drafts of the MTP block, which only catches up. A draft is accepted when it equals the
+    // A round whose k (1..kMaxDrafts) drafts are given: tokens copied from the text (core/copy_draft.h) instead of drafts of the MTP block, which only catches up. A draft is accepted when it equals the
     // token that plain sampling draws from its row (RNG role 0, index0 + row), so the tokens are those of plain sampling with the same seed. Needs round_ready(sp).
     RoundResult copy_round(int cpos0, const std::int32_t* ctoks, const int* hsel, int ncatch, int k, const sampling::Params& sp, const std::int32_t* hist, int n_hist, std::uint64_t seed,
                            std::uint64_t index0, std::int32_t pend, int start_pos, const std::int32_t* drafts);

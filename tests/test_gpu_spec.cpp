@@ -1,5 +1,5 @@
 // Speculative greedy decoding with the native MTP block (M5.2) must reproduce plain greedy decoding token for token: 9 maavo-run prompts
-// (bench/prompts) plus 3 multilingual prompts of the M5.1 study, chat template with thinking on, fixed k = 1, 2, 3 and adaptive k.
+// (bench/prompts) plus 3 multilingual prompts of the M5.1 study, chat template with thinking on, every fixed number of drafts and an adaptive one.
 // A second case runs the full-vocabulary draft head (one launch per draft step). Skips with a reason when the model file is missing.
 #include <algorithm>
 #include <cstdio>
@@ -113,11 +113,11 @@ int exact_case(Fx& f, int n_new, const std::vector<int>& ks, bool adaptive, std:
         for (int k : ks) {
             engine::SpecConfig sc;
             sc.k = k;
-            run(sc, k == 1 ? "k=1" : k == 2 ? "k=2" : "k=3");
+            run(sc, ("k=" + std::to_string(k)).c_str());
         }
         if (adaptive) {
             engine::SpecConfig sc;
-            sc.adaptive = true;
+            sc.adaptive = true; sc.kmax = engine::kMaxDrafts;
             run(sc, "adaptive");
         }
     }
@@ -133,14 +133,16 @@ static void check_draft_counts(Fx& f) {
     const auto ids = prompt_ids(f, kPrompts[0]);
     const auto next = engine::prefill_window(e, ids, true);
     const int pos = e.mtp_past(), hs = -1;
-    std::int32_t expected[4] = {-1, -1, -1, -1};
-    e.mtp_draft(pos, &next, &hs, 1, 4, expected);
+    constexpr int K = engine::kMaxDrafts;
+    std::int32_t expected[K] = {};
+    e.mtp_draft(pos, &next, &hs, 1, K, expected);
     for (auto t : expected) CHECK(t >= 0 && t < static_cast<int>(e.config().n_vocab));
-    for (int n = 0; n <= 4; ++n) {
-        std::int32_t out[5] = {-1, -1, -1, -1, -1};
+    for (int n = 0; n <= K; ++n) {
+        std::int32_t out[K + 1];
+        std::fill(out, out + K + 1, -1);
         e.mtp_draft(pos, &next, &hs, 1, n, n ? out : nullptr);
         CHECK(e.mtp_past() == pos + 1);
-        for (int i = 0; i < 5; ++i) CHECK(out[i] == (i < n ? expected[i] : -1));
+        for (int i = 0; i <= K; ++i) CHECK(out[i] == (i < n ? expected[i] : -1));
     }
 }
 
@@ -155,7 +157,7 @@ MAAVO_TEST(spec_exact) {
     CHECK(f.eng->mtp_enabled());
     check_draft_counts(f);
     long rounds = 0;
-    const int bad = exact_case(f, 192, {1, 2, 3}, true, 0, sizeof(kPrompts) / sizeof(kPrompts[0]), &rounds);
+    const int bad = exact_case(f, 192, {1, 2, 3, 4}, true, 0, sizeof(kPrompts) / sizeof(kPrompts[0]), &rounds);
     std::printf("draft head of %d rows: %ld speculative rounds, %d mismatching runs\n", f.eng->mtp_head_rows(), rounds, bad);
     CHECK(rounds > 100);
     CHECK(bad == 0);
@@ -187,7 +189,7 @@ MAAVO_TEST(spec_iq4xs_q5k_hc_up) {
 }
 
 // Quick tier only (M7.5; not part of the gpu_spec ctest entry, whose prefix is spec_): the same exactness property on 3 prompts, fixed k = 2 and adaptive k, 64 tokens, on the shared engine.
-// spec_exact covers 12 prompts, k = 1, 2, 3 and adaptive with 192 tokens each.
+// spec_exact covers 12 prompts, every k and adaptive with 192 tokens each.
 MAAVO_TEST(quick_spec_exact) {
     Fx f;
     std::string err;
@@ -206,7 +208,7 @@ MAAVO_TEST(quick_spec_exact) {
         CHECK(ref.size() >= 16);
         for (int k : {2, 0}) {
             engine::SpecConfig sc;
-            if (k) sc.k = k; else sc.adaptive = true;
+            if (k) sc.k = k; else { sc.adaptive = true; sc.kmax = engine::kMaxDrafts; }
             engine::SpecStats st;
             const std::vector<std::int32_t> out = engine::generate_spec(*f.eng, ids, 64, eog, sc, st);
             rounds += st.rounds;
@@ -238,7 +240,7 @@ MAAVO_TEST(quick_spec_end_state) {
         const int np_plain = f.eng->n_past();
         for (int k : {3, 0}) {
             engine::SpecConfig sc;
-            if (k) sc.k = k; else sc.adaptive = true;
+            if (k) sc.k = k; else { sc.adaptive = true; sc.kmax = engine::kMaxDrafts; }
             engine::SpecStats st;
             const std::vector<std::int32_t> out = engine::generate_spec(*f.eng, ids, mn, eog, sc, st);
             ++runs;
@@ -259,7 +261,7 @@ MAAVO_TEST(quick_spec_end_state) {
         const auto snapshot = f.eng->state_snapshot();
         for (int k : {1, 2, 3, 0}) {
             engine::SpecConfig sc;
-            if (k) sc.k = k; else sc.adaptive = true;
+            if (k) sc.k = k; else { sc.adaptive = true; sc.kmax = engine::kMaxDrafts; }
             std::vector<std::int32_t> out;
             const auto o = engine::generate(*f.eng, ids, gp, eog, &sc, nullptr, {}, &out);
             CHECK(o.stop == plain.stop && o.context_limited && out == ref);
@@ -296,7 +298,7 @@ static void request_rows_case(const std::string& path) {
             const auto ids = prompt_ids(f, kPrompts[pi]);
             const auto ref = engine::generate_plain(e, ids, 48, eog);
             engine::SpecConfig sc;
-            sc.k = 3;
+            sc.k = engine::kMaxDrafts;
             engine::SpecStats st;
             CHECK(engine::generate_spec(e, ids, 48, eog, sc, st) == ref);
             CHECK(e.mtp_rows_audit() == 0);
@@ -372,9 +374,9 @@ MAAVO_TEST(quick_spec_round_opts) {
     for (std::size_t pi : {std::size_t(0), std::size_t(3), std::size_t(9)}) {
         const std::vector<std::int32_t> ids = prompt_ids(f, kPrompts[pi]);
         for (std::size_t s = 0; s < sps.size(); ++s)
-            for (int k : {1, 2, 3, 0}) {
+            for (int k : {1, 2, 3, 4, 0}) {
                 engine::SpecConfig sc;
-                if (k) sc.k = k; else { sc.adaptive = true; sc.static_cost = true; }
+                if (k) sc.k = k; else { sc.adaptive = true; sc.kmax = engine::kMaxDrafts; sc.static_cost = true; }
                 engine::GenParams gp;
                 gp.max_new = 49 + k;
                 gp.sampling = sps[s];
@@ -424,10 +426,10 @@ static void round_gate_case(const std::string& path, int request_rows, const std
     auto eog = [&](std::int32_t t) { return f.tk->is_eog(t); };
     const std::vector<sampling::Params> sps = round_settings();
     struct G { sampling::DraftGate gate; int kmax; };
-    const G gates[] = {{{0.9, 0.85, 0.6, 0.5}, 3}, {{0.5, 0.25, 0.1, 0.2}, 3}, {{0.5, 0.25, 0.3, 0}, 2}};   // the default; one that computes the third draft more often; at most two drafts
+    const G gates[] = {{{{0.9, 0.85, 0.7}, {0.6, 0.5, 0.6}}, 4}, {{{0.5, 0.25, 0.1}, {0.1, 0.2, 0.2}}, 4}, {{{0.5, 0.25}, {0.3, 0}}, 2}};   // careful; generous; at most two drafts
     const engine::EngineStats s0 = e.stats();
     int runs = 0, bad = 0;
-    long rounds = 0, by_k[4] = {}, steps = 0;
+    long rounds = 0, by_k[engine::kMaxDrafts + 1] = {}, steps = 0;
     for (std::size_t pi : prompts) {
         const std::vector<std::int32_t> ids = prompt_ids(f, kPrompts[pi]);
         for (std::size_t s = 0; s < sps.size(); ++s)
@@ -456,27 +458,27 @@ static void round_gate_case(const std::string& path, int request_rows, const std
                     CHECK(fused == (chain && s >= 1 && s <= 4 ? static_cast<std::uint64_t>(st.rounds) : 0u));       // every such round really ran fused
                     CHECK(ordinary == (chain && s >= 5 ? static_cast<std::uint64_t>(st.rounds) : 0u));             // the others are counted, not silent
                     if (chain && s >= 1 && s <= 4) {
-                        for (int k = 0; k < 4; ++k) by_k[k] += st.rounds_k[k];
+                        for (int k = 0; k <= engine::kMaxDrafts; ++k) by_k[k] += st.rounds_k[k];
                         steps += st.draft_steps;
                     }
                     if (!mask) { ref = out; rs = st; np = e.n_past(); continue; }
-                    const bool same_rounds = st.rounds == rs.rounds && st.draft_steps == rs.draft_steps && std::equal(st.rounds_k, st.rounds_k + 4, rs.rounds_k);
+                    const bool same_rounds = st.rounds == rs.rounds && st.draft_steps == rs.draft_steps && std::equal(std::begin(st.rounds_k), std::end(st.rounds_k), rs.rounds_k);
                     if (out != ref || !same_rounds || e.n_past() != np || e.mtp_past() != np) {
                         ++bad;
                         std::size_t i = 0;
                         while (i < out.size() && i < ref.size() && out[i] == ref[i]) ++i;
-                        std::printf("MISMATCH prompt %zu sampling %zu gate %g/%g/%g/%g kmax %d mask %u: first difference at token %zu of %zu, rounds %ld (reference %ld), drafts computed %ld (%ld), n_past %d (%d), mtp_past %d\n",
-                                    pi, s, g.gate.first, g.gate.second, g.gate.two, g.gate.three, g.kmax, mask, i, ref.size(), st.rounds, rs.rounds, st.draft_steps, rs.draft_steps, e.n_past(), np, e.mtp_past());
+                        std::printf("MISMATCH prompt %zu sampling %zu gate %zu kmax %d mask %u: first difference at token %zu of %zu, rounds %ld (reference %ld), drafts computed %ld (%ld), n_past %d (%d), mtp_past %d\n",
+                                    pi, s, static_cast<std::size_t>(&g - gates), g.kmax, mask, i, ref.size(), st.rounds, rs.rounds, st.draft_steps, rs.draft_steps, e.n_past(), np, e.mtp_past());
                     }
                 }
             }
     }
     const engine::EngineStats& s1 = e.stats();
-    std::printf("round gate (request rows %d): %d runs, %ld rounds, %llu fused, %llu repeated on the ordinary path, %llu not fused; fused rounds with 1 / 2 / 3 verified drafts %ld / %ld / %ld, %ld drafts computed; "
+    std::printf("round gate (request rows %d): %d runs, %ld rounds, %llu fused, %llu repeated on the ordinary path, %llu not fused; fused rounds with 1 / 2 / 3 / 4 verified drafts %ld / %ld / %ld / %ld, %ld drafts computed; "
                 "%d mismatching\n", request_rows, runs, rounds, static_cast<unsigned long long>(s1.round_fused - s0.round_fused),
-                static_cast<unsigned long long>(s1.round_fallbacks - s0.round_fallbacks), static_cast<unsigned long long>(s1.round_ordinary - s0.round_ordinary), by_k[1], by_k[2], by_k[3], steps, bad);
-    CHECK(by_k[1] > 50 && by_k[2] > 50 && by_k[3] > 50);
-    CHECK(steps > by_k[1] + 2 * by_k[2] + 3 * by_k[3]);     // second drafts that were computed and then dropped occur
+                static_cast<unsigned long long>(s1.round_fallbacks - s0.round_fallbacks), static_cast<unsigned long long>(s1.round_ordinary - s0.round_ordinary), by_k[1], by_k[2], by_k[3], by_k[4], steps, bad);
+    CHECK(by_k[1] > 50 && by_k[2] > 50 && by_k[3] > 50 && by_k[4] > 50);
+    CHECK(steps > by_k[1] + 2 * by_k[2] + 3 * by_k[3] + 4 * by_k[4]);     // drafts that were computed and then dropped occur
     CHECK(s1.round_fallbacks > s0.round_fallbacks);         // the forced overflows
     CHECK(bad == 0);
 }
@@ -684,28 +686,28 @@ MAAVO_TEST(spec_copied_drafts) {
                 e.reset();
                 std::vector<std::int32_t> hist = ids;
                 hist.push_back(engine::prefill_window(e, ids, true, &sps[s], gp.seed));
-                std::int32_t ctoks[4] = {hist.back()}, am[4];
-                int hsel[4] = {-1}, nc = 1, cpos = n0, P = n0, turn = 0;
+                std::int32_t ctoks[engine::kMaxWindow] = {hist.back()}, am[engine::kMaxWindow];
+                int hsel[engine::kMaxWindow] = {-1}, nc = 1, cpos = n0, P = n0, turn = 0;
                 bool ok = hist.back() == ref[0];
                 while (ok && P < n0 + n_new - 1) {
                     const int left = n0 + n_new - 1 - P;   // positions to evaluate until plain decoding stops
                     const int g = P - n0 + 1;              // index of the next token
-                    int k = std::min(1 + turn % 3, left - 1);
+                    int k = std::min(1 + turn % engine::kMaxDrafts, left - 1);
                     if (k == 0) {   // one position left: no draft fits
                         e.mtp_draft(cpos, ctoks, hsel, nc, 0, nullptr);
                         e.eval_window_keep(&hist.back(), 1, P, sps[s], am);
                         ok = e.sample_row(0, sps[s], hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(g)) == ref[static_cast<std::size_t>(g)];
                         break;
                     }
-                    std::int32_t d[3];
-                    const int wrong = turn % 4 == 3 ? k : (turn / 4 + turn) % (k + 1);   // index of the replaced draft, k: none
+                    std::int32_t d[engine::kMaxDrafts];
+                    const int wrong = turn % 5 == 3 ? k : (turn / 4 + turn) % (k + 1);   // index of the replaced draft, k: none
                     for (int j = 0; j < k; ++j) d[j] = ref[static_cast<std::size_t>(g + j)];
                     if (wrong < k) d[wrong] = d[wrong] == 1000 ? 1001 : 1000;
                     const int nh = static_cast<int>(hist.size());
                     engine::Engine::VerifyResult v;
                     if (mask) v = e.copy_round(cpos, ctoks, hsel, nc, k, sps[s], hist.data(), nh, gp.seed, static_cast<std::uint64_t>(g), hist.back(), P, d).v;
                     else {
-                        std::int32_t win[4] = {hist.back()};
+                        std::int32_t win[engine::kMaxWindow] = {hist.back()};
                         std::copy(d, d + k, win + 1);
                         e.mtp_draft(cpos, ctoks, hsel, nc, 0, nullptr);
                         e.eval_window_keep(win, k + 1, P, sps[s], am);

@@ -81,46 +81,44 @@ MAAVO_TEST(backend_prefill_cancel) {
     CHECK(a == c);
 }
 
-// DraftController (M5.5): synthetic rounds with the measured per-pass costs of M5.4 (draft 0.7/1.2/1.8 ms for k = 1/2/3, verify 12.4/15.4/18.0 ms for N = 2/3/4)
-// and a fixed per-position acceptance: the controller must settle on the best length (counts of the last 300 of 400 rounds).
+// DraftController: synthetic rounds with costs that grow with the number of drafts and a fixed acceptance of every draft position: the controller must settle on the best length (counts of the
+// last 300 of 400 rounds).
 namespace {
-void run_controller(double a1, double a2, double a3, int counts[4], bool table = false) {
+void run_controller(const std::vector<double>& accept, int (&counts)[engine::kMaxDrafts + 1], bool table = false) {
     engine::SpecConfig sc;
     sc.adaptive = true;
     sc.static_cost = table;
     engine::DraftController ctl(sc);
     unsigned long long rng = 12345;
     auto u = [&] { rng = rng * 6364136223846793005ULL + 1442695040888963407ULL; return double((rng >> 33) & 0xFFFFFF) / double(0x1000000); };
-    const double td[4] = {0, 0.7, 1.2, 1.8}, tv[5] = {0, 0, 12.4, 15.4, 18.0};
-    const double a[4] = {0, a1, a2, a3};
-    for (int i = 0; i < 4; ++i) counts[i] = 0;
+    const double td[engine::kMaxDrafts + 1] = {0, 0.7, 1.2, 1.8, 2.4}, tv[engine::kMaxDrafts + 1] = {0, 12.4, 15.4, 18.0, 20.6};   // ms of k drafts and of the pass that verifies them
+    for (int& c : counts) c = 0;
     for (int r = 0; r < 400; ++r) {
         const int k = ctl.choose();
-        CHECK(k >= 1 && k <= 3);
+        CHECK(k >= 1 && k <= engine::kMaxDrafts);
         int m = 0;
-        while (m < k && u() < a[m + 1]) ++m;
+        while (m < k && u() < accept[static_cast<std::size_t>(m)]) ++m;
         const double slow = table && r < 25 ? 5 : 1;   // M7.21b: the rounds after a prefill are slow; the table must not care
-        ctl.update(k, m, slow * td[k], slow * tv[k + 1]);
+        ctl.update(k, m, slow * td[k], slow * tv[k]);
         if (r >= 100) ++counts[k];
     }
 }
 } // namespace
 
 MAAVO_TEST(backend_draft_controller_settles) {
-    int c[4];
-    run_controller(0.95, 0.92, 0.9, c);   // math-like: k = 3 pays (E3 = 3.6 tokens for 20.3 ms against 2.8 for 17 and 1.95 for 13.4)
-    std::printf("high acceptance: rounds per k 1/2/3 = %d/%d/%d\n", c[1], c[2], c[3]);
-    CHECK(c[3] > 200);
-    run_controller(0.55, 0.6, 0.6, c);    // low acceptance (ml_zh-like): k = 1 pays
-    std::printf("low acceptance: rounds per k 1/2/3 = %d/%d/%d\n", c[1], c[2], c[3]);
-    CHECK(c[1] > 200);
-    // M7.21b: the server's default, the fixed cost table
-    run_controller(0.95, 0.92, 0.9, c, true);
-    std::printf("cost table, high acceptance: rounds per k 1/2/3 = %d/%d/%d\n", c[1], c[2], c[3]);
-    CHECK(c[3] > 200);
-    run_controller(0.55, 0.6, 0.6, c, true);
-    std::printf("cost table, low acceptance: rounds per k 1/2/3 = %d/%d/%d\n", c[1], c[2], c[3]);
-    CHECK(c[1] > 200);
+    int c[engine::kMaxDrafts + 1];
+    for (const bool table : {false, true}) {   // measured costs; the server's default, a fixed table
+        const auto show = [&](const char* what) { std::printf("%s, %s: rounds with 1/2/3/4 drafts %d/%d/%d/%d\n", table ? "cost table" : "clock", what, c[1], c[2], c[3], c[4]); };
+        run_controller({0.95, 0.92, 0.9, 0.9}, c, table);   // four drafts pay: 4.3 tokens for 23.0 ms against 3.6 for 19.8
+        show("high acceptance");
+        CHECK(c[4] > 200);
+        run_controller({0.95, 0.92, 0.9, 0.1}, c, table);
+        show("no use for a fourth draft");
+        CHECK(c[3] > 200);
+        run_controller({0.55, 0.6, 0.6, 0.6}, c, table);
+        show("low acceptance");
+        CHECK(c[1] > 200);
+    }
     engine::SpecConfig fixed;
     fixed.k = 2;
     engine::DraftController f(fixed);
@@ -162,7 +160,6 @@ MAAVO_TEST(backend_session_park_exact) {
         server::EngineBackendOptions bo;
         bo.ctx = eo.max_ctx;
         bo.speculative = true;
-        bo.spec_k = 3;
         bo.spec_adaptive = true;
         bo.prefix_reuse = true;
         auto be = server::EngineBackend::create(*eng, *tk, bo, err);
@@ -252,7 +249,7 @@ MAAVO_TEST(backend_session_park_exact) {
         server::EngineBackendOptions bo;
         bo.ctx = eo.max_ctx;
         bo.speculative = true;
-        bo.spec_k = sampled ? 2 : 3;
+        if (sampled) bo.spec_k = 2;
         bo.spec_adaptive = !sampled;   // sampled: a fixed k, so that the RNG draws line up (the token distribution, not the tokens, is independent of k)
         bo.prefix_reuse = true;
         server::GenOptions go;
@@ -388,7 +385,6 @@ MAAVO_TEST(backend_session_spill_exact) {
         server::EngineBackendOptions bo;
         bo.ctx = eo.max_ctx;
         bo.speculative = true;
-        bo.spec_k = 3;
         bo.spec_adaptive = true;
         bo.prefix_reuse = true;
         auto be = server::EngineBackend::create(*eng, *tk, bo, err);
@@ -640,7 +636,6 @@ MAAVO_TEST(backend_session_spill_exact) {
         server::EngineBackendOptions bo;
         bo.ctx = eo.max_ctx;
         bo.speculative = true;
-        bo.spec_k = 3;
         bo.spec_adaptive = true;
         bo.prefix_reuse = true;
         bo.max_sessions = 4;

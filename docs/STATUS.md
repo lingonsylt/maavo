@@ -30,6 +30,7 @@ Since then (the table was not measured again):
 - Routers in 16 bits, the sketch also for the draft head, two attention phases that overlap with their neighbours, and a draft gate with four thresholds: 2 to 5% less time per pass, 20% less per chain of three drafts, 264 → 272 tokens/s on the same prompts with one seed (`docs/reports/task_shorter_rounds_report.md`).
 - A round in two launches instead of five. The decode window takes its inputs itself, starts before its engram rows are read, and verifies its drafts: 2.00% less time per round on 4 prompts of 37K to 39K tokens (`docs/reports/task_round_launches_report.md`).
 - The output matrix lies in host memory, and a pass fetches the few rows it needs: six more experts per layer in VRAM, 1.56% less time per round on the same 4 prompts, 442 MiB more pinned RAM (`docs/reports/task_host_head_report.md`).
+- Activations lie in LDS so that no two lanes ask one bank for different words: 0.42% less time per round on 8 prompts. A round can have a fourth draft (`--spec 4`), which is no faster (`docs/reports/task_fourth_draft_report.md`).
 
 Prompts: a third less time since 2026-12-31. 36,864 tokens take 6.5 s instead of 10.2 s (3622 → 5628 tokens/s), 200 new tokens behind 30,000 take 143 ms instead of 202 ms. A second step on the same day took another 4.1% off long prompts, 5646 → 5889 tokens/s for 36,864 tokens (`docs/reports/task_prefill_speed_report.md`). With the output matrix in host memory 200 new tokens behind 30,000 take 109 ms.
 
@@ -69,7 +70,8 @@ Do not retry these without a new reason.
 |---|---|---|
 | DFlash2 drafter (M8, corrected in December) | equal to MTP when greedy, about 5% slower on agent work at temperature 1 (simulated) | `drafting_2026-12.md` |
 | Published retrained MTP blocks (ChainTuned v5, full256-opd) | accept fewer tokens at temperature 1 | `drafting_2026-12.md` |
-| A 4th draft, windows of 5 to 8 tokens | a 5th token costs 4.7 ms with the monitors settings | `drafting_2026-12.md` |
+| A 4th draft | `--spec 4` works, but the 5th token of a pass costs 2.5 ms, because it brings its own missing experts: at best 0.1% more time on agent turns, 1.2% on prompts. It would pay below 1.8 ms, so with more VRAM for the cache | `task_fourth_draft_report.md` |
+| LLVM's scheduler `max-ilp` for the decode kernels | resident passes 1.3 to 2.8 ms slower; for single phases only: no gain | `task_fourth_draft_report.md` |
 | Our own quantization format (D14) | estimated decode gain at most 4.4% | `task_m12.2_report.md` |
 | UD-IQ3_XXS in the menu | little speed for a clear loss of quality | log, 2026-12-22 |
 | CPU computes missed experts (M9.6) | study: no gain | `task_m9.6_report.md` |

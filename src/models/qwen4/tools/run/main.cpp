@@ -58,7 +58,7 @@ struct Args {
     std::string spec, study, mtp_list = "config/draft_vocab_corpus.i32", mtp_file;
     std::string prefill = "batched";   // M6.2: batched (Engine::prefill, the default) | teacher (one token at a time through the decode kernel)
     int kv_int8 = -1;   // M7.2: 1 force int8 KV, 0 force F16, -1 auto (int8 iff --ctx > 65536)
-    int kl_window = 1;                 // KL mode with --prefill teacher: tokens per decode pass (1..4)
+    int kl_window = 1;                 // KL mode with --prefill teacher: tokens per decode pass (1..5)
     int prefill_chunk = 4096;
     bool cmp_state = false;            // M6.2: final state after the prompt, batched vs teacher-forced prefill, per layer; then --n greedy tokens from both with the top-2 logit gaps
     int cmp_prefill = 0;               // M6.1 debug: compare the residual after every layer of N corpus tokens, teacher-forced vs batched (ops exec)
@@ -136,7 +136,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (s == "--repeat") { std::string t; if (!next(t)) return false; a.repeat = static_cast<float>(std::atof(t.c_str())); }
         else if (s == "--repeat-last-n") { if (!next_int(a.repeat_last_n)) return false; }
         else if (s == "--seed") { std::string t; if (!next(t)) return false; a.seed = std::strtoull(t.c_str(), nullptr, 10); }
-        else if (s == "--spec") { if (!next(a.spec)) return false; }          // M5.2: comma list of fixed k (1..3) and "a" (adaptive), e.g. 1,2,3,a
+        else if (s == "--spec") { if (!next(a.spec)) return false; }          // M5.2: comma list of fixed k (1..4) and "a" (adaptive), e.g. 1,2,3,a
         else if (s == "--mtp-study") { if (!next(a.study)) return false; }   // M5.2: teacher-forced MTP acceptance over a token file (int32 little endian), scored from --study-from
         else if (s == "--study-from") { if (!next_int(a.study_from)) return false; }
         else if (s == "--mtp-vocab") { if (!next_int(a.mtp_vocab)) return false; }
@@ -210,18 +210,13 @@ void print_cache_stats(engine::Engine& e, const char* label) {
 
 } // namespace
 
-// "a" = adaptive with the defaults; "a:<ucb>:<decay>:<explore_every>:<kmax>" overrides the controller parameters (M5.5 tuning, bench only).
-static void parse_adaptive_item(const std::string& item, maavo::engine::SpecConfig& sc) {
-    sc.adaptive = true;
-    std::vector<std::string> f;
-    std::stringstream ss(item);
-    std::string t;
-    while (std::getline(ss, t, ':')) f.push_back(t);
-    if (f.size() > 1) sc.ucb = std::atof(f[1].c_str());
-    if (f.size() > 2) sc.decay = std::atof(f[2].c_str());
-    if (f.size() > 3) sc.explore_every = std::atoi(f[3].c_str());
-    if (f.size() > 4) sc.kmax = std::atoi(f[4].c_str());
-    if (f.size() > 5) sc.mode_w = std::atof(f[5].c_str());
+// An item of --spec: the number of drafts of every round, or "a" or "a:<most drafts>" for the engine's choice
+static maavo::engine::SpecConfig spec_item(const std::string& item) {
+    maavo::engine::SpecConfig sc;
+    sc.adaptive = item[0] == 'a';
+    if (!sc.adaptive) sc.k = std::atoi(item.c_str());
+    else if (item.size() > 2) sc.kmax = std::atoi(item.c_str() + 2);
+    return sc;
 }
 
 // Times prefills of the lengths in --prefill-bench, each --runs times, from an empty sequence or behind a prefix of --prefill-incr tokens
@@ -317,7 +312,7 @@ int main(int argc, char** argv) {
     // ---- KL mode ---------------------------------------------------------------------------------
     if (!a.kl_base.empty()) {
         using namespace maavo::cpu::ref;
-        if (a.kl_window > 1 && (batched || a.exec != "window" || a.kl_window > 4)) { std::fprintf(stderr, "--kl-window 2..4 needs --exec window --prefill teacher\n"); return 2; }
+        if (a.kl_window > 1 && (batched || a.exec != "window" || a.kl_window > engine::kMaxWindow)) { std::fprintf(stderr, "--kl-window 2..%d needs --exec window --prefill teacher\n", engine::kMaxWindow); return 2; }
         auto base = KldBase::open(a.kl_base, err);
         if (!base) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         eo.max_ctx = std::max(eo.max_ctx, base->n_ctx());
@@ -366,9 +361,9 @@ int main(int argc, char** argv) {
                 want.hi = n_ctx - 1;
                 want.fn = score_pos;
                 eng->prefill(toks, n_ctx - 1, nullptr, &want);
-            } else if (a.kl_window > 1) {   // the same positions in verify windows of kl_window tokens (the N = 2..4 kernels)
+            } else if (a.kl_window > 1) {   // the same positions in verify windows of kl_window tokens
                 std::vector<float> wl(static_cast<std::size_t>(a.kl_window) * cfg.n_vocab);
-                std::int32_t am[4];
+                std::int32_t am[engine::kMaxWindow];
                 for (int pos = 0, n = 0; pos <= n_ctx - 2; pos += n) {
                     n = std::min(a.kl_window, n_ctx - 1 - pos);
                     const bool scored = pos + n > first;
@@ -624,16 +619,17 @@ int main(int argc, char** argv) {
         if (!eng) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
         eng->reset();
         const int n = static_cast<int>(ids.size());
-        long cnt[4] = {}, scored = 0, trunk_agree = 0, trunk_n = 0;
+        constexpr int K = engine::kMaxDrafts;
+        long cnt[K + 1] = {}, scored = 0, trunk_agree = 0, trunk_n = 0;   // cnt[L]: positions where the first L drafts are the text and the next one is not
         double draft_ms = 0;
         for (int p = 0; p < n; ++p) {
-            const bool score = p >= a.study_from && p + 4 < n;   // M5.1 scores a position when four drafts fit in the sequence
+            const bool score = p >= a.study_from && p + K < n;
             const int hs = -1;
-            std::int32_t d[4] = {};
-            eng->mtp_draft(p, &ids[p], &hs, 1, score ? 3 : 0, d);
+            std::int32_t d[K] = {};
+            eng->mtp_draft(p, &ids[p], &hs, 1, score ? K : 0, d);
             if (score) {
                 int L = 0;
-                while (L < 3 && d[L] == ids[p + 1 + L]) ++L;
+                while (L < K && d[L] == ids[p + 1 + L]) ++L;
                 ++cnt[L];
                 ++scored;
                 draft_ms += eng->stats().mtp_ms_last;
@@ -643,16 +639,17 @@ int main(int argc, char** argv) {
             if (p + 1 < n && p >= a.study_from) { ++trunk_n; if (am == ids[p + 1]) ++trunk_agree; }
             eng->mtp_keep_hidden(0);
         }
-        std::printf("MTP study (GPU, head rows %d): %ld scored positions from position %d of %d; accepted-prefix length L (of 3 drafts): L=0 %ld  L=1 %ld  L=2 %ld  L=3 %ld\n", eng->mtp_head_rows(), scored,
-                    a.study_from, n, cnt[0], cnt[1], cnt[2], cnt[3]);
+        std::printf("MTP study (GPU, head rows %d): %ld scored positions from position %d of %d; right drafts before the first wrong one, of %d:", eng->mtp_head_rows(), scored, a.study_from, n, K);
+        for (int l = 0; l <= K; ++l) std::printf(" %d: %ld", l, cnt[l]);
+        std::printf("\n");
         double e = 1;
-        for (int k = 1; k <= 3; ++k) {
+        for (int k = 1; k <= K; ++k) {
             double acc = 0;
-            for (int l = 0; l <= 3; ++l) acc += std::min(l, k) * double(cnt[l]);
+            for (int l = 0; l <= K; ++l) acc += std::min(l, k) * double(cnt[l]);
             e = 1 + acc / scored;
             std::printf("  k=%d: E[accepted+1] = %.3f\n", k, e);
         }
-        std::printf("  GPU trunk argmax equals the sequence's next token at %ld of %ld positions; draft call (ncatch 1, 3 drafts) %.3f ms mean\n", trunk_agree, trunk_n, draft_ms / scored);
+        std::printf("  GPU trunk argmax equals the sequence's next token at %ld of %ld positions; draft call (ncatch 1, %d drafts) %.3f ms mean\n", trunk_agree, trunk_n, K, draft_ms / scored);
         return 0;
     }
 
@@ -767,10 +764,8 @@ int main(int argc, char** argv) {
             std::string item;
             double plain_med = 0;
             while (std::getline(lst, item, ',')) {
-                engine::SpecConfig sc;
                 const bool is_plain = item == "plain";
-                if (item[0] == 'a') parse_adaptive_item(item, sc);
-                else if (!is_plain) sc.k = std::atoi(item.c_str());
+                const engine::SpecConfig sc = spec_item(item);
                 std::vector<double> tps;
                 engine::SpecStats st_all;
                 long n_tok = 0;
@@ -784,23 +779,17 @@ int main(int argc, char** argv) {
                     if (r == 0) { if (eng->has_expert_cache()) { eng->cache_sync(); eng->cache_reset_stats(); } continue; }
                     tps.push_back((oc.n_generated > 1 ? oc.n_generated - 1 : 0) / oc.decode_s);
                     n_tok += oc.n_generated;
-                    st_all.rounds += one.rounds; st_all.committed += one.committed; st_all.sample_ms += one.sample_ms;
-                    st_all.draft_ms += one.draft_ms; st_all.verify_ms += one.verify_ms; st_all.rollback_ms += one.rollback_ms;
-                    for (int j = 0; j < 4; ++j) { st_all.reached[j] += one.reached[j]; st_all.accepted[j] += one.accepted[j]; st_all.rounds_k[j] += one.rounds_k[j]; }
+                    st_all.add(one);
                 }
                 const double med_tps = medv(tps);
                 if (is_plain) plain_med = med_tps;
                 std::printf("%-5s: decode tok/s median %.2f (min %.2f max %.2f over %zu runs), %ld tokens generated in the timed runs", is_plain ? "plain" : item.c_str(), med_tps,
                             *std::min_element(tps.begin(), tps.end()), *std::max_element(tps.begin(), tps.end()), tps.size(), n_tok);
                 if (!is_plain) {
-                    long acc = 0, reach = 0;
-                    for (int j = 1; j <= 3; ++j) { acc += st_all.accepted[j]; reach += st_all.reached[j]; }
                     std::printf(", speed-up %.3f; rounds %ld, tokens/round %.3f, draft %.3f ms + verify %.3f ms (of which sampler %.3f ms) + rollback %.3f ms per round\n", plain_med > 0 ? med_tps / plain_med : 0.0,
                                 st_all.rounds, st_all.rounds ? double(st_all.committed) / st_all.rounds : 0.0, st_all.rounds ? st_all.draft_ms / st_all.rounds : 0.0,
                                 st_all.rounds ? st_all.verify_ms / st_all.rounds : 0.0, st_all.rounds ? st_all.sample_ms / st_all.rounds : 0.0, st_all.rounds ? st_all.rollback_ms / st_all.rounds : 0.0);
-                    std::printf("        acceptance of draft position j given 1..j-1 accepted:");
-                    for (int j = 1; j <= 3; ++j) std::printf("  j=%d %ld/%ld", j, st_all.accepted[j], st_all.reached[j]);
-                    std::printf("   all positions %ld/%ld = %.4f   rounds per k: k1 %ld k2 %ld k3 %ld\n", acc, reach, reach ? double(acc) / reach : 0.0, st_all.rounds_k[1], st_all.rounds_k[2], st_all.rounds_k[3]);
+                    std::printf("        %s\n", st_all.drafts().c_str());
                 } else std::printf("\n");
                 print_cache_stats(*eng, (std::string(is_plain ? "plain" : "spec ") + (is_plain ? "" : item) + ", timed runs").c_str());
             }
@@ -822,9 +811,7 @@ int main(int argc, char** argv) {
         std::stringstream lst(a.spec);
         std::string item;
         while (std::getline(lst, item, ',')) {
-            engine::SpecConfig sc;
-            if (item[0] == 'a') parse_adaptive_item(item, sc);
-            else sc.k = std::atoi(item.c_str());
+            const engine::SpecConfig sc = spec_item(item);
             std::vector<double> tps;
             engine::SpecStats st, st_all;
             for (int r = 0; r < a.runs + 1; ++r) {
@@ -838,21 +825,14 @@ int main(int argc, char** argv) {
                     std::printf("spec %s: MISMATCH run %d: first difference at generated token %zu (spec %d, plain %d), lengths %zu vs %zu\n", item.c_str(), r, i, i < out.size() ? out[i] : -1, i < ref.size() ? ref[i] : -1, out.size(), ref.size());
                 }
                 if (r == 0) { if (eng->has_expert_cache()) { eng->cache_sync(); eng->cache_reset_stats(); } continue; }
-                st_all.round_ms.insert(st_all.round_ms.end(), one.round_ms.begin(), one.round_ms.end());
                 tps.push_back((out.size() > 1 ? out.size() - 1 : 0) / ds);
-                st_all.rounds += one.rounds; st_all.committed += one.committed;
-                for (int j = 0; j < 4; ++j) { st_all.reached[j] += one.reached[j]; st_all.accepted[j] += one.accepted[j]; st_all.rounds_k[j] += one.rounds_k[j]; }
-                st_all.draft_ms += one.draft_ms; st_all.verify_ms += one.verify_ms; st_all.rollback_ms += one.rollback_ms;
-                for (const auto& kv : one.draft_by_shape) { auto& d = st_all.draft_by_shape[kv.first]; d.first += kv.second.first; d.second += kv.second.second; }
-                for (const auto& kv : one.verify_by_n) { auto& d = st_all.verify_by_n[kv.first]; d.first += kv.second.first; d.second += kv.second.second; }
+                st_all.add(one);
             }
             std::printf("spec %-2s: decode tok/s median %.2f (min %.2f max %.2f over %zu runs), speed-up %.3f; rounds %ld, tokens/round %.3f (+1 prefill token per run), draft %.3f ms + verify %.3f ms + rollback %.3f ms per round\n",
                         item.c_str(), med(tps), *std::min_element(tps.begin(), tps.end()), *std::max_element(tps.begin(), tps.end()), tps.size(), med(tps) / med(plain_tps), st_all.rounds,
                         st_all.rounds ? double(st_all.committed) / st_all.rounds : 0.0, st_all.rounds ? st_all.draft_ms / st_all.rounds : 0.0, st_all.rounds ? st_all.verify_ms / st_all.rounds : 0.0,
                         st_all.rounds ? st_all.rollback_ms / st_all.rounds : 0.0);
-            std::printf("        acceptance of draft position j given 1..j-1 accepted:");
-            for (int j = 1; j <= 3; ++j) std::printf("  j=%d %ld/%ld", j, st_all.accepted[j], st_all.reached[j]);
-            std::printf("   rounds per k: k1 %ld k2 %ld k3 %ld\n", st_all.rounds_k[1], st_all.rounds_k[2], st_all.rounds_k[3]);
+            std::printf("        %s\n", st_all.drafts().c_str());
             for (const auto& kv : st_all.draft_by_shape) std::printf("        draft ncatch=%d nd=%d: %.3f ms mean over %ld calls\n", kv.first.first, kv.first.second, kv.second.first / kv.second.second, kv.second.second);
             for (const auto& kv : st_all.verify_by_n) std::printf("        verify N=%d: %.3f ms mean over %ld passes\n", kv.first, kv.second.first / kv.second.second, kv.second.second);
             if (!st_all.round_ms.empty()) {
@@ -966,7 +946,7 @@ int main(int argc, char** argv) {
         int p0 = static_cast<int>(prompt_ids.size());
         const unsigned long long u_sum0 = eng->stats().moe_union_sum, u_cnt0 = eng->stats().moe_union_cnt;
         while (j + N < gen.size()) {
-            std::int32_t am[4] = {-1, -1, -1, -1};
+            std::int32_t am[engine::kMaxWindow] = {};
             const double t0 = now_s();
             eng->eval_window(gen.data() + j, N, p0, am, a.hash_logits ? hl.data() : nullptr);
             if (a.hash_logits) {
@@ -977,7 +957,10 @@ int main(int argc, char** argv) {
             }
             ms.push_back((now_s() - t0) * 1e3);
             if (a.prof && ms.size() > static_cast<std::size_t>(a.bench_pre)) wprofile.add(eng->stats());
-            for (int i = 0; i < N; ++i) { ++checked; mism += am[i] != gen[j + i + 1]; }
+            for (int i = 0; i < N; ++i, ++checked) {
+                if (am[i] == gen[j + i + 1]) continue;
+                if (++mism <= 8) std::printf("window N=%d: pass %zu, token %d of the window: argmax %d instead of %d\n", N, ms.size(), i + 1, am[i], gen[j + i + 1]);
+            }
             j += N;
             p0 += N;
         }

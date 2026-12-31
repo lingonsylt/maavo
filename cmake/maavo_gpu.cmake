@@ -96,6 +96,14 @@ if(MAAVO_GPU)
                      COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/tools/kernel_fingerprint.py" check "${CMAKE_CURRENT_BINARY_DIR}" ${engine})
             set_tests_properties(kernels_unchanged_${engine} PROPERTIES SKIP_RETURN_CODE 77 LABELS "quick;full")
         endif()
+        # No kernel may read a lane whose value the compiler is free to lose (scripts/tools/lane_check.py).
+        if(Python3_FOUND)
+            set(_cos ${ARGN})
+            list(TRANSFORM _cos REPLACE "(.+)" "${CMAKE_CURRENT_BINARY_DIR}/hip/\\1.co")
+            add_test(NAME kernel_lanes_${engine}
+                     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/tools/lane_check.py" "${MAAVO_LLVM}/llvm-objdump" ${_cos})
+            set_tests_properties(kernel_lanes_${engine} PROPERTIES LABELS "quick;full")
+        endif()
     endfunction()
 
     maavo_add_kernels(DIR src/kernels/hip NAMES quantize_x gemv_q8_0 gemv_q5_k gemv_q6_k gemv_iq4_xs gemv_q4_k gemv_iq3_xxs gemv_iq2_xxs gemv_iq2_xs gemv_iq2_s gemv_iq3_s

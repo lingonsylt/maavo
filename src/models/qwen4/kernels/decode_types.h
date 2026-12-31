@@ -46,11 +46,18 @@ __device__ __forceinline__ Quant quantize(float v) {
     quantize(a, o);
     return o[0];
 }
-// Stores the columns 32 block .. + 31 of vector `vec`; xq: the planes, xm: the records of all vectors
-template <class Q, class M>
+// In LDS the words of 16 bytes of a plane have another order, and so do the records. A load of 16 bytes serves the lanes 4 q .. 4 q + 3 together with 4 (q ^ 5) .. 4 (q ^ 5) + 3 and takes a clock for them
+// if they want different places in 128 bytes, a clock more for every further word that one place is wanted for. In the order of the columns the lanes of the K-quants and of the types with codebooks
+// want every place twice. So every other group of eight words is stored back to front in halves, 3 2 1 0 7 6 5 4 (docs/reports/task_fourth_draft_report.md; Q6_K is the one type that still needs two clocks).
+__host__ __device__ constexpr int staged_word(int u) { return u ^ (u >> 3 & 1) * 3; }
+__host__ __device__ constexpr int staged_record(int r) { return r ^ (r >> 2 & 2); }
+constexpr int kStagePeriod = 512;          // columns after which both orders repeat
+
+// Stores the columns 32 block .. + 31 of vector `vec`; xq: the planes, xm: the records of all vectors. STAGED: in the order for LDS, for vectors of 256 columns (their records have the same one there)
+template <bool STAGED = false, class Q, class M>
 __device__ __forceinline__ void put_quant(Q* xq, M* xm, int cols, int vec, int block, const Quant& q) {
     const int lane = __lane_id();
-    Q* const h = xq + (size_t)vec * 2 * cols + block * 32 + lane;
+    Q* const h = xq + (size_t)vec * 2 * cols + (STAGED ? staged_word(block * 2 + (lane >> 4)) * 16 + (lane & 15) : block * 32 + lane);
     h[0] = (int8_t)((q.q + 128) >> 8);
     h[cols] = (int8_t)q.q;
     if ((lane & 15) == 0) {
@@ -58,12 +65,6 @@ __device__ __forceinline__ void put_quant(Q* xq, M* xm, int cols, int vec, int b
         *r = make_float2(q.d, q.s);
     }
 }
-
-// In LDS the words of 16 bytes of a plane have another order, and so do the records. A load is fast when the 32 lanes spread over the 32 banks, i.e. over all places in 128 bytes. The lanes of a step
-// take equal places in blocks of 256 columns, and those are only some of the places. So the words of three out of four blocks swap places within groups of eight, each block in its own way.
-__host__ __device__ constexpr int staged_word(int u) { return u ^ (((u >> 4) & 1) * 3 | ((u >> 4) & 2) * 2); }
-__host__ __device__ constexpr int staged_record(int r) { return r ^ ((r >> 2) & 2); }
-constexpr int kStagePeriod = 1024;         // columns after which the order repeats
 
 // A lane's activations of a step: W words of each plane, and either the R records about them or, for weights without an offset, the step of the lane's 32 columns
 template <int W_, int R_>
@@ -97,7 +98,7 @@ struct Act<W_, 0> {
 //   Raw load<ADD>(row)       the words of that part, as they lie in memory, of the block ADD bytes further on; arrive(raw): they are there from here on
 //   WU unpack(raw, tab)      integers and scales
 //   X                        the activations that belong to them; word(sub, k), record(sub, j): their places in a block of the vector (BE columns), in 16 bytes
-//   add(wu, x, acc)          acc += the products, rounded as written
+//   add(wu, x, acc)          acc += the products, rounded as written: TERMS terms from SUMS sums of integers, one for each word of the activations
 template <int TYPE> struct PolicyOf;
 template <> struct PolicyOf<kQ8_0> { using T = PolQ8_0; };
 template <> struct PolicyOf<kQ5_K> { using T = PolQ5_K; };
@@ -125,6 +126,26 @@ __device__ __forceinline__ int dot(const u32x4 (&w)[W], const u32x4 (&h)[W], con
 }
 __device__ __forceinline__ int dot(const u32x4& w, const u32x4& h, const u32x4& l) { return dot16s(w, l, (int)((unsigned)dot16s(w, h, 0) << 8)); }
 
+// L::add for R rows, whose sums lie `step` apart. All sums grow in turn, so that no instruction waits for the one before it: the compiler finds this order by itself only while it has registers to spare
+template <class L, int R>
+__device__ __forceinline__ void add_rows(const typename L::WU (&w)[R], const typename L::X& x, float* acc, int step) {
+    int a[R][L::SUMS];
+    const auto plane = [&](const u32x4 (&v)[L::SUMS], bool first) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int m = 0; m < L::SUMS; ++m) a[r][m] = sdot4(comp4(L::weights(w[r], m), k), comp4(v[m], k), k > 0 ? a[r][m] : first ? 0 : (int)((unsigned)a[r][m] << 8));
+    };
+    plane(x.h, true);
+    plane(x.l, false);
+#pragma unroll
+    for (int t = 0; t < L::TERMS; ++t)
+#pragma unroll
+        for (int r = 0; r < R; ++r) L::term(t, w[r], x, a[r], acc[r * step]);
+}
+
 template <class T> struct LaneAt;
 
 template <>
@@ -138,7 +159,10 @@ struct LaneAt<PolQ8_0> {
     template <int ADD> __device__ __forceinline__ Raw load(const uint8_t PK_AS* b) const { return {at<u32x4, ADD>(b, q), at<u16u, ADD>(b, d)}; }
     __device__ __forceinline__ static void arrive(Raw& r) { need(r.q, r.dh); }
     __device__ __forceinline__ WU unpack(const Raw& r, const char*) const { return {r.q, h2f(r.dh)}; }
-    __device__ __forceinline__ static void add(const WU& w, const X& x, float& acc) { acc = __builtin_fmaf(w.d, (float)dot(w.q, x.h[0], x.l[0]) * x.step, acc); }
+    static constexpr int SUMS = 1, TERMS = 1;
+    __device__ __forceinline__ static const u32x4& weights(const WU& w, int) { return w.q; }
+    __device__ __forceinline__ static void term(int, const WU& w, const X& x, const int (&a)[SUMS], float& acc) { acc = __builtin_fmaf(w.d, (float)a[0] * x.step, acc); }
+    __device__ __forceinline__ static void add(const WU& w, const X& x, float& acc) { term(0, w, x, {dot(w.q, x.h[0], x.l[0])}, acc); }
 };
 
 // A lane takes half p = sub % 2 of the 32 weights of the sub-blocks 2 c and 2 c + 1, c = sub / 2: they share the bytes
@@ -186,12 +210,15 @@ struct LaneAt<PolK45<Q5>> {
         w.q[1] = {low(r.q.x >> 4, t.x >> 1), low(r.q.y >> 4, t.y >> 1), low(r.q.z >> 4, t.z >> 1), low(r.q.w >> 4, t.w >> 1)};
         return w;
     }
+    static constexpr int SUMS = 2, TERMS = 4;
+    __device__ __forceinline__ static const u32x4& weights(const WU& w, int m) { return w.q[m]; }
+    __device__ __forceinline__ static void term(int t, const WU& w, const X& x, const int (&a)[SUMS], float& acc) {
+        acc = t < 2 ? __builtin_fmaf(w.a[t], (float)a[t] * x.d(t), acc) : __builtin_fmaf(w.m[t - 2], x.s(t - 2), acc);
+    }
     __device__ __forceinline__ static void add(const WU& w, const X& x, float& acc) {
-        const int i0 = dot(w.q[0], x.h[0], x.l[0]), i1 = dot(w.q[1], x.h[1], x.l[1]);
-        acc = __builtin_fmaf(w.a[0], (float)i0 * x.d(0), acc);
-        acc = __builtin_fmaf(w.a[1], (float)i1 * x.d(1), acc);
-        acc = __builtin_fmaf(w.m[0], x.s(0), acc);
-        acc = __builtin_fmaf(w.m[1], x.s(1), acc);
+        const int a[SUMS] = {dot(w.q[0], x.h[0], x.l[0]), dot(w.q[1], x.h[1], x.l[1])};
+#pragma unroll
+        for (int t = 0; t < TERMS; ++t) term(t, w, x, a, acc);
     }
 };
 
@@ -223,9 +250,13 @@ struct LaneAt<PolQ6_K> {
         w.q[3] = {join(qb.x >> 4, qh.x >> 2), join(qb.y >> 4, qh.y >> 2), join(qb.z >> 4, qh.z >> 2), join(qb.w >> 4, qh.w >> 2)};
         return w;
     }
+    static constexpr int SUMS = 4, TERMS = 4;
+    __device__ __forceinline__ static const u32x4& weights(const WU& w, int m) { return w.q[m]; }
+    __device__ __forceinline__ static void term(int m, const WU& w, const X& x, const int (&a)[SUMS], float& acc) { acc = __builtin_fmaf(w.a[m], __builtin_fmaf((float)a[m], x.d(m), x.s(m)), acc); }
     __device__ __forceinline__ static void add(const WU& w, const X& x, float& acc) {
+        const int a[SUMS] = {dot(w.q[0], x.h[0], x.l[0]), dot(w.q[1], x.h[1], x.l[1]), dot(w.q[2], x.h[2], x.l[2]), dot(w.q[3], x.h[3], x.l[3])};
 #pragma unroll
-        for (int m = 0; m < 4; ++m) acc = __builtin_fmaf(w.a[m], __builtin_fmaf((float)dot(w.q[m], x.h[m], x.l[m]), x.d(m), x.s(m)), acc);
+        for (int m = 0; m < TERMS; ++m) term(m, w, x, a, acc);
     }
 };
 

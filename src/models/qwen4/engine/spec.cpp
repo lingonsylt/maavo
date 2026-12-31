@@ -18,47 +18,78 @@ namespace {
 double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 } // namespace
 
-double DraftController::a_k(int k, int j) const {
-    if (cfg_.mode_w <= 0) return a(j);
-    return (kacc_[k][j] + cfg_.mode_w * a(j)) / (kreach_[k][j] + cfg_.mode_w);
+void SpecStats::add(const SpecStats& o) {
+    rounds += o.rounds;
+    committed += o.committed;
+    for (int k = 0; k <= kMaxDrafts; ++k) {
+        reached[k] += o.reached[k];
+        accepted[k] += o.accepted[k];
+        rounds_k[k] += o.rounds_k[k];
+        for (int m = 0; m <= kMaxDrafts; ++m) accepted_hist[k][m] += o.accepted_hist[k][m];
+    }
+    draft_steps += o.draft_steps;
+    draft_ms += o.draft_ms;
+    verify_ms += o.verify_ms;
+    rollback_ms += o.rollback_ms;
+    for (const auto& [shape, t] : o.draft_by_shape) { auto& d = draft_by_shape[shape]; d.first += t.first; d.second += t.second; }
+    for (const auto& [n, t] : o.verify_by_n) { auto& d = verify_by_n[n]; d.first += t.first; d.second += t.second; }
+    mtp_barriers += o.mtp_barriers;
+    round_ms.insert(round_ms.end(), o.round_ms.begin(), o.round_ms.end());
+    copy_rounds += o.copy_rounds;
+    copy_drafted += o.copy_drafted;
+    copy_accepted += o.copy_accepted;
+    sample_ms += o.sample_ms;
+}
+std::string SpecStats::drafts() const {
+    std::string a = "drafts accepted:", r = "; rounds with 1/2/.. drafts:";
+    for (int j = 1; j <= kMaxDrafts; ++j) {
+        a += (j > 1 ? ", " : " ") + std::to_string(j) + ". " + std::to_string(accepted[j]) + "/" + std::to_string(reached[j]);
+        r += (j > 1 ? "/" : " ") + std::to_string(rounds_k[j]);
+    }
+    return a + r;
 }
 
-double DraftController::a_opt(int k, int j) const {
-    const double x = a_k(k, j);
-    if (cfg_.ucb <= 0) return x;
-    const double n = (cfg_.mode_w > 0 ? kreach_[k][j] + cfg_.mode_w : reach_[j] + kPriorW);
-    return std::min(1.0, x + cfg_.ucb * std::sqrt(x * (1 - x) / n));
+DraftController::DraftController(const SpecConfig& c) : cfg_(c), ms_{0, 5.98, 6.97, 7.95, 8.95} {
+    if (cfg_.static_cost) std::fill(std::begin(seen_), std::end(seen_), true);
+}
+
+double DraftController::hopeful(int k, int j) const {
+    const double n = kreach_[k][j] + kModeW, x = (kacc_[k][j] + kModeW * a(j)) / n;
+    return std::min(1.0, x + kBonus * std::sqrt(x * (1 - x) / n));
 }
 
 double DraftController::score(int k) const {
     double e = 1, p = 1;
-    for (int j = 1; j <= k; ++j) { p *= a_opt(k, j); e += p; }
-    return e / (tv_[k + 1] + td_[k]);
+    for (int j = 1; j <= k; ++j) { p *= hopeful(k, j); e += p; }
+    return e / ms_[k];
 }
 
 int DraftController::choose() {
-    const int kmax = std::min(3, cfg_.kmax);
     if (!cfg_.adaptive) return cfg_.k;
-    ++round_;
-    for (int k = kmax; k >= 1; --k)       // measure every draft length once before trusting the model
-        if (!td_seen_[k]) return k;
+    const int kmax = std::min(kMaxDrafts, cfg_.kmax);
+    for (int k = kmax; k >= 1; --k)       // measure every number of drafts once before trusting the model
+        if (!seen_[k]) return k;
     int best = 1;
     for (int k = 2; k <= kmax; ++k)
         if (score(k) > score(best)) best = k;
-    // the deeper acceptances are only observed in rounds that draft that deep: probe the deepest length now and then
-    if (cfg_.explore_every > 0 && round_ % cfg_.explore_every == 0) return kmax;
     return best;
 }
 
 void DraftController::update(int k, int m, double draft_ms, double verify_ms) {
-    for (int j = 1; j <= 3; ++j) { acc_[j] *= cfg_.decay; reach_[j] *= cfg_.decay; }
-    for (int kk = 1; kk <= 3; ++kk)
-        for (int j = 1; j <= 3; ++j) { kacc_[kk][j] *= cfg_.decay; kreach_[kk][j] *= cfg_.decay; }
-    for (int j = 1; j <= k && j <= m + 1; ++j) { kreach_[k][j] += 1; if (j <= m) kacc_[k][j] += 1; }
-    for (int j = 1; j <= k && j <= m + 1; ++j) { reach_[j] += 1; if (j <= m) acc_[j] += 1; }
+    for (int j = 1; j <= kMaxDrafts; ++j) {
+        acc_[j] *= kDecay;
+        reach_[j] *= kDecay;
+        for (int i = 1; i <= kMaxDrafts; ++i) { kacc_[i][j] *= kDecay; kreach_[i][j] *= kDecay; }
+    }
+    for (int j = 1; j <= k && j <= m + 1; ++j) {
+        const double ok = j <= m;
+        reach_[j] += 1; acc_[j] += ok;
+        kreach_[k][j] += 1; kacc_[k][j] += ok;
+    }
     if (cfg_.static_cost) return;
-    if (!td_seen_[k]) { td_[k] = draft_ms; td_seen_[k] = true; } else td_[k] += 0.1 * (draft_ms - td_[k]);
-    if (!tv_seen_[k + 1]) { tv_[k + 1] = verify_ms; tv_seen_[k + 1] = true; } else tv_[k + 1] += 0.1 * (verify_ms - tv_[k + 1]);
+    const double ms = draft_ms + verify_ms;
+    ms_[k] = seen_[k] ? ms_[k] + 0.1 * (ms - ms_[k]) : ms;
+    seen_[k] = true;
 }
 
 std::int32_t prefill_window(Engine& e, const std::vector<std::int32_t>& prompt, bool mtp, const sampling::Params* sp, std::uint64_t seed, int start) {
@@ -87,18 +118,25 @@ std::int32_t prefill_window(Engine& e, const std::vector<std::int32_t>& prompt, 
     return last;
 }
 
-// MAAVO_SPEC_GATE, see SpecConfig::gate
 const sampling::DraftGate& env_draft_gate() {
     env_copy_min();
     static const sampling::DraftGate g = [] {
         sampling::DraftGate r;
         const char* v = std::getenv("MAAVO_SPEC_GATE");
         if (!v || !*v || std::string(v) == "0") return r;
-        const auto share = [](double x) { return x >= 0 && x <= 1; };
-        if (std::string(v) == "1") r = {0.9, 0.85, 0.6, 0.5};
-        else if (std::sscanf(v, "%lf,%lf,%lf,%lf", &r.first, &r.second, &r.two, &r.three) != 4 || !(share(r.first) && share(r.second) && share(r.two) && share(r.three) && r.on()))
-            throw std::runtime_error("MAAVO_SPEC_GATE: expected 0, 1 or <first>,<second>,<two>,<three> between 0 and 1, got '" + std::string(v) + "'");
-        std::fprintf(stderr, "decode: confidence gate on for sampled rounds (compute more drafts at %g and %g, verify two at %g, three at %g)\n", r.first, r.second, r.two, r.three);
+        if (std::string(v) == "1") r = {{0.9, 0.85, 0.7}, {0.6, 0.5, 0.6}};
+        else {
+            double x[6];
+            int end = -1;
+            const int n = std::sscanf(v, "%lf,%lf,%lf,%lf%n,%lf,%lf%n", x, x + 1, x + 2, x + 3, &end, x + 4, x + 5, &end);
+            const bool ok = (n == 4 || n == 6) && v[end] == 0 && std::all_of(x, x + n, [](double t) { return t >= 0 && t <= 1; });
+            const int half = n / 2;
+            if (ok) { std::copy_n(x, half, r.compute); std::copy_n(x + half, half, r.verify); }
+            if (ok && half == 2) r.compute[2] = 2;   // more than any probability: never a fourth
+            if (!ok || !r.on()) throw std::runtime_error("MAAVO_SPEC_GATE: expected 0, 1 or probabilities c2,c3[,c4],v2,v3[,v4], got '" + std::string(v) + "'");
+        }
+        std::fprintf(stderr, "decode: confidence gate on for sampled rounds (computes draft 2, 3, 4 at %g, %g, %g, verifies them at %g, %g, %g)\n", r.compute[0], r.compute[1], r.compute[2],
+                     r.verify[0], r.verify[1], r.verify[2]);
         return r;
     }();
     return g;
@@ -125,7 +163,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
     const bool sampled = sp.needs_sampler();
     if (spec) {
         if (!e.mtp_enabled()) throw std::runtime_error("decode: the engine was opened without the MTP draft");
-        if (!spec->adaptive && (spec->k < 1 || spec->k > 3)) throw std::runtime_error("decode: fixed k must be 1..3");
+        if (!spec->adaptive && (spec->k < 1 || spec->k > kMaxDrafts)) throw std::runtime_error("decode: a round has 1.." + std::to_string(kMaxDrafts) + " drafts");
     }
     if (sampled) {
         const std::string why = sp.validate();
@@ -219,10 +257,10 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
             settle(P);
             return finish();
         }
-        const int room = gp.ctx_limit > 0 ? gp.ctx_limit - P - 1 : 3;
-        std::int32_t drafts[4] = {};
-        const int copied = copies && room > 0 ? copies->find(hist, std::min({3, spec->kmax, room}), drafts) : 0;
-        int k = copied ? copied : std::min(gate.on() ? std::min(3, spec->kmax) : ctl.choose(), room);   // with the gate: the most drafts this round may use
+        const int room = gp.ctx_limit > 0 ? gp.ctx_limit - P - 1 : kMaxDrafts, most = std::min({kMaxDrafts, spec->kmax, room});
+        std::int32_t drafts[kMaxDrafts] = {};
+        const int copied = copies && room > 0 ? copies->find(hist, most, drafts) : 0;
+        int k = copied ? copied : gate.on() ? most : std::min(ctl.choose(), room);   // with the gate: the most drafts this round may use
         if (k == 0) {
             // Only pend fits. Catch up before replacing the previous window's hidden rows.
             e.mtp_draft(cpos0, ctoks, hsel, nc, 0, nullptr);
@@ -242,15 +280,12 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
             }
             return finish();
         }
-        static const bool k_trace = [] { const char* tv = std::getenv("MAAVO_M95_HASH"); return tv && *tv == '1'; }();
-        if (k_trace && spec->adaptive && !gate.on() && !copied)   // M9.5: draft length per round (off by default)
-            std::fprintf(stderr, "M95 k n_gen=%ld k=%d\n", o.n_generated, k);
         const double t0 = now_ms();
         const bool fused = sampled && e.round_ready(sp);
         if (sampled && !fused)
             if (const char* why = e.round_blocker(sp)) e.note_round_ordinary(why);
         Engine::RoundResult rr;
-        std::int32_t am[4] = {};
+        std::int32_t am[kMaxWindow] = {};
         int steps = copied ? 0 : k;
         if (copied && fused) {
             rr = e.copy_round(cpos0, ctoks, hsel, nc, k, sp, hist.data(), static_cast<int>(hist.size()), gp.seed, static_cast<std::uint64_t>(o.n_generated), pend, P, drafts);
@@ -270,7 +305,7 @@ GenOutcome decode(Engine& e, const std::vector<std::int32_t>& prompt, std::int32
         for (int j = 0; j < k; ++j)
             if (drafts[j] < 0 || static_cast<std::uint32_t>(drafts[j]) >= e.config().n_vocab)
                 throw std::runtime_error("decode: mtp_draft returned token id " + std::to_string(drafts[j]) + " for draft " + std::to_string(j + 1) + " of " + std::to_string(k) + " (round " + std::to_string(st.rounds) + ", ncatch " + std::to_string(nc) + ")");
-        std::int32_t win[4];
+        std::int32_t win[kMaxWindow];
         win[0] = pend;
         for (int j = 0; j < k; ++j) win[1 + j] = drafts[j];
         int m = 0;

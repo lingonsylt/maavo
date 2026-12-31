@@ -269,18 +269,18 @@ __device__ __forceinline__ void phase_hc_up(const PGlobalW* G, const PHc& hc, in
     using L = LaneAt<T>;
     using Sh = RowShape<T, 256>;
     constexpr int TILES = kE / 32, TL = 2, RW = kHC * 32 / (8 * Sh::RS);   // tiles together; rows of a wave per tile and row slot
+    constexpr int MIX = (TL * NT + 7) / 8;                                 // shares of the mix per wave
     static_assert(Sh::NIT == 1 && RW * 8 * Sh::RS == kHC * 32);
     const int t = me.t, w = me.wave, lane = me.lane, nwg = me.nwg;
     const L la = Sh::lane_at(lane);
-    const XAt<T> xa(Sh::block(lane), Sh::part(lane), false);
+    const XAt<T> xa(Sh::block(lane), Sh::part(lane), true);
     // s_x: the low vectors of the tokens, planes and records, then what the rows give, [TL][NT][128]
     constexpr int RECS = NT * 512, SUMS = RECS + NT * rec_bytes(256);
     float* const gl = reinterpret_cast<float*>(s_x + SUMS);
     const uint8_t PK_AS* const up = pin((const uint8_t PK_AS*)hc.up.w);
     for (int base = me.wg; base < TILES; base += TL * nwg) {
         const int nt = base + nwg < TILES ? 2 : 1;
-        const bool inj = base == nwg - 1 && w == 0 && hc.down.rows > 256;
-        Parts p[NT], pi;
+        Parts p[NT];
         typename L::Raw raw[TL][RW];
 #pragma unroll
         for (int q = 0; q < TL; ++q) {   // rows r = (w * RW + i) * RS + slot of the 128 of a tile: stream r / 32, channel r % 32
@@ -297,20 +297,25 @@ __device__ __forceinline__ void phase_hc_up(const PGlobalW* G, const PHc& hc, in
         if (base == me.wg) {
 #pragma unroll
             for (int n = 0; n < NT; ++n) p[n].load(G->hc_part + ((size_t)n * kHcRows + t) * kHcParts);
-            if (inj) pi.load(G->hc_part + ((size_t)(lane < kHC * NT ? lane / kHC : 0) * kHcRows + 256 + lane % kHC) * kHcParts);
         }
-        // the mix: wave NT * q + n takes token n of tile q
-        const int mq = w / NT, mn = w - mq * NT, tile = base + (mq < nt ? mq : 0) * nwg, ch = tile * 32 + lane;
-        const bool mix = mq < nt;
-        float hv[kHC], nv[kHC], sv[kHC];
-        if (mix) {
-            const float PK_AS* H = G->Hb + ((size_t)cur * kWMax + mn) * kHD;
+        // the mix: share NT * q + n is token n of tile q
+        struct { float h[kHC], norm[kHC], scale[kHC]; } in[MIX];
+        const auto share = [&](int i, const auto& f) {
+            const int at = w + 8 * i, q = at / NT, n = at - q * NT;
+            if (q < nt) f(q, n, base + q * nwg);
+        };
 #pragma unroll
-            for (int s = 0; s < kHC; ++s) {
-                hv[s] = H[s * kE + ch];
-                nv[s] = hc.norm[s * kE + ch];
-                sv[s] = G->hc_scl[mn * kHC + s];
-            }
+        for (int i = 0; i < MIX; ++i) {
+            share(i, [&](int, int n, int tile) {
+                const int ch = tile * 32 + lane;
+                const float PK_AS* H = G->Hb + ((size_t)cur * kWMax + n) * kHD;
+#pragma unroll
+                for (int s = 0; s < kHC; ++s) {
+                    in[i].h[s] = H[s * kE + ch];
+                    in[i].norm[s] = hc.norm[s * kE + ch];
+                    in[i].scale[s] = G->hc_scl[n * kHC + s];
+                }
+            });
         }
         issued();
         if (base == me.wg) {
@@ -320,10 +325,16 @@ __device__ __forceinline__ void phase_hc_up(const PGlobalW* G, const PHc& hc, in
             for (int n = 0; n < NT; ++n) v[n] = silu(p[n].sum() * 0.25f);
             quantize(v, q);
 #pragma unroll
-            for (int n = 0; n < NT; ++n) put_quant(reinterpret_cast<int8_t*>(s_x), s_x + RECS, 256, n, w, q[n]);
-            if (inj && lane < kHC * NT) G->hc_inj[(half * kWMax + lane / kHC) * kHC + lane % kHC] = pi.sum();
+            for (int n = 0; n < NT; ++n) put_quant<true>(reinterpret_cast<int8_t*>(s_x), s_x + RECS, 256, n, w, q[n]);
         }
         lds_sync();
+        float x[MIX][kHC];
+#pragma unroll
+        for (int i = 0; i < MIX; ++i)
+#pragma unroll
+            for (int s = 0; s < kHC; ++s) x[i][s] = in[i].h[s] * in[i].scale[s] * in[i].norm[s];
+#pragma unroll
+        for (int i = 0; i < MIX; ++i) need(x[i][0], x[i][1], x[i][2], x[i][3]);   // three registers become one before the products need them
         float acc[TL][RW * NT];
 #pragma unroll
         for (int q = 0; q < TL; ++q) {
@@ -333,11 +344,18 @@ __device__ __forceinline__ void phase_hc_up(const PGlobalW* G, const PHc& hc, in
                 for (int i = 0; i < RW; ++i) wu[i] = la.unpack(raw[q][i], nullptr);
 #pragma unroll
                 for (int i = 0; i < RW * NT; ++i) acc[q][i] = 0.f;
+                constexpr bool AHEAD = one_ahead<typename L::X>();
+                typename L::X low[NT];
+                low[0] = xa.staged(0, 256, RECS);
 #pragma unroll
-                for (int n = 0; n < NT; ++n) {
-                    const typename L::X x = xa.staged(n * 512, 256, RECS + n * rec_bytes(256));
+                for (int n = 0; n < NT; ++n) {   // as in Flow::compute
+                    const int m = n + AHEAD;
+                    if (m > 0 && m < NT) low[m] = xa.staged(m * 512, 256, RECS + m * rec_bytes(256));
+                    issued();
+                    low[n].arrive();
+                    add_rows<L>(wu, low[n], &acc[q][n], NT);
 #pragma unroll
-                    for (int i = 0; i < RW; ++i) L::add(wu[i], x, acc[q][i * NT + n]);
+                    for (int i = 0; i < RW; ++i) need(acc[q][i * NT + n]);
                 }
                 using Res = Grid<NT, RW>;
                 Floats<Res::K> a = {};
@@ -355,16 +373,21 @@ __device__ __forceinline__ void phase_hc_up(const PGlobalW* G, const PHc& hc, in
             }
         }
         lds_sync();
-        if (mix) {
-            float sum = 0.f;
 #pragma unroll
-            for (int s = 0; s < kHC; ++s) {
-                const float x = hv[s] * sv[s] * nv[s];
-                sum += x * sigm(gl[(mq * NT + mn) * 128 + s * 32 + lane]);
-            }
-            const float a = 0.25f * sum;
-            G->a_f32[(size_t)mn * kE + ch] = a;
-            put_quant(G->xq_a, G->xm_a, kE, mn, tile, quantize(a));
+        for (int i = 0; i < MIX; ++i) {
+            share(i, [&](int q, int n, int tile) {
+                float sum = 0.f;
+#pragma unroll
+                for (int s = 0; s < kHC; ++s) sum += x[i][s] * sigm(gl[(q * NT + n) * 128 + s * 32 + lane]);
+                const float a = 0.25f * sum;
+                G->a_f32[(size_t)n * kE + tile * 32 + lane] = a;
+                put_quant(G->xq_a, G->xm_a, kE, n, tile, quantize(a));
+            });
+        }
+        if (base == nwg - 1 && w == 7 && hc.down.rows > 256 && lane < kHC * NT) {   // the inject weights: by the wave with the least to do in a workgroup with one tile
+            Parts p;
+            p.load(G->hc_part + ((size_t)(lane / kHC) * kHcRows + 256 + lane % kHC) * kHcParts);
+            G->hc_inj[(half * kWMax + lane / kHC) * kHC + lane % kHC] = p.sum();
         }
         if (base + TL * nwg < TILES) lds_sync();
     }
