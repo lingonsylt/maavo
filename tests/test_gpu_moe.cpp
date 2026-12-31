@@ -7,7 +7,7 @@
 #include "core/gguf/gguf.h"
 #include "gemv_test_util.h"
 #include "gpu/device.h"
-#include "gpu/moe.h"
+#include "models/qwen4/engine/moe.h"
 #include "test_framework.h"
 
 namespace fs = std::filesystem;

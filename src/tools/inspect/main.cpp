@@ -109,6 +109,8 @@ int inspect_gguf(const std::string& path, bool tensors) {
     std::vector<std::string> names;
     for (const auto& t : g->tensors()) names.push_back(t.name);
     const pack::ClassifyResult cr = pack::classify_tensors_lenient(names);
+    const gguf::Kv* arch = g->kv("general.architecture");
+    const bool classes = arch && arch->type == gguf::KvType::String && arch->s.starts_with("qwen4");   // the classes are those of the Qwen4 engine's pack format
 
     int flagged = 0;
     if (tensors) {
@@ -117,7 +119,7 @@ int inspect_gguf(const std::string& path, bool tensors) {
             const gguf::TensorInfo& t = g->tensors()[k];
             std::string flag;
             if (t.unknown_type()) flag += "  <-- UNKNOWN TYPE " + std::to_string(t.type_id) + " (size not computed)";
-            if (!cr.matched[k]) flag += "  <-- UNCLASSIFIED";
+            if (classes && !cr.matched[k]) flag += "  <-- UNCLASSIFIED";
             std::printf("%-44s %-10s %-22s %14s %5u %14llu%s\n", t.name.c_str(), quant::type_name(t.type_id).c_str(),
                         shape_str(t.ne, t.n_dims).c_str(), t.size_known ? std::to_string(t.n_bytes).c_str() : "?",
                         t.shard + 1, static_cast<unsigned long long>(t.offset), flag.c_str());
@@ -134,6 +136,11 @@ int inspect_gguf(const std::string& path, bool tensors) {
         const bool is_mtp_layer = std::find(cr.mtp_layers.begin(), cr.mtp_layers.end(), c.layer) != cr.mtp_layers.end();
         auto add = [&](Totals& x) { ++x.n; x.bytes += t.n_bytes; };
         if (t.unknown_type()) { ++unknown.n; ++unknown_ids_seen; ++flagged; }
+        add(total);
+        Totals& bt = by_type[quant::type_name(t.type_id)];
+        ++bt.n;
+        bt.bytes += t.n_bytes;
+        if (!classes) continue;
         if (!cr.matched[k]) { add(unclassified); ++flagged; }
         else if (c.role == pack::Role::ExpertUnit) { add(experts); add(is_mtp_layer ? experts_mtp : experts_main); }
         else if (c.role == pack::Role::Dense) add(dense);
@@ -141,34 +148,36 @@ int inspect_gguf(const std::string& path, bool tensors) {
         else if (c.role == pack::Role::TokenEmbd) add(embd);
         else if (c.role == pack::Role::Mtp) add(mtp);
         else if (c.role == pack::Role::Vision) add(vision);
-        add(total);
-        Totals& bt = by_type[quant::type_name(t.type_id)];
-        ++bt.n;
-        bt.bytes += t.n_bytes;
     }
     std::printf("\n== Per-class totals (GB = 1e9 bytes) ==\n");
     auto row = [](const char* name, const Totals& x) {
         std::printf("%-34s %6llu tensors %16llu bytes   %s\n", name, static_cast<unsigned long long>(x.n),
                     static_cast<unsigned long long>(x.bytes), gb(x.bytes).c_str());
     };
-    row("routed experts (all layers)", experts);
-    row("  of which main layers", experts_main);
-    row("  of which MTP layer", experts_mtp);
-    row("dense (non-MTP layers + head)", dense);
-    row("engram (per_layer_token_embd)", engram);
-    row("token_embd", embd);
-    row("mtp block (dense, non-expert)", mtp);
-    if (vision.n) row("vision (v.*, mm.*; not packed in v0)", vision);
-    if (unclassified.n) row("UNCLASSIFIED", unclassified);
+    if (classes) {
+        row("routed experts (all layers)", experts);
+        row("  of which main layers", experts_main);
+        row("  of which MTP layer", experts_mtp);
+        row("dense (non-MTP layers + head)", dense);
+        row("engram (per_layer_token_embd)", engram);
+        row("token_embd", embd);
+        row("mtp block (dense, non-expert)", mtp);
+        if (vision.n) row("vision (v.*, mm.*; not packed in v0)", vision);
+        if (unclassified.n) row("UNCLASSIFIED", unclassified);
+    }
     row("total (all tensors)", total);
-    const std::uint64_t parts = experts.bytes + dense.bytes + engram.bytes + embd.bytes + mtp.bytes + vision.bytes + unclassified.bytes;
-    std::printf("class sum check: classes add up to %llu bytes; total of tensors %llu bytes -> %s\n",
-                static_cast<unsigned long long>(parts), static_cast<unsigned long long>(total.bytes),
-                parts == total.bytes ? "match" : "MISMATCH (a tensor class is missing from this table, or tensors of unknown type have no size)");
-    if (!cr.mtp_layers.empty()) {
-        std::printf("MTP layer(s) (a layer owning blk.N.nextn.* tensors):");
-        for (int l : cr.mtp_layers) std::printf(" %d", l);
-        std::printf("\n");
+    if (classes) {
+        const std::uint64_t parts = experts.bytes + dense.bytes + engram.bytes + embd.bytes + mtp.bytes + vision.bytes + unclassified.bytes;
+        std::printf("class sum check: classes add up to %llu bytes; total of tensors %llu bytes -> %s\n",
+                    static_cast<unsigned long long>(parts), static_cast<unsigned long long>(total.bytes),
+                    parts == total.bytes ? "match" : "MISMATCH (a tensor class is missing from this table, or tensors of unknown type have no size)");
+        if (!cr.mtp_layers.empty()) {
+            std::printf("MTP layer(s) (a layer owning blk.N.nextn.* tensors):");
+            for (int l : cr.mtp_layers) std::printf(" %d", l);
+            std::printf("\n");
+        }
+    } else {
+        std::printf("no classes: they are those of the Qwen4 engine, and this is another architecture\n");
     }
     std::printf("\n== Per-type totals ==\n");
     for (const auto& [name, x] : by_type)

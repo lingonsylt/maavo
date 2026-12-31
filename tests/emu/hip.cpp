@@ -279,6 +279,15 @@ hipError_t hipModuleGetFunction(hipFunction_t* f, hipModule_t m, const char* nam
     *f = as<hipFunction_t>(const_cast<emu::Kernel*>(k));
     return k ? hipSuccess : hipErrorNotFound;
 }
+hipError_t hipKernelGetParamInfo(hipKernel_t f, std::size_t i, std::size_t* offset, std::size_t* size) {
+    for (const emu::Kernel::Arg& a : as<const emu::Kernel*>(f)->args)
+        if (!a.kind.starts_with("hidden_") && i-- == 0) {
+            *offset = a.offset;
+            *size = a.size;
+            return hipSuccess;
+        }
+    return hipErrorInvalidValue;
+}
 hipError_t hipModuleGetGlobal(hipDeviceptr_t* p, std::size_t* n, hipModule_t m, const char* name) {
     std::size_t bytes = 0;
     void* const s = as<emu::Program*>(m)->symbol(name, bytes);

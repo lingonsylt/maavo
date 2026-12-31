@@ -61,9 +61,11 @@ struct Wave {
     u32 seen_sum[2] = {};
     bool vague = false;
     u32 polled = 0;                 // pc behind the last such load
-    // The last load of a word or two from the memory of the workgroup: how often in a row the same instruction has found the same there. A loop around it waits for another wave of the workgroup
-    Look mate;
-    u32 mate_sum = 0, mate_pc = 0, mate_same = 0;
+    // The last two instructions that loaded a word or two from the memory of the workgroup: how often in a row each has found the same there, with no other access to memory in between. A loop around
+    // them waits for another wave of the workgroup.
+    struct Mate { Look look; u32 sum = 0, pc = 0, same = 0; } mates[2];
+    int mate = 0;                   // the later one
+    void works() { mates[0].same = mates[1].same = 0; }
     u64 executed = 0;
     u32& exec() { return s[EXEC]; }
     u32 exec() const { return s[EXEC]; }

@@ -7,8 +7,8 @@
 #include <map>
 
 #include "core/gguf/gguf.h"
-#include "cpu/ref/model.h"
-#include "engine/engine.h"
+#include "models/qwen4/ref/model.h"
+#include "models/qwen4/engine/engine.h"
 #include "gpu_pool.h"
 #include "test_framework.h"
 

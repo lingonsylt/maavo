@@ -6,8 +6,8 @@
 #include <random>
 #include <vector>
 
-#include "core/model/config.h"
-#include "cpu/ref/layers.h"
+#include "models/qwen4/config.h"
+#include "models/qwen4/ref/layers.h"
 #include "test_framework.h"
 
 namespace reftest {

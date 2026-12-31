@@ -21,7 +21,8 @@ bool net_available(std::string& reason);
 // IPv4 listener (host "127.0.0.1", "0.0.0.0" or a dotted address). port 0 picks a free port, returned in bound_port.
 bool net_listen(const std::string& host, int port, int backlog, NetSocket& out, int& bound_port, std::string& error);
 
-// 1 = accepted, 0 = timeout, -1 = error. `peer` receives "ip:port".
+// 1 = accepted, `peer` receives "ip:port". 0 = no connection within the time; when `error` is set, one was there but could not be taken (no file descriptor left, for example), and later ones may be.
+// -1 = the listener is broken.
 int net_accept(const NetSocket& listener, int timeout_ms, NetSocket& conn, std::string& peer, std::string& error);
 
 enum NetRecv : long { kNetClosed = 0, kNetError = -1, kNetTimeout = -2 };

@@ -113,8 +113,7 @@ void start(Group& g, const Launch& a, u32 index) {
         w.id = static_cast<int>(i);
         w.scratch = g.scratch.data() + std::size_t{i} * 32 * g.scratch_bytes;
         w.seen[0] = w.seen[1] = {};
-        w.mate = {};
-        w.mate_same = 0;
+        w.mates[0] = w.mates[1] = {};
         w.polled = 0;
         w.vague = false;
         w.executed = 0;

@@ -12,11 +12,12 @@ systemd-run --user --unit=maavo-server --working-directory=$PWD scripts/serve.sh
 `scripts/serve.sh` runs UD-IQ4_XS with the expert cache, adaptive MTP speculation, batched prefill (chunk 4096), ctx 131344 and prefix reuse across turns, on 127.0.0.1:8081 (extra arguments are passed on, e.g. `--host 0.0.0.0 --api-key KEY`). It holds the GPU lock while it runs, so GPU tests and benchmarks wait. Open takes about 21 s. Checked 2026-12-15: chat, tool calls, Anthropic streaming, a 20,558-token prompt (8.8 s cold) and its follow-up turn with 20,558 tokens reused (0.77 s).
 It also switches on the changes of 2026-12-24 (`scripts/serve_env.sh`, `docs/reports/round_2026-12.md`). To turn one off until the next start, for example: `MAAVO_SPEC_GATE=0 maavo restart`. The others are `MAAVO_ROUND_OPTS=0`, `MAAVO_SPEC_COPY=0` (drafts copied from the text, `docs/reports/drafting_2026-12.md`; a number from 4 to 1024 is the match length, 24 in production) `MAAVO_MISS_LANES=0` (missing experts are read by all workgroups and refilled by copies) and `MAAVO_HEAD=full` (every pass computes all 248,320 logits, instead of only those that a sketch of the output matrix cannot rule out; frees the 131 MiB of the sketch, costs about 0.4 ms per round, `docs/reports/task_screened_head_report.md`). A restart drops all sessions.
 Clients: OpenAI base URL `http://127.0.0.1:8081/v1`, Anthropic base URL `http://127.0.0.1:8081`, any API key. One request at a time (FIFO queue).
-The "Limits" section below predates M6 and M7: window mode now runs to 131344 positions, and prefix reuse works with speculation (engine checkpoints, M7.1).
 
 ## Two models
 
 `scripts/maavo.sh models` lists the tested models (`config/setups.tsv`). `maavo start --model abliterated` starts the second one, `maavo start` the regular one; `maavo restart` keeps the one that runs. Only one fits in RAM at a time. Clients use the model name `auto` and need no change when you switch, see "Model name".
+
+Each model names its engine in `config/setups.tsv`, and each engine is a server program of its own (`docs/RUNBOOK_new_model.md`). This page describes the one of Qwen4, `maavo-server`. `maavo models --all` also lists models whose engine is correct but not fast yet, now Gemma 4 (`maavo start --model gemma4`): text only, one request at a time, no drafting, a context of 32768.
 
 ## Build
 
@@ -82,8 +83,8 @@ curl -s localhost:8081/v1/chat/completions -d '{"messages":[{"role":"user","cont
 
 ## Limits that apply today (read before judging a failure)
 
-- **Context.** `--ctx N` is the engine's KV capacity (default 4096). The server refuses prompts of N tokens or more (400 `context_length_exceeded`) and ends a generation with finish_reason `length` when the context is full. `engine.h` documents that window mode only supports positions below 2048 ("the indexer top-k path is not part of the window kernel"). I did not check whether that comment is still true; if a request goes past 2048 in window mode the engine throws and the server answers 500 with the engine's message. A 128K agent session needs the later milestones (M6/M7).
-- **Prefill** is batched (`Engine::prefill`, `--prefill batched`, the default; `--prefill-chunk 2048`, `--prefill-stage 96`); `--prefill teacher` selects teacher-forced windows of 4. Batched has a fixed cost of about 0.2 to 0.3 s per request and is slower than teacher-forced at 38 prompt tokens and faster at 200 (the crossover in between was not located; M9.2 report). A sampled request draws its first token on the host from the last position's logits.
+- **Context.** `--ctx N` is the engine's KV capacity (default 4096; `scripts/serve.sh` passes 131344). The server refuses prompts of N tokens or more (400 `context_length_exceeded`) and ends a generation with finish_reason `length` when the context is full.
+- **Prefill** is batched (`Engine::prefill`, `--prefill batched`, the default; `--prefill-chunk 4096`); `--prefill teacher` selects teacher-forced windows of 4. Measured on 2026-12-31 with the regular model: about 5,600 tokens/s for long prompts, 73 ms for 40 new tokens behind 30,000 and 143 ms for 200 (`docs/reports/task_prefill_speed_report.md`). A sampled request draws its first token on the host from the last position's logits.
 - **Default sampling.** A request that omits a sampling parameter takes the GGUF's `general.sampling.*` value (temp 1.0, top_k 20, top_p 0.95 for this model); `temperature: 0` is greedy. `--no-default-sampling` restores greedy defaults.
 - **One request at a time.** Others wait in a FIFO queue (`/health` shows `queued`).
 - **Prefix reuse is off by default.** The production launcher enables it with engine checkpoints. See "Prefix reuse".
@@ -208,9 +209,7 @@ EOF
 
 ## Short follow-ups and repeated screenshots
 
-A whole prefill run that fits one chunk of at most 1,024 tokens now borrows fewer expert slots when the smaller layout fits in fewer rows. This count includes any tokens replayed after restoring a checkpoint. The configured chunk size, checkpoint boundaries and staging capacity stay the same. A call that needs the image encoder still borrows the full block. The timing field `pf_scratch_bytes` reports the layout used for the call, excluding expert staging. It was timed with the headless and the monitors settings and the regular model, without a desktop running; the abliterated model was not timed ([report](reports/pi_short_workspace.md)).
-
-To restore full borrowing, run `MAAVO_PF_SHORT_LEND=0 maavo restart`. This drops all sessions. The next start or restart without the variable, including one from the dashboard, returns to the default.
+A prefill works in rows of the expert cache that it borrows for as long as it runs, as many as its longest chunk needs: few for a short follow-up, the most for a chunk of 4,096 tokens or when an image has to be encoded. Tokens that are read again behind a restored checkpoint count too. The timing field `pf_scratch_bytes` reports the memory of the call.
 
 For a **trusted single-user server**, `MAAVO_IMAGE_REUSE=1 maavo restart` also caches successful CPU preprocessing. All clients of the process share this cache, including across sessions. A hit is visible in timing. It retains the exact base64 and normalized pixels in RAM until eviction or server exit, even if the request later fails or disconnects. The limit is 16 entries and 64 MiB of payload, separate from the engine's encoded rows. At the largest image sizes only two images fit, and later ones are processed again on every request. In the one measured chart a hit skipped 14 to 18 ms of CPU work, and no whole-session speedup was established ([report](reports/pi_image_reuse.md)). The default is off. When enabled, check `image_reuse_hits`, `image_reuse_ms` and `image_reuse_held_bytes`. Decode and resize times exclude hits.
 
@@ -218,7 +217,7 @@ For a **trusted single-user server**, `MAAVO_IMAGE_REUSE=1 maavo restart` also c
 
 ## Prefix reuse
 
-The production launcher enables `--prefix-reuse` with engine checkpoints. These also support MTP speculation. The server compares token IDs and restores a usable prefix before evaluating the suffix. In the timing log, compare `restore_lcp` (common prefix) with `restore_kept` (positions kept). The usage field `prompt_tokens_details.cached_tokens` reports the reuse visible to the client. A changed tool serialization or reasoning block can shorten the common prefix. Without engine checkpoints the live-state path in `src/server/prefix_plan.cpp` is limited to plain decode.
+The production launcher enables `--prefix-reuse` with engine checkpoints. These also support MTP speculation. The server compares token IDs and restores a usable prefix before evaluating the suffix. In the timing log, compare `restore_lcp` (common prefix) with `restore_kept` (positions kept). The usage field `prompt_tokens_details.cached_tokens` reports the reuse visible to the client. A changed tool serialization or reasoning block can shorten the common prefix. Without engine checkpoints the live-state path in `src/models/qwen4/server/prefix_plan.cpp` is limited to plain decode.
 
 ## Log lines
 

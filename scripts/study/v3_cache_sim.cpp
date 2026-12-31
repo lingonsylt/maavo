@@ -1,4 +1,4 @@
-// Task V3: replays MAAVO_V3_TRACE files (recorded routing, tokens and pass times) through a model of ExpertCache (src/engine/expert_cache.cpp): the policy thread, the in-order copy stream,
+// Task V3: replays MAAVO_V3_TRACE files (recorded routing, tokens and pass times) through a model of ExpertCache (src/models/qwen4/engine/expert_cache.cpp): the policy thread, the in-order copy stream,
 // the epoch rule, lending and restoring. Prints misses, refills and overlapping copies per verify window; `--check` compares with the recorded run.
 //   g++ -O2 -std=c++20 -o v3_cache_sim scripts/study/v3_cache_sim.cpp && ./v3_cache_sim [key=value ...] trace.v3 ...
 #include <algorithm>

@@ -1,5 +1,6 @@
 #include "gpu/module.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -11,7 +12,7 @@
 
 namespace maavo::gpu {
 
-// Defined in the CMake-generated maavo_gpu_registry.cpp.
+// Defined in the registry_<engine>.cpp that CMake generates (cmake/maavo_gpu.cmake).
 extern "C" const EmbeddedCode* const maavo_embedded_codes[];
 extern "C" const unsigned maavo_embedded_code_count;
 
@@ -137,6 +138,31 @@ hipFunction_t Module::function(const char* kernel) const {
 bool Module::has_function(const char* kernel) const {
     hipFunction_t f = nullptr;
     return hipModuleGetFunction(&f, m_, kernel) == hipSuccess;
+}
+
+Kernel::Kernel(const Module& m, const std::string& name) : f_(m.function(name.c_str())), name_(name) {
+    for (;;) {
+        std::size_t offset = 0, size = 0;
+        const hipError_t e = hipKernelGetParamInfo(reinterpret_cast<hipKernel_t>(f_), sizes_.size(), &offset, &size);
+        if (e == hipErrorInvalidValue) return;   // behind the last one
+        if (e != hipSuccess) throw_hip(e, "hipKernelGetParamInfo", __FILE__, __LINE__);
+        sizes_.push_back(size);
+    }
+}
+
+void Kernel::check(std::initializer_list<std::size_t> given) const {
+    if (std::equal(given.begin(), given.end(), sizes_.begin(), sizes_.end())) return;
+    const auto list = [](const auto& sizes) {
+        std::string s = std::to_string(sizes.size()) + " (bytes:";
+        for (const std::size_t n : sizes) s += " " + std::to_string(n);
+        return s + ")";
+    };
+    throw std::logic_error("kernel '" + name_ + "' has " + list(sizes_) + " parameters, but the launch has " + list(given) + " arguments");
+}
+
+const Kernel& Launcher::find(const std::string& name) const {
+    const auto it = kernels_.find(name);
+    return it != kernels_.end() ? it->second : kernels_.emplace(name, Kernel(module_, name)).first->second;
 }
 
 void* Module::global(const char* symbol, std::size_t* bytes) const {

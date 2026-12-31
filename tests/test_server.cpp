@@ -9,13 +9,15 @@
 
 #include "core/json.h"
 #include "platform/platform.h"
+#include "platform/platform_ext.h"
 #include "platform/platform_net.h"
 #include "server/api.h"
 #include "server/fake_backend.h"
 #include "server/http.h"
+#include "models/qwen4/reply_parser.h"
 #include "server/output_parser.h"
-#include "server/prefix_plan.h"
-#include "server/scheduler_detail.h"
+#include "models/qwen4/server/prefix_plan.h"
+#include "models/qwen4/server/scheduler_detail.h"
 #include "server_test_util.h"
 #include "test_framework.h"
 
@@ -122,7 +124,7 @@ std::string join(const std::vector<ParseEvent>& evs, ParseEvent::Kind k) {
 }
 
 MAAVO_TEST(srv_parser_reasoning_and_content) {
-    OutputParser p(true, {});
+    qwen4::ReplyParser p(true, {});
     std::vector<ParseEvent> evs;
     p.feed("\n  Let me think.\nStep 2 </th", evs);
     p.feed("ink>\n\nThe answer is 4.\n\n", evs);
@@ -130,14 +132,14 @@ MAAVO_TEST(srv_parser_reasoning_and_content) {
     CHECK_EQ(join(evs, ParseEvent::Kind::Reasoning), std::string("Let me think.\nStep 2"));
     CHECK_EQ(join(evs, ParseEvent::Kind::Content), std::string("The answer is 4."));
     // thinking off: the output is content from the start
-    OutputParser q(false, {});
+    qwen4::ReplyParser q(false, {});
     std::vector<ParseEvent> e2;
     q.feed("Hello <b>world</b>", e2);
     q.finish(e2);
     CHECK_EQ(join(e2, ParseEvent::Kind::Content), std::string("Hello <b>world</b>"));
     CHECK(join(e2, ParseEvent::Kind::Reasoning).empty());
     // unfinished reasoning (max_tokens inside <think>) stays reasoning
-    OutputParser r(true, {});
+    qwen4::ReplyParser r(true, {});
     std::vector<ParseEvent> e3;
     r.feed("still thinking", e3);
     r.finish(e3);
@@ -151,7 +153,7 @@ MAAVO_TEST(srv_parser_tool_call_split_anywhere) {
     const std::string text = std::string("Checking.\n\n") + kToolCallText + "\n" + kToolCallText;
     std::string reference;
     for (std::size_t step : {text.size(), std::size_t(1), std::size_t(3), std::size_t(7)}) {
-        OutputParser p(false, ts);
+        qwen4::ReplyParser p(false, ts);
         std::vector<ParseEvent> evs;
         for (std::size_t i = 0; i < text.size(); i += step) p.feed(text.substr(i, step), evs);
         p.finish(evs);
@@ -181,7 +183,7 @@ MAAVO_TEST(srv_parser_parameter_types) {
 }
 
 MAAVO_TEST(srv_parser_malformed_tool_call_is_not_dropped) {
-    OutputParser p(false, {});
+    qwen4::ReplyParser p(false, {});
     std::vector<ParseEvent> evs;
     p.feed("<tool_call>\nthis is not a call\n</tool_call>after", evs);
     p.finish(evs);
@@ -190,7 +192,7 @@ MAAVO_TEST(srv_parser_malformed_tool_call_is_not_dropped) {
     const std::string content = join(evs, ParseEvent::Kind::Content);
     CHECK(content.find("this is not a call") != std::string::npos);
     // cut off by max_tokens
-    OutputParser q(false, {});
+    qwen4::ReplyParser q(false, {});
     std::vector<ParseEvent> e2;
     q.feed("<tool_call>\n<function=foo>\n<parameter=a>\nhal", e2);
     q.finish(e2);
@@ -854,6 +856,32 @@ MAAVO_TEST(srv_m93_platform_faults_and_mapping) {
     maavo::platform::unmap_file(mr.file);
     std::string derr;
     maavo::platform::delete_file(path, derr);
+}
+
+// The dashboard runs a command for every status question, for weeks: nothing may stay open behind one.
+MAAVO_TEST(srv_run_command) {
+    using maavo::platform::run_command;
+    const auto open_files = [] {
+        std::vector<std::string> names;
+        std::string err;
+        maavo::platform::system_fs().list("/proc/self/fd", names, err);
+        return names.size();
+    };
+    const maavo::platform::CommandResult both = run_command("sh", {"-c", "printf '%s|' \"$@\"; echo err >&2; exit 3", "sh", "a b", "it's", ""});
+    CHECK(!both.ok);
+    CHECK_EQ(both.exit_code, 3);
+    CHECK_EQ(both.output, std::string("a b|it's||err\n"));
+    CHECK_EQ(both.error, std::string("exit code 3"));
+    const std::size_t before = open_files();
+    for (int i = 0; i < 5; ++i) {
+        const maavo::platform::CommandResult r = run_command("sh", {"-c", "head -c 200000 /dev/zero"});
+        CHECK(r.ok && r.exit_code == 0 && r.error.empty());
+        CHECK_EQ(r.output.size(), std::size_t(200000));
+    }
+    const maavo::platform::CommandResult none = run_command("/no/such/program", {});
+    CHECK(!none.ok);
+    CHECK(none.error.find("/no/such/program") != std::string::npos);
+    CHECK_EQ(open_files(), before);
 }
 
 MAAVO_TEST(srv_scheduler_completion_and_catchup_failure) {

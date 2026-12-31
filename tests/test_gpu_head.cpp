@@ -9,10 +9,10 @@
 #include <string>
 #include <vector>
 
-#include "engine/head_sketch.h"
-#include "engine/spec.h"
+#include "models/qwen4/engine/head_sketch.h"
+#include "models/qwen4/engine/spec.h"
 #include "gpu_pool.h"
-#include "kernels/hip/decode_params.h"
+#include "models/qwen4/kernels/decode_params.h"
 #include "test_framework.h"
 
 using namespace maavo;

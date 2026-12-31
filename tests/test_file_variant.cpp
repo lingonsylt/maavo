@@ -1,11 +1,11 @@
-// What the kernels need to know about a model file, from its ggml type ids (src/engine/file_variant.h). No GPU.
+// What the kernels need to know about a model file, from its ggml type ids (src/models/qwen4/engine/file_variant.h). No GPU.
 #include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "core/quant/dequant.h"
-#include "engine/file_variant.h"
+#include "models/qwen4/engine/file_variant.h"
 #include "test_framework.h"
 
 using namespace maavo;

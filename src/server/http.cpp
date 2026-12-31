@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <system_error>
 #include <thread>
 
 namespace maavo::server {
@@ -249,17 +250,34 @@ bool HttpServer::listen(const std::string& host, int port, std::string& error) {
 }
 
 void HttpServer::run(std::string& error) {
+    std::uint64_t told_ns = 0;
     while (!stop_) {
         platform::NetSocket conn;
         std::string peer, err;
         const int r = platform::net_accept(listener_, 200, conn, peer, err);
         if (r < 0) { error = err; break; }
-        if (r == 0) continue;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            ++active_;
+        if (r == 1) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                ++active_;
+            }
+            try {
+                std::thread([this, conn, peer]() mutable { serve(conn, peer); }).detach();
+                continue;
+            } catch (const std::system_error& e) {
+                err = std::string("no thread for a connection: ") + e.what();
+                platform::net_close(conn);
+                std::lock_guard<std::mutex> lk(mu_);
+                --active_;
+            }
         }
-        std::thread([this, conn, peer]() mutable { serve(conn, peer); }).detach();
+        if (err.empty()) continue;
+        // There is no room for another connection. The open ones go on, and what waits in the queue gets its turn when one of them ends.
+        if (const std::uint64_t now = platform::now_ns(); told_ns == 0 || now - told_ns > 60'000'000'000ull) {
+            std::fprintf(stderr, "http: %s\n", err.c_str());
+            told_ns = now;
+        }
+        platform::sleep_ms(100);
     }
     std::unique_lock<std::mutex> lk(mu_);
     cv_.wait(lk, [&] { return active_ == 0; });

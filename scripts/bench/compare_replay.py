@@ -11,12 +11,27 @@ import argparse
 import json
 import math
 from pathlib import Path
+import random
 import re
-import runpy
 import statistics
 import sys
 
-ab = runpy.run_path(str(Path(__file__).with_name("ab.py")))
+# Two-sided 97.5% quantiles of Student's t for 1 to 30 degrees of freedom
+T975 = [12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+        2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042]
+
+
+# 95% confidence intervals of the mean of at least two numbers: Student's t, and a percentile bootstrap
+def t_interval(d):
+    t = T975[len(d) - 2] if len(d) <= 31 else 1.96
+    h = t * statistics.stdev(d) / math.sqrt(len(d))
+    return [statistics.mean(d) - h, statistics.mean(d) + h]
+
+
+def bootstrap_interval(d, n=10000, seed=12345):
+    rng = random.Random(seed)
+    means = sorted(statistics.mean(rng.choices(d, k=len(d))) for _ in range(n))
+    return [means[int(0.025 * n)], means[int(0.975 * n) - 1]]
 
 
 def require(ok, message):
@@ -154,8 +169,8 @@ def intervals(result, d):
     if len(d) < 2:
         result["note"] = "unavailable: paired CI requires at least two complete pairs"
     else:
-        lo, hi = ab["ci_t"](d)
-        result.update(t_ci95=[lo, hi], bootstrap_ci95=ab["ci_boot"](d),
+        lo, hi = t_interval(d)
+        result.update(t_ci95=[lo, hi], bootstrap_ci95=bootstrap_interval(d),
                       verdict="B faster" if hi < 0 else "B slower" if lo > 0 else "no difference resolved")
 
 

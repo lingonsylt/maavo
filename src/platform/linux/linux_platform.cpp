@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <dirent.h>
 #include <fcntl.h>
+#include <spawn.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/statvfs.h>
@@ -85,43 +86,37 @@ TextRead read_file_text(const std::string& path) {
     return out;
 }
 
-CommandResult run_command(const std::string& exe,
-                          const std::vector<std::string>& args) {
+CommandResult run_command(const std::string& exe, const std::vector<std::string>& args) {
     CommandResult out;
-    // Build a single-quoted shell command line; capture stdout+stderr via a
-    // temp file (avoids pipe deadlocks and keeps stderr in the raw capture).
-    std::string cmd = "'" + exe + "'";
-    for (const std::string& a : args) {
-        cmd += " '";
-        for (char c : a) {
-            if (c == '\'') cmd += "'\\''";
-            else cmd.push_back(c);
-        }
-        cmd += "'";
+    // stdout and stderr go to a file in memory. A pipe would have to be drained while the command runs, and a process that the command leaves behind would keep it open.
+    const int fd = memfd_create("maavo_cmd", MFD_CLOEXEC);
+    if (fd < 0) { out.error = std::string("memfd_create failed: ") + strerror(errno); return out; }
+    std::vector<char*> argv{const_cast<char*>(exe.c_str())};
+    for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    posix_spawn_file_actions_t io;
+    posix_spawn_file_actions_init(&io);
+    posix_spawn_file_actions_adddup2(&io, fd, STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&io, fd, STDERR_FILENO);
+    pid_t pid = -1;
+    const int failed = posix_spawnp(&pid, exe.c_str(), &io, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&io);
+    if (failed) {
+        out.error = "cannot run " + exe + ": " + strerror(failed);
+    } else {
+        int status = 0;
+        pid_t done;
+        do { done = waitpid(pid, &status, 0); } while (done < 0 && errno == EINTR);
+        char buf[65536];
+        ssize_t n = 0;
+        while ((n = pread(fd, buf, sizeof buf, (off_t)out.output.size())) > 0) out.output.append(buf, (size_t)n);
+        if (done < 0) out.error = std::string("waitpid failed: ") + strerror(errno);
+        else if (WIFSIGNALED(status)) out.error = std::string("ended by signal ") + strsignal(WTERMSIG(status));
+        else if ((out.exit_code = WEXITSTATUS(status)) != 0) out.error = "exit code " + std::to_string(out.exit_code);
+        else if (n < 0) out.error = "cannot read the output";
+        else out.ok = true;
     }
-    char tmp_name[] = "/tmp/maavo_cmd_XXXXXX";
-    int tmp_fd = mkstemp(tmp_name);
-    if (tmp_fd < 0) {
-        out.error = std::string("mkstemp failed: ") + strerror(errno);
-        return out;
-    }
-    cmd += " >" + std::string(tmp_name) + " 2>&1";
-    int rc = system(cmd.c_str());
-    TextRead tr = read_file_text(tmp_name);
-    unlink(tmp_name);
-    if (!tr.ok) {
-        out.error = "cannot read capture file: " + tr.error;
-        return out;
-    }
-    out.output = std::move(tr.text);
-    if (rc == -1) {
-        out.error = std::string("system() failed: ") + strerror(errno);
-        return out;
-    }
-    if (WIFEXITED(rc)) out.exit_code = WEXITSTATUS(rc);
-    else out.exit_code = -1;
-    out.ok = (out.exit_code == 0);
-    if (!out.ok && out.error.empty()) out.error = "exit code " + std::to_string(out.exit_code);
+    close(fd);
     return out;
 }
 

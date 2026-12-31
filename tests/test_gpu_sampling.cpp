@@ -6,8 +6,9 @@
 #include <random>
 
 #include "core/sampling.h"
-#include "engine/sampler.h"
+#include "gpu/sampler.h"
 #include "gpu/device.h"
+#include "gpu_room.h"
 #include "test_framework.h"
 
 using namespace maavo;
@@ -68,7 +69,7 @@ MAAVO_TEST(smpgpu_sample_matches_cpu_reference) {
     engine::GpuSampler::Config c;
     c.n_vocab = kNV;
     c.max_ctx = 1024;
-    c.wgs = 60;
+    c.wgs = gputest::workgroups();
     c.stream = d.stream;
     engine::GpuSampler smp(c);
     std::mt19937_64 g(2024);
@@ -105,7 +106,7 @@ MAAVO_TEST(smpgpu_sample_rows_batched) {
     engine::GpuSampler::Config c;
     c.n_vocab = kNV;
     c.max_ctx = 1024;
-    c.wgs = 60;
+    c.wgs = gputest::workgroups();
     c.stream = d.stream;
     engine::GpuSampler smp(c);
     std::mt19937_64 g(4104);
@@ -202,7 +203,7 @@ MAAVO_TEST(smpgpu_verify_matches_cpu_reference) {
     c.idmap = idmap.data();
     c.idmap_dev = d.idm.as<std::int32_t>();
     c.max_ctx = 1024;
-    c.wgs = 60;
+    c.wgs = gputest::workgroups();
     c.stream = d.stream;
     c.d_tok = d.dtok.as<std::int32_t>();
     c.d_row = d.drow.as<std::int32_t>();
@@ -437,7 +438,7 @@ MAAVO_TEST(smpgpu_timing) {
     c.idmap = idmap.data();
     c.idmap_dev = d.idm.as<std::int32_t>();
     c.max_ctx = 1024;
-    c.wgs = 60;
+    c.wgs = gputest::workgroups();
     c.stream = d.stream;
     c.d_tok = d.dtok.as<std::int32_t>();
     c.d_row = d.drow.as<std::int32_t>();

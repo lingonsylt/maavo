@@ -10,7 +10,7 @@
 #include <random>
 
 #include "core/sampling.h"
-#include "engine/sampler_history.h"
+#include "gpu/sampler_history.h"
 #include "test_framework.h"
 
 using namespace maavo::sampling;

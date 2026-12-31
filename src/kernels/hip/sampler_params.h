@@ -1,4 +1,4 @@
-// Parameter structs of the GPU sampler (M5.3, sampler.hip), shared by the device code and src/engine/sampler.cpp. Plain C layout. The semantics are
+// Parameter structs of the GPU sampler (M5.3, sampler.hip), shared by the device code and src/gpu/sampler.cpp. Plain C layout. The semantics are
 // defined in src/core/sampling.h (CPU reference).
 #pragma once
 #include <stdint.h>

@@ -1,6 +1,6 @@
 #pragma once
 // Token sampling (M5.3): parameters, the counter-based RNG and the CPU REFERENCE of the sampling distribution. The GPU sampler
-// (src/kernels/hip/sampler.hip, src/engine/sampler.cpp) implements exactly the semantics defined here; the tests compare the two, and the
+// (src/kernels/hip/sampler.hip, src/gpu/sampler.cpp) implements exactly the semantics defined here; the tests compare the two, and the
 // CPU reference is validated against a naive sort-based implementation in tests/test_sampling.cpp.
 //
 // Distribution (one row of logits z[0..n)):

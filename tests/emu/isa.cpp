@@ -540,6 +540,7 @@ __attribute__((always_inline)) inline void addresses(const Wave& w, const Inst& 
     each(w.exec(), [&](int l) { if (!ranges().has(t.a[l], t.a[l] + static_cast<u64>(bytes))) fault(w, i, "access outside of the memory in use: " + ranges().describe(t.a[l], bytes), l); });
 }
 template <int WORDS> void load_words(Wave& w, const Inst& i) {
+    w.works();
     At t;
     addresses(w, i, 0, 1, WORDS * 4, t);
     u32 (*const d)[32] = reinterpret_cast<u32 (*)[32]>(w.v[i.d.reg].l);
@@ -563,6 +564,7 @@ template <int WORDS> void load_words(Wave& w, const Inst& i) {
     if (i.glc) { w.vague = true; w.polled = w.pc; }
 }
 template <int WORDS> void store_words(Wave& w, const Inst& i) {
+    w.works();
     At t;
     addresses(w, i, 0, 2, WORDS * 4, t);
     const u32 (*const d)[32] = reinterpret_cast<const u32 (*)[32]>(w.v[i.s[1].reg].l);
@@ -581,6 +583,7 @@ template <class T, int PART> void place(u32& r, T x) {
     r = PART == 0 ? v : PART == 1 ? (r & 0xffff0000u) | (v & 0xffffu) : (r & 0xffffu) | v << 16;
 }
 template <class T, int PART> void load_small(Wave& w, const Inst& i) {
+    w.works();
     At t;
     addresses(w, i, 0, 1, sizeof(T), t);
     each(w.exec(), [&](int l) {
@@ -590,6 +593,7 @@ template <class T, int PART> void load_small(Wave& w, const Inst& i) {
     });
 }
 template <class T, int SHIFT> void store_small(Wave& w, const Inst& i) {
+    w.works();
     At t;
     addresses(w, i, 0, 2, sizeof(T), t);
     each(w.exec(), [&](int l) {
@@ -597,13 +601,15 @@ template <class T, int SHIFT> void store_small(Wave& w, const Inst& i) {
         std::memcpy(reinterpret_cast<void*>(t.a[l]), &x, sizeof x);
     });
 }
-template <class T> void atomic_add(Wave& w, const Inst& i) {
+template <class T, bool SWAP = false> void atomic_op(Wave& w, const Inst& i) {
+    w.works();
     At t;
     addresses(w, i, 0, 2, sizeof(T), t);
     each(w.exec(), [&](int l) {
         T x = w.v[i.s[1].reg].l[l];
         if constexpr (sizeof(T) == 8) x |= T{w.v[i.s[1].reg + 1].l[l]} << 32;
-        const T old = __atomic_fetch_add(reinterpret_cast<T*>(t.a[l]), x, __ATOMIC_SEQ_CST);
+        T* const p = reinterpret_cast<T*>(t.a[l]);
+        const T old = SWAP ? __atomic_exchange_n(p, x, __ATOMIC_SEQ_CST) : __atomic_fetch_add(p, x, __ATOMIC_SEQ_CST);
         if (i.glc) {
             w.v[i.d.reg].l[l] = static_cast<u32>(old);
             if constexpr (sizeof(T) == 8) w.v[i.d.reg + 1].l[l] = static_cast<u32>(old >> 32);
@@ -642,11 +648,11 @@ template <int WORDS, int PAIRS> void ds_load(Wave& w, const Inst& i) {
         if constexpr (PAIRS == 1 && WORDS <= 2) {
             const Wave::Look look{reinterpret_cast<const u32*>(w.g->lds.data() + addr.l[std::countr_zero(m)] + i.offset), WORDS};
             const u32 sum = look.sum();
-            w.mate_same = look.at == w.mate.at && sum == w.mate_sum && w.pc == w.mate_pc ? w.mate_same + 1 : 0;
-            w.mate = look;
-            w.mate_sum = sum;
-            w.mate_pc = w.pc;
-        }
+            if (w.mates[w.mate].pc != w.pc) w.mate ^= 1;
+            Wave::Mate& a = w.mates[w.mate];
+            const bool again = a.pc == w.pc && a.look.at == look.at && a.sum == sum;
+            a = {look, sum, w.pc, again ? a.same + 1 : 0};
+        } else w.works();
         for (int p = 0; p < PAIRS; ++p)
             gather<WORDS>(reinterpret_cast<u32 (*)[32]>(w.v[i.d.reg + p * WORDS].l), w.g->lds.data() + (PAIRS == 1 ? i.offset : (p ? i.offset1 : i.offset) * i.unit), addr.l, m);
         return;
@@ -661,6 +667,7 @@ template <int WORDS, int PAIRS> void ds_load(Wave& w, const Inst& i) {
     });
 }
 template <int WORDS, int PAIRS> void ds_store(Wave& w, const Inst& i) {
+    w.works();
     each(w.exec(), [&](int l) {
         for (int p = 0; p < PAIRS; ++p) {
             const u32 a = w.v[i.s[0].reg].l[l] + static_cast<u32>(PAIRS == 1 ? i.offset : (p ? i.offset1 : i.offset) * i.unit);
@@ -679,12 +686,14 @@ template <class T, int PART> void ds_load_small(Wave& w, const Inst& i) {
     });
 }
 template <class T, int SHIFT> void ds_store_small(Wave& w, const Inst& i) {
+    w.works();
     each(w.exec(), [&](int l) {
         const T x = static_cast<T>(w.v[i.s[1].reg].l[l] >> SHIFT);
         std::memcpy(local(w, i, w.v[i.s[0].reg].l[l] + static_cast<u32>(i.offset), sizeof x), &x, sizeof x);
     });
 }
 template <class T, auto F, bool RETURN> void ds_atomic(Wave& w, const Inst& i) {
+    w.works();
     const Vec addr = w.v[i.s[0].reg];
     each(w.exec(), [&](int l) {
         u8* const p = local(w, i, addr.l[l] + static_cast<u32>(i.offset), sizeof(T));
@@ -694,6 +703,18 @@ template <class T, auto F, bool RETURN> void ds_atomic(Wave& w, const Inst& i) {
         x = F(old, x);
         std::memcpy(p, &x, sizeof x);
         if constexpr (RETURN) w.v[i.d.reg].l[l] = static_cast<u32>(old);
+    });
+}
+// Source 1 is the new value, source 2 the one it replaces
+void ds_compare_store(Wave& w, const Inst& i) {
+    w.works();
+    const Vec addr = w.v[i.s[0].reg], x = w.v[i.s[1].reg], expected = w.v[i.s[2].reg];
+    each(w.exec(), [&](int l) {
+        u8* const p = local(w, i, addr.l[l] + static_cast<u32>(i.offset), 4);
+        u32 old;
+        std::memcpy(&old, p, 4);
+        if (old == expected.l[l]) std::memcpy(p, &x.l[l], 4);
+        w.v[i.d.reg].l[l] = old;
     });
 }
 u8* scratch_at(const Wave& w, const Inst& i, int l, int vaddr, int saddr, std::size_t bytes) {
@@ -734,13 +755,19 @@ template <int N> u32 shift_add(u32 a, u32 b, bool& scc) { const u64 r = (u64{a} 
 
 void jump(Wave& w, const Inst& i) {
     if (i.target < w.polled && w.polled <= w.pc && w.pc - i.target < 1024) w.state = Wave::Poll;
-    else if (w.mate_same >= 16 && i.target < w.mate_pc && w.mate_pc <= w.pc && w.pc - i.target < 64) {
-        w.state = Wave::Poll;
-        w.seen[0] = w.mate;
-        w.seen_sum[0] = w.mate_sum;
-        w.seen[1] = {};
-        w.vague = false;
-        w.mate_same = 0;
+    else if (w.mates[w.mate].same >= 16 && w.pc - i.target < 1024) {
+        const auto inside = [&](const Wave::Mate& a) { return i.target < a.pc && a.pc <= w.pc; };
+        const Wave::Mate &a = w.mates[w.mate], &b = w.mates[w.mate ^ 1];
+        const bool both = inside(b) && b.same + 1 >= a.same;        // the loop has two such loads
+        if (inside(a) && (both || !inside(b) || b.same + 16 < a.same)) {
+            w.state = Wave::Poll;
+            w.seen[0] = a.look;
+            w.seen_sum[0] = a.sum;
+            w.seen[1] = both ? b.look : Wave::Look{};
+            w.seen_sum[1] = b.sum;
+            w.vague = false;
+            w.works();
+        }
     }
     w.pc = i.target;
 }
@@ -765,7 +792,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             {"v_fma_f32", FMA(Plain)}, {"v_fmac_f32", FMA(Fmac)}, {"v_fmaak_f32", FMA(Fmaak)}, {"v_fmamk_f32", FMA(Fmamk)},
             {"v_max_f32", V2(float, float, fmax_of(a, b))}, {"v_min_f32", V2(float, float, fmin_of(a, b))}, {"v_max3_f32", V3(float, float, float, fmax_of(fmax_of(a, b), c))},
             {"v_maxmin_f32", V3(float, float, float, fmin_of(fmax_of(a, b), c))},
-            {"v_rcp_f32", V1(float, 1.0f / a)}, {"v_rcp_iflag_f32", V1(float, 1.0f / a)}, {"v_sqrt_f32", V1(float, __builtin_sqrtf(a))}, {"v_exp_f32", V1(float, ::exp2f(a))},
+            {"v_rcp_f32", V1(float, 1.0f / a)}, {"v_rcp_iflag_f32", V1(float, 1.0f / a)}, {"v_sqrt_f32", V1(float, __builtin_sqrtf(a))}, {"v_rsq_f32", V1(float, (float)(1.0 / __builtin_sqrt(a)))}, {"v_exp_f32", V1(float, ::exp2f(a))},
             {"v_rndne_f32", V1(float, __builtin_rintf(a))}, {"v_trunc_f32", V1(float, __builtin_truncf(a))}, {"v_floor_f32", V1(float, __builtin_floorf(a))},
             {"v_ldexp_f32", V2(float, i32, ldexp_of(a, b))}, {"v_frexp_mant_f32", V1(float, std::isfinite(a) ? [](float x) { int e; return std::frexp(x, &e); }(a) : a)},
             {"v_frexp_exp_i32_f32", V1(float, std::isfinite(a) ? [](float x) { int e; std::frexp(x, &e); return e; }(a) : 0)},
@@ -814,9 +841,11 @@ const std::unordered_map<std::string_view, Entry>& table() {
             {"v_cndmask_b32", FN(cndmask<u32>, Cond, {B32, B32, B32, B32}, cndmask_calc)}, {"v_cndmask_b16", FN(cndmask<u16>, Cond, {B16, B16, B32, B32})},
             {"v_mov_b16", V1(u16, a)}, {"v_and_b16", V2(u16, u16, static_cast<u16>(a & b))}, {"v_or_b16", V2(u16, u16, static_cast<u16>(a | b))},
             {"v_lshlrev_b16", V2(u16, u16, static_cast<u16>(b << (a & 15)))}, {"v_lshrrev_b16", V2(u16, u16, static_cast<u16>(b >> (a & 15)))}, {"v_ashrrev_i16", V2(u16, i16, static_cast<i16>(b >> (a & 15)))},
-            {"v_mul_lo_u16", V2(u16, u16, static_cast<u16>(u32{a} * b))}, {"v_sub_nc_u16", V2(u16, u16, static_cast<u16>(a - b))},
+            {"v_mul_lo_u16", V2(u16, u16, static_cast<u16>(u32{a} * b))}, {"v_sub_nc_u16", V2(u16, u16, static_cast<u16>(a - b))}, {"v_add_nc_u16", V2(u16, u16, static_cast<u16>(a + b))},
             {"v_pk_lshlrev_b16", FN(packed<[](u16 a, u16 b) { return b << (a & 15); }>)}, {"v_pk_lshrrev_b16", FN(packed<[](u16 a, u16 b) { return b >> (a & 15); }>)},
             {"v_pk_sub_u16", FN(packed<[](u16 a, u16 b) { return a - b; }>)},
+            {"v_pk_add_f16", FN(packed<[](u16 a, u16 b) { return std::bit_cast<u16>(static_cast<f16>(std::bit_cast<f16>(a) + std::bit_cast<f16>(b))); }>, Plain, {F16, F16, B32, B32})},
+            {"v_pk_mul_f16", FN(packed<[](u16 a, u16 b) { return std::bit_cast<u16>(static_cast<f16>(std::bit_cast<f16>(a) * std::bit_cast<f16>(b))); }>, Plain, {F16, F16, B32, B32})},
             // lanes
             {"v_readfirstlane_b32", FN(readfirstlane)}, {"v_readlane_b32", FN(readlane)}, {"v_writelane_b32", FN(writelane)}, {"v_movrels_b32", FN(movrels)}, {"v_mbcnt_lo_u32_b32", FN(mbcnt)},
             {"v_permlanex16_b32", FN(permlanex16)}, {"ds_swizzle_b32", FN(swizzle)}, {"ds_bpermute_b32", FN(bpermute)},
@@ -828,7 +857,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             {"flat_load_d16_u8", MEM(load_small<u8, 1>)}, {"flat_load_d16_hi_u8", MEM(load_small<u8, 2>)}, {"flat_load_d16_i8", MEM(load_small<std::int8_t, 1>)}, {"flat_load_d16_hi_i8", MEM(load_small<std::int8_t, 2>)},
             {"flat_load_d16_b16", MEM(load_small<u16, 1>)}, {"flat_load_d16_hi_b16", MEM(load_small<u16, 2>)},
             {"flat_store_b8", MEM(store_small<u8, 0>)}, {"flat_store_b16", MEM(store_small<u16, 0>)}, {"flat_store_d16_hi_b16", MEM(store_small<u16, 16>)},
-            {"flat_atomic_add_u32", MEM(atomic_add<u32>)}, {"flat_atomic_add_u64", MEM(atomic_add<u64>)},
+            {"flat_atomic_add_u32", MEM(atomic_op<u32>)}, {"flat_atomic_add_u64", MEM(atomic_op<u64>)}, {"flat_atomic_swap_b32", MEM(atomic_op<u32, true>)},
             {"scratch_load_b32", MEM(scratch_load<1>)}, {"scratch_load_b64", MEM(scratch_load<2>)}, {"scratch_load_b96", MEM(scratch_load<3>)}, {"scratch_load_b128", MEM(scratch_load<4>)},
             {"scratch_store_b32", MEM(scratch_store<1>)}, {"scratch_store_b64", MEM(scratch_store<2>)}, {"scratch_store_b96", MEM(scratch_store<3>)}, {"scratch_store_b128", MEM(scratch_store<4>)},
             {"ds_load_b32", MEM(ds_load<1, 1>)}, {"ds_load_b64", MEM(ds_load<2, 1>)}, {"ds_load_b96", MEM(ds_load<3, 1>)}, {"ds_load_b128", MEM(ds_load<4, 1>)},
@@ -840,7 +869,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             {"ds_store_b8", MEM(ds_store_small<u8, 0>)}, {"ds_store_b16", MEM(ds_store_small<u16, 0>)}, {"ds_store_b16_d16_hi", MEM(ds_store_small<u16, 16>)},
             {"ds_add_u32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a + b; }, false>)}, {"ds_add_rtn_u32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a + b; }, true>)},
             {"ds_add_u64", MEM(ds_atomic<u64, [](u64 a, u64 b) { return a + b; }, false>)}, {"ds_max_u32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a > b ? a : b; }, false>)},
-            {"ds_or_b32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a | b; }, false>)},
+            {"ds_or_b32", MEM(ds_atomic<u32, [](u32 a, u32 b) { return a | b; }, false>)}, {"ds_cmpstore_rtn_b32", MEM(ds_compare_store)},
             {"s_load_b32", MEM(load_scalar<1>)}, {"s_load_b64", MEM(load_scalar<2>)}, {"s_load_b128", MEM(load_scalar<4>)}, {"s_load_b256", MEM(load_scalar<8>)}, {"s_load_b512", MEM(load_scalar<16>)},
             // scalar
             {"s_mov_b32", S2([](Wave& w, const Inst& i) { set32(w, i.d, s32(w, i.s[0])); })}, {"s_movk_i32", S2([](Wave& w, const Inst& i) { set32(w, i.d, static_cast<u32>(i32{static_cast<i16>(s32(w, i.s[0]))})); })},
@@ -884,6 +913,7 @@ const std::unordered_map<std::string_view, Entry>& table() {
             {"s_barrier", SS([](Wave& w, const Inst&) { w.state = Wave::Barrier; })}, {"s_endpgm", SS([](Wave& w, const Inst&) { w.state = Wave::Done; })},
             {"s_trap", SS([](Wave& w, const Inst& i) { fault(w, i, "trap"); })},
             {"s_sendmsg_rtn_b64", {[](Wave& w, const Inst& i) { set64(w, i.d, kernel_clock()); }, nullptr, Nothing, {}, 0}}, {"s_sendmsg_rtn_b32", {[](Wave& w, const Inst& i) { set32(w, i.d, 0); }, nullptr, Nothing, {}, 0}},
+            {"s_getreg_b32", {[](Wave& w, const Inst& i) { set32(w, i.d, 0); }, nullptr, Nothing, {}, 0}},   // HW_ID1: everything runs on WGP 0
         };
         // global_* are flat_* with other addresses, s_cmpk_* are s_cmp_* with a constant of 16 bits
         std::vector<std::pair<std::string_view, Entry>> more;
@@ -1119,7 +1149,7 @@ Inst decode_one(std::string_view text, const Entry& e, const Text& t, u32 next, 
 }
 
 const Entry& find(std::string_view& name) {
-    for (std::string_view tail : {"_e32"sv, "_e64"sv, "_dpp"sv})
+    for (std::string_view tail : {"_dpp"sv, "_e32"sv, "_e64"sv})
         if (name.ends_with(tail)) name.remove_suffix(4);
     const auto e = table().find(name);
     if (e == table().end()) throw std::runtime_error("unknown instruction");

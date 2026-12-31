@@ -17,10 +17,10 @@
 #include <vector>
 
 #include "core/sampling.h"
-#include "core/tokenizer/chat_template.h"
+#include "models/qwen4/chat_template.h"
 #include "core/tokenizer/tokenizer.h"
-#include "engine/spec.h"
-#include "kernels/hip/decode_params.h"
+#include "models/qwen4/engine/spec.h"
+#include "models/qwen4/kernels/decode_params.h"
 using namespace maavo;
 
 static std::vector<std::string> split(const std::string& s) {
@@ -68,7 +68,7 @@ int main(int argc, char** argv) try {
         }
         req.add_generation_prompt = true;
         std::string text;
-        if (!tok::render_chat(req, text, err)) throw std::runtime_error(err);
+        if (!qwen4::render_chat(req, text, err)) throw std::runtime_error(err);
         prompts.push_back(tk->encode(text, true, false));
         std::printf("P %zu %s tokens %zu\n", prompts.size() - 1, fn.c_str(), prompts.back().size());
     }

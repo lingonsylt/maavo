@@ -1,4 +1,4 @@
-// GPU op tests (M2.2): every device op of src/kernels/hip/ops.hip against the matching src/cpu/ref op.
+// GPU op tests (M2.2): every device op of src/models/qwen4/kernels/ops.hip against the matching src/cpu/ref op.
 // Inputs are random but realistic (unit-scale activations, N(0,1/sqrt(n_in)) weights); F32 weights where the op
 // takes F32, so the tolerances are tight (float rounding only). The real-weight forward pass is test_gpu_forward.
 #include <algorithm>
@@ -8,12 +8,12 @@
 #include <random>
 #include <vector>
 
-#include "core/model/config.h"
+#include "models/qwen4/config.h"
 #include "core/quant/dequant.h"
-#include "cpu/ref/layers.h"
+#include "models/qwen4/ref/layers.h"
 #include "cpu/ref/ops.h"
 #include "gpu/device.h"
-#include "gpu/ops.h"
+#include "gpu/module.h"
 #include "test_framework.h"
 
 using namespace maavo;
@@ -77,8 +77,24 @@ model::ModelConfig small_cfg() {
 
 } // namespace
 
+// The driver takes a list of addresses and cannot tell that one is missing; Kernel can
+MAAVO_TEST(ops_launch_checks_arguments) {
+    Launcher ops("cache_ops");
+    DeviceBuffer d(4096);
+    void* const p = d.data();
+    const auto refused = [&](auto... args) {   // cache_zero(void*, unsigned long long)
+        try { ops.launch("cache_zero", 1, 256, nullptr, args...); } catch (const std::logic_error& e) { return std::string(e.what()).find("'cache_zero'") != std::string::npos; }
+        return false;
+    };
+    CHECK(refused(p));
+    CHECK(refused(p, 256));
+    CHECK(refused(p, 256ull, 0));
+    CHECK(!refused(p, 256ull));
+    gpu_sync();
+}
+
 MAAVO_TEST(ops_rmsnorm) {
-    OpsLauncher ops;
+    Launcher ops("ops");
     const int n = 2048, rows = 4;
     auto x = rnd(rows * n, 1, 2.f, 0.3f), w = rnd(rows * n, 2, 0.5f, 1.f);
     auto dx = up(x), dw = up(w);
@@ -102,7 +118,7 @@ MAAVO_TEST(ops_rmsnorm) {
 
 MAAVO_TEST(ops_hc_algebra) {
     // hc_lo, hc_mix_out, hc_combine against the formulas of cpu::ref::hc_mix / hc_combine (spec 3.4)
-    OpsLauncher ops;
+    Launcher ops("ops");
     const int E = 2048, hc = 4, lr = 256;
     auto z = rnd(260, 5, 2.f), xn = rnd(8192, 6), gate = rnd(8192, 7, 2.f), Hh = rnd(8192, 8), yv = rnd(2048, 9);
     auto dz = up(z), dxn = up(xn), dgate = up(gate), dH = up(Hh), dy = up(yv);
@@ -131,7 +147,7 @@ MAAVO_TEST(ops_hc_algebra) {
 }
 
 MAAVO_TEST(ops_gemv_f32_bf16) {
-    OpsLauncher ops;
+    Launcher ops("ops");
     const int rows = 512, cols = 2048;
     auto w = rnd(std::size_t(rows) * cols, 11, 1.f / std::sqrt(2048.f)), x = rnd(cols, 12);
     // bf16 weights (round to nearest even), reference uses the rounded values
@@ -162,7 +178,7 @@ MAAVO_TEST(ops_gemv_f32_bf16) {
 }
 
 MAAVO_TEST(ops_engram_dequant) {
-    OpsLauncher ops;
+    Launcher ops("ops");
     std::mt19937 g(21);
     std::vector<std::uint8_t> raw(16 * 72);
     for (auto& b : raw) b = static_cast<std::uint8_t>(g());
@@ -184,7 +200,7 @@ MAAVO_TEST(ops_engram_dequant) {
 }
 
 MAAVO_TEST(ops_ple_inject) {
-    OpsLauncher ops;
+    Launcher ops("ops");
     auto cfg = small_cfg();
     const int E = 2048, HD = 8192, T = 6;
     ref::ThreadPool pool(4);
@@ -224,7 +240,7 @@ MAAVO_TEST(ops_ple_inject) {
 }
 
 MAAVO_TEST(ops_gdn_step) {
-    OpsLauncher ops;
+    Launcher ops("ops");
     auto cfg = small_cfg();
     const int E = 2048, T = 8, LD = 12288, CD = 8192;
     ref::ThreadPool pool(4);
@@ -277,7 +293,7 @@ MAAVO_TEST(ops_gdn_step) {
 }
 
 MAAVO_TEST(ops_qsa_topk) {
-    OpsLauncher ops;
+    Launcher ops("ops");
     std::mt19937 g(51);
     for (int nv : {100, 512, 513, 700, 2048, 7777}) {
         for (int quant : {0, 1}) {   // quant = 1: heavy ties
@@ -298,7 +314,7 @@ MAAVO_TEST(ops_qsa_topk) {
 }
 
 MAAVO_TEST(ops_moe_route_argmax) {
-    OpsLauncher ops;
+    Launcher ops("ops");
     std::mt19937 g(61);
     for (int trial = 0; trial < 20; ++trial) {
         std::vector<float> l(256);
@@ -331,7 +347,7 @@ MAAVO_TEST(ops_moe_route_argmax) {
 
 MAAVO_TEST(ops_qsa_attention) {
     // prep -> pool -> score -> topk -> attn over 2200 tokens (the last 150 use the sparse selection) against qsa_forward
-    OpsLauncher ops;
+    Launcher ops("ops");
     auto cfg = small_cfg();
     const int E = 2048, T = 2200, QT = 4096, KVT = 512;
     ref::ThreadPool pool(8);

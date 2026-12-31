@@ -2,7 +2,7 @@
 """M7.15: lossless output-head screening study (CPU only).
 
 Reads the head inputs dumped by maavo-headscreen-dump (bench/results/m7.15/dump/*.x), quantizes them exactly as
-the engine does (two-term int8 per 32-block, src/kernels/hip/pk_quant.h), dequantizes output.weight (Q6_K) from the
+the engine does (two-term int8 per 32-block, src/kernels/hip/gemv_common.h), dequantizes output.weight (Q6_K) from the
 GGUF, and for several sketch designs counts the candidate rows a screening pass leaves for an exact top-K
 (K = 1: greedy argmax, K = 20: the top_k 20 sampler).
 

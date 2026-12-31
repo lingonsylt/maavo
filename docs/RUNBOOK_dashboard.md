@@ -40,7 +40,7 @@ The time range belongs to the three speed graphs. The graphics card graph always
 - While a request runs, stop and restart ask a second time.
 - **Cancel request** stops one running request, after a second click. Its client gets the text written so far, marked as cut off ("length" / "max_tokens"). An error would make most agents send the request again. An agent may still go on with its next step.
 - The states: off, starting, waiting (another job holds the GPU lock), loading, ready, preparing, reading, writing, stopping, did not start (with what the launcher printed).
-- The model choice lists the models of `config/setups.tsv` whose files are on the disk. The first two have a colour of their own (`m1`, `m2` in `style.css`), others are grey. Only models that were tested with the engine belong in that file. `scripts/maavo.sh models` prints the list.
+- The model choice lists the models of `config/setups.tsv` whose files are on the disk. The first two have a colour of their own (`m1`, `m2` in `style.css`), others are grey. Only tested models belong in that file; those marked `hidden` there are left out, unless one is running. `scripts/maavo.sh models` prints the list.
 
 ## Agents (MCP)
 

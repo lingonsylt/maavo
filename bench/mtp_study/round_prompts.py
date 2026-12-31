@@ -11,11 +11,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import agent_replay as ar
 
 DEPTHS = {"20k": 17000, "30k": 27000, "38k": 35000}
-BASE_FILES = ["src/server/engine_backend.cpp", "src/engine/prefill.cpp", "src/engine/expert_cache.cpp", "docs/reports/task_m7.1_report.md", "src/server/http.cpp"]
-TAILS = [("src/engine/spec.cpp", "Explain step by step how this decode loop works, which state it keeps between rounds, and list three risks with a concrete example for each."),
+BASE_FILES = ["src/models/qwen4/server/engine_backend.cpp", "src/models/qwen4/engine/prefill.cpp", "src/models/qwen4/engine/expert_cache.cpp", "docs/reports/task_m7.1_report.md", "src/server/http.cpp"]
+TAILS = [("src/models/qwen4/engine/spec.cpp", "Explain step by step how this decode loop works, which state it keeps between rounds, and list three risks with a concrete example for each."),
          ("src/core/sampling.h", "Describe the sampling semantics defined here in your own words, then write a small Python program that demonstrates top-k followed by top-p on a list of logits."),
          ("scripts/bench/agent_replay.py", "Review this script like a senior engineer: what does it measure, what could bias the result, and which changes would you make? Show short code for the most important change."),
-         ("src/engine/expert_cache.h", "Summarise the design of this cache for a new team member, then compare its policy with plain LRU and explain when each one is better.")]
+         ("src/models/qwen4/engine/expert_cache.h", "Summarise the design of this cache for a new team member, then compare its policy with plain LRU and explain when each one is better.")]
 
 
 def cut(path, chars):
