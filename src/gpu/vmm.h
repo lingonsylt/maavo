@@ -66,7 +66,7 @@ public:
         set_access(first, count);
     }
 
-    // Open time only. Maps chunk `idx` to a physical allocation that another region owns (that region must outlive this one, and be released after it). Call set_access() for the run afterwards.
+    // Open time only. Maps chunk `idx` to a physical allocation that another region owns (that region must outlive this one, and be released after it), or an earlier chunk of this one. Call set_access() for the run afterwards.
     void map_alias(std::size_t idx, hipMemGenericAllocationHandle_t h) {
         check_range(idx, 1);
         if (ch_[idx].state) throw std::logic_error("vmm: chunk " + std::to_string(idx) + " is already mapped");

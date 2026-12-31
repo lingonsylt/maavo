@@ -186,8 +186,10 @@ struct Engine::Impl {
     void follow_vram();
     int grow_cache(int rows);
     void cache_changed();                     // the stats
-    // M7.4c static KV mapping: per QSA layer six regions (K, V, Ks, Vs, idxraw, pooled), all mapped at open (see EngineOptions::kv_initial_positions). The arena is declared above kvr: the KV
+    // Per QSA layer six regions (K, V, Ks, Vs, raw and pooled keys of the indexer), all mapped at open (see EngineOptions::kv_initial_positions). The arena is declared above kvr: the KV
     // ranges alias its handles and are released first.
+    // The raw keys of four positions make one pooled key and are never read again. So all chunks of their region share the memory of the first raw_ring ones, which hold what a pass writes.
+    static constexpr int kRawKeys = 4;
     std::vector<gpu::VmmRegion> kvr;
     std::vector<int> kv_layer;          // layer index of every kvr group
     bool kv_grow = false;
@@ -196,7 +198,8 @@ struct Engine::Impl {
     std::vector<int> kv_nded;           // per region: leading chunks backed by dedicated physical memory
     std::vector<int> kv_alias_first;    // sorted: the first position count at which each aliased chunk (in hand-over order) comes into use; alias a = arena chunk (A - 1 - a)
     std::size_t kv_buf_bytes(int b, std::size_t n) const;
-    int kv_chunks_for(int b, int n) const;                  // chunks of buffer b needed for n positions
+    int raw_ring() const;
+    int kv_chunks_for(int b, int n) const;                  // chunks of memory that buffer b needs for n positions
     int kv_first_pos(int b, int c) const;                   // smallest n with kv_chunks_for(b, n) > c
     std::unique_ptr<gpu::Launcher> cache_ops;
     void dev_zero(void* p, std::size_t n);   // shader zero fill (n multiple of 16)
@@ -226,7 +229,7 @@ struct Engine::Impl {
     std::vector<std::vector<float>> converted;
     std::vector<std::vector<std::uint16_t>> routers;
     Recurrent rec;                      // of the live sequence, in `state`
-    float* h_image = nullptr;           // pinned [image_bytes()]: a state image on its way to a checkpoint (image_buffer())
+    float* h_image = nullptr;           // pinned [fixed_bytes()]: a state image on its way to a checkpoint (image_buffer())
     // M6.1 batched prefill
     std::unique_ptr<Prefiller> pf;
     Engine::PrefillInfo pf_info;
@@ -886,7 +889,7 @@ struct Engine::Impl {
     std::size_t image_bytes() const { return StateImage::size(rec.blocks()) * 4 + (mtp.on ? std::size_t(HD) * 4 : 0); }
     float* image_buffer() {
         if (!h_image) {
-            MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_image), image_bytes(), hipHostMallocDefault));
+            MAAVO_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_image), fixed_bytes(), hipHostMallocDefault));
             pinned.push_back(h_image);
         }
         return h_image;
@@ -912,6 +915,22 @@ struct Engine::Impl {
         if (mtp.on) add(mtp.hprev, HD);
         return r;
     }
+
+    int rows_of(std::size_t qi, int np, int mtp_n) const { return kv_layer[qi] == static_cast<int>(cfg.n_layer) ? mtp_n : np; }
+    // Per QSA layer the raw keys of four positions, among them those of an incomplete last block (kRawKeys)
+    Ranges raw_ranges(int np, int mtp_n) const {
+        Ranges r;
+        for (std::size_t qi = 0; qi < kv_layer.size(); ++qi)
+            r.emplace_back(kvr[qi * 6 + kRawKeys].base() + kv_buf_bytes(kRawKeys, std::size_t(std::max(0, std::min(rows_of(qi, np, mtp_n) / 4 * 4, opt.max_ctx - 4)))), kv_buf_bytes(kRawKeys, 4));
+        return r;
+    }
+    // What a checkpoint holds, and a saved session besides the rows of its KV cache
+    Ranges fixed_ranges(int np, int mtp_n) const {
+        Ranges r = state_ranges(np), raw = raw_ranges(np, mtp_n);
+        r.insert(r.end(), raw.begin(), raw.end());
+        return r;
+    }
+    std::size_t fixed_bytes() const { return image_bytes() + kv_layer.size() * kv_buf_bytes(kRawKeys, 4); }
 
     // ---- prefix cache (M7.1) -------------------------------------------------------------------------------------------------------------------
     struct Ckpt {
@@ -957,12 +976,10 @@ struct Engine::Impl {
     };
     ParkPlan park_plan(const Engine::ParkedState* prev) const;
     void note_write(int from) { if (link_uid) { lw_np = std::min(lw_np, from); lw_mtp = std::min(lw_mtp, from); } }
-    // KV region index r = qi * 6 + b; its device bytes for a sequence of np positions (mtp_n for the MTP layer); 0 when the region does not exist
+    // KV region index r = qi * 6 + b; the device bytes that a sequence of np positions (mtp_n for the MTP layer) has to save of it; 0 when the region does not exist
     std::size_t park_kv_bytes(std::size_t r, int np, int mtp_n) const {
-        const std::size_t qi = r / 6;
         const int b = static_cast<int>(r % 6);
-        if (!kvr[r].reserved()) return 0;
-        return kv_buf_bytes(b, std::size_t(kv_layer[qi] == static_cast<int>(cfg.n_layer) ? mtp_n : np));
+        return !kvr[r].reserved() || b == kRawKeys ? 0 : kv_buf_bytes(b, std::size_t(rows_of(r / 6, np, mtp_n)));
     }
     // bytes of region r that stay valid when the rows from position L on may have changed (the pooled keys: the row of a partly filled group of 4 is not)
     std::size_t park_kv_valid(std::size_t r, int L) const {
@@ -1053,7 +1070,7 @@ struct Engine::Impl {
         if (pos < 1 || (in_image ? pos > static_cast<int>(history.size()) : pos != static_cast<int>(history.size()))) return;
         for (const Ckpt& c : ckpts) if (c.pos == pos) return;
         const auto t0 = std::chrono::steady_clock::now();
-        if (ckpt_bytes_one == 0) ckpt_bytes_one = image_bytes();
+        if (ckpt_bytes_one == 0) ckpt_bytes_one = fixed_bytes();
         const std::size_t cap = std::size_t(opt.prefix_cache_mib) << 20;
         if (ckpt_bytes_one > cap) return;
         // evict until one more fits: the checkpoint closest to its lower neighbour goes first (cheapest to lose); the newest one and the one at the largest position stay
@@ -1072,6 +1089,13 @@ struct Engine::Impl {
             ++pfx.evicted;
         }
         if (!in_image) write_image(pos);
+        if (pos % 4 != 0) {
+            std::uint8_t* to = reinterpret_cast<std::uint8_t*>(h_image) + image_bytes();
+            for (const auto& [dev, n] : raw_ranges(pos, pos)) {
+                MAAVO_HIP(hipMemcpyAsync(to, dev, n, hipMemcpyDeviceToHost, stream));
+                to += n;
+            }
+        }
         Ckpt c;
         c.pos = pos;
         c.hash = fnv(history.data(), pos);
@@ -1091,7 +1115,7 @@ struct Engine::Impl {
     void ckpt_load(const Ckpt& c) {
         const std::uint8_t* d = c.blob.get();
         rec.lose();
-        for (const auto& [dev, n] : state_ranges(c.pos)) {
+        for (const auto& [dev, n] : fixed_ranges(c.pos, c.pos)) {
             MAAVO_HIP(hipMemcpyAsync(dev, d, n, hipMemcpyHostToDevice, stream));
             d += n;
         }
@@ -1143,7 +1167,13 @@ std::size_t Engine::Impl::kv_buf_bytes(int b, std::size_t n) const {
 }
 int Engine::Impl::kv_chunks_for(int b, int n) const {
     static const std::size_t g = gpu::VmmRegion::granularity();
-    return int((std::min(kv_buf_bytes(b, std::size_t(n)), kv_buf_bytes(b, std::size_t(opt.max_ctx))) + g - 1) / g);
+    const auto chunks = [&](int m) { return int((kv_buf_bytes(b, std::size_t(std::min(m, opt.max_ctx))) + g - 1) / g); };
+    return b == kRawKeys ? std::min(chunks(n), raw_ring()) : chunks(n);
+}
+// A pass writes the raw keys of its tokens and reads up to three in front of them
+int Engine::Impl::raw_ring() const {
+    static const std::size_t g = gpu::VmmRegion::granularity();
+    return int((kv_buf_bytes(kRawKeys, std::size_t(std::min(std::max(opt.prefill_chunk, 64) + 4, opt.max_ctx))) + g - 1) / g);
 }
 int Engine::Impl::kv_first_pos(int b, int c) const {
     int lo = 0, hi = opt.max_ctx;   // kv_chunks_for(b, hi) > c is the caller's precondition
@@ -1154,12 +1184,10 @@ int Engine::Impl::kv_first_pos(int b, int c) const {
     return lo;
 }
 std::size_t Engine::Impl::kv_bytes_for(int target) const {   // physical bytes (chunk-rounded) of all QSA layers for `target` positions
-    const std::size_t g = gpu::VmmRegion::granularity();
-    int n_qsa = 0;
+    std::size_t t = 0, n_qsa = 0;
     for (const LayerW& L : layers) n_qsa += L.gdn ? 0 : 1;
-    std::size_t t = 0;
-    for (int b = 0; b < 6; ++b) t += (kv_buf_bytes(b, target) + g - 1) / g * g;
-    return t * std::size_t(n_qsa);
+    for (int b = 0; b < 6; ++b) t += std::size_t(kv_chunks_for(b, target)) * gpu::VmmRegion::granularity();
+    return t * n_qsa;
 }
 void Engine::Impl::dev_zero(void* p, std::size_t n) {
     if (!cache_ops) cache_ops = std::make_unique<gpu::Launcher>("cache_ops");
@@ -1182,9 +1210,12 @@ void Engine::Impl::kv_map_dedicated(int target) {
         for (int b = 0; b < 6; ++b) {
             const std::size_t i = qi * 6 + b;
             if (!kvr[i].reserved()) continue;
-            const int n = kv_chunks_for(b, target);
+            const int n = b == kRawKeys ? raw_ring() : kv_chunks_for(b, target), all = int(kvr[i].chunks());
             kvr[i].map_new(0, std::size_t(n));
             kv_nded[i] = n;
+            if (b != kRawKeys || n == all) continue;
+            for (int c = n; c < all; ++c) kvr[i].map_alias(std::size_t(c), kvr[i].handle(std::size_t(c % n)));
+            kvr[i].set_access(std::size_t(n), std::size_t(all - n));
         }
     kv_pos = target;
     kv_cap_pos = target;
@@ -1204,7 +1235,7 @@ void Engine::Impl::kv_static_map() {
     for (std::size_t qi = 0; qi < kv_layer.size(); ++qi)
         for (int b = 0; b < 6; ++b) {
             const std::size_t i = qi * 6 + b;
-            if (!kvr[i].reserved()) continue;
+            if (!kvr[i].reserved() || b == kRawKeys) continue;
             for (int c = kv_nded[i]; c < int(kvr[i].chunks()); ++c) sched.push_back({kv_first_pos(b, c), int(i), c});
         }
     std::sort(sched.begin(), sched.end(), [](const Ent& x, const Ent& y) { return x.first != y.first ? x.first < y.first : x.region != y.region ? x.region < y.region : x.chunk < y.chunk; });
@@ -3384,7 +3415,7 @@ Engine::PrefixInfo Engine::prefix_info() const {
     const Impl& I = *impl_;
     PrefixInfo r;
     r.n_ckpt = static_cast<int>(I.ckpts.size());
-    r.ckpt_bytes = I.image_bytes();
+    r.ckpt_bytes = I.fixed_bytes();
     r.bytes = r.n_ckpt * r.ckpt_bytes;
     for (const Impl::Ckpt& c : I.ckpts) r.positions.push_back(c.pos);
     r.lcp = I.pfx.lcp;
@@ -3438,7 +3469,7 @@ std::vector<Engine::StateTensor> Engine::state_snapshot(bool mtp) const {
             out.push_back({"K", il, dl_f16(L.Kc, std::size_t(n) * 512)});
             out.push_back({"V", il, dl_f16(L.Vc, std::size_t(n) * 512)});
             }
-            out.push_back({"idxraw", il, dl_f16(L.idxraw, std::size_t(n) * 128)});
+            out.push_back({"idxraw", il, dl_f16(L.idxraw + std::size_t(n / 4 * 4) * 128, std::size_t(n % 4) * 128)});
             out.push_back({"pooled", il, dl_f16(L.pooled, std::size_t(n / 4) * 128)});
         }
     }
@@ -3449,6 +3480,7 @@ std::vector<Engine::StateTensor> Engine::state_snapshot(bool mtp) const {
 // ---- save / restore of a prefilled sequence (M7.5) -------------------------------------------------------------------------------------------------------
 namespace {
 constexpr char kStateMagic[8] = {'M', 'A', 'A', 'V', 'O', 'S', 'T', '1'};
+constexpr std::uint32_t kStateVersion = 2;   // 2: only the last raw keys of the indexer
 struct StateHeader {
     char magic[8];
     std::uint32_t version, n_past, kv_int8, mtp_on, n_gdn, n_qsa, ring, n_note, mtp_n;
@@ -3472,7 +3504,7 @@ bool Engine::save_state(const std::string& path, const std::vector<std::int32_t>
         if (!f) throw std::runtime_error("cannot write " + path);
         StateHeader h{};
         std::memcpy(h.magic, kStateMagic, 8);
-        h.version = 1;
+        h.version = kStateVersion;
         h.n_past = static_cast<std::uint32_t>(I.n_past);
         h.kv_int8 = I.opt.kv_int8 ? 1 : 0;
         h.mtp_on = I.mtp.on ? 1 : 0;
@@ -3495,13 +3527,9 @@ bool Engine::save_state(const std::string& path, const std::vector<std::int32_t>
                 f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(n));
             }
         };
-        for (const auto& [dev, bytes] : I.state_ranges(I.n_past)) put(dev, bytes);
-        for (std::size_t qi = 0; qi < I.kv_layer.size(); ++qi)
-            for (int b = 0; b < 6; ++b) {
-                const gpu::VmmRegion& r = I.kvr[qi * 6 + b];
-                if (!r.reserved()) continue;
-                put(r.base(), I.kv_buf_bytes(b, std::size_t(I.kv_layer[qi] == static_cast<int>(I.cfg.n_layer) ? I.mtp.n : I.n_past)));
-            }
+        const int mtp_n = I.mtp.on ? I.mtp.n : 0;
+        for (const auto& [dev, bytes] : I.fixed_ranges(I.n_past, mtp_n)) put(dev, bytes);
+        for (std::size_t r = 0; r < I.kvr.size(); ++r) put(I.kvr[r].base(), I.park_kv_bytes(r, I.n_past, mtp_n));
         f.flush();
         if (!f) throw std::runtime_error("write error on " + path);
         return true;
@@ -3519,7 +3547,7 @@ bool Engine::load_state(const std::string& path, std::vector<std::int32_t>& note
         if (!f) throw std::runtime_error("cannot read " + path);
         StateHeader h{};
         f.read(reinterpret_cast<char*>(&h), sizeof h);
-        if (!f || std::memcmp(h.magic, kStateMagic, 8) != 0 || h.version != 1) throw std::runtime_error(path + " is not a maavo state file (version 1)");
+        if (!f || std::memcmp(h.magic, kStateMagic, 8) != 0 || h.version != kStateVersion) throw std::runtime_error(path + " is not a maavo state file (version " + std::to_string(kStateVersion) + ")");
         if (h.kv_int8 != (I.opt.kv_int8 ? 1u : 0u)) throw std::runtime_error("state file was saved with kv_int8 " + std::to_string(h.kv_int8) + ", this engine runs " + std::to_string(I.opt.kv_int8));
         if (h.mtp_on != (I.mtp.on ? 1u : 0u)) throw std::runtime_error("state file was saved with MTP " + std::string(h.mtp_on ? "on" : "off") + ", this engine runs it " + (I.mtp.on ? "on" : "off"));
         if (h.n_gdn != static_cast<std::uint32_t>(I.rec.blocks()) || h.n_qsa != I.kv_layer.size() || h.ring != I.ring_n() || h.fingerprint != I.state_fingerprint())
@@ -3544,13 +3572,9 @@ bool Engine::load_state(const std::string& path, std::vector<std::int32_t>& note
                 MAAVO_HIP(hipMemcpy(static_cast<std::uint8_t*>(dev) + o, buf.data(), n, hipMemcpyHostToDevice));
             }
         };
-        for (const auto& [dev, bytes] : I.state_ranges(static_cast<int>(h.n_past))) get(dev, bytes);
-        for (std::size_t qi = 0; qi < I.kv_layer.size(); ++qi)
-            for (int b = 0; b < 6; ++b) {
-                gpu::VmmRegion& r = I.kvr[qi * 6 + b];
-                if (!r.reserved()) continue;
-                get(r.base(), I.kv_buf_bytes(b, std::size_t(I.kv_layer[qi] == static_cast<int>(I.cfg.n_layer) ? h.mtp_n : h.n_past)));
-            }
+        const int np = static_cast<int>(h.n_past), mtp_n = static_cast<int>(h.mtp_n);
+        for (const auto& [dev, bytes] : I.fixed_ranges(np, mtp_n)) get(dev, bytes);
+        for (std::size_t r = 0; r < I.kvr.size(); ++r) get(I.kvr[r].base(), I.park_kv_bytes(r, np, mtp_n));
         f.peek();
         if (!f.eof()) throw std::runtime_error("state file has trailing bytes");
         I.n_past = static_cast<int>(h.n_past);
@@ -3604,7 +3628,7 @@ bool Engine::park_configure(std::size_t budget_bytes, bool prealloc, std::string
         if (I.opt.prefix_cache_mib <= 0) throw std::runtime_error("unavailable: parking needs the prefix cache (EngineOptions::prefix_cache_mib > 0)");
         if (I.park_pool && I.park_pool->images > 0) throw std::runtime_error("park_configure: images are still parked");
         // The layout fingerprint must be stable even if the first spill predates any checkpoint.
-        I.ckpt_bytes_one = I.image_bytes();
+        I.ckpt_bytes_one = I.fixed_bytes();
         if ((std::size_t(I.opt.prefix_cache_mib) << 20) < 2 * I.ckpt_bytes_one)
             throw std::runtime_error("unavailable: prefix cache must hold both prompt and decode checkpoints");
         if (budget_bytes < ParkPool::kBlock) throw std::runtime_error("park budget " + std::to_string(budget_bytes >> 20) + " MiB is below one block (" + std::to_string(ParkPool::kBlock >> 20) + " MiB)");
@@ -3640,7 +3664,7 @@ Engine::Impl::ParkPlan Engine::Impl::park_plan(const Engine::ParkedState* prev) 
     Impl& I = const_cast<Impl&>(*this);
     const void* self = this;
     ParkPlan P;
-    P.fixed = I.image_bytes();
+    P.fixed = I.fixed_bytes();
     const int mtp_n = I.mtp.on ? I.mtp.n : 0;
     const std::size_t nr = I.kv_layer.size() * 6;
     P.now.assign(nr, 0);
@@ -3754,7 +3778,7 @@ Engine::ParkedPtr Engine::park(bool keep_live, int keep_ckpts, ParkIo& io, std::
         }
         {   // the fixed part, in place
             std::size_t host = 0;
-            for (const auto& [dev, n] : I.state_ranges(I.n_past)) { I.park_span(st->pages, host, dev, n, true); host += n; }
+            for (const auto& [dev, n] : I.fixed_ranges(I.n_past, mtp_n)) { I.park_span(st->pages, host, dev, n, true); host += n; }
         }
         MAAVO_HIP(hipStreamSynchronize(I.stream));
         io.copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
@@ -3804,7 +3828,7 @@ bool Engine::unpark(ParkedState& s, bool keep_image, ParkIo& io, std::string& er
         const auto tc = std::chrono::steady_clock::now();
         io.kv_ms = std::chrono::duration<double, std::milli>(tc - t0).count();
         std::size_t host = 0, bytes = 0;
-        for (const auto& [dev, n] : I.state_ranges(s.n_past)) { I.park_span(s.pages, host, dev, n, false); host += n; bytes += n; }
+        for (const auto& [dev, n] : I.fixed_ranges(s.n_past, s.mtp_n)) { I.park_span(s.pages, host, dev, n, false); host += n; bytes += n; }
         if (bytes != s.fixed) throw std::logic_error("unpark: image layout mismatch");
         for (std::size_t r = 0; r < s.segs.size(); ++r) {
             std::size_t have = 0;
@@ -4021,7 +4045,7 @@ bool Engine::spill_write(const ParkedState* img, const std::string& path, std::u
             I.settle();
             MAAVO_HIP(hipStreamSynchronize(I.stream));
             const Impl::ParkPlan P = I.park_plan(nullptr);
-            fx = I.state_ranges(I.n_past);
+            fx = I.fixed_ranges(I.n_past, I.mtp.on ? I.mtp.n : 0);
             segs.assign(nr, {});
             std::size_t host = P.fixed;
             for (std::size_t r = 0; r < nr; ++r)
@@ -4439,7 +4463,7 @@ bool Engine::spill_restore_finish(SpillRestorePtr job, ParkedPtr& image, SpillIo
         struct Span { std::size_t host; std::uint8_t* dev; std::size_t len; };
         std::vector<Span> spans;
         std::size_t hpos = 0, live = 0;
-        for (const auto& [dev, n] : I.state_ranges(static_cast<int>(h.n_past))) { spans.push_back({hpos, dev, n}); hpos += n; }
+        for (const auto& [dev, n] : I.fixed_ranges(static_cast<int>(h.n_past), static_cast<int>(h.mtp_n))) { spans.push_back({hpos, dev, n}); hpos += n; }
         if (hpos != h.fixed) throw std::logic_error("spill restore: image layout mismatch (fixed part)");
         live = hpos;
         for (std::size_t r = 0; r < J.segs.size(); ++r) {
@@ -4708,8 +4732,8 @@ void Engine::Impl::ms_copy_kv(int sid, int qi, int rows, bool to_sess) {
         std::uint8_t* P = ms.pool.as<std::uint8_t>() + std::size_t(pg[k]) * ms.page_bytes;
         cp(reinterpret_cast<std::uint8_t*>(Lw.Kc) + std::size_t(r0) * ms.rowb, P, std::size_t(nr) * ms.rowb);
         cp(reinterpret_cast<std::uint8_t*>(Lw.Vc) + std::size_t(r0) * ms.rowb, P + 1024 * ms.rowb, std::size_t(nr) * ms.rowb);
-        cp(reinterpret_cast<std::uint8_t*>(Lw.idxraw) + std::size_t(r0) * 256, P + 2048 * ms.rowb, std::size_t(nr) * 256);
-        const int b0 = r0 / 4, b1 = (r0 + nr) / 4;   // complete pooled blocks of this page
+        const int b0 = r0 / 4, b1 = (r0 + nr) / 4;   // complete pooled blocks of this page. The rows behind them still need their raw keys
+        cp(reinterpret_cast<std::uint8_t*>(Lw.idxraw) + std::size_t(b1) * 1024, P + 2048 * ms.rowb + std::size_t(b1 - b0) * 1024, std::size_t(r0 + nr - b1 * 4) * 256);
         cp(reinterpret_cast<std::uint8_t*>(Lw.pooled) + std::size_t(b0) * 256, P + 2048 * ms.rowb + std::size_t(kMsPage) * 256, std::size_t(b1 - b0) * 256);
         if (ms.scales.data()) {
             std::uint8_t* ks = ms.scales.as<std::uint8_t>() + std::size_t(pg[k]) * mK * 4;
@@ -5040,8 +5064,9 @@ void Engine::Impl::ms_copy_kv_range(int sid, int qi, int r0, int r1, bool to_ses
         std::uint8_t* P = ms.pool.as<std::uint8_t>() + std::size_t(pg[k]) * ms.page_bytes;
         cp(reinterpret_cast<std::uint8_t*>(Lw.Kc) + std::size_t(a) * ms.rowb, P + std::size_t(o) * ms.rowb, std::size_t(nr) * ms.rowb);
         cp(reinterpret_cast<std::uint8_t*>(Lw.Vc) + std::size_t(a) * ms.rowb, P + (1024 + std::size_t(o)) * ms.rowb, std::size_t(nr) * ms.rowb);
-        cp(reinterpret_cast<std::uint8_t*>(Lw.idxraw) + std::size_t(a) * 256, P + 2048 * ms.rowb + std::size_t(o) * 256, std::size_t(nr) * 256);
         const int g0 = a / 4, g1 = b / 4;   // pooled groups complete within [.., b) that contain a row >= a: the group of a (it may have been partial before) up to the last complete one
+        const int q = std::max(a, g1 * 4);   // the rows behind them still need their raw keys
+        cp(reinterpret_cast<std::uint8_t*>(Lw.idxraw) + std::size_t(q) * 256, P + 2048 * ms.rowb + std::size_t(q - k * kMsPage) * 256, std::size_t(b - q) * 256);
         if (g1 > g0) cp(reinterpret_cast<std::uint8_t*>(Lw.pooled) + std::size_t(g0) * 256, P + 2048 * ms.rowb + std::size_t(kMsPage) * 256 + std::size_t(g0 - k * (kMsPage / 4)) * 256,
                         std::size_t(g1 - g0) * 256);
         if (ms.scales.data()) {

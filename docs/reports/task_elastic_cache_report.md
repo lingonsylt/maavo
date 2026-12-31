@@ -13,7 +13,7 @@ Now the engine keeps 3072 MiB really free (`--vram-room 3072`), at all times and
 - **When.** The engine looks at most every 50 ms: before a decode round, after every chunk of a prefill, before a step of concurrent decoding, and ten times a second while no request runs. The launcher's monitors profile uses it. The headless profile keeps its fixed size.
 - **Giving back.** Less than room − 64 MiB free: the cache drops as many rows as are missing, at once. `hipFree` takes 0.04 to 0.12 ms per row.
 - **Taking.** More than room + 64 MiB + a row free, and nothing given back for 30 s: the cache takes up to 8 rows, and more every 250 ms. `hipMalloc` takes 0.013 to 0.04 ms per row. New rows are filled from the host with the best experts that are not resident, by the policy's score: about 2.5 ms per row over the bus, for which the next pass waits.
-- **What it never gives back:** the arena, 53 rows at 128K context, and the MTP block's 160 slots.
+- **What it never gives back:** the arena, 48 rows at 128K context, and the MTP block's 160 slots.
 - The replies do not depend on any of this: weights are read through the expert table, whatever holds them.
 
 ## Rows change hands without losing what they hold
@@ -69,6 +69,29 @@ Replies of 1500 tokens with a room of 4669 MiB, beside a program that takes VRAM
 The cache went from 126 to 66 rows, and back to 122 in two steps 26 s after the program had given up its memory (this run still took all rows at once; now it takes 8 at a time). All 8 replies had the same tokens as without the program.
 
 A prefill gives rows back only between its chunks, so it can take up to 0.7 s to answer.
+
+## The raw keys of the indexer need 22 MiB, not 256 bytes per position and layer
+
+The indexer of the sparse attention makes one pooled key out of the raw keys of four positions. After that the raw keys are never read again. Still, the KV cache kept all of them: 19% of its size.
+
+Now their address range is a ring. All chunks of it share the memory of the first one, which holds 8192 positions, more than a chunk of the prefill writes. The kernels did not change. A checkpoint and a parked session keep the raw keys of the last block of four positions while it is incomplete, at most three, and bring them back.
+
+- A sequence of 128K positions takes 352 MiB less: 5 more rows of experts. At 39K positions it is 2 more rows and 0.63% [0.40, 0.86] less time per round on 4 prompts, at 19K nothing (-0.02% [-0.32, 0.28]). Same tokens on all 8.
+- The KV rows of a parked session take 19% less memory, and parking and waking it copy that much less.
+- `cache_vmm_raw_key_ring` restores checkpoints and parked sessions that end 1, 2 and 3 positions behind a multiple of four, after the ring has gone round: the same logits and state. Without the saved keys the test fails.
+
+## The draft gate
+
+The gate decides by the confidence of the draft chain how many drafts a round computes and verifies. Its thresholds were chosen in December, for a cache with 90 rows. With 150 rows a pass costs 5.97, 7.16, 8.01 and 9.47 ms with two to five tokens (6.24, 7.60, 8.55 and 10.08 ms with 125 rows; every round with the same number of drafts, no profile).
+
+A simulation on the recorded drafts of December (agent turns, prompts, rewritten files) with these costs prefers a gate that computes the second draft and keeps the drafts more often. Measured in one engine with 150 rows, 300 tokens behind each of 8 prompts, 32 seeds, two lock holds with 128 pairs each:
+
+| computes draft 2, 3 at | verifies 2, 3 at | tokens per round | ms per token |
+|---|---|---:|---:|
+| 0.90, 0.85 | 0.60, 0.50 | 2.198 | 3.244 |
+| 0.80, 0.80 | 0.50, 0.50 | 2.263 | 3.220, -0.73% [-1.31, -0.15] |
+
+The new values are the default (`MAAVO_SPEC_GATE=1`). A 4th draft on top, computed at 0.90 and verified at 0.80, changed nothing: -0.72% [-1.57, +0.13] against the old gate in the first hold, where three drafts had -0.76%. The 10% of rounds that used it cost 1.9 ms more for it. So three drafts stay the default. The simulation expects 1% for agent turns, which was not measured.
 
 ## Tests
 

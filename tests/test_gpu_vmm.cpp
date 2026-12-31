@@ -317,3 +317,66 @@ MAAVO_TEST(cache_vmm_kvguard) {
         std::printf("  device checks not run (this build has no -DMAAVO_KV_GUARD=1 code objects)\n");
     }
 }
+
+// The raw keys of the indexer lie in a ring of 8192 positions (Engine::Impl::kRawKeys). A checkpoint or a parked session whose last block of four positions is incomplete still needs up to three of
+// them, and brings them back after the ring has gone round: the tokens behind it get the same logits and leave the same state.
+MAAVO_TEST(cache_vmm_raw_key_ring) {
+    const std::string path = find_iq2_model();
+    if (path.empty()) { std::printf("SKIPPED: UD-IQ2_XXS model missing (set MAAVO_IQ2_MODEL)\n"); return; }
+    engine::EngineOptions eo = base_opts(engine::ExpertMode::Cache);
+    eo.kv_int8 = 1;
+    eo.mtp = false;   // its cache would lag behind the single tokens, and a checkpoint needs it
+    eo.max_ctx = 20480;
+    eo.prefill_chunk = 1024;
+    eo.prefix_cache_mib = 1024;
+    std::string err;
+    engine::Engine* e = gputest::pool_engine(path, eo, err);
+    if (!e) { std::printf("failed: %s\n", err.c_str()); CHECK(err.empty()); return; }
+    CHECK(e->park_configure(std::size_t(1) << 30, false, err));
+    const std::size_t V = e->config().n_vocab;
+    std::vector<std::int32_t> text;
+    for (std::size_t i = 0; i < 17000; ++i) text.push_back(kPrompt[i % 97 % (kPrompt.size() - 1)]);
+    constexpr int kFrom = 8192 + 64, kGo = 6;
+    struct After { std::vector<float> logits; std::vector<engine::Engine::StateTensor> state; };
+    const auto go_on = [&](int at) {   // kGo tokens from position `at` on
+        After a;
+        a.logits.resize(kGo * V);
+        for (int i = 0; i < kGo; ++i) e->eval(text[std::size_t(at + i)], at + i, a.logits.data() + std::size_t(i) * V, nullptr);
+        a.state = e->state_snapshot();
+        return a;
+    };
+    const auto same = [&](const After& a, const After& b, const char* what) {
+        std::size_t d = 0;
+        for (std::size_t i = 0; i < a.logits.size(); ++i) d += std::memcmp(&a.logits[i], &b.logits[i], 4) != 0;
+        std::printf("%s: %zu logits differ\n", what, d);
+        CHECK(d == 0);
+        CHECK(gputest::state_diff(a.state, b.state, what) == 0);
+    };
+    e->reset();
+    CHECK(e->prefill(text.data(), kFrom, nullptr) == kFrom);
+    std::vector<After> want;
+    for (int r = 1; r <= 3; ++r) {
+        const int at = kFrom + 16 * r + r;
+        while (e->n_past() < at) e->eval(text[std::size_t(e->n_past())], e->n_past(), nullptr, nullptr);
+        CHECK(e->prefix_checkpoint());
+        want.push_back(go_on(at));
+    }
+    const auto round = [&] {   // the ring goes round once
+        const int n = 8192 + 100;
+        CHECK(e->prefill(text.data() + e->n_past(), n, nullptr) == n);
+    };
+    round();
+    for (int r = 3; r >= 1; --r) {
+        const int at = kFrom + 16 * r + r;
+        CHECK(e->prefix_restore(text.data(), at + 1) == at);
+        same(want[std::size_t(r - 1)], go_on(at), "from a checkpoint");
+        CHECK(e->prefix_restore(text.data(), at + 1) == at);
+        engine::Engine::ParkIo io;
+        engine::Engine::ParkedPtr img = e->park(false, 8, io, err);
+        CHECK(img != nullptr);
+        round();
+        CHECK(e->unpark(*img, false, io, err));
+        same(want[std::size_t(r - 1)], go_on(at), "from a parked session");
+    }
+    gputest::pool_close();   // its engine has a park pool now
+}
